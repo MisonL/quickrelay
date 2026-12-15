@@ -3,10 +3,23 @@ package host
 import (
 	"io"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 )
+
+// sentinelLine renders the marker line body for one command and exit code.
+func sentinelLine(uuid string, seq uint64, exit int) string {
+	var b strings.Builder
+	b.WriteString(sentinelPrefix)
+	b.WriteString(uuid)
+	b.WriteByte('_')
+	b.WriteString(strconv.FormatUint(seq, 10))
+	b.WriteString("__")
+	b.WriteString(strconv.Itoa(exit))
+	return b.String()
+}
 
 func TestParseSentinelLine(t *testing.T) {
 	line := sentinelLine("deadbeef", 7, 3)

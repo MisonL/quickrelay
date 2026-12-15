@@ -2,8 +2,6 @@ package console
 
 import (
 	"bufio"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -43,7 +41,7 @@ type AuditLog struct {
 	now      func() time.Time
 	commands map[string]map[uint64]*CmdRecord
 	order    map[string][]uint64
-	starts   map[string]map[uint64]string
+	starts   map[string]map[uint64]struct{}
 	results  map[string]map[uint64]int
 	sessions map[string]AuditRecord
 	logger   *log.Logger
@@ -65,7 +63,7 @@ func OpenAuditLog(path string, st *relay.Store) (*AuditLog, error) {
 		now:      time.Now,
 		commands: make(map[string]map[uint64]*CmdRecord),
 		order:    make(map[string][]uint64),
-		starts:   make(map[string]map[uint64]string),
+		starts:   make(map[string]map[uint64]struct{}),
 		results:  make(map[string]map[uint64]int),
 		sessions: make(map[string]AuditRecord),
 		logger:   log.Default(),
@@ -98,23 +96,23 @@ func (a *AuditLog) load(path string) error {
 		if err := json.Unmarshal(scanner.Bytes(), &line); err != nil {
 			continue
 		}
-		a.apply(line, true)
+		a.apply(line)
 	}
 	return scanner.Err()
 }
 
-func (a *AuditLog) apply(line auditLine, historical bool) {
+func (a *AuditLog) apply(line auditLine) {
 	switch line.Kind {
 	case "command-start":
 		if a.starts[line.SessionID] == nil {
-			a.starts[line.SessionID] = make(map[uint64]string)
+			a.starts[line.SessionID] = make(map[uint64]struct{})
 			a.commands[line.SessionID] = make(map[uint64]*CmdRecord)
 			a.order[line.SessionID] = nil
 		}
 		if _, seen := a.starts[line.SessionID][line.ID]; seen {
 			return
 		}
-		a.starts[line.SessionID][line.ID] = commandFingerprint(line.Text, line.TextSHA256)
+		a.starts[line.SessionID][line.ID] = struct{}{}
 		rec := &CmdRecord{SessionID: line.SessionID, ID: line.ID, Text: line.Text, Status: "running", At: line.TS}
 		a.commands[line.SessionID][line.ID] = rec
 		a.order[line.SessionID] = append(a.order[line.SessionID], line.ID)
@@ -156,7 +154,6 @@ func (a *AuditLog) apply(line auditLine, historical bool) {
 	case "console":
 		// Console operation records are appended for audit only.
 	}
-	_ = historical
 }
 
 // appendLine writes and (optionally) fsyncs one record before updating the
@@ -178,7 +175,7 @@ func (a *AuditLog) appendLine(line auditLine, sync bool) error {
 		}
 	}
 	a.unavailable = false
-	a.apply(line, false)
+	a.apply(line)
 	return nil
 }
 
@@ -331,16 +328,6 @@ func (a *AuditLog) Sessions() []AuditRecord {
 	}
 	sort.Slice(records, func(i, j int) bool { return records[i].CreatedAt < records[j].CreatedAt })
 	return records
-}
-
-// commandFingerprint binds a start record to the exact command text so a
-// replayed id with different content is refused.
-func commandFingerprint(text, sha string) string {
-	if sha != "" {
-		return text + "\x00" + sha
-	}
-	sum := sha256.Sum256([]byte(text))
-	return text + "\x00" + hex.EncodeToString(sum[:])
 }
 
 // Commands returns the command history of one session in execution order.

@@ -10,18 +10,6 @@ import (
 // never sees the marker.
 const sentinelPrefix = "__QR_"
 
-// sentinelLine renders the marker line body for one command and exit code.
-func sentinelLine(uuid string, seq uint64, exit int) string {
-	var b strings.Builder
-	b.WriteString(sentinelPrefix)
-	b.WriteString(uuid)
-	b.WriteByte('_')
-	b.WriteString(strconv.FormatUint(seq, 10))
-	b.WriteString("__")
-	b.WriteString(strconv.Itoa(exit))
-	return b.String()
-}
-
 // parseSentinelLine recognises a host marker line and returns the command
 // sequence number and exit code.
 func parseSentinelLine(line string) (seq uint64, exit int, ok bool) {

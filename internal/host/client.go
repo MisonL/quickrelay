@@ -382,9 +382,6 @@ func (c *Conn) Read(p []byte) (int, error) { return c.dispatch.Stream().Read(p) 
 // Write implements io.Writer over the bridged byte stream.
 func (c *Conn) Write(p []byte) (int, error) { return c.dispatch.Stream().Write(p) }
 
-// FrameConn exposes the control channel for the audit client.
-func (c *Conn) FrameConn() proto.FrameConn { return c.fc }
-
 // SendControl writes one control frame through the session's Dispatch. Tests
 // that build a bare Conn without a Dispatch fall back to the FrameConn.
 func (c *Conn) SendControl(ctx context.Context, f proto.Frame) error {
