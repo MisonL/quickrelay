@@ -24,7 +24,7 @@ import (
 )
 
 const (
-	integrationPassword = "integration-pass"
+	integrationPassword = "test-only-synthetic-credential"
 	integrationExternal = "https://relay.example.test"
 )
 
@@ -197,8 +197,8 @@ func TestEndToEndCommandIsAudited(t *testing.T) {
 	if err != nil || exit != 0 {
 		t.Fatalf("Exec = %d, %v (out %q)", exit, err, out.String())
 	}
-	if !strings.Contains(out.String(), `"stdout":"chain-audited`) {
-		t.Fatalf("exec output = %q", out.String())
+	if !strings.Contains(out.String(), `"stdout_tail":"chain-audited`) {
+		t.Fatalf("exec output lacks chain-audited (len=%d)", out.Len())
 	}
 
 	deadline := time.Now().Add(3 * time.Second)
@@ -206,26 +206,26 @@ func TestEndToEndCommandIsAudited(t *testing.T) {
 		raw := rig.auditText(t)
 		if strings.Contains(raw, `"kind":"command-start"`) && strings.Contains(raw, `"kind":"command-result"`) {
 			if !strings.Contains(raw, `"text":"echo chain-audited"`) {
-				t.Fatalf("audit start record lacks the command text:\n%s", raw)
+				t.Fatalf("audit start record lacks the command text")
 			}
 			if !strings.Contains(raw, `"status":"completed"`) {
-				t.Fatalf("audit result record lacks completed status:\n%s", raw)
+				t.Fatalf("audit result record lacks completed status")
 			}
 			// The audit trail must never carry pairing codes or tokens.
 			session, _ := rig.store.Get(rig.host.SessionID())
-			for _, secret := range []string{session.Code, strings.TrimPrefix(link, rig.srv.URL+"/#token=")} {
+			for i, secret := range []string{session.Code, strings.TrimPrefix(link, rig.srv.URL+"/#token=")} {
 				if secret != "" && strings.Contains(raw, secret) {
-					t.Fatalf("audit log leaks a credential %q:\n%s", secret, raw)
+					t.Fatalf("audit log leaks a credential (field=%d)", i)
 				}
 			}
 			if logs := rig.logs.String(); strings.Contains(logs, strings.TrimPrefix(link, rig.srv.URL+"/#token=")) {
-				t.Fatalf("console log leaks the token:\n%s", logs)
+				t.Fatalf("console log leaks the token")
 			}
 			return
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	t.Fatalf("audit log lacks a reconciled start/result pair:\n%s", rig.auditText(t))
+	t.Fatalf("audit log lacks a reconciled start/result pair")
 }
 
 func TestEndToEndAuditFailureBlocksExecution(t *testing.T) {

@@ -19,7 +19,7 @@ func TestPairingCodeFormat(t *testing.T) {
 	for i := 0; i < 200; i++ {
 		code := newPairingCode()
 		if !validCode(code) {
-			t.Fatalf("pairing code %q outside safe charset/format", code)
+			t.Fatalf("pairing code outside safe charset/format")
 		}
 	}
 }

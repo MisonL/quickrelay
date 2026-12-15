@@ -165,10 +165,11 @@ func (a *fakeAudit) RecordCommandResult(sessionID string, payload json.RawMessag
 	return nil
 }
 
-func (a *fakeAudit) RecordCommandUnknown(sessionID string, commandID uint64) {
+func (a *fakeAudit) RecordCommandUnknown(sessionID string, commandID uint64) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.unknown = append(a.unknown, commandID)
+	return nil
 }
 
 func newTestRig(t *testing.T) *testRig {
@@ -254,7 +255,7 @@ func TestHostAgentBridgeFlow(t *testing.T) {
 	host, reg := rig.registerHost(t, wsHostPubkey)
 	defer host.close()
 	if !validCode(reg.Code) {
-		t.Fatalf("registered code %q invalid", reg.Code)
+		t.Fatalf("registered code is invalid")
 	}
 	sess, _ := rig.store.Get(reg.SessionID)
 	if sess.HostPubkey != wsHostPubkey {
@@ -567,5 +568,159 @@ func TestPendingCapEnforced(t *testing.T) {
 	var cp closePayload
 	if f.Type != proto.FrameClose || json.Unmarshal(f.JSON, &cp) != nil || cp.Reason != "too-many-pending" {
 		t.Fatalf("over-cap registration frame = %+v", f)
+	}
+}
+
+// dialWithHeader upgrades with an optional forwarded-IP header and returns
+// the HTTP response on failure (nil on success).
+func dialWithHeader(t *testing.T, srv *httptest.Server, path, header, ip string) (*websocket.Conn, *http.Response, error) {
+	t.Helper()
+	opts := &websocket.DialOptions{}
+	if header != "" {
+		opts.HTTPHeader = http.Header{header: []string{ip}}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	return websocket.Dial(ctx, "ws"+strings.TrimPrefix(srv.URL, "http")+path, opts)
+}
+
+// badAgentAuth sends an invalid token and reports whether the relay answered
+// with a close frame. A close is the expected rejection; nil means the bad
+// token was accepted.
+func badAgentAuth(t *testing.T, srv *httptest.Server, header, ip string) error {
+	t.Helper()
+	ws, _, err := dialWithHeader(t, srv, "/ws/agent", header, ip)
+	if err != nil {
+		return err
+	}
+	defer ws.Close(websocket.StatusNormalClosure, "")
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	raw, _ := json.Marshal(map[string]string{"token": "not-a-token", "pubkey": wsAgentPubkey})
+	if err := ws.Write(ctx, websocket.MessageText, []byte(`{"type":"agent-hello","data":`+string(raw)+`}`)); err != nil {
+		return err
+	}
+	_, msg, err := ws.Read(ctx)
+	if err != nil {
+		return nil // transport close also means rejected
+	}
+	if !strings.Contains(string(msg), `"close"`) {
+		return fmt.Errorf("bad token was accepted: %s", msg)
+	}
+	return nil
+}
+
+func TestTrustedProxyHeaderKeysAuthLimits(t *testing.T) {
+	st := NewStore(Config{SessionTTL: time.Minute, TokenTTL: time.Minute, ExternalURL: "https://relay.example.test", RegisterBurst: 100})
+	defer st.Stop()
+	mux := NewHandlerConfig(st, HandlerConfig{
+		Audit:              &fakeAudit{},
+		MaxAuthFailures:    2,
+		AuthFailureWindow:  time.Minute,
+		TrustedProxyHeader: "X-Forwarded-For",
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	for i := 0; i < 2; i++ {
+		if err := badAgentAuth(t, srv, "X-Forwarded-For", "203.0.113.7"); err != nil {
+			t.Fatalf("attempt %d: %v", i, err)
+		}
+	}
+	if _, resp, err := dialWithHeader(t, srv, "/ws/agent", "X-Forwarded-For", "203.0.113.7"); err == nil || resp == nil || resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("same forwarded IP after two failures = %v, want 429", err)
+	}
+	// A different real client must keep its own budget.
+	ws, _, err := dialWithHeader(t, srv, "/ws/agent", "X-Forwarded-For", "203.0.113.8")
+	if err != nil {
+		t.Fatalf("different forwarded IP was refused: %v", err)
+	}
+	_ = ws.Close(websocket.StatusNormalClosure, "")
+}
+
+func TestForgedForwardedHeaderIgnoredByDefault(t *testing.T) {
+	st := NewStore(Config{SessionTTL: time.Minute, TokenTTL: time.Minute, ExternalURL: "https://relay.example.test", RegisterBurst: 100})
+	defer st.Stop()
+	mux := NewHandlerConfig(st, HandlerConfig{
+		Audit:             &fakeAudit{},
+		MaxAuthFailures:   2,
+		AuthFailureWindow: time.Minute,
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	for i, ip := range []string{"198.51.100.1", "198.51.100.2"} {
+		if err := badAgentAuth(t, srv, "X-Forwarded-For", ip); err != nil {
+			t.Fatalf("attempt %d: %v", i, err)
+		}
+	}
+	if _, resp, err := dialWithHeader(t, srv, "/ws/agent", "X-Forwarded-For", "198.51.100.3"); err == nil || resp == nil || resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("forged header bypassed the failure budget: err=%v resp=%v", err, resp)
+	}
+}
+
+func TestUpgradeReservesHandshakeBudget(t *testing.T) {
+	st := NewStore(Config{SessionTTL: time.Minute, TokenTTL: time.Minute, ExternalURL: "https://relay.example.test", RegisterBurst: 100})
+	defer st.Stop()
+	mux := NewHandlerConfig(st, HandlerConfig{
+		Audit:                  &fakeAudit{},
+		HandshakeTimeout:       5 * time.Second,
+		MaxInflightHandshakes:  1,
+		MaxHandshakesPerSource: 1,
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	first, _, err := dialWithHeader(t, srv, "/ws/host", "", "")
+	if err != nil {
+		t.Fatalf("first upgrade: %v", err)
+	}
+	defer first.Close(websocket.StatusNormalClosure, "")
+
+	rejected := false
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && !rejected {
+		second, resp, err := dialWithHeader(t, srv, "/ws/host", "", "")
+		if err != nil {
+			if resp != nil && resp.StatusCode == http.StatusTooManyRequests {
+				rejected = true
+				break
+			}
+			t.Fatalf("second upgrade error = %v", err)
+		}
+		_ = second.Close(websocket.StatusNormalClosure, "")
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !rejected {
+		t.Fatal("a second anonymous handshake was admitted past the budget")
+	}
+
+	// The admitted connection keeps working while the budget is saturated.
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	hello, _ := json.Marshal(helloPayload{HostPubkey: wsHostPubkey})
+	_ = first.Write(ctx, websocket.MessageText, []byte(`{"type":"hello","data":`+string(hello)+`}`))
+	_, raw, err := first.Read(ctx)
+	if err != nil {
+		t.Fatalf("admitted connection stopped working: %v", err)
+	}
+	if !strings.Contains(string(raw), "registered") {
+		t.Fatalf("admitted connection reply = %s", raw)
+	}
+
+	// Closing the handshake releases the slot.
+	_ = first.Close(websocket.StatusNormalClosure, "")
+	recovered := false
+	for time.Now().Before(deadline.Add(2*time.Second)) && !recovered {
+		ws, _, err := dialWithHeader(t, srv, "/ws/host", "", "")
+		if err == nil {
+			recovered = true
+			_ = ws.Close(websocket.StatusNormalClosure, "")
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !recovered {
+		t.Fatal("handshake slot was not released after the connection closed")
 	}
 }

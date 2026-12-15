@@ -85,6 +85,9 @@ type Config struct {
 	// their deadline; zero selects DefaultJanitorInterval. Pending sessions
 	// are additionally reaped lazily by Register and Pending.
 	JanitorInterval time.Duration
+	// ClosedRetention is how long closed sessions remain visible to the
+	// console before they are dropped; zero selects DefaultClosedRetention.
+	ClosedRetention time.Duration
 }
 
 type tokenEntry struct {
@@ -127,6 +130,9 @@ func NewStore(cfg Config) *Store {
 	}
 	if cfg.CodeTTL <= 0 {
 		cfg.CodeTTL = DefaultCodeTTL
+	}
+	if cfg.ClosedRetention <= 0 {
+		cfg.ClosedRetention = DefaultClosedRetention
 	}
 	st := &Store{
 		cfg:       cfg,
@@ -181,6 +187,10 @@ func (s *Store) janitor(interval time.Duration) {
 		}
 		var due []expiry
 		s.mu.Lock()
+		s.reapClosedLocked(now)
+		s.mu.Unlock()
+		s.limiter.Prune(DefaultLimiterIdle)
+		s.mu.Lock()
 		for id, sess := range s.sessions {
 			switch sess.State {
 			case StatePending:
@@ -197,6 +207,58 @@ func (s *Store) janitor(interval time.Duration) {
 		for _, e := range due {
 			_ = s.Close(e.id, e.reason)
 		}
+	}
+}
+
+// reapClosedLocked drops closed sessions past the retention window and
+// revokes any tokens that still point at them. The caller holds the lock.
+func (s *Store) reapClosedLocked(now time.Time) {
+	retention := s.cfg.ClosedRetention
+	for id, sess := range s.sessions {
+		if sess.State != StateClosed {
+			continue
+		}
+		if sess.ClosedAt.IsZero() || now.Sub(sess.ClosedAt) < retention {
+			continue
+		}
+		delete(s.sessions, id)
+		delete(s.codes, sess.Code)
+		delete(s.hostLive, id)
+		if tok, ok := s.sessToken[id]; ok {
+			delete(s.tokens, tok)
+			delete(s.sessToken, id)
+		}
+	}
+}
+
+// reapNow runs one expiry/retention sweep on the injected clock. Tests use
+// it to advance time deterministically instead of waiting for the ticker.
+func (s *Store) reapNow() {
+	now := s.now()
+	s.mu.Lock()
+	s.reapClosedLocked(now)
+	var closed []Session
+	for id, sess := range s.sessions {
+		if sess.State == StatePending && !sess.CodeExpiresAt.IsZero() && !now.Before(sess.CodeExpiresAt) {
+			sess.State = StateClosed
+			sess.ClosedAt = now
+			sess.CloseReason = "code-expired"
+			delete(s.codes, sess.Code)
+			delete(s.hostLive, id)
+			closed = append(closed, *copySession(sess))
+		}
+	}
+	var due []string
+	for id, sess := range s.sessions {
+		if (sess.State == StateApproved || sess.State == StateActive) && !sess.Deadline.IsZero() && !now.Before(sess.Deadline) {
+			due = append(due, id)
+		}
+	}
+	s.mu.Unlock()
+	s.limiter.Prune(DefaultLimiterIdle)
+	s.notifyClosed(closed)
+	for _, id := range due {
+		_ = s.Close(id, "ttl")
 	}
 }
 

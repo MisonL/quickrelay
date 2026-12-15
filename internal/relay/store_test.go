@@ -93,7 +93,7 @@ func TestRegisterCreatesPendingSession(t *testing.T) {
 		t.Fatalf("state = %q, want pending", sess.State)
 	}
 	if !validCode(sess.Code) {
-		t.Fatalf("pairing code %q is not valid", sess.Code)
+		t.Fatalf("pairing code is not valid")
 	}
 	if sess.HostPubkey != testHostPubkey {
 		t.Fatalf("host pubkey = %q, want %q", sess.HostPubkey, testHostPubkey)
@@ -628,5 +628,45 @@ func TestExpiredPendingReapedLazilyOnPendingList(t *testing.T) {
 	got, _ := st.Get(sess.ID)
 	if got.State != StateClosed || got.CloseReason != "code-expired" {
 		t.Fatalf("expired pending after listing = %+v", got)
+	}
+}
+
+func TestClosedSessionsAndIdleBucketsAreReaped(t *testing.T) {
+	clock := newFakeClock()
+	st := NewStore(Config{
+		SessionTTL:      time.Minute,
+		TokenTTL:        time.Minute,
+		ExternalURL:     "https://relay.example.test",
+		Now:             clock.Now,
+		RegisterBurst:   2,
+		RegisterRefill:  time.Minute,
+		ClosedRetention: time.Minute,
+		JanitorInterval: time.Hour,
+	})
+	defer st.Stop()
+
+	a := mustRegister(t, st, HostInfo{Hostname: "a", HostPubkey: testHostPubkey, RemoteIP: "192.0.2.1"})
+	b := mustRegister(t, st, HostInfo{Hostname: "b", HostPubkey: testHostPubkey, RemoteIP: "192.0.2.2"})
+	if err := st.Close(a.ID, "test"); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	if _, ok := st.Get(a.ID); !ok {
+		t.Fatal("closed session disappeared before retention elapsed")
+	}
+	if st.limiter.size() < 2 {
+		t.Fatalf("limiter buckets = %d, want at least 2", st.limiter.size())
+	}
+
+	clock.Advance(11 * time.Minute)
+	st.reapNow()
+
+	if _, ok := st.Get(a.ID); ok {
+		t.Fatal("closed session was not reaped after retention")
+	}
+	if _, ok := st.Get(b.ID); !ok {
+		t.Fatal("pending session was reaped")
+	}
+	if got := st.limiter.size(); got != 0 {
+		t.Fatalf("limiter buckets after pruning = %d, want 0", got)
 	}
 }

@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"io"
 	"log"
 	"net"
 	"net/http"
@@ -23,7 +22,7 @@ import (
 type AuditWriter interface {
 	RecordCommandStart(sessionID string, payload json.RawMessage) error
 	RecordCommandResult(sessionID string, payload json.RawMessage) error
-	RecordCommandUnknown(sessionID string, commandID uint64)
+	RecordCommandUnknown(sessionID string, commandID uint64) error
 }
 
 // HandlerConfig tunes handshake timeouts, audit delivery and auth failure
@@ -34,6 +33,13 @@ type HandlerConfig struct {
 	HandshakeTimeout  time.Duration
 	MaxAuthFailures   int
 	AuthFailureWindow time.Duration
+	// TrustedProxyHeader enables per-source limits keyed by this header
+	// (for example "X-Forwarded-For"). Empty ignores forwarded headers.
+	TrustedProxyHeader string
+	// MaxInflightHandshakes caps upgrades that have not completed their
+	// first frame. MaxHandshakesPerSource caps the same per source.
+	MaxInflightHandshakes  int
+	MaxHandshakesPerSource int
 }
 
 // AuditSink is kept as an alias for the earlier name.
@@ -60,14 +66,21 @@ func NewHandlerConfig(st *Store, cfg HandlerConfig) *http.ServeMux {
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
+	if cfg.MaxInflightHandshakes <= 0 {
+		cfg.MaxInflightHandshakes = DefaultMaxInflightHandshakes
+	}
+	if cfg.MaxHandshakesPerSource <= 0 {
+		cfg.MaxHandshakesPerSource = DefaultMaxHandshakesPerSource
+	}
 	h := &Handler{
-		st:       st,
-		cfg:      cfg,
-		hosts:    make(map[string]*peer),
-		agents:   make(map[string]*peer),
-		pending:  make(map[string]map[uint64]struct{}),
-		failures: make(map[string][]time.Time),
-		logger:   log.Default(),
+		st:          st,
+		cfg:         cfg,
+		hosts:       make(map[string]*peer),
+		agents:      make(map[string]*peer),
+		pending:     make(map[string]map[uint64]struct{}),
+		failures:    make(map[string][]time.Time),
+		handshakeIP: make(map[string]int),
+		logger:      log.Default(),
 	}
 	st.SubscribeClose(h.teardown)
 	mux := http.NewServeMux()
@@ -81,12 +94,14 @@ type Handler struct {
 	st  *Store
 	cfg HandlerConfig
 
-	mu       sync.Mutex
-	hosts    map[string]*peer
-	agents   map[string]*peer
-	pending  map[string]map[uint64]struct{}
-	failures map[string][]time.Time
-	logger   *log.Logger
+	mu          sync.Mutex
+	hosts       map[string]*peer
+	agents      map[string]*peer
+	pending     map[string]map[uint64]struct{}
+	failures    map[string][]time.Time
+	handshakes  int
+	handshakeIP map[string]int
+	logger      *log.Logger
 }
 
 // peer is one live WebSocket connection (host or agent). Its Dispatch is the
@@ -108,7 +123,7 @@ func (p *peer) stream() net.Conn { return p.dispatch.Stream() }
 func (p *peer) close(reason string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	raw, _ := json.Marshal(closeInfo{Reason: reason})
-	_ = p.dispatch.SendControl(ctx, proto.Frame{Type: proto.FrameClose, JSON: raw})
+	_ = p.dispatch.SendControlSync(ctx, proto.Frame{Type: proto.FrameClose, JSON: raw})
 	cancel()
 	_ = p.dispatch.Close()
 }
@@ -166,6 +181,14 @@ func defaultUpgrader(w http.ResponseWriter, r *http.Request) (*websocket.Conn, e
 }
 
 func (h *Handler) handleHost(w http.ResponseWriter, r *http.Request) {
+	ip := clientIP(r, h.cfg.TrustedProxyHeader)
+	if !h.acquireHandshake(ip) {
+		http.Error(w, "too many pending handshakes", http.StatusTooManyRequests)
+		return
+	}
+	release := h.handshakeReleaser(ip)
+	defer release()
+
 	ws, err := defaultUpgrader(w, r)
 	if err != nil {
 		return
@@ -198,12 +221,14 @@ func (h *Handler) handleHost(w http.ResponseWriter, r *http.Request) {
 		Arch:       hello.Arch,
 		Version:    hello.Version,
 		HostPubkey: hello.HostPubkey,
-		RemoteIP:   clientIP(r, ""),
+		RemoteIP:   ip,
 	})
 	if err != nil {
+		release()
 		p.close(registerErrorReason(err))
 		return
 	}
+	release()
 	p.id = sess.ID
 
 	h.mu.Lock()
@@ -242,11 +267,18 @@ func (h *Handler) handleHost(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleAgent(w http.ResponseWriter, r *http.Request) {
-	ip := clientIP(r, "")
+	ip := clientIP(r, h.cfg.TrustedProxyHeader)
 	if h.authFailureExceeded(ip) {
 		http.Error(w, "too many failed authentications", http.StatusTooManyRequests)
 		return
 	}
+	if !h.acquireHandshake(ip) {
+		http.Error(w, "too many pending handshakes", http.StatusTooManyRequests)
+		return
+	}
+	release := h.handshakeReleaser(ip)
+	defer release()
+
 	ws, err := defaultUpgrader(w, r)
 	if err != nil {
 		return
@@ -276,10 +308,12 @@ func (h *Handler) handleAgent(w http.ResponseWriter, r *http.Request) {
 	}
 	sess, err := h.st.ConsumeToken(hello.Token, hello.Pubkey)
 	if err != nil {
+		release()
 		h.recordAuthFailure(ip)
 		p.close(tokenErrorReason(err))
 		return
 	}
+	release()
 	h.clearAuthFailures(ip)
 	p.id = sess.ID
 
@@ -332,24 +366,6 @@ func (h *Handler) handleAgent(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-}
-
-// bridge copies SSH bytes in both directions between the two Dispatch
-// streams. A finished copy tears the session down: there is no reconnect and
-// no half-open tunnel.
-func (h *Handler) bridge(sessionID string, host, agent *peer) {
-	done := make(chan struct{}, 2)
-	go func() {
-		_, _ = io.Copy(agent.stream(), host.stream())
-		h.hostGone(sessionID, host)
-		done <- struct{}{}
-	}()
-	go func() {
-		_, _ = io.Copy(host.stream(), agent.stream())
-		h.agentGone(sessionID, agent)
-		done <- struct{}{}
-	}()
-	<-done
 }
 
 // handleAuditFrame implements the relay side of the two-phase audit: a start
@@ -405,7 +421,9 @@ func (h *Handler) finishSession(sessionID string) {
 	h.mu.Unlock()
 	if h.cfg.Audit != nil {
 		for id := range ids {
-			h.cfg.Audit.RecordCommandUnknown(sessionID, id)
+			if err := h.cfg.Audit.RecordCommandUnknown(sessionID, id); err != nil {
+				h.logger.Printf("relay: audit unknown record failed for session %s: %v", Fingerprint(sessionID), err)
+			}
 		}
 	}
 }
@@ -449,12 +467,6 @@ func (h *Handler) teardown(sessionID, reason string) {
 	}
 }
 
-func writePeer(ctx context.Context, p *peer, f proto.Frame) error {
-	writeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-	return p.dispatch.SendControl(writeCtx, f)
-}
-
 // heartbeat sends an application-level ping every 30 seconds so idle
 // sessions detect a dead edge; a failed ping closes the connection.
 func heartbeat(ctx context.Context, p *peer) {
@@ -466,7 +478,7 @@ func heartbeat(ctx context.Context, p *peer) {
 			return
 		case <-ticker.C:
 			pingCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-			err := p.dispatch.SendControl(pingCtx, proto.Frame{Type: proto.FramePing})
+			err := p.dispatch.SendControlSync(pingCtx, proto.Frame{Type: proto.FramePing})
 			cancel()
 			if err != nil {
 				p.close("heartbeat-timeout")
@@ -499,6 +511,39 @@ func tokenErrorReason(err error) string {
 		return "session-not-ready"
 	default:
 		return "rejected"
+	}
+}
+
+// acquireHandshake reserves one pre-upgrade slot. The slot is converted to
+// the pending budget by Store.Register/ConsumeToken; every exit path must
+// call the returned releaser exactly once.
+func (h *Handler) acquireHandshake(ip string) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.handshakes >= h.cfg.MaxInflightHandshakes {
+		return false
+	}
+	if h.handshakeIP[ip] >= h.cfg.MaxHandshakesPerSource {
+		return false
+	}
+	h.handshakes++
+	h.handshakeIP[ip]++
+	return true
+}
+
+func (h *Handler) handshakeReleaser(ip string) func() {
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			h.mu.Lock()
+			h.handshakes--
+			if h.handshakeIP[ip] <= 1 {
+				delete(h.handshakeIP, ip)
+			} else {
+				h.handshakeIP[ip]--
+			}
+			h.mu.Unlock()
+		})
 	}
 }
 

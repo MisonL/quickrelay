@@ -67,7 +67,10 @@ func main() {
 	defer st.Stop()
 	defer audit.Close()
 
-	wsHandler := relay.NewHandler(st, audit)
+	wsHandler := relay.NewHandlerConfig(st, relay.HandlerConfig{
+		Audit:              audit,
+		TrustedProxyHeader: *trustedProxy,
+	})
 	webConsole := console.NewMux(st, audit, console.AuthConfig{
 		Password:           *adminPassword,
 		TrustedProxyHeader: *trustedProxy,
