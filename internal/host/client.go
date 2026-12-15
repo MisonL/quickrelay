@@ -339,6 +339,9 @@ func (c *Conn) readLoop() {
 			c.mu.Lock()
 			c.auditFail = true
 			c.mu.Unlock()
+			if c.ui != nil {
+				c.ui.ShowStatus("审计通道不可用，已暂停执行新命令：" + cp.Reason)
+			}
 			select {
 			case c.auditSeen <- cp.Reason:
 			default:
@@ -436,14 +439,3 @@ func (c *Conn) readerRunning() bool {
 }
 
 var _ io.ReadWriter = (*Conn)(nil)
-
-// Run connects with the wake budget, waits for approval and serves the
-// session until it ends. It is the entry point the host command uses.
-func Run(ctx context.Context, cfg Config, opts Options) error {
-	conn, err := Connect(ctx, cfg)
-	if err != nil {
-		return err
-	}
-	defer conn.Close()
-	return Serve(ctx, conn, opts)
-}

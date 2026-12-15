@@ -77,17 +77,17 @@ func TestConnectRegistersAndShowsCode(t *testing.T) {
 	}
 	code := codes[0]
 	if len(code) != 7 || code[4] != '-' {
-		t.Fatalf("shown pairing code %q is invalid", code)
+		t.Fatalf("shown pairing code is invalid")
 	}
 	if conn.Code() != code {
-		t.Fatalf("Conn.Code() = %q, want %q", conn.Code(), code)
+		t.Fatal("Conn.Code() differs from the code shown in the UI")
 	}
 	pending := st.Pending()
 	if len(pending) != 1 {
 		t.Fatalf("pending sessions = %d, want 1", len(pending))
 	}
 	if pending[0].Code != code {
-		t.Fatalf("server code = %q, client code = %q", pending[0].Code, code)
+		t.Fatal("server and client pairing codes differ")
 	}
 	if conn.SessionID() != pending[0].ID {
 		t.Fatalf("session id mismatch: client %q server %q", conn.SessionID(), pending[0].ID)

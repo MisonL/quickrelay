@@ -10,7 +10,10 @@ import (
 	"io"
 	"net"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -51,10 +54,11 @@ func (s *testAuditSink) RecordCommandResult(_ string, payload json.RawMessage) e
 	return nil
 }
 
-func (s *testAuditSink) RecordCommandUnknown(_ string, id uint64) {
+func (s *testAuditSink) RecordCommandUnknown(_ string, id uint64) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.unknowns = append(s.unknowns, id)
+	return nil
 }
 
 func (s *testAuditSink) setFail(fail bool) {
@@ -258,6 +262,175 @@ func waitServe(t *testing.T, rig *secureRig) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("Serve did not return")
 	}
+}
+
+func (c *shellClient) send(t *testing.T, id uint64, command string, fresh bool) {
+	t.Helper()
+	raw, _ := json.Marshal(shellRequest{ID: id, Cmd: command, Fresh: fresh})
+	if _, err := c.in.Write(append(raw, '\n')); err != nil {
+		t.Fatalf("write command: %v", err)
+	}
+}
+
+// reply reads JSON lines until a final done response.
+func (c *shellClient) reply(t *testing.T) shellResponse {
+	t.Helper()
+	var last shellResponse
+	for {
+		line, err := c.reader.ReadBytes('\n')
+		if len(line) > 0 {
+			if json.Unmarshal(line, &last) != nil {
+				t.Fatalf("host sent a non-JSON line: %q", line)
+			}
+			if last.Done {
+				return last
+			}
+		}
+		if err != nil {
+			t.Fatalf("read shell reply: %v", err)
+		}
+	}
+}
+
+// waitAuditCounts waits for the asynchronous audit acks to settle.
+func waitAudit(t *testing.T, sink *testAuditSink, starts, results, unknowns int) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		s, r, u := sink.counts()
+		if s >= starts && r >= results && u >= unknowns {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	s, r, u := sink.counts()
+	t.Fatalf("audit counts = %d starts / %d results / %d unknowns, want >= %d/%d/%d", s, r, u, starts, results, unknowns)
+}
+
+func TestDuplicateCommandIDIsIdempotent(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell assertions")
+	}
+	rig := newSecureRig(t)
+	shell := dialShell(t, rig)
+	marker := filepath.Join(t.TempDir(), "runs")
+	command := "echo run >> " + marker
+
+	shell.send(t, 1, command, false)
+	first := shell.reply(t)
+	if first.Exit != 0 {
+		t.Fatalf("first execution exit = %d", first.Exit)
+	}
+	shell.send(t, 1, command, false)
+	retry := shell.reply(t)
+	if retry.Error != "" || retry.Exit != 0 {
+		t.Fatalf("retry = %+v, want the recorded result", retry)
+	}
+	data, err := os.ReadFile(marker)
+	if err != nil {
+		t.Fatalf("read marker: %v", err)
+	}
+	if lines := strings.Count(string(data), "run"); lines != 1 {
+		t.Fatalf("command ran %d times, want 1", lines)
+	}
+	waitAudit(t, rig.audit, 1, 1, 0)
+
+	// The same id with different content must be refused without executing.
+	shell.send(t, 1, "echo other >> "+marker, false)
+	conflict := shell.reply(t)
+	if conflict.Error == "" {
+		t.Fatalf("conflicting retry was accepted: %+v", conflict)
+	}
+	data, _ = os.ReadFile(marker)
+	if lines := strings.Count(string(data), "run"); lines != 1 {
+		t.Fatalf("conflicting retry executed the command: %d runs", lines)
+	}
+	if strings.Contains(string(data), "other") {
+		t.Fatal("conflicting retry executed the new command")
+	}
+	waitAudit(t, rig.audit, 1, 1, 0)
+}
+
+func TestDisconnectKillsRunningCommand(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX process-group assertions")
+	}
+	for _, fresh := range []bool{false, true} {
+		name := "persistent"
+		if fresh {
+			name = "fresh"
+		}
+		t.Run(name, func(t *testing.T) {
+			rig := newSecureRig(t)
+			shell := dialShell(t, rig)
+			pidFile := filepath.Join(t.TempDir(), "pid")
+			shell.send(t, 1, "echo $$ > "+pidFile+"; sleep 30", fresh)
+
+			var pid int
+			deadline := time.Now().Add(3 * time.Second)
+			for {
+				raw, err := os.ReadFile(pidFile)
+				if err == nil {
+					pid, _ = strconv.Atoi(strings.TrimSpace(string(raw)))
+					if pid > 0 {
+						break
+					}
+				}
+				if time.Now().After(deadline) {
+					t.Fatal("command never started")
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+
+			_ = rig.agentWS.Close(websocket.StatusNormalClosure, "probe")
+			waitServe(t, rig)
+
+			deadline = time.Now().Add(3 * time.Second)
+			for !processGone(pid) {
+				if time.Now().After(deadline) {
+					t.Fatalf("process %d still alive after disconnect", pid)
+				}
+				time.Sleep(20 * time.Millisecond)
+			}
+			waitAudit(t, rig.audit, 1, 0, 1)
+		})
+	}
+}
+
+func TestTTLKillsRunningCommand(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX process-group assertions")
+	}
+	rig := newSecureRigWith(t, 2*time.Second, Options{SFTP: SFTPSubsystem, AuditTimeout: 2 * time.Second})
+	shell := dialShell(t, rig)
+	pidFile := filepath.Join(t.TempDir(), "pid")
+	shell.send(t, 1, "echo $$ > "+pidFile+"; sleep 30", false)
+
+	var pid int
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		raw, err := os.ReadFile(pidFile)
+		if err == nil {
+			pid, _ = strconv.Atoi(strings.TrimSpace(string(raw)))
+			if pid > 0 {
+				break
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("command never started")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	waitServe(t, rig)
+	deadline = time.Now().Add(3 * time.Second)
+	for !processGone(pid) {
+		if time.Now().After(deadline) {
+			t.Fatalf("process %d survived the TTL teardown", pid)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	waitAudit(t, rig.audit, 1, 0, 1)
 }
 
 func TestSSHAuthenticationAndShell(t *testing.T) {
