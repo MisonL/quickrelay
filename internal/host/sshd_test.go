@@ -634,3 +634,34 @@ func TestCommandIDWatermarkIsPerSession(t *testing.T) {
 		t.Fatalf("second session admission = %v, want new", admission)
 	}
 }
+
+func TestInflightRequestsAreBounded(t *testing.T) {
+	svc := &sshService{results: make(map[uint64]*requestRecord)}
+	admitted := 0
+	for id := uint64(1); id <= 10000; id++ {
+		_, admission := svc.beginRequest(shellRequest{ID: id, Cmd: "x"})
+		switch admission {
+		case admitNew:
+			admitted++
+		case admitBusy:
+		default:
+			t.Fatalf("id %d admission = %v, want new or busy", id, admission)
+		}
+	}
+	if admitted != maxInflightRequests {
+		t.Fatalf("admitted %d uncompleted requests, want %d", admitted, maxInflightRequests)
+	}
+	if svc.inflight != maxInflightRequests || len(svc.results) != maxInflightRequests || len(svc.resultOrder) != maxInflightRequests {
+		t.Fatalf("in-flight state = %d/%d/%d, want %d each", svc.inflight, len(svc.results), len(svc.resultOrder), maxInflightRequests)
+	}
+
+	// Releasing one slot admits a new id, and an id rejected only because of
+	// the cap can be retried once capacity is free (the watermark did not move).
+	svc.completeRequest(svc.results[1], 0, "")
+	if _, admission := svc.beginRequest(shellRequest{ID: 65, Cmd: "x"}); admission != admitNew {
+		t.Fatalf("retry after capacity freed = %v, want new", admission)
+	}
+	if svc.inflight != maxInflightRequests {
+		t.Fatalf("inflight after refill = %d, want %d", svc.inflight, maxInflightRequests)
+	}
+}

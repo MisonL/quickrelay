@@ -83,6 +83,7 @@ type sshService struct {
 
 	reqMu       sync.Mutex
 	highWater   uint64
+	inflight    int
 	results     map[uint64]*requestRecord
 	resultOrder []uint64
 }
@@ -385,7 +386,13 @@ const (
 	admitReplay
 	admitConflict
 	admitStale
+	admitBusy
 )
+
+// maxInflightRequests bounds requests whose execution has not completed. A
+// peer that opens many shell channels and never lets them finish cannot grow
+// the per-session request state beyond this plus the replay window.
+const maxInflightRequests = 64
 
 // beginRequest admits a command id. The watermark is monotonic: an id at or
 // below the highest id ever accepted is never executed again. Inside the
@@ -406,7 +413,13 @@ func (s *sshService) beginRequest(req shellRequest) (*requestRecord, requestAdmi
 		}
 		return rec, admitReplay
 	}
+	if s.inflight >= maxInflightRequests {
+		// Rejected before the watermark moves or a record is allocated, so
+		// the same id can be retried after capacity frees up.
+		return nil, admitBusy
+	}
 	s.highWater = req.ID
+	s.inflight++
 	rec := &requestRecord{fingerprint: fp, done: make(chan struct{})}
 	s.results[req.ID] = rec
 	s.resultOrder = append(s.resultOrder, req.ID)
@@ -438,9 +451,17 @@ func (s *sshService) evictLocked() {
 
 func (s *sshService) completeRequest(rec *requestRecord, exit int, errText string) {
 	s.reqMu.Lock()
+	if rec.completed {
+		s.reqMu.Unlock()
+		return
+	}
+	rec.completed = true
+	s.inflight--
+	if s.inflight < 0 {
+		s.inflight = 0
+	}
 	rec.exit = exit
 	rec.errText = errText
-	rec.completed = true
 	close(rec.done)
 	s.reqMu.Unlock()
 }
@@ -456,6 +477,9 @@ func (s *sshService) handleShellRequest(enc *jsonLineWriter, req shellRequest, s
 		return
 	case admitStale:
 		_ = enc.encode(shellResponse{ID: req.ID, Done: true, Exit: -1, Error: "旧命令 ID 的结果已不在回放窗口内，拒绝执行"})
+		return
+	case admitBusy:
+		_ = enc.encode(shellResponse{ID: req.ID, Done: true, Exit: -1, Error: "未完成请求过多，请稍后重试"})
 		return
 	}
 	if admission == admitReplay {
