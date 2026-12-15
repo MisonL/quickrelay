@@ -18,14 +18,16 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version: "1.22.10"
+          go-version: "1.26.x"
           cache: true
 
       - name: Test
         run: go test ./...
 
       - name: Build release artifacts
-        run: VERSION="${GITHUB_REF_NAME#v}" ./build.sh
+        env:
+          QUICKRELAY_SERVER_URL: ${{ vars.QUICKRELAY_SERVER_URL }}
+        run: VERSION="${GITHUB_REF_NAME#v}" ./build.sh --server-url "$QUICKRELAY_SERVER_URL" --deploytag "${GITHUB_REF_NAME}"
 
       # signing: enable when company cert available
       # - name: Sign Windows binaries
@@ -35,8 +37,9 @@ jobs:
       #   run: |
       #     echo "$WINDOWS_CERT_PFX" | base64 -d > cert.pfx
       #     osslsigncode sign -pkcs12 cert.pfx -pass "$WINDOWS_CERT_PASSWORD" \
-      #       -in dist/host_windows_amd64.exe -out dist/host_windows_amd64.exe.signed
-      #     mv dist/host_windows_amd64.exe.signed dist/host_windows_amd64.exe
+      #       -in dist/host_windows_amd64-<deploytag>.exe \
+      #       -out dist/host_windows_amd64-<deploytag>.exe.signed
+      #     mv dist/host_windows_amd64-<deploytag>.exe.signed dist/host_windows_amd64-<deploytag>.exe
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
