@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>QuickRelay 控制台</title>
+<style>
+body{font-family:system-ui,-apple-system,sans-serif;background:#faf8f4;color:#1d1b18;margin:0}
+main{max-width:60rem;margin:0 auto;padding:2rem 1.5rem}
+h1{font-family:Georgia,serif;font-size:1.4rem;margin:0 0 .5rem}
+h2{font-size:1rem;margin:2rem 0 .75rem}
+nav{display:flex;gap:1rem;font-size:.9rem;margin-bottom:1rem}
+nav a{color:#c96f4a;text-decoration:none}
+table{width:100%;border-collapse:collapse;font-size:.9rem}
+th,td{text-align:left;padding:.5rem .6rem;border-bottom:1px solid #e6e1d8}
+th{font-weight:600;color:#6b655c}
+.link-box{background:#fff;border:1px solid #e6e1d8;border-radius:8px;padding:1rem;margin:1rem 0}
+.link-box code{display:block;word-break:break-all;background:#f4f0e9;padding:.6rem;border-radius:6px;margin-top:.5rem}
+form.inline{display:inline}
+button{padding:.35rem .9rem;border:0;border-radius:6px;background:#c96f4a;color:#fff;cursor:pointer;font-size:.85rem}
+button:hover{background:#b25f3d}
+.muted{color:#6b655c;font-size:.85rem}
+.error{color:#a33b2f}
+</style>
+</head>
+<body>
+<main>
+<h1>QuickRelay 控制台</h1>
+<nav><a href="/console">会话</a><a href="/console/download">下载客户端</a><a href="/console/audit">审计</a></nav>
+{{if .Error}}<p class="error">{{.Error}}</p>{{end}}
+{{if .RemoteURL}}
+<section class="link-box">
+<h2>一次性远程链接</h2>
+<p class="muted">把下面的链接交给 Agent，仅可使用一次，默认 5 分钟内有效。</p>
+<code>{{.RemoteURL}}</code>
+</section>
+{{end}}
+<h2>待接入</h2>
+{{if .Pending}}
+<table>
+<thead><tr><th>配对码</th><th>机器名</th><th>IP</th><th>系统</th><th>创建时间</th><th>操作</th></tr></thead>
+<tbody>
+{{range .Pending}}
+<tr>
+<td>{{.Code}}</td>
+<td>{{.Hostname}}</td>
+<td>{{.RemoteIP}}</td>
+<td>{{.OS}}/{{.Arch}}</td>
+<td>{{.CreatedAt.Format "2006-01-02 15:04:05"}}</td>
+<td><form class="inline" method="post" action="/console/approve"><input type="hidden" name="session_id" value="{{.ID}}"><button type="submit">批准</button></form></td>
+</tr>
+{{end}}
+</tbody>
+</table>
+{{else}}
+<p class="muted">暂无待接入会话。</p>
+{{end}}
+
+<h2>进行中</h2>
+{{if .Active}}
+<table>
+<thead><tr><th>配对码</th><th>机器名</th><th>状态</th><th>批准时间</th><th>截止时间</th></tr></thead>
+<tbody>
+{{range .Active}}
+<tr>
+<td>{{.Code}}</td>
+<td>{{.Hostname}}</td>
+<td>{{.State}}</td>
+<td>{{.ApprovedAt.Format "2006-01-02 15:04:05"}}</td>
+<td>{{.Deadline.Format "2006-01-02 15:04:05"}}</td>
+</tr>
+{{end}}
+</tbody>
+</table>
+{{else}}
+<p class="muted">暂无进行中的会话。</p>
+{{end}}
+</main>
+</body>
+</html>

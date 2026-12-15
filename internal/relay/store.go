@@ -36,6 +36,7 @@ type HostInfo struct {
 	OS       string
 	Arch     string
 	Version  string
+	RemoteIP string
 }
 
 // Session is the server-side record of one pairing session.
@@ -46,6 +47,7 @@ type Session struct {
 	OS          string
 	Arch        string
 	Version     string
+	RemoteIP    string
 	State       SessionState
 	AgentPubkey string
 	CreatedAt   time.Time
@@ -123,6 +125,7 @@ func (s *Store) Register(info HostInfo) *Session {
 		OS:        info.OS,
 		Arch:      info.Arch,
 		Version:   info.Version,
+		RemoteIP:  info.RemoteIP,
 		State:     StatePending,
 		CreatedAt: now,
 		Deadline:  now.Add(s.cfg.SessionTTL),

@@ -167,6 +167,7 @@ func (h *Handler) handleHost(w http.ResponseWriter, r *http.Request) {
 			OS:       hello.OS,
 			Arch:     hello.Arch,
 			Version:  hello.Version,
+			RemoteIP: clientIP(r),
 		})
 	}
 	p.id = sess.ID

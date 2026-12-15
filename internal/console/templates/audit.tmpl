@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>QuickRelay 审计</title>
+<style>
+body{font-family:system-ui,-apple-system,sans-serif;background:#faf8f4;color:#1d1b18;margin:0}
+main{max-width:60rem;margin:0 auto;padding:2rem 1.5rem}
+h1{font-family:Georgia,serif;font-size:1.4rem;margin:0 0 1rem}
+h2{font-size:1rem;margin:1.5rem 0 .5rem}
+nav{display:flex;gap:1rem;font-size:.9rem;margin-bottom:1rem}
+nav a{color:#c96f4a;text-decoration:none}
+table{width:100%;border-collapse:collapse;font-size:.9rem}
+th,td{text-align:left;padding:.5rem .6rem;border-bottom:1px solid #e6e1d8;vertical-align:top}
+th{font-weight:600;color:#6b655c}
+pre{margin:0;white-space:pre-wrap;word-break:break-word;font-family:ui-monospace,Menlo,monospace;font-size:.85rem}
+.muted{color:#6b655c;font-size:.85rem}
+</style>
+</head>
+<body>
+<main>
+<h1>审计</h1>
+<nav><a href="/console">会话</a><a href="/console/download">下载客户端</a><a href="/console/audit">审计</a></nav>
+{{if .Records}}
+{{range .Records}}
+<section>
+<h2>会话 {{.SessionID}} · {{.Hostname}}</h2>
+<p class="muted">状态 {{.State}} · 创建 {{.CreatedAt}}{{if .ClosedAt}} · 关闭 {{.ClosedAt}}（{{.CloseReason}}）{{end}}</p>
+{{$cmds := index $.Commands .SessionID}}
+{{if $cmds}}
+<table>
+<thead><tr><th>时间</th><th>命令</th><th>退出码</th></tr></thead>
+<tbody>
+{{range $cmds}}
+<tr><td>{{.At}}</td><td><pre>{{.Text}}</pre></td><td>{{.Exit}}</td></tr>
+{{end}}
+</tbody>
+</table>
+{{else}}
+<p class="muted">暂无命令记录。</p>
+{{end}}
+</section>
+{{end}}
+{{else}}
+<p class="muted">暂无审计记录。</p>
+{{end}}
+</main>
+</body>
+</html>
