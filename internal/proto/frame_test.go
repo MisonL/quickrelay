@@ -10,7 +10,7 @@ import (
 	"github.com/coder/websocket"
 )
 
-// fakeMessageConn models a websocket connection as an ordered message buffer.
+// fakeMessageConn models a WebSocket connection as an ordered message buffer.
 type fakeMessageConn struct {
 	written []queuedMessage
 	index   int
@@ -48,6 +48,7 @@ var controlFrameTypes = []string{
 	FrameAgentPubkey,
 	FrameReady,
 	FrameCmd,
+	FrameAck,
 	FrameClose,
 	FramePing,
 }
@@ -58,11 +59,14 @@ func TestControlFrameRoundTrip(t *testing.T) {
 		typ := typ
 		t.Run(typ, func(t *testing.T) {
 			mc := &fakeMessageConn{}
-			c := NewConn(mc)
+			c := newFrameConnForTest(mc)
 			payload := json.RawMessage(`{"code":"A4F2-9K","n":1}`)
 			want := Frame{Type: typ, Seq: 7, JSON: payload}
 			if err := c.WriteFrame(ctx, want); err != nil {
 				t.Fatalf("WriteFrame: %v", err)
+			}
+			if len(mc.written) != 1 || mc.written[0].typ != websocket.MessageText {
+				t.Fatalf("control frame must use text messages, got %+v", mc.written)
 			}
 			got, err := c.ReadFrame(ctx)
 			if err != nil {
@@ -78,7 +82,7 @@ func TestControlFrameRoundTrip(t *testing.T) {
 func TestBinaryFrameRoundTrip(t *testing.T) {
 	ctx := context.Background()
 	mc := &fakeMessageConn{}
-	c := NewConn(mc)
+	c := newFrameConnForTest(mc)
 	payload := []byte{0x00, 0x01, 0xff, 0xfe, 'S', 'S', 'H'}
 	if err := c.WriteFrame(ctx, Frame{Binary: payload}); err != nil {
 		t.Fatalf("WriteFrame: %v", err)
@@ -98,6 +102,35 @@ func TestBinaryFrameRoundTrip(t *testing.T) {
 	}
 }
 
+func TestMixedMessageTypesDispatch(t *testing.T) {
+	ctx := context.Background()
+	helloJSON := json.RawMessage(`{"hostname":"PC-1"}`)
+	mc := &fakeMessageConn{}
+	c := newFrameConnForTest(mc)
+	if err := c.WriteFrame(ctx, Frame{Type: FrameHello, JSON: helloJSON}); err != nil {
+		t.Fatalf("write hello: %v", err)
+	}
+	if err := c.WriteFrame(ctx, Frame{Binary: []byte{1, 2, 3}}); err != nil {
+		t.Fatalf("write binary: %v", err)
+	}
+	if err := c.WriteFrame(ctx, Frame{Type: FramePing}); err != nil {
+		t.Fatalf("write ping: %v", err)
+	}
+
+	f1, err := c.ReadFrame(ctx)
+	if err != nil || f1.Type != FrameHello || !bytes.Equal(f1.JSON, helloJSON) {
+		t.Fatalf("first frame = %+v, err %v", f1, err)
+	}
+	f2, err := c.ReadFrame(ctx)
+	if err != nil || !bytes.Equal(f2.Binary, []byte{1, 2, 3}) {
+		t.Fatalf("second frame = %+v, err %v", f2, err)
+	}
+	f3, err := c.ReadFrame(ctx)
+	if err != nil || f3.Type != FramePing {
+		t.Fatalf("third frame = %+v, err %v", f3, err)
+	}
+}
+
 func TestMalformedTextFrame(t *testing.T) {
 	ctx := context.Background()
 	cases := map[string][]byte{
@@ -108,9 +141,8 @@ func TestMalformedTextFrame(t *testing.T) {
 	for name, raw := range cases {
 		t.Run(name, func(t *testing.T) {
 			mc := &fakeMessageConn{written: []queuedMessage{{typ: websocket.MessageText, data: raw}}}
-			c := NewConn(mc)
-			_, err := c.ReadFrame(ctx)
-			if err == nil {
+			c := newFrameConnForTest(mc)
+			if _, err := c.ReadFrame(ctx); err == nil {
 				t.Fatalf("ReadFrame(%s) = nil error, want error", raw)
 			}
 		})
@@ -118,24 +150,20 @@ func TestMalformedTextFrame(t *testing.T) {
 }
 
 func TestEmptyControlTypeRejectedOnWrite(t *testing.T) {
-	if err := NewConn(&fakeMessageConn{}).WriteFrame(context.Background(), Frame{JSON: json.RawMessage(`{}`)}); err == nil {
+	if err := newFrameConnForTest(&fakeMessageConn{}).WriteFrame(context.Background(), Frame{JSON: json.RawMessage(`{}`)}); err == nil {
 		t.Fatal("WriteFrame with empty type and no binary payload = nil error, want error")
 	}
 }
 
-func TestBinaryFrameTooLargeRejected(t *testing.T) {
+func TestFrameSizeLimits(t *testing.T) {
 	big := make([]byte, MaxBinaryFrame+1)
-	err := NewConn(&fakeMessageConn{}).WriteFrame(context.Background(), Frame{Binary: big})
-	if err == nil {
+	if err := newFrameConnForTest(&fakeMessageConn{}).WriteFrame(context.Background(), Frame{Binary: big}); err == nil {
 		t.Fatal("WriteFrame over MaxBinaryFrame = nil error, want error")
 	}
-}
-
-func TestReadRejectsOversizedMessage(t *testing.T) {
 	raw := append([]byte(`{"type":"hello","data":"`), bytes.Repeat([]byte("a"), MaxControlFrame+1)...)
 	raw = append(raw, []byte(`"}`)...)
 	mc := &fakeMessageConn{written: []queuedMessage{{typ: websocket.MessageText, data: raw}}}
-	if _, err := NewConn(mc).ReadFrame(context.Background()); err == nil {
+	if _, err := newFrameConnForTest(mc).ReadFrame(context.Background()); err == nil {
 		t.Fatal("ReadFrame over MaxControlFrame = nil error, want error")
 	}
 }
