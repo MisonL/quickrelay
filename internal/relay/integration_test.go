@@ -266,7 +266,7 @@ func TestEndToEndDisconnectLeavesUnknownResult(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	if !strings.Contains(rig.auditText(t), `"text":"sleep 5"`) {
-		t.Fatalf("start record for the interrupted command never appeared:\n%s", rig.auditText(t))
+		t.Fatalf("start record for the interrupted command never appeared (audit_len=%d)", len(rig.auditText(t)))
 	}
 	sess.Close()
 	select {
@@ -282,7 +282,7 @@ func TestEndToEndDisconnectLeavesUnknownResult(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	t.Fatalf("audit log has no unknown-result record after disconnect:\n%s", rig.auditText(t))
+	t.Fatalf("audit log has no unknown-result record after disconnect (audit_len=%d)", len(rig.auditText(t)))
 }
 
 // redactedBody summarizes a response body without echoing pages that may
