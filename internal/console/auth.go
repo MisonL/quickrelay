@@ -52,6 +52,11 @@ type authState struct {
 	guard    *loginGuard
 	verify   func(string) bool
 	inflight chan struct{}
+	// secureCookie follows the scheme of the external URL: browsers never
+	// send a Secure cookie back over http://, so a plain-HTTP LAN deployment
+	// must leave the attribute off or every post-login request bounces to
+	// /login.
+	secureCookie bool
 }
 
 type sessionPayload struct {
@@ -249,8 +254,16 @@ func (a *authState) sign(payload string) string {
 	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
 }
 
-// issueCookie signs an expiry-bearing payload and sets it as a
-// Secure+HttpOnly+SameSite=Strict cookie.
+// secureCookieFor reports whether console cookies carry the Secure attribute
+// for the given external URL. Only HTTPS deployments set it; over plain HTTP
+// (LAN or another no-TLS edge) a Secure cookie is dropped by the browser.
+func secureCookieFor(externalURL string) bool {
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(externalURL)), "https://")
+}
+
+// issueCookie signs an expiry-bearing payload and sets it as an
+// HttpOnly+SameSite=Strict cookie. Secure is set only when the external URL
+// is HTTPS; the other attributes do not depend on the scheme.
 func (a *authState) issueCookie(w http.ResponseWriter, r *http.Request) {
 	raw, _ := json.Marshal(sessionPayload{ExpiresAt: a.now().Add(a.ttl).Unix()})
 	payload := base64.RawURLEncoding.EncodeToString(raw)
@@ -259,7 +272,7 @@ func (a *authState) issueCookie(w http.ResponseWriter, r *http.Request) {
 		Value:    payload + "." + a.sign(payload),
 		Path:     "/",
 		HttpOnly: true,
-		Secure:   true,
+		Secure:   a.secureCookie,
 		SameSite: http.SameSiteStrictMode,
 		MaxAge:   int(a.ttl / time.Second),
 	})

@@ -2,10 +2,12 @@ package console
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
@@ -73,10 +75,18 @@ func newConsoleRig(t *testing.T) *consoleRig {
 
 func newConsoleRigWith(t *testing.T, clock *fakeClock, auth AuthConfig) *consoleRig {
 	t.Helper()
+	return newConsoleRigServer(t, clock, auth, consoleExternalURL, false)
+}
+
+// newConsoleRigServer builds a console rig against a TLS (plain=false) or
+// plain-HTTP httptest server. externalURL drives the cookie's Secure
+// attribute, so the two schemes are exercised with a real login flow.
+func newConsoleRigServer(t *testing.T, clock *fakeClock, auth AuthConfig, externalURL string, plain bool) *consoleRig {
+	t.Helper()
 	st := relay.NewStore(relay.Config{
 		SessionTTL:    time.Minute,
 		TokenTTL:      time.Minute,
-		ExternalURL:   consoleExternalURL,
+		ExternalURL:   externalURL,
 		RegisterBurst: 100,
 		Now:           clock.Now,
 	})
@@ -84,7 +94,12 @@ func newConsoleRigWith(t *testing.T, clock *fakeClock, auth AuthConfig) *console
 	m := NewMux(st, audit, auth)
 	var logs bytes.Buffer
 	m.SetLogger(log.New(&logs, "", 0))
-	srv := httptest.NewTLSServer(m)
+	var srv *httptest.Server
+	if plain {
+		srv = httptest.NewServer(m)
+	} else {
+		srv = httptest.NewTLSServer(m)
+	}
 	t.Cleanup(func() {
 		srv.Close()
 		st.Stop()
@@ -209,6 +224,91 @@ func TestLoginWrongPassword(t *testing.T) {
 	body(t, resp)
 	if resp.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("wrong password status = %d, want 401", resp.StatusCode)
+	}
+}
+
+// findCookie returns the Set-Cookie named name, parsed by net/http, or fails.
+func findCookie(t *testing.T, resp *http.Response, name string) *http.Cookie {
+	t.Helper()
+	for _, c := range resp.Cookies() {
+		if c.Name == name {
+			return c
+		}
+	}
+	t.Fatalf("response carries no %q cookie", name)
+	return nil
+}
+
+// plainHostClient dials the plain rig's listener while keeping the request URL
+// host intact, so the cookie jar applies real browser rules. It avoids
+// localhost on purpose: net/http/cookiejar treats localhost as a secure
+// origin over http and would send a Secure cookie anyway, masking the defect.
+func plainHostClient(t *testing.T, srv *httptest.Server) *http.Client {
+	t.Helper()
+	addr := strings.TrimPrefix(srv.URL, "http://")
+	dialer := &net.Dialer{}
+	client := &http.Client{
+		Transport: &http.Transport{
+			DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+				return dialer.DialContext(ctx, network, addr)
+			},
+		},
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	jar, _ := cookiejar.New(nil)
+	client.Jar = jar
+	t.Cleanup(client.CloseIdleConnections)
+	return client
+}
+
+// TestLoginCookieSetsSecureOnHTTPSExternalURL pins the Secure attribute for
+// console deployments whose external URL is HTTPS.
+func TestLoginCookieSetsSecureOnHTTPSExternalURL(t *testing.T) {
+	rig := newConsoleRig(t)
+	client := rig.client(t)
+	resp := postForm(t, client, rig.srv.URL, "/login", url.Values{"password": {testConsolePassword}}, rig.srv.URL)
+	body(t, resp)
+	if resp.StatusCode != http.StatusFound {
+		t.Fatalf("login status = %d, want 302", resp.StatusCode)
+	}
+	cookie := findCookie(t, resp, sessionCookieName)
+	if !cookie.Secure {
+		t.Fatal("HTTPS external URL: session cookie lacks the Secure attribute")
+	}
+	if !cookie.HttpOnly || cookie.SameSite != http.SameSiteStrictMode {
+		t.Fatalf("session cookie flags = HttpOnly %v SameSite %v, want true/strict", cookie.HttpOnly, cookie.SameSite)
+	}
+}
+
+// TestLoginCookieOmitsSecureOnHTTPExternalURL reproduces the LAN/no-TLS
+// deployment: a Secure cookie is never sent back over http://, so POST /login
+// redirects to /console, which redirects straight back to /login. SameSite
+// and HttpOnly stay on; only Secure follows the scheme.
+func TestLoginCookieOmitsSecureOnHTTPExternalURL(t *testing.T) {
+	const externalURL = "http://console.corp.test"
+	rig := newConsoleRigServer(t, newFakeClock(), AuthConfig{Password: testConsolePassword}, externalURL, true)
+	client := plainHostClient(t, rig.srv)
+
+	resp := postForm(t, client, externalURL, "/login", url.Values{"password": {testConsolePassword}}, externalURL)
+	body(t, resp)
+	if resp.StatusCode != http.StatusFound {
+		t.Fatalf("login status = %d, want 302", resp.StatusCode)
+	}
+	cookie := findCookie(t, resp, sessionCookieName)
+	if cookie.Secure {
+		t.Fatal("plain-HTTP external URL: session cookie carries Secure, so the browser would never send it back")
+	}
+	if !cookie.HttpOnly || cookie.SameSite != http.SameSiteStrictMode {
+		t.Fatalf("session cookie flags = HttpOnly %v SameSite %v, want true/strict", cookie.HttpOnly, cookie.SameSite)
+	}
+
+	page, err := client.Get(externalURL + "/console")
+	if err != nil {
+		t.Fatalf("GET /console: %v", err)
+	}
+	body(t, page)
+	if page.StatusCode != http.StatusOK {
+		t.Fatalf("authenticated GET /console over http = %d, want 200", page.StatusCode)
 	}
 }
 
