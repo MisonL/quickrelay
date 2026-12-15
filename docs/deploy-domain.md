@@ -1,0 +1,54 @@
+# 域名、证书与边缘接入
+
+QuickRelay 不绑定任何域名服务商。只要域名能解析到部署入口、边缘能终结 TLS 并把
+WebSocket 请求转发到 relay，套餐即可工作。
+
+## 需要准备的三件事
+
+1. **DNS 记录**：A/AAAA 指向服务器 IP，或 CNAME 指向平台分配的域名。
+2. **证书**：边缘（nginx/Caddy/Cloudflare/PaaS）持有对外域名证书；relay 自身不读证书。
+3. **WebSocket 转发**：`/ws/` 路径允许 HTTP/1.1 Upgrade；普通 HTTPS 页面照常代理。
+
+服务端启动时把 `QUICKRELAY_EXTERNAL_URL` 配成对外 HTTPS 基地址，控制台签发的远程
+链接和 host 的连接地址都以它为准；改域名后同步改这个变量并重启/重新部署。
+
+## Cloudflare 托管域名
+
+- **代理模式（橙色云）**：Cloudflare 免费版支持 WebSocket。SSL/TLS 模式选
+  `Full (strict)`，源站用 Cloudflare Origin Certificate 或公共证书；源站只开放 443。
+  WebSocket 不需要额外开关，但如果账号里开了 WAF 规则或 “WebSocket 关闭”之类设置，
+  要放行 `/ws/`。
+- **DNS-only（灰色云）**：等效直连，证书与反代完全按自托管处理，适合已有 nginx/Caddy
+  的服务器。
+- 大文件 push/pull 走的是 SSH 通道内的 SFTP 数据，Cloudflare 只看 WebSocket 帧，
+  不受 100MB 上传限制影响；但边缘空闲超时可能断开长时间无数据的连接，relay 每 30 秒
+  发送 WebSocket ping，通常足以保活。
+
+## 阿里云 DNS / DNSPod / 其他解析服务
+
+1. 添加 A/AAAA 或 CNAME 记录指向入口。
+2. 证书在服务器上用 acme.sh、certbot 或云厂商证书服务申请；nginx/Caddy 模板可直接引用。
+3. 与宿主机其他服务共用 443 时，用 `server_name`/SNI 分流：把
+   `deploy/nginx.conf.tmpl` 复制成独立 site 配置，替换域名、证书路径和 upstream 端口，
+   不要覆盖已有站点。
+4. Caddy 用 `deploy/Caddyfile.tmpl`，每个域名一个 block，Caddy 自动申请证书并处理 WS。
+
+## 反代要点
+
+- `/ws/` 必须带 `Upgrade` 与 `Connection: upgrade` 头，且关闭响应缓冲
+  （nginx 的 `proxy_buffering off`）；`proxy_read_timeout` 至少 1 小时。
+- 不要改写 `Host`；relay 不依赖 Host，但控制台 cookie 与链接都按外部域名生成。
+- `client_max_body_size` 只影响普通 HTTP 请求，SSH/SFTP 数据在 WebSocket 帧里。
+- 如果一定要在前面再加一层 CDN，确认它支持 WebSocket，并把空闲超时设到大于 relay 的
+  ping 间隔（30 秒）。
+
+## 验证
+
+```sh
+dig +short <域名>
+curl -I https://<域名>/login
+```
+
+浏览器登录控制台后批准一次会话，确认 host 页面从“等待运维接入”进入“运维已接入”；
+Agent 执行 `exec echo ok` 应返回 `ok` 与 `[exit=0]`。若控制台能打开但 host 连不上，
+优先检查反代是否转发 `/ws/host` 与 `/ws/agent` 的 Upgrade 请求。
