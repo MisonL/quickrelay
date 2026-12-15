@@ -65,6 +65,9 @@ type Config struct {
 	ExternalURL string
 	// Now is the clock used for token expiry checks; nil means time.Now.
 	Now func() time.Time
+	// OnSessionEvent, when set, is called asynchronously for every session
+	// registration ("registered") and close ("closed").
+	OnSessionEvent func(Session, string)
 }
 
 // tokenEntry is one outstanding one-time token.
@@ -140,7 +143,11 @@ func (s *Store) Register(info HostInfo) *Session {
 	s.timers[id] = time.AfterFunc(s.cfg.SessionTTL, func() {
 		_ = s.Close(id, "ttl")
 	})
-	return copySession(sess)
+	cp := copySession(sess)
+	if s.cfg.OnSessionEvent != nil {
+		go s.cfg.OnSessionEvent(*cp, "registered")
+	}
+	return cp
 }
 
 // Approve moves a pending session to approved and issues a one-time remote
@@ -274,10 +281,14 @@ func (s *Store) closeLocked(id, reason string) error {
 	sess.State = StateClosed
 	sess.ClosedAt = s.now()
 	sess.CloseReason = reason
+	cp := copySession(sess)
 	delete(s.codes, sess.Code)
 	if timer, ok := s.timers[id]; ok {
 		timer.Stop()
 		delete(s.timers, id)
+	}
+	if s.cfg.OnSessionEvent != nil {
+		go s.cfg.OnSessionEvent(*cp, "closed")
 	}
 	return nil
 }
@@ -291,6 +302,18 @@ func (s *Store) Get(id string) (*Session, bool) {
 		return nil, false
 	}
 	return copySession(sess), true
+}
+
+// All returns a copy of every session the store has seen.
+func (s *Store) All() []*Session {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]*Session, 0, len(s.sessions))
+	for _, sess := range s.sessions {
+		out = append(out, copySession(sess))
+	}
+	sortSessions(out)
+	return out
 }
 
 // Pending lists sessions waiting for approval.

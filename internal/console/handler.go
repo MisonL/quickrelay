@@ -45,13 +45,19 @@ type AuditReader interface {
 
 // Mux is the console's HTTP handler. Use SetLogger to route the redacted
 // action log.
+// EventSink receives redacted console operations for the audit log.
+type EventSink interface {
+	RecordConsoleEvent(event string)
+}
+
 type Mux struct {
-	store *relay.Store
-	audit AuditReader
-	auth  *authState
-	tmpl  *template.Template
-	mux   *http.ServeMux
-	log   *log.Logger
+	store     *relay.Store
+	audit     AuditReader
+	auth      *authState
+	tmpl      *template.Template
+	mux       *http.ServeMux
+	log       *log.Logger
+	eventSink EventSink
 
 	downloadsMu  sync.RWMutex
 	downloads    map[string]downloadEntry
@@ -76,6 +82,11 @@ func NewMux(st *relay.Store, audit AuditReader, cfg AuthConfig) *Mux {
 	m.mux.HandleFunc("POST /console/approve", m.requireAuth(m.handleApprove))
 	m.mux.HandleFunc("GET /console/audit", m.requireAuth(m.handleAudit))
 	return m
+}
+
+// SetEventSink wires console operations into the persistent audit log.
+func (m *Mux) SetEventSink(sink EventSink) {
+	m.eventSink = sink
 }
 
 // SetLogger sets the destination of the redacted console action log.
@@ -159,6 +170,9 @@ func (m *Mux) handleLoginPost(w http.ResponseWriter, r *http.Request) {
 	}
 	m.auth.issueCookie(w, r)
 	m.log.Printf("console: login accepted")
+	if m.eventSink != nil {
+		m.eventSink.RecordConsoleEvent("login accepted")
+	}
 	http.Redirect(w, r, "/console", http.StatusFound)
 }
 
@@ -194,6 +208,9 @@ func (m *Mux) handleApprove(w http.ResponseWriter, r *http.Request) {
 	}
 	token := remoteURL[strings.LastIndex(remoteURL, "/")+1:]
 	m.log.Printf("console: approved session %s token-fp %s", relay.Fingerprint(id), relay.Fingerprint(token))
+	if m.eventSink != nil {
+		m.eventSink.RecordConsoleEvent("approve session " + relay.Fingerprint(id))
+	}
 	m.render(w, "console.tmpl", consolePage{
 		Pending:   m.store.Pending(),
 		Active:    m.store.Active(),

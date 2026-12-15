@@ -24,6 +24,18 @@ func main() {
 		os.Exit(2)
 	}
 
+	if !host.IsElevated() {
+		fmt.Fprintln(os.Stderr, "host: 需要管理员权限，正在请求提权…")
+		handled, err := host.EnsureElevated(os.Args[1:])
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "host: "+err.Error())
+			os.Exit(1)
+		}
+		if handled {
+			return
+		}
+	}
+
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
