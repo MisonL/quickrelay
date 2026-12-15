@@ -3,7 +3,7 @@
 开源远程运维临时隧道：用户机免安装 host 客户端、Web 控制台一次性配对、会话 TTL 自动拆除，运维 Agent 拿一个远程链接即可零密钥接入管理员 shell。
 
 [![release](https://github.com/MisonL/quickrelay/actions/workflows/release.yml/badge.svg)](https://github.com/MisonL/quickrelay/actions/workflows/release.yml)
-[![Go](https://img.shields.io/badge/Go-1.22-00ADD8)](https://go.dev)
+[![Go](https://img.shields.io/badge/Go-1.26-00ADD8)](https://go.dev)
 [![License](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 [![Platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20macOS%20%7C%20Linux-555)](https://github.com/MisonL/quickrelay/releases)
 
@@ -22,11 +22,12 @@ docker build -t quickrelay-server . && docker run --rm -p 8080:8080 \
 # 2. 另开终端运行用户机客户端（需要管理员权限，会请求提权）
 go build -o host ./cmd/host && ./host --server http://localhost:8080
 
-# 3. 浏览器打开 http://localhost:8080/login 登录并批准会话，把远程链接交给 Agent
-go build -o agent ./cmd/agent && ./agent connect http://localhost:8080/r/<token>
+# 3. 浏览器打开 http://localhost:8080/login 登录，输入用户窗口显示的配对码批准会话，
+#    把页面展示的远程链接（http://localhost:8080/#token=<令牌>）交给 Agent
+go build -o agent ./cmd/agent && ./agent connect 'http://localhost:8080/#token=<令牌>'
 ```
 
-批准后 Agent 进入 REPL：`exec <命令>`、`exec --fresh <命令>`、`push <本地> <远程>`、`pull <远程> <本地>`、`quit`。远程链接一次性有效，会话默认 30 分钟后自动拆除。
+批准后 Agent 进入 REPL：`exec <命令>`、`exec --fresh <命令>`、`push <本地> <远程>`、`pull <远程> <本地>`、`quit`。远程链接一次性有效，会话默认 30 分钟后自动拆除；任一端断线立即拆除，没有重连窗口。
 
 ## 架构
 
@@ -39,9 +40,9 @@ flowchart LR
 ```
 
 - relay 与 Web 控制台是同一个进程，只监听明文 HTTP/WS，TLS 交给边缘终结，因此 Docker 自托管和免费 PaaS 都能部署。
-- host 在用户机内嵌 SSH server，通道内是管理员 shell；SSH 载荷端到端加密，relay 只做字节桥接，不解析命令内容。
-- 授权链路：控制台管理员口令 -> 配对码批准 -> 一次性远程链接（短期 token）-> Agent 零密钥接入。
-- 审计落在服务端 `data/audit.jsonl`（会话事件、控制台操作、执行过的命令），用户机本地零残留。
+- host 在用户机内嵌 SSH server，通道内是管理员 shell；SSH 载荷在正常转发时端到端加密，relay 只做字节桥接，不解析命令内容。host 与 agent 各生成临时 ed25519 密钥：host 公钥在注册时绑定会话，agent 通过 `ready` 帧拿到并严格执行 HostKeyCallback，不匹配就不打开命令通道。
+- 授权链路：控制台管理员口令 -> 输入配对码批准 -> 一次性远程链接（短期 token，走首帧提交）-> Agent 零密钥接入。
+- 审计落在服务端 `data/audit.jsonl`（会话事件、控制台操作、命令 start/result 两阶段记录），写盘并 fsync 后才回 ack；未确认时 host 暂停执行命令，断线中断的命令记为「结果未知」。用户机本地零残留。
 
 ## 配置
 
@@ -54,19 +55,22 @@ flowchart LR
 | `--admin-password` | `ADMIN_PASSWORD` | 必填 | 控制台管理员口令（argon2id 校验） |
 | `--downloads-dir` | `QUICKRELAY_DOWNLOADS_DIR` | 空 | 客户端二进制目录，提供下载页与 SHA-256 |
 | `--data-dir` | `QUICKRELAY_DATA_DIR` | `data` | 审计 JSON Lines 落盘目录 |
-| `--session-ttl` | | 30m | 会话寿命，到期自动拆除 |
-| `--token-ttl` | | 5m | 一次性远程链接有效期 |
+| `--session-ttl` | | 30m | 会话寿命，从批准时刻起算，到期自动拆除 |
+| `--token-ttl` | | 5m | 一次性令牌有效期，且不超过会话剩余期限 |
+| `--code-ttl` | | 10m | 配对码有效期；过期后 pending 会话被回收 |
+| `--trusted-proxy-header` | `QUICKRELAY_TRUSTED_PROXY_HEADER` | 空 | 显式开启后才信任该转发头里的客户端 IP；默认忽略，防伪造绕限速 |
 
-用户机（`cmd/host`）：`--server` 或 `QUICKRELAY_SERVER`（必填）、`--session-ttl`（默认 30m）。macOS/Linux 非 root 时通过 `sudo` 重启自身；Windows 发布产物内置 `requireAdministrator` manifest，双击即弹 UAC。
+用户机（`cmd/host`）：正式产物用构建期 `-ldflags` 烧录服务端地址；`--print-server` 打印烧录值，`--server` 或 `QUICKRELAY_SERVER` 只用于调试覆盖，两者都没有时退出码 2。`--session-ttl`（默认 30m）是 relay 未给 deadline 时的兜底。`--audit-timeout` 默认 10s，超过仍未收到 ack 就暂停命令。macOS/Linux 非 root 时通过 `sudo` 重启自身；Windows 发布产物内置 `requireAdministrator` manifest，双击即弹 UAC，没有运行时提权兜底。
 
-Agent（`cmd/agent`）：`agent connect <远程链接> [--fresh]`，链接解析失败或 token 无效时以退出码 2 结束。
+Agent（`cmd/agent`）：`agent connect <远程链接> [--fresh]`，链接只在本地解析，令牌不进 URI；解析失败、token 被拒或 host key 不匹配时在执行任何命令前终止，前两类以退出码 2 结束。
 
 ## 安全边界
 
 - 反目标（本项目不做）：加壳、混淆、隐藏进程、注入、写注册表持久化、装系统服务、静默自启动。
 - 日志不得出现配对码、token 或远程链接明文，只记 SHA-256 指纹前 8 字节。
 - 配对码与远程链接均一次性；重放、过期、伪造都会被拒绝。未登录无法批准会话或下载客户端，下载路径禁止穿越。
-- host 只接受控制台批准的 Agent 公钥，其余 SSH 认证一律拒绝。
+- host 只接受控制台批准的 Agent 公钥，SSH host key 是启动时生成的临时密钥；agent 只认 relay 在 `ready` 帧转发的 host 公钥。
+- 控制面（配对码、机器名、审计文本、公钥）对边缘/服务端可见，数据面加密只在正常转发时成立；完整边界见 [`docs/threat-model.md`](docs/threat-model.md)。
 - 发布二进制不做代码签名，release 工作流预留可选签名步骤槽位；无签名前提下的误报对策见 `docs/2026-12-15-remote-ops-tunnel-design.md`。
 
 已知限制：relay 的会话状态保存在单进程内存里，只支持单副本部署；免费 PaaS 的休眠/缩容会中断隧道，需要常驻实例。
@@ -76,6 +80,7 @@ Agent（`cmd/agent`）：`agent connect <远程链接> [--fresh]`，链接解析
 - 自托管：`deploy/docker-compose.yml`、`deploy/nginx.conf.tmpl`、`deploy/Caddyfile.tmpl`
 - 免费 PaaS：`docs/deploy-paas.md`（Fly.io、Railway、Render、Koyeb）
 - 域名与证书：`docs/deploy-domain.md`（Cloudflare、阿里云 DNS、DNSPod，任意可解析域名均可）
+- 威胁模型：`docs/threat-model.md`
 - 设计与实施记录：`docs/2026-12-15-remote-ops-tunnel-design.md`、`docs/2026-12-15-remote-ops-tunnel-plan.md`
 
 ## 构建与测试
@@ -86,7 +91,15 @@ go test ./...
 gofmt -l .
 ```
 
-`gofmt -l .` 必须为空输出。`./build.sh` 交叉编译五个平台（Windows amd64、macOS arm64/amd64、Linux amd64/arm64）的 host 与 agent、Linux amd64 的 server，写入 `dist/` 并生成 `SHA256SUMS`；构建使用 `-trimpath`、固定依赖与无 cgo，可复现。
+`gofmt -l .` 必须为空输出。`go test ./... -race` 覆盖并发会话、令牌重放、审计两阶段与整链回归。
+
+```sh
+# 发布构建：把部署 URL 烧进 host，文件带部署标记，并校验 UAC manifest
+./build.sh --server-url https://relay.example.com --deploytag v0.1.0
+./dist/host_darwin_amd64-v0.1.0 --print-server   # 回显烧录的 URL
+```
+
+`build.sh` 交叉编译五个平台（Windows amd64、macOS arm64/amd64、Linux amd64/arm64）的 host 与 agent、Linux amd64 的 server，写入 `dist/` 并生成 `SHA256SUMS`；构建使用 `-trimpath`、固定依赖与无 cgo，可复现。manifest 校验按 UTF-16LE 感知的方式扫描 PE 资源，普通字符串搜索不可靠。
 
 ## License
 
