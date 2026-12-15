@@ -38,6 +38,7 @@ func main() {
 	err = host.Serve(ctx, conn, host.Options{
 		SessionTTL: *sessionTTL,
 		Audit:      host.NewReporter(conn),
+		SFTP:       host.SFTPSubsystem,
 	})
 	if err != nil && ctx.Err() == nil {
 		fmt.Fprintln(os.Stderr, "host: "+err.Error())
