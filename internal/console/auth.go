@@ -182,9 +182,9 @@ func newAuthState(cfg AuthConfig) *authState {
 			panic(fmt.Sprintf("console: crypto/rand unavailable: %v", err))
 		}
 	}
+	hash := hashPassword(cfg.Password)
 	verify := cfg.Verify
 	if verify == nil {
-		hash := hashPassword(cfg.Password)
 		verify = func(password string) bool { return verifyPassword(password, hash) }
 	}
 	maxInflight := cfg.MaxInflight
@@ -192,7 +192,7 @@ func newAuthState(cfg AuthConfig) *authState {
 		maxInflight = 4
 	}
 	return &authState{
-		passwordHash: hashPassword(cfg.Password),
+		passwordHash: hash,
 		secret:       secret,
 		ttl:          ttl,
 		now:          now,

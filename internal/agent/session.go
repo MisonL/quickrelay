@@ -49,9 +49,11 @@ type Session struct {
 	// persistent shell.
 	Fresh bool
 
-	mu   sync.Mutex
-	seq  uint64
-	stop sync.Once
+	mu      sync.Mutex
+	seq     uint64
+	usedIDs map[uint64]struct{}
+	sessErr error
+	stop    sync.Once
 }
 
 type readyPayload struct {
@@ -68,11 +70,18 @@ type closePayload struct {
 type shellResponse struct {
 	ID     uint64 `json:"id"`
 	Done   bool   `json:"done"`
-	Stdout string `json:"stdout,omitempty"`
-	Stderr string `json:"stderr,omitempty"`
+	Stdout string `json:"stdout_tail,omitempty"`
+	Stderr string `json:"stderr_tail,omitempty"`
 	Exit   int    `json:"exit"`
 	Error  string `json:"error,omitempty"`
 }
+
+// commandError is a host-declared failure that was already streamed to the
+// caller as a JSON line; transport failures are distinct so the REPL can emit
+// its own {id,error} response for them.
+type commandError struct{ msg string }
+
+func (e *commandError) Error() string { return e.msg }
 
 // shellRequest is the JSON line sent to the host shell channel.
 type shellRequest struct {
@@ -84,9 +93,11 @@ type shellRequest struct {
 // parseRemoteLink extracts the token from the display link fragment and
 // derives the relay's /ws/agent endpoint. Nothing is fetched from the URL.
 func parseRemoteLink(raw string) (endpoint, token string, err error) {
+	// Errors never echo the input: a malformed link may still carry the
+	// one-time token in its path or fragment.
 	u, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil {
-		return "", "", fmt.Errorf("%w: %v", ErrInvalidRemoteLink, err)
+		return "", "", ErrInvalidRemoteLink
 	}
 	switch u.Scheme {
 	case "http":
@@ -95,23 +106,15 @@ func parseRemoteLink(raw string) (endpoint, token string, err error) {
 		u.Scheme = "wss"
 	case "ws", "wss":
 	default:
-		return "", "", fmt.Errorf("%w: unsupported scheme %q", ErrInvalidRemoteLink, u.Scheme)
+		return "", "", ErrInvalidRemoteLink
 	}
 	if frag := strings.TrimPrefix(u.Fragment, "token="); u.Fragment != "" {
 		if frag != "" && !strings.Contains(frag, "&") {
 			token = frag
 		}
 	}
-	if token == "" {
-		// Tolerate older /r/<token> links for local debugging.
-		idx := strings.LastIndex(u.Path, "/r/")
-		if idx >= 0 {
-			token = strings.Trim(u.Path[idx+len("/r/"):], "/")
-			u.Path = u.Path[:idx]
-		}
-	}
 	if token == "" || strings.Contains(token, "/") {
-		return "", "", fmt.Errorf("%w: missing token fragment", ErrInvalidRemoteLink)
+		return "", "", ErrInvalidRemoteLink
 	}
 	u.Fragment = ""
 	u.RawQuery = ""
@@ -241,6 +244,7 @@ func Connect(ctx context.Context, remoteURL string) (*Session, error) {
 		shell:   shell,
 		in:      stdin,
 		reader:  bufio.NewReader(stdoutPipe),
+		usedIDs: make(map[uint64]struct{}),
 	}, nil
 }
 
@@ -294,7 +298,7 @@ func (s *Session) execWithID(id uint64, command string, fresh bool, out io.Write
 			var resp shellResponse
 			if json.Unmarshal(line, &resp) == nil {
 				if resp.Error != "" {
-					return -1, errors.New(resp.Error)
+					return -1, &commandError{msg: resp.Error}
 				}
 				if resp.Done {
 					return resp.Exit, nil
@@ -315,6 +319,20 @@ func (s *Session) Push(local, remote string, force bool) error {
 // Pull downloads one file from the host.
 func (s *Session) Pull(remote, local string, force bool) error {
 	return PullWithOptions(s.sftp, remote, local, TransferOptions{Force: force})
+}
+
+func (s *Session) setSessionErr(err error) {
+	s.mu.Lock()
+	if s.sessErr == nil {
+		s.sessErr = err
+	}
+	s.mu.Unlock()
+}
+
+func (s *Session) takeSessionErr() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.sessErr
 }
 
 // Close tears down the SSH client, sftp client and relay connection.

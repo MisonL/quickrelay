@@ -7,6 +7,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"syscall"
@@ -25,43 +26,53 @@ const usage = `用法: agent connect <远程链接> [--fresh]
 `
 
 func main() {
-	if len(os.Args) < 2 {
-		fmt.Fprint(os.Stderr, usage)
-		os.Exit(2)
+	os.Exit(run(os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
+}
+
+// run is main without process exits so exit codes can be tested in-process.
+func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	if len(args) < 1 {
+		fmt.Fprint(stderr, usage)
+		return 2
 	}
-	switch os.Args[1] {
+	switch args[0] {
 	case "connect":
-		fs := flag.NewFlagSet("connect", flag.ExitOnError)
+		fs := flag.NewFlagSet("connect", flag.ContinueOnError)
+		fs.SetOutput(stderr)
 		fresh := fs.Bool("fresh", false, "所有 exec 使用一次性进程，而不是持久 shell")
-		_ = fs.Parse(os.Args[2:])
+		if err := fs.Parse(args[1:]); err != nil {
+			return 2
+		}
 		link := fs.Arg(0)
 		if link == "" {
-			fmt.Fprintln(os.Stderr, "agent: 缺少远程链接")
-			fmt.Fprint(os.Stderr, usage)
-			os.Exit(2)
+			fmt.Fprintln(stderr, "agent: 缺少远程链接")
+			fmt.Fprint(stderr, usage)
+			return 2
 		}
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
 
 		sess, err := agent.Connect(ctx, link)
 		if err != nil {
-			fmt.Fprintln(os.Stderr, "agent: "+err.Error())
+			fmt.Fprintln(stderr, "agent: "+err.Error())
 			if errors.Is(err, agent.ErrInvalidRemoteLink) || errors.Is(err, agent.ErrTokenRejected) {
-				os.Exit(2)
+				return 2
 			}
-			os.Exit(1)
+			return 1
 		}
 		defer sess.Close()
 		sess.Fresh = *fresh
-		if err := sess.Run(os.Stdin, os.Stdout); err != nil {
-			fmt.Fprintln(os.Stderr, "agent: "+err.Error())
-			os.Exit(1)
+		if err := sess.Run(stdin, stdout); err != nil {
+			fmt.Fprintln(stderr, "agent: "+err.Error())
+			return 1
 		}
+		return 0
 	case "-h", "--help", "help":
-		fmt.Print(usage)
+		fmt.Fprint(stdout, usage)
+		return 0
 	default:
-		fmt.Fprintf(os.Stderr, "agent: 未知子命令 %q\n", os.Args[1])
-		fmt.Fprint(os.Stderr, usage)
-		os.Exit(2)
+		fmt.Fprintf(stderr, "agent: 未知子命令 %q\n", args[0])
+		fmt.Fprint(stderr, usage)
+		return 2
 	}
 }

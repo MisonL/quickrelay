@@ -28,7 +28,7 @@ type ackAudit struct{}
 
 func (ackAudit) RecordCommandStart(string, json.RawMessage) error  { return nil }
 func (ackAudit) RecordCommandResult(string, json.RawMessage) error { return nil }
-func (ackAudit) RecordCommandUnknown(string, uint64)               {}
+func (ackAudit) RecordCommandUnknown(string, uint64) error         { return nil }
 
 type chain struct {
 	store  *relay.Store
@@ -99,7 +99,7 @@ func TestREPLJSONExecAndStatePersistence(t *testing.T) {
 		t.Fatalf("Run: %v", err)
 	}
 	got := out.String()
-	for _, want := range []string{`"stdout":"a`, `"done":true`, `/tmp`, `"exit":0`} {
+	for _, want := range []string{`"stdout_tail":"a`, `"done":true`, `/tmp`, `"exit":0`} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("REPL output missing %q:\n%s", want, got)
 		}
@@ -173,6 +173,19 @@ func TestConnectInvalidLink(t *testing.T) {
 	defer cancel()
 	if _, err := Connect(ctx, "https://relay.example.test/not-a-link"); !errors.Is(err, ErrInvalidRemoteLink) {
 		t.Fatalf("Connect(no token) = %v, want ErrInvalidRemoteLink", err)
+	}
+	// Historical token-in-path links are no longer accepted.
+	if _, err := Connect(ctx, "https://relay.example.test/r/legacy-token"); !errors.Is(err, ErrInvalidRemoteLink) {
+		t.Fatalf("Connect(/r/ token) = %v, want ErrInvalidRemoteLink", err)
+	}
+	// A malformed link must not echo the token back to the operator.
+	const secret = "SYNTHETICTOKENVALUE"
+	_, err := Connect(ctx, "https://relay.example.test/%zz#token="+secret)
+	if !errors.Is(err, ErrInvalidRemoteLink) {
+		t.Fatalf("Connect(malformed) = %v, want ErrInvalidRemoteLink", err)
+	}
+	if strings.Contains(err.Error(), secret) {
+		t.Fatalf("malformed link error echoed the token: %v", err)
 	}
 
 	rig := startChain(t)
@@ -280,5 +293,77 @@ func TestHostKeyMismatchAbortsBeforeCommands(t *testing.T) {
 	}
 	if shellStarted.Load() {
 		t.Fatal("a shell channel was opened despite the host-key mismatch")
+	}
+}
+
+func TestREPLRejectsDuplicateIDs(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell assertions")
+	}
+	rig := startChain(t)
+	sess := connectChain(t, rig)
+	marker := filepath.Join(t.TempDir(), "runs")
+
+	in := strings.NewReader(`{"op":"exec","id":9,"cmd":"echo run >> ` + marker + `"}
+{"op":"exec","id":9,"cmd":"echo run >> ` + marker + `"}
+{"op":"quit"}
+`)
+	var out bytes.Buffer
+	if err := sess.Run(in, &out); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if !strings.Contains(out.String(), "请求 ID 已使用") {
+		t.Fatalf("duplicate id was not rejected:\n%s", out.String())
+	}
+	data, err := os.ReadFile(marker)
+	if err != nil {
+		t.Fatalf("read marker: %v", err)
+	}
+	if lines := strings.Count(string(data), "run"); lines != 1 {
+		t.Fatalf("duplicate id executed %d times, want 1", lines)
+	}
+}
+
+func TestREPLTransportErrorIsReported(t *testing.T) {
+	rig := startChain(t)
+	sess := connectChain(t, rig)
+	sess.streams.Close()
+
+	var out bytes.Buffer
+	err := sess.Run(strings.NewReader(`{"op":"exec","id":1,"cmd":"echo lost"}`+"\n"), &out)
+	if err == nil {
+		t.Fatal("Run returned nil after the transport was closed")
+	}
+	if !strings.Contains(out.String(), `"id":1`) || !strings.Contains(out.String(), `"error"`) {
+		t.Fatalf("transport failure produced no associated error response:\n%s", out.String())
+	}
+}
+
+func TestREPLPushFailureDoesNotBlockLaterExec(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell assertions")
+	}
+	rig := startChain(t)
+	sess := connectChain(t, rig)
+	dir := t.TempDir()
+	local := filepath.Join(dir, "local.txt")
+	if err := os.WriteFile(local, []byte("content"), 0o644); err != nil {
+		t.Fatalf("write local: %v", err)
+	}
+	remote := filepath.Join(dir, "target.txt")
+	first, _ := json.Marshal(Request{Op: "push", ID: 1, Local: local, Remote: remote})
+	// The second push omits force and collides with the existing file.
+	second, _ := json.Marshal(Request{Op: "push", ID: 2, Local: local, Remote: remote})
+	in := bytes.NewReader([]byte(string(first) + "\n" + string(second) + "\n" + `{"op":"exec","id":3,"cmd":"echo still-alive"}` + "\n" + `{"op":"quit"}` + "\n"))
+	var out bytes.Buffer
+	if err := sess.Run(in, &out); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	got := out.String()
+	if !strings.Contains(got, `"id":2`) || !strings.Contains(got, `"error"`) {
+		t.Fatalf("push failure missing {id,error}:\n%s", got)
+	}
+	if !strings.Contains(got, "still-alive") {
+		t.Fatalf("exec after push failure did not run:\n%s", got)
 	}
 }

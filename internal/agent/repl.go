@@ -3,6 +3,7 @@ package agent
 import (
 	"bufio"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -50,10 +51,15 @@ func (s *Session) Run(in io.Reader, out io.Writer) error {
 		}
 		s.dispatch(req, out)
 	}
-	return scanner.Err()
+	if err := scanner.Err(); err != nil {
+		return err
+	}
+	return s.takeSessionErr()
 }
 
-// dispatch handles one request. The agent assigns a missing id.
+// dispatch handles one request. The agent assigns a missing id and refuses
+// an explicit id that was already used, so a client retry cannot silently
+// execute a command twice.
 func (s *Session) dispatch(req Request, out io.Writer) {
 	s.mu.Lock()
 	if req.ID == 0 {
@@ -62,6 +68,12 @@ func (s *Session) dispatch(req Request, out io.Writer) {
 	} else if req.ID > s.seq {
 		s.seq = req.ID
 	}
+	if _, used := s.usedIDs[req.ID]; used {
+		s.mu.Unlock()
+		writeResponse(out, response{ID: req.ID, Op: req.Op, Done: true, Error: "请求 ID 已使用，拒绝重复执行"})
+		return
+	}
+	s.usedIDs[req.ID] = struct{}{}
 	s.mu.Unlock()
 
 	switch req.Op {
@@ -70,7 +82,15 @@ func (s *Session) dispatch(req Request, out io.Writer) {
 			writeResponse(out, response{ID: req.ID, Op: "exec", Done: true, Error: "缺少 cmd"})
 			return
 		}
-		_, _ = s.execWithID(req.ID, req.Cmd, s.Fresh || req.Fresh, out)
+		if _, err := s.execWithID(req.ID, req.Cmd, s.Fresh || req.Fresh, out); err != nil {
+			var hostErr *commandError
+			if errors.As(err, &hostErr) {
+				// The host's {id,error} line was already streamed.
+				return
+			}
+			writeResponse(out, response{ID: req.ID, Op: "exec", Done: true, Error: "传输错误: " + err.Error()})
+			s.setSessionErr(err)
+		}
 	case "push", "pull":
 		var err error
 		if req.Local == "" || req.Remote == "" {

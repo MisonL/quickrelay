@@ -51,6 +51,9 @@ func (a *emptyAudit) Commands(sessionID string) []CmdRecord { return a.commands[
 
 const consoleExternalURL = "https://relay.example.test"
 
+// Synthetic admin credential for unit tests; it is not used by any deployment.
+const testConsolePassword = "test-only-synthetic-credential"
+
 type consoleRig struct {
 	srv   *httptest.Server
 	store *relay.Store
@@ -63,7 +66,7 @@ type consoleRig struct {
 func newConsoleRig(t *testing.T) *consoleRig {
 	t.Helper()
 	clock := newFakeClock()
-	return newConsoleRigWith(t, clock, AuthConfig{Password: "s3cret-pass", Now: clock.Now})
+	return newConsoleRigWith(t, clock, AuthConfig{Password: testConsolePassword, Now: clock.Now})
 }
 
 func newConsoleRigWith(t *testing.T, clock *fakeClock, auth AuthConfig) *consoleRig {
@@ -128,7 +131,7 @@ func body(t *testing.T, resp *http.Response) string {
 
 func login(t *testing.T, r *consoleRig, client *http.Client) {
 	t.Helper()
-	resp := postForm(t, client, r.srv.URL, "/login", url.Values{"password": {"s3cret-pass"}}, r.srv.URL)
+	resp := postForm(t, client, r.srv.URL, "/login", url.Values{"password": {testConsolePassword}}, r.srv.URL)
 	body(t, resp)
 	if resp.StatusCode != http.StatusFound {
 		t.Fatalf("login status = %d, want 302", resp.StatusCode)
@@ -187,7 +190,7 @@ func TestLoginFailureBudgetAndSpoofedProxyHeader(t *testing.T) {
 
 	// Source budget exhausted: a correct password is refused with backoff,
 	// and spoofed X-Forwarded-For values do not create new budgets.
-	resp := postForm(t, client, rig.srv.URL, "/login", url.Values{"password": {"s3cret-pass"}}, rig.srv.URL)
+	resp := postForm(t, client, rig.srv.URL, "/login", url.Values{"password": {testConsolePassword}}, rig.srv.URL)
 	body(t, resp)
 	if resp.StatusCode != http.StatusTooManyRequests {
 		t.Fatalf("login during backoff status = %d, want 429", resp.StatusCode)
@@ -230,7 +233,7 @@ func TestApproveFlowWithPairingCode(t *testing.T) {
 	resp = postForm(t, client, rig.srv.URL, "/console/approve", url.Values{"session_id": {sess.ID}, "code": {"WRNG-00"}}, rig.srv.URL)
 	badPage := body(t, resp)
 	if resp.StatusCode != http.StatusBadRequest || !strings.Contains(badPage, "配对码错误") {
-		t.Fatalf("wrong code approve status=%d body=%q", resp.StatusCode, badPage)
+		t.Fatalf("wrong code approve status=%d", resp.StatusCode)
 	}
 	if got, _ := rig.store.Get(sess.ID); got.State != relay.StatePending {
 		t.Fatalf("state after wrong code = %q", got.State)
@@ -250,11 +253,11 @@ func TestApproveFlowWithPairingCode(t *testing.T) {
 	re := regexp.MustCompile(regexp.QuoteMeta(consoleExternalURL) + `/#token=([A-Za-z0-9_-]+)`)
 	m := re.FindStringSubmatch(goodPage)
 	if m == nil {
-		t.Fatalf("approve page has no display link:\n%s", goodPage)
+		t.Fatalf("approve page has no display link")
 	}
 	token := m[1]
 	if strings.Contains(rig.logs.String(), token) {
-		t.Fatalf("console log leaks the token:\n%s", rig.logs.String())
+		t.Fatalf("console log leaks the token")
 	}
 
 	// The approved session appears in the approved section and can be
@@ -265,7 +268,7 @@ func TestApproveFlowWithPairingCode(t *testing.T) {
 	}
 	page = body(t, resp)
 	if !strings.Contains(page, "/console/reissue") {
-		t.Fatalf("approved section missing reissue form:\n%s", page)
+		t.Fatalf("approved section missing reissue form")
 	}
 
 	beforeReissue, _ := rig.store.Get(sess.ID)
@@ -282,14 +285,14 @@ func TestApproveFlowWithPairingCode(t *testing.T) {
 	}
 	m2 := re.FindStringSubmatch(reissuePage)
 	if m2 == nil || m2[1] == token {
-		t.Fatalf("reissue did not produce a new link:\n%s", reissuePage)
+		t.Fatalf("reissue did not produce a new link")
 	}
 	afterReissue, _ := rig.store.Get(sess.ID)
 	if !afterReissue.Deadline.Equal(beforeReissue.Deadline) {
 		t.Fatalf("reissue moved the session deadline %v -> %v", beforeReissue.Deadline, afterReissue.Deadline)
 	}
 	if strings.Contains(rig.logs.String(), m2[1]) {
-		t.Fatalf("console log leaks the reissued token:\n%s", rig.logs.String())
+		t.Fatalf("console log leaks the reissued token")
 	}
 	if _, err := rig.store.ConsumeToken(token, "agent-key"); !errors.Is(err, relay.ErrTokenInvalid) {
 		t.Fatalf("old token after reissue = %v, want ErrTokenInvalid", err)
@@ -307,13 +310,13 @@ func TestPostWithoutSameOriginRejected(t *testing.T) {
 	}
 
 	client := rig.client(t)
-	resp := postForm(t, client, rig.srv.URL, "/login", url.Values{"password": {"s3cret-pass"}}, "https://evil.example")
+	resp := postForm(t, client, rig.srv.URL, "/login", url.Values{"password": {testConsolePassword}}, "https://evil.example")
 	body(t, resp)
 	if resp.StatusCode != http.StatusForbidden {
 		t.Fatalf("cross-origin login status = %d, want 403", resp.StatusCode)
 	}
 
-	resp = postForm(t, client, rig.srv.URL, "/login", url.Values{"password": {"s3cret-pass"}}, "")
+	resp = postForm(t, client, rig.srv.URL, "/login", url.Values{"password": {testConsolePassword}}, "")
 	body(t, resp)
 	if resp.StatusCode != http.StatusForbidden {
 		t.Fatalf("missing-Origin login status = %d, want 403", resp.StatusCode)
@@ -558,5 +561,66 @@ func TestAuditLogCommandIdentityIsBound(t *testing.T) {
 	}
 	if n := strings.Count(string(raw), `"kind":"command-result"`); n != 1 {
 		t.Fatalf("audit has %d result records, want 1:\n%s", n, raw)
+	}
+}
+
+func TestLogoutClearsSessionCookie(t *testing.T) {
+	rig := newConsoleRig(t)
+	client := rig.client(t)
+	login(t, rig, client)
+
+	resp := postForm(t, client, rig.srv.URL, "/console/logout", nil, rig.srv.URL)
+	body(t, resp)
+	if resp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("logout status = %d, want 303", resp.StatusCode)
+	}
+	page, err := client.Get(rig.srv.URL + "/console")
+	if err != nil {
+		t.Fatalf("console after logout: %v", err)
+	}
+	body(t, page)
+	if page.StatusCode != http.StatusFound {
+		t.Fatalf("console after logout = %d, want redirect to login", page.StatusCode)
+	}
+}
+
+func TestExpiredPairingCodeIsClientError(t *testing.T) {
+	rig := newConsoleRig(t)
+	client := rig.client(t)
+	login(t, rig, client)
+
+	sess, err := rig.store.Register(relay.HostInfo{Hostname: "expired", HostPubkey: "ssh-ed25519 AAAA expired", RemoteIP: "10.0.0.9"})
+	if err != nil {
+		t.Fatalf("register: %v", err)
+	}
+	rig.clock.Advance(11 * time.Minute)
+	resp := postForm(t, client, rig.srv.URL, "/console/approve", url.Values{"session_id": {sess.ID}, "code": {sess.Code}}, rig.srv.URL)
+	body(t, resp)
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expired code status = %d, want 400", resp.StatusCode)
+	}
+}
+
+func TestAuditFailuresAreVisible(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "audit.jsonl")
+	st := relay.NewStore(relay.Config{SessionTTL: time.Minute, TokenTTL: time.Minute, ExternalURL: consoleExternalURL})
+	defer st.Stop()
+	audit, err := OpenAuditLog(path, st)
+	if err != nil {
+		t.Fatalf("open audit: %v", err)
+	}
+	defer audit.Close()
+	if err := audit.file.Close(); err != nil {
+		t.Fatalf("close underlying file: %v", err)
+	}
+	if err := audit.RecordCommandUnknown("session-x", 7); err == nil {
+		t.Fatal("RecordCommandUnknown swallowed a write failure")
+	}
+	if !audit.AuditUnavailable() {
+		t.Fatal("audit did not mark itself unavailable")
+	}
+	if err := audit.RecordConsoleEvent("login-failed"); err == nil {
+		t.Fatal("RecordConsoleEvent swallowed a write failure")
 	}
 }

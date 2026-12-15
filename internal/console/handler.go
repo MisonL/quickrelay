@@ -48,7 +48,7 @@ type AuditReader interface {
 
 // EventSink receives redacted console operations for the audit log.
 type EventSink interface {
-	RecordConsoleEvent(event string)
+	RecordConsoleEvent(event string) error
 }
 
 // Mux is the console's HTTP handler. Use SetLogger to route the redacted
@@ -88,6 +88,7 @@ func NewMux(st *relay.Store, audit AuditReader, cfg AuthConfig) *Mux {
 	m.mux.HandleFunc("POST /console/approve", m.requireAuth(m.requireOrigin(m.handleApprove)))
 	m.mux.HandleFunc("POST /console/reissue", m.requireAuth(m.requireOrigin(m.handleReissue)))
 	m.mux.HandleFunc("GET /console/audit", m.requireAuth(m.handleAudit))
+	m.mux.HandleFunc("POST /console/logout", m.requireAuth(m.requireOrigin(m.handleLogout)))
 	return m
 }
 
@@ -128,8 +129,11 @@ func cleanDownloadPath(path string) bool {
 }
 
 func (m *Mux) emit(event string) {
-	if m.eventSink != nil {
-		m.eventSink.RecordConsoleEvent(event)
+	if m.eventSink == nil {
+		return
+	}
+	if err := m.eventSink.RecordConsoleEvent(event); err != nil {
+		m.log.Printf("console: audit event %q failed: %v", event, err)
 	}
 }
 
@@ -173,8 +177,9 @@ type loginPage struct {
 }
 
 type auditPage struct {
-	Records  []AuditRecord
-	Commands map[string][]CmdRecord
+	Records     []AuditRecord
+	Commands    map[string][]CmdRecord
+	Unavailable bool
 }
 
 func (m *Mux) handleLoginGet(w http.ResponseWriter, r *http.Request) {
@@ -220,6 +225,23 @@ func (m *Mux) handleConsole(w http.ResponseWriter, r *http.Request) {
 	m.render(w, "console.tmpl", m.page(""))
 }
 
+// handleLogout clears the console cookie so the browser session ends before
+// its signed expiry.
+func (m *Mux) handleLogout(w http.ResponseWriter, r *http.Request) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     sessionCookieName,
+		Value:    "",
+		Path:     "/",
+		MaxAge:   -1,
+		HttpOnly: true,
+		Secure:   true,
+		SameSite: http.SameSiteStrictMode,
+	})
+	m.log.Printf("console: logout")
+	m.emit("logout")
+	http.Redirect(w, r, "/login", http.StatusSeeOther)
+}
+
 func (m *Mux) handleApprove(w http.ResponseWriter, r *http.Request) {
 	if err := r.ParseForm(); err != nil {
 		http.Error(w, "请求格式错误", http.StatusBadRequest)
@@ -241,6 +263,9 @@ func (m *Mux) handleApprove(w http.ResponseWriter, r *http.Request) {
 		case errors.Is(err, relay.ErrCodeMismatch):
 			w.WriteHeader(http.StatusBadRequest)
 			m.render(w, "console.tmpl", m.page("配对码错误，请与用户核对后重试"))
+		case errors.Is(err, relay.ErrCodeExpired):
+			w.WriteHeader(http.StatusBadRequest)
+			m.render(w, "console.tmpl", m.page("配对码已过期，请让用户重新启动客户端获取新码"))
 		case errors.Is(err, relay.ErrInvalidState):
 			http.Error(w, "会话已批准或已关闭", http.StatusConflict)
 		default:
@@ -306,6 +331,9 @@ func (m *Mux) renderLink(w http.ResponseWriter, page consolePage) {
 func (m *Mux) handleAudit(w http.ResponseWriter, r *http.Request) {
 	data := auditPage{Commands: make(map[string][]CmdRecord)}
 	if m.audit != nil {
+		if checker, ok := m.audit.(interface{ AuditUnavailable() bool }); ok {
+			data.Unavailable = checker.AuditUnavailable()
+		}
 		data.Records = m.audit.Sessions()
 		for _, rec := range data.Records {
 			data.Commands[rec.SessionID] = m.audit.Commands(rec.SessionID)

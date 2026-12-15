@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"log"
 	"os"
 	"sort"
 	"sync"
@@ -45,6 +46,10 @@ type AuditLog struct {
 	starts   map[string]map[uint64]string
 	results  map[string]map[uint64]int
 	sessions map[string]AuditRecord
+	logger   *log.Logger
+	// unavailable is set when the last append failed and cleared by the next
+	// successful one, so the console and logs can show a broken trail.
+	unavailable bool
 }
 
 // OpenAuditLog opens (or creates) path, loads existing records and returns a
@@ -63,6 +68,7 @@ func OpenAuditLog(path string, st *relay.Store) (*AuditLog, error) {
 		starts:   make(map[string]map[uint64]string),
 		results:  make(map[string]map[uint64]int),
 		sessions: make(map[string]AuditRecord),
+		logger:   log.Default(),
 	}
 	if err := a.load(path); err != nil {
 		f.Close()
@@ -162,13 +168,16 @@ func (a *AuditLog) appendLine(line auditLine, sync bool) error {
 		return err
 	}
 	if _, err := a.file.Write(append(raw, '\n')); err != nil {
+		a.unavailable = true
 		return err
 	}
 	if sync {
 		if err := a.file.Sync(); err != nil {
+			a.unavailable = true
 			return err
 		}
 	}
+	a.unavailable = false
 	a.apply(line, false)
 	return nil
 }
@@ -231,13 +240,13 @@ func (a *AuditLog) RecordCommandResult(sessionID string, payload json.RawMessage
 }
 
 // RecordCommandUnknown marks an interrupted command's result as unknown.
-func (a *AuditLog) RecordCommandUnknown(sessionID string, commandID uint64) {
+func (a *AuditLog) RecordCommandUnknown(sessionID string, commandID uint64) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if _, ok := a.results[sessionID][commandID]; ok {
-		return
+		return nil
 	}
-	_ = a.appendLine(auditLine{
+	return a.appendLine(auditLine{
 		Kind:      "command-result",
 		SessionID: sessionID,
 		ID:        commandID,
@@ -247,10 +256,10 @@ func (a *AuditLog) RecordCommandUnknown(sessionID string, commandID uint64) {
 
 // RecordConsoleEvent implements the console event sink (login, approve,
 // reissue and throttling).
-func (a *AuditLog) RecordConsoleEvent(event string) {
+func (a *AuditLog) RecordConsoleEvent(event string) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	_ = a.appendLine(auditLine{Kind: "console", Event: event}, true)
+	return a.appendLine(auditLine{Kind: "console", Event: event}, true)
 }
 
 // OnSessionEvent persists session lifecycle records; it is wired as the
@@ -268,7 +277,17 @@ func (a *AuditLog) OnSessionEvent(sess relay.Session, event string) {
 	if event == "closed" {
 		line.Reason = sess.CloseReason
 	}
-	_ = a.appendLine(line, true)
+	if err := a.appendLine(line, true); err != nil {
+		a.logger.Printf("console: audit session event failed session=%s event=%s: %v", relay.Fingerprint(sess.ID), event, err)
+	}
+}
+
+// AuditUnavailable reports whether the most recent append failed. The audit
+// view surfaces this as a warning instead of silently losing records.
+func (a *AuditLog) AuditUnavailable() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.unavailable
 }
 
 // Sessions returns persisted session records merged with live store state.

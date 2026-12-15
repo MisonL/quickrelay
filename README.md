@@ -27,7 +27,7 @@ go build -o host ./cmd/host && ./host --server http://localhost:8080
 go build -o agent ./cmd/agent && ./agent connect 'http://localhost:8080/#token=<令牌>'
 ```
 
-批准后 Agent 进入 REPL：`exec <命令>`、`exec --fresh <命令>`、`push <本地> <远程>`、`pull <远程> <本地>`、`quit`。远程链接一次性有效，会话默认 30 分钟后自动拆除；任一端断线立即拆除，没有重连窗口。
+批准后 Agent 进入 REPL：`exec <命令>`、`push <本地> <远程>`、`pull <远程> <本地>`、`quit`。一次性进程用连接级 `agent connect ... --fresh`，或在 JSON 请求里写 `{"op":"exec","fresh":true,"cmd":"..."}`；裸行糖不支持 `--fresh`。远程链接一次性有效，会话默认 30 分钟后自动拆除；任一端断线立即拆除，没有重连窗口。
 
 ## 架构
 
@@ -68,10 +68,11 @@ Agent（`cmd/agent`）：`agent connect <远程链接> [--fresh]`，链接只在
 
 - 反目标（本项目不做）：加壳、混淆、隐藏进程、注入、写注册表持久化、装系统服务、静默自启动。
 - 日志不得出现配对码、token 或远程链接明文，只记 SHA-256 指纹前 8 字节。
-- 配对码与远程链接均一次性；重放、过期、伪造都会被拒绝。未登录无法批准会话或下载客户端，下载路径禁止穿越。
+- 配对码与远程链接均一次性；重放、过期、伪造都会被拒绝。未登录无法批准会话或查看下载清单；`/dl` 分享链接按设计公开，只提供清单内的文件名，并做白名单与穿越防护。
 - host 只接受控制台批准的 Agent 公钥，SSH host key 是启动时生成的临时密钥；agent 只认 relay 在 `ready` 帧转发的 host 公钥。
 - 控制面（配对码、机器名、审计文本、公钥）对边缘/服务端可见，数据面加密只在正常转发时成立；完整边界见 [`docs/threat-model.md`](docs/threat-model.md)。
 - 发布二进制不做代码签名，release 工作流预留可选签名步骤槽位；无签名前提下的误报对策见 `docs/2026-12-15-remote-ops-tunnel-design.md`。
+- 秘密扫描告警的复核记录见 [`docs/secret-scan.md`](docs/secret-scan.md)。
 
 已知限制：relay 的会话状态保存在单进程内存里，只支持单副本部署；免费 PaaS 的休眠/缩容会中断隧道，需要常驻实例。
 
