@@ -29,6 +29,14 @@ func main() {
 	os.Exit(run(os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
 }
 
+// Seams for tests: the connect and session error paths map to exit codes.
+var (
+	agentConnect    = agent.Connect
+	agentRunSession = func(sess *agent.Session, in io.Reader, out io.Writer) error {
+		return sess.Run(in, out)
+	}
+)
+
 // run is main without process exits so exit codes can be tested in-process.
 func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if len(args) < 1 {
@@ -52,7 +60,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
 
-		sess, err := agent.Connect(ctx, link)
+		sess, err := agentConnect(ctx, link)
 		if err != nil {
 			fmt.Fprintln(stderr, "agent: "+err.Error())
 			if errors.Is(err, agent.ErrInvalidRemoteLink) || errors.Is(err, agent.ErrTokenRejected) {
@@ -62,7 +70,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		}
 		defer sess.Close()
 		sess.Fresh = *fresh
-		if err := sess.Run(stdin, stdout); err != nil {
+		if err := agentRunSession(sess, stdin, stdout); err != nil {
 			fmt.Fprintln(stderr, "agent: "+err.Error())
 			return 1
 		}

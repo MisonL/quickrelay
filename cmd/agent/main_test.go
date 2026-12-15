@@ -2,9 +2,40 @@ package main
 
 import (
 	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/MisonL/quickrelay/internal/host"
+	"github.com/MisonL/quickrelay/internal/relay"
 )
+
+type stubAudit struct{}
+
+func (stubAudit) RecordCommandStart(string, json.RawMessage) error  { return nil }
+func (stubAudit) RecordCommandResult(string, json.RawMessage) error { return nil }
+func (stubAudit) RecordCommandUnknown(string, uint64) error         { return nil }
+
+func startRelayStub(t *testing.T) (*httptest.Server, *relay.Store) {
+	t.Helper()
+	st := relay.NewStore(relay.Config{
+		SessionTTL:    time.Minute,
+		TokenTTL:      time.Minute,
+		RegisterBurst: 100,
+		MaxPending:    100,
+	})
+	mux := relay.NewHandler(st, stubAudit{})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(func() {
+		srv.Close()
+		st.Stop()
+	})
+	return srv, st
+}
 
 func TestRunExitCodes(t *testing.T) {
 	cases := []struct {
@@ -28,5 +59,47 @@ func TestRunExitCodes(t *testing.T) {
 				t.Fatalf("run(%v) = %d, want %d (stderr=%q)", tc.args, got, tc.want, errOut.String())
 			}
 		})
+	}
+}
+
+func TestConnectRejectedTokenExitsTwo(t *testing.T) {
+	srv, _ := startRelayStub(t)
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"connect", srv.URL + "/#token=unknown-token"}, strings.NewReader(""), &stdout, &stderr)
+	if code != 2 {
+		t.Fatalf("exit code = %d, want 2 (stderr_len=%d)", code, stderr.Len())
+	}
+}
+
+type failingReader struct{}
+
+func (failingReader) Read([]byte) (int, error) { return 0, errors.New("injected stdin failure") }
+
+func TestSessionErrorExitsOne(t *testing.T) {
+	srv, st := startRelayStub(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+
+	hostConn, err := host.Connect(ctx, host.Config{ServerURL: srv.URL, WakeBudget: 3 * time.Second})
+	if err != nil {
+		t.Fatalf("host.Connect: %v", err)
+	}
+	t.Cleanup(hostConn.Close)
+	sess, _ := st.Get(hostConn.SessionID())
+	token, err := st.Approve(hostConn.SessionID(), sess.Code)
+	if err != nil {
+		t.Fatalf("Approve: %v", err)
+	}
+	go func() {
+		_ = host.Serve(ctx, hostConn, host.Options{SFTP: host.SFTPSubsystem, AuditTimeout: 2 * time.Second})
+	}()
+
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"connect", srv.URL + "/#token=" + token}, failingReader{}, &stdout, &stderr)
+	if code != 1 {
+		t.Fatalf("exit code = %d, want 1 (stderr_len=%d)", code, stderr.Len())
+	}
+	if !strings.Contains(stderr.String(), "injected stdin failure") {
+		t.Fatalf("session error path not reached (stderr_len=%d)", stderr.Len())
 	}
 }
