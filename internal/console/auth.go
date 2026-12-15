@@ -46,13 +46,12 @@ type AuthConfig struct {
 }
 
 type authState struct {
-	passwordHash string
-	secret       []byte
-	ttl          time.Duration
-	now          func() time.Time
-	guard        *loginGuard
-	verify       func(string) bool
-	inflight     chan struct{}
+	secret   []byte
+	ttl      time.Duration
+	now      func() time.Time
+	guard    *loginGuard
+	verify   func(string) bool
+	inflight chan struct{}
 }
 
 type sessionPayload struct {
@@ -192,13 +191,12 @@ func newAuthState(cfg AuthConfig) *authState {
 		maxInflight = 4
 	}
 	return &authState{
-		passwordHash: hash,
-		secret:       secret,
-		ttl:          ttl,
-		now:          now,
-		guard:        newLoginGuard(cfg),
-		verify:       verify,
-		inflight:     make(chan struct{}, maxInflight),
+		secret:   secret,
+		ttl:      ttl,
+		now:      now,
+		guard:    newLoginGuard(cfg),
+		verify:   verify,
+		inflight: make(chan struct{}, maxInflight),
 	}
 }
 
@@ -325,10 +323,14 @@ func parseOrigin(origin string) (string, error) {
 func clientIP(r *http.Request, trustedHeader string) string {
 	if trustedHeader != "" {
 		if v := r.Header.Get(trustedHeader); v != "" {
-			if idx := strings.IndexByte(v, ','); idx >= 0 {
-				v = v[:idx]
+			// Only the rightmost hop is written by the single trusted edge;
+			// client-supplied leading values are not a source identity.
+			if idx := strings.LastIndexByte(v, ','); idx >= 0 {
+				v = v[idx+1:]
 			}
-			return strings.TrimSpace(v)
+			if v = strings.TrimSpace(v); v != "" {
+				return v
+			}
 		}
 	}
 	host := r.RemoteAddr

@@ -83,9 +83,7 @@ func main() {
 		}
 	}
 
-	root := http.NewServeMux()
-	root.Handle("/ws/", wsHandler)
-	root.Handle("/", webConsole)
+	root := newRootHandler(wsHandler, webConsole)
 
 	server := &http.Server{
 		Addr:              net.JoinHostPort("", strconv.Itoa(*port)),
@@ -119,4 +117,19 @@ func envOr(key, fallback string) string {
 func fatal(msg string) {
 	fmt.Fprintln(os.Stderr, msg)
 	os.Exit(1)
+}
+
+// newRootHandler wraps the production router so a raw traversal path under
+// /dl/ gets a 404 before ServeMux can clean it into a 307 redirect.
+func newRootHandler(wsHandler, webConsole http.Handler) http.Handler {
+	mux := http.NewServeMux()
+	mux.Handle("/ws/", wsHandler)
+	mux.Handle("/", webConsole)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/dl/") && !console.ValidDownloadPath(r.URL.Path) {
+			http.NotFound(w, r)
+			return
+		}
+		mux.ServeHTTP(w, r)
+	})
 }

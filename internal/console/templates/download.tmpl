@@ -10,6 +10,7 @@ main{max-width:60rem;margin:0 auto;padding:2rem 1.5rem}
 h1{font-family:Georgia,serif;font-size:1.4rem;margin:0 0 .5rem}
 nav{display:flex;gap:1rem;font-size:.9rem;margin-bottom:1rem}
 nav a{color:#c96f4a;text-decoration:none}
+nav .logout{background:none;border:0;color:#c96f4a;cursor:pointer;font-size:.9rem;padding:0}
 table{width:100%;border-collapse:collapse;font-size:.9rem}
 th,td{text-align:left;padding:.5rem .6rem;border-bottom:1px solid #e6e1d8;vertical-align:top}
 th{font-weight:600;color:#6b655c}
@@ -21,7 +22,7 @@ a{color:#c96f4a}
 <body>
 <main>
 <h1>客户端下载</h1>
-<nav><a href="/console">会话</a><a href="/console/download">下载客户端</a><a href="/console/audit">审计</a></nav>
+<nav><a href="/console">会话</a><a href="/console/download">下载客户端</a><a href="/console/audit">审计</a><form class="inline" method="post" action="/console/logout"><button class="logout" type="submit">退出</button></form></nav>
 <p class="muted">host 为用户机免安装客户端；agent 为运维侧 CLI。发布前请核对 SHA-256。</p>
 {{if .Files}}
 <table>

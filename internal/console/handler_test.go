@@ -3,6 +3,7 @@ package console
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
@@ -226,7 +227,7 @@ func TestApproveFlowWithPairingCode(t *testing.T) {
 	}
 	page := body(t, resp)
 	if resp.StatusCode != http.StatusOK || !strings.Contains(page, sess.Code) || !strings.Contains(page, "PC-CONSOLE") {
-		t.Fatalf("console page missing pending session:\n%s", page)
+		t.Fatalf("console page missing pending session (%s)", redactedPage(page))
 	}
 
 	// Wrong code is rejected and the session stays pending.
@@ -399,12 +400,16 @@ func TestAuditLogStartIsDurable(t *testing.T) {
 	if !strings.Contains(string(raw), `"kind":"command-start"`) || !strings.Contains(string(raw), `"text":"echo hi"`) {
 		t.Fatalf("durable record missing: %s", raw)
 	}
-	// Duplicate starts are acknowledged without a second record.
-	if err := audit.RecordCommandStart("s1", payload); err != nil {
-		t.Fatalf("duplicate start: %v", err)
+	// A replayed start is rejected and does not add a second record; the host
+	// refuses id reuse before execution, so this is a protocol violation.
+	if err := audit.RecordCommandStart("s1", payload); err == nil {
+		t.Fatal("duplicate start was acknowledged")
 	}
 	audit.RecordCommandResult("s1", []byte(`{"phase":"result","id":1,"exit":0}`))
 	audit.RecordCommandResult("s1", []byte(`{"phase":"result","id":1,"exit":0}`))
+	if err := audit.RecordCommandResult("s1", []byte(`{"phase":"result","id":1,"exit":3}`)); err == nil {
+		t.Fatal("conflicting result exit was acknowledged")
+	}
 	audit.Close()
 
 	audit2, err := OpenAuditLog(path, st)
@@ -530,8 +535,8 @@ func TestAuditLogCommandIdentityIsBound(t *testing.T) {
 	if err := audit.RecordCommandStart("s1", start); err != nil {
 		t.Fatalf("first start: %v", err)
 	}
-	if err := audit.RecordCommandStart("s1", start); err != nil {
-		t.Fatalf("identical retry must be idempotent: %v", err)
+	if err := audit.RecordCommandStart("s1", start); err == nil {
+		t.Fatal("identical start replay was acknowledged")
 	}
 	if err := audit.RecordCommandStart("s1", []byte(`{"phase":"start","id":1,"text":"echo two"}`)); err == nil {
 		t.Fatal("same id with different content was accepted; want a conflict error")
@@ -542,6 +547,9 @@ func TestAuditLogCommandIdentityIsBound(t *testing.T) {
 
 	audit.RecordCommandResult("s1", []byte(`{"phase":"result","id":1,"exit":0}`))
 	audit.RecordCommandResult("s1", []byte(`{"phase":"result","id":1,"exit":0}`))
+	if err := audit.RecordCommandResult("s1", []byte(`{"phase":"result","id":1,"exit":3}`)); err == nil {
+		t.Fatal("conflicting result exit was acknowledged")
+	}
 
 	cmd1 := audit.Commands("s1")
 	if len(cmd1) != 1 || cmd1[0].Text != "echo one" || cmd1[0].Exit != 0 {
@@ -569,12 +577,21 @@ func TestLogoutClearsSessionCookie(t *testing.T) {
 	client := rig.client(t)
 	login(t, rig, client)
 
+	page, err := client.Get(rig.srv.URL + "/console")
+	if err != nil {
+		t.Fatalf("console page: %v", err)
+	}
+	markup := body(t, page)
+	if !strings.Contains(markup, `action="/console/logout"`) {
+		t.Fatal("console page has no logout entry")
+	}
+
 	resp := postForm(t, client, rig.srv.URL, "/console/logout", nil, rig.srv.URL)
 	body(t, resp)
 	if resp.StatusCode != http.StatusSeeOther {
 		t.Fatalf("logout status = %d, want 303", resp.StatusCode)
 	}
-	page, err := client.Get(rig.srv.URL + "/console")
+	page, err = client.Get(rig.srv.URL + "/console")
 	if err != nil {
 		t.Fatalf("console after logout: %v", err)
 	}
@@ -622,5 +639,30 @@ func TestAuditFailuresAreVisible(t *testing.T) {
 	}
 	if err := audit.RecordConsoleEvent("login-failed"); err == nil {
 		t.Fatal("RecordConsoleEvent swallowed a write failure")
+	}
+}
+
+func TestClientIPUsesRightmostForwardedHop(t *testing.T) {
+	req := httptest.NewRequest(http.MethodGet, "/login", nil)
+	req.RemoteAddr = "127.0.0.1:1234"
+	req.Header.Set("X-Forwarded-For", "203.0.113.66, 198.51.100.9")
+	if got := clientIP(req, "X-Forwarded-For"); got != "198.51.100.9" {
+		t.Fatalf("clientIP = %q, want the rightmost (edge-written) hop", got)
+	}
+	if got := clientIP(req, ""); got != "127.0.0.1" {
+		t.Fatalf("clientIP without a trusted header = %q, want RemoteAddr", got)
+	}
+}
+
+// redactedPage summarizes a page without echoing pairing codes or tokens.
+func redactedPage(page string) string {
+	return fmt.Sprintf("page_len=%d", len(page))
+}
+
+func TestRedactedPageHidesCredentials(t *testing.T) {
+	page := "配对码 ABCD-12 · https://relay.example.test/#token=SYNTHETICTOKENVALUE"
+	out := redactedPage(page)
+	if strings.Contains(out, "ABCD-12") || strings.Contains(out, "SYNTHETICTOKENVALUE") {
+		t.Fatalf("redacted page leaks credential-shaped values: %s", out)
 	}
 }

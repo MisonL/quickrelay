@@ -11,6 +11,7 @@ h1{font-family:Georgia,serif;font-size:1.4rem;margin:0 0 1rem}
 h2{font-size:1rem;margin:1.5rem 0 .5rem}
 nav{display:flex;gap:1rem;font-size:.9rem;margin-bottom:1rem}
 nav a{color:#c96f4a;text-decoration:none}
+nav .logout{background:none;border:0;color:#c96f4a;cursor:pointer;font-size:.9rem;padding:0}
 table{width:100%;border-collapse:collapse;font-size:.9rem}
 th,td{text-align:left;padding:.5rem .6rem;border-bottom:1px solid #e6e1d8;vertical-align:top}
 th{font-weight:600;color:#6b655c}
@@ -22,7 +23,7 @@ pre{margin:0;white-space:pre-wrap;word-break:break-word;font-family:ui-monospace
 <main>
 <h1>审计</h1>
 {{if .Unavailable}}<p class="muted">警告：审计写入失败，部分记录可能未持久化。请检查数据目录与磁盘空间。</p>{{end}}
-<nav><a href="/console">会话</a><a href="/console/download">下载客户端</a><a href="/console/audit">审计</a></nav>
+<nav><a href="/console">会话</a><a href="/console/download">下载客户端</a><a href="/console/audit">审计</a><form class="inline" method="post" action="/console/logout"><button class="logout" type="submit">退出</button></form></nav>
 {{if .Records}}
 {{range .Records}}
 <section>

@@ -195,12 +195,13 @@ func (a *AuditLog) RecordCommandStart(sessionID string, payload json.RawMessage)
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	fingerprint := commandFingerprint(cmd.Text, cmd.TextSHA256)
-	if seen, ok := a.starts[sessionID][cmd.ID]; ok {
-		if seen == fingerprint {
-			return nil // identical retry; the record is already durable
+	if _, ok := a.starts[sessionID][cmd.ID]; ok {
+		// The host refuses id reuse before execution; a second start for the
+		// same id is a protocol violation, not an idempotent retry.
+		if err := a.appendLine(auditLine{Kind: "console", SessionID: sessionID, Event: "command-start-replay"}, false); err != nil {
+			return err
 		}
-		return fmt.Errorf("console: command-start id %d conflicts with a different command", cmd.ID)
+		return fmt.Errorf("console: command-start id %d replayed", cmd.ID)
 	}
 	return a.appendLine(auditLine{
 		Kind:       "command-start",
@@ -225,10 +226,13 @@ func (a *AuditLog) RecordCommandResult(sessionID string, payload json.RawMessage
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if exit, ok := a.results[sessionID][cmd.ID]; ok {
-		if exit != cmd.Exit {
-			_ = a.appendLine(auditLine{Kind: "console", Event: "command-result-conflict"}, false)
+		if exit == cmd.Exit {
+			return a.appendLine(auditLine{Kind: "console", SessionID: sessionID, Event: "command-result-replay"}, false)
 		}
-		return nil
+		if err := a.appendLine(auditLine{Kind: "console", SessionID: sessionID, Event: "command-result-conflict"}, false); err != nil {
+			return err
+		}
+		return fmt.Errorf("console: command-result id %d conflicts with the recorded exit code", cmd.ID)
 	}
 	return a.appendLine(auditLine{
 		Kind:      "command-result",

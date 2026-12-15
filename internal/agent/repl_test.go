@@ -242,7 +242,7 @@ func TestHostKeyMismatchAbortsBeforeCommands(t *testing.T) {
 	}
 	f, err := dispatch.ReadControl(ctx)
 	if err != nil || f.Type != proto.FrameRegistered {
-		t.Fatalf("raw registered = %+v, err %v", f, err)
+		t.Fatalf("raw registered frame type = %q, err %v", f.Type, err)
 	}
 	var reg struct {
 		Code      string `json:"code"`
@@ -365,5 +365,27 @@ func TestREPLPushFailureDoesNotBlockLaterExec(t *testing.T) {
 	}
 	if !strings.Contains(got, "still-alive") {
 		t.Fatalf("exec after push failure did not run:\n%s", got)
+	}
+}
+
+func TestREPLTransportErrorSurvivesQuit(t *testing.T) {
+	for _, quit := range []string{`{"op":"quit"}`, "quit", "exit"} {
+		rig := startChain(t)
+		sess := connectChain(t, rig)
+		sess.streams.Close()
+		in := strings.NewReader(`{"op":"exec","id":1,"cmd":"echo lost"}` + "\n" + quit + "\n")
+		var out bytes.Buffer
+		if err := sess.Run(in, &out); err == nil {
+			t.Fatalf("quit %q returned nil after a transport failure", quit)
+		}
+	}
+}
+
+func TestREPLNormalQuitReturnsNil(t *testing.T) {
+	rig := startChain(t)
+	sess := connectChain(t, rig)
+	var out bytes.Buffer
+	if err := sess.Run(strings.NewReader("exec echo ok\nquit\n"), &out); err != nil {
+		t.Fatalf("normal quit returned %v", err)
 	}
 }

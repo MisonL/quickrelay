@@ -107,15 +107,17 @@ func (m *Mux) SetEventSink(sink EventSink) {
 // ServeHTTP implements http.Handler. Download paths are checked for
 // traversal before ServeMux can redirect them to a cleaned path.
 func (m *Mux) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if strings.HasPrefix(r.URL.Path, "/dl/") && !cleanDownloadPath(r.URL.Path) {
+	if strings.HasPrefix(r.URL.Path, "/dl/") && !ValidDownloadPath(r.URL.Path) {
 		http.NotFound(w, r)
 		return
 	}
 	m.mux.ServeHTTP(w, r)
 }
 
-// cleanDownloadPath rejects dot segments and empty segments under /dl/.
-func cleanDownloadPath(path string) bool {
+// ValidDownloadPath rejects dot segments and empty segments under /dl/. The
+// server root calls it before its ServeMux can clean (and redirect) the raw
+// request path; the console wrapper keeps the same check as defense in depth.
+func ValidDownloadPath(path string) bool {
 	rest := strings.TrimPrefix(path, "/dl/")
 	if rest == "" {
 		return false

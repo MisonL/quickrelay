@@ -47,7 +47,9 @@ func (s *Session) Run(in io.Reader, out io.Writer) error {
 			continue
 		}
 		if quit {
-			return nil
+			// A transport failure earlier in the session must survive an
+			// explicit quit, exactly like EOF.
+			return s.takeSessionErr()
 		}
 		s.dispatch(req, out)
 	}
