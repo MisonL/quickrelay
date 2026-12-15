@@ -82,6 +82,7 @@ func NewHandlerConfig(st *Store, cfg HandlerConfig) *http.ServeMux {
 		handshakeIP: make(map[string]int),
 		logger:      log.Default(),
 	}
+	h.lastFailurePrune = cfg.Now()
 	st.SubscribeClose(h.teardown)
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /ws/host", h.handleHost)
@@ -94,14 +95,15 @@ type Handler struct {
 	st  *Store
 	cfg HandlerConfig
 
-	mu          sync.Mutex
-	hosts       map[string]*peer
-	agents      map[string]*peer
-	pending     map[string]map[uint64]struct{}
-	failures    map[string][]time.Time
-	handshakes  int
-	handshakeIP map[string]int
-	logger      *log.Logger
+	mu               sync.Mutex
+	hosts            map[string]*peer
+	agents           map[string]*peer
+	pending          map[string]map[uint64]struct{}
+	failures         map[string][]time.Time
+	handshakes       int
+	handshakeIP      map[string]int
+	lastFailurePrune time.Time
+	logger           *log.Logger
 }
 
 // peer is one live WebSocket connection (host or agent). Its Dispatch is the
@@ -547,19 +549,81 @@ func (h *Handler) handshakeReleaser(ip string) func() {
 	}
 }
 
+// maxAuthSources bounds the per-source failure table; the oldest entry is
+// evicted when a new source would exceed it.
+const maxAuthSources = 2048
+
 func (h *Handler) authFailureExceeded(ip string) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	h.failures[ip] = pruneTimes(h.failures[ip], h.cfg.Now().Add(-h.cfg.AuthFailureWindow))
-	return len(h.failures[ip]) >= h.cfg.MaxAuthFailures
+	now := h.cfg.Now()
+	h.pruneFailuresLocked(now, false)
+	list, ok := h.failures[ip]
+	if !ok {
+		return false
+	}
+	list = pruneTimes(list, now.Add(-h.cfg.AuthFailureWindow))
+	if len(list) == 0 {
+		delete(h.failures, ip)
+		return false
+	}
+	h.failures[ip] = list
+	return len(list) >= h.cfg.MaxAuthFailures
 }
 
 func (h *Handler) recordAuthFailure(ip string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	now := h.cfg.Now()
+	h.pruneFailuresLocked(now, false)
 	list := pruneTimes(h.failures[ip], now.Add(-h.cfg.AuthFailureWindow))
 	h.failures[ip] = append(list, now)
+	if len(h.failures) > maxAuthSources {
+		h.evictOldestFailureLocked()
+	}
+}
+
+// pruneFailuresLocked drops expired timestamps and empty source keys on a
+// lazy interval, so a stream of one-off sources cannot grow the table.
+func (h *Handler) pruneFailuresLocked(now time.Time, force bool) {
+	if !force && now.Sub(h.lastFailurePrune) < h.cfg.AuthFailureWindow {
+		return
+	}
+	h.lastFailurePrune = now
+	cutoff := now.Add(-h.cfg.AuthFailureWindow)
+	for ip, list := range h.failures {
+		list = pruneTimes(list, cutoff)
+		if len(list) == 0 {
+			delete(h.failures, ip)
+			continue
+		}
+		h.failures[ip] = list
+	}
+}
+
+func (h *Handler) evictOldestFailureLocked() {
+	var oldestIP string
+	var oldest time.Time
+	for ip, list := range h.failures {
+		if len(list) == 0 {
+			delete(h.failures, ip)
+			continue
+		}
+		if oldestIP == "" || list[len(list)-1].Before(oldest) {
+			oldestIP = ip
+			oldest = list[len(list)-1]
+		}
+	}
+	if oldestIP != "" {
+		delete(h.failures, oldestIP)
+	}
+}
+
+// failureSources reports the number of tracked sources. Used by tests.
+func (h *Handler) failureSources() int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return len(h.failures)
 }
 
 func (h *Handler) clearAuthFailures(ip string) {
@@ -583,10 +647,15 @@ func pruneTimes(list []time.Time, cutoff time.Time) []time.Time {
 func clientIP(r *http.Request, trustedHeader string) string {
 	if trustedHeader != "" {
 		if v := r.Header.Get(trustedHeader); v != "" {
-			if idx := strings.IndexByte(v, ','); idx >= 0 {
-				v = v[:idx]
+			// The single trusted edge may overwrite or append. In both cases
+			// the value it added is the rightmost one; a client-supplied
+			// leading value must never become the rate-limit key.
+			if idx := strings.LastIndexByte(v, ','); idx >= 0 {
+				v = v[idx+1:]
 			}
-			return strings.TrimSpace(v)
+			if v = strings.TrimSpace(v); v != "" {
+				return v
+			}
 		}
 	}
 	host, _, err := net.SplitHostPort(r.RemoteAddr)

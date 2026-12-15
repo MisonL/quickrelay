@@ -33,6 +33,15 @@ WebSocket 请求转发到 relay，套餐即可工作。
    不要覆盖已有站点。
 4. Caddy 用 `deploy/Caddyfile.tmpl`，每个域名一个 block，Caddy 自动申请证书并处理 WS。
 
+## 可信代理头与来源 IP
+
+只有在「唯一一层、由自己管控、会覆盖该头」的反向代理后面，才给 server 加
+`--trusted-proxy-header X-Forwarded-For`。relay 与 console 只把该头的**最右一跳**
+当作来源地址：随附 nginx 模板用 `$remote_addr` 覆盖，Caddy 模板用
+`header_up X-Forwarded-For {remote_host}` 覆盖，客户端自带的伪造首项不会生效。
+不要在多级 CDN/反代链上直接开启；当前实现不支持从可信端解析多级链。PaaS 平台默认
+不要开启，除非确认平台只设置一层且会覆盖客户端输入。
+
 ## 反代要点
 
 - `/ws/` 必须带 `Upgrade` 与 `Connection: upgrade` 头，且关闭响应缓冲

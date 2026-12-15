@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
@@ -153,15 +154,15 @@ func (c *fullChain) approve(t *testing.T) string {
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(resp.Body)
 	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("approve status = %d body=%s", resp.StatusCode, raw)
+		t.Fatalf("approve status = %d (%s)", resp.StatusCode, redactedBody(raw))
 	}
 	re := regexp.MustCompile(regexp.QuoteMeta(integrationExternal) + `/#token=([A-Za-z0-9_-]+)`)
 	m := re.FindStringSubmatch(string(raw))
 	if m == nil {
-		t.Fatalf("approve page has no display link: %s", raw)
+		t.Fatalf("approve page has no display link (%s)", redactedBody(raw))
 	}
 	if !strings.Contains(session.Code, "-") {
-		t.Fatalf("pairing code %q lacks the expected shape", session.Code)
+		t.Fatalf("pairing code has an unexpected shape")
 	}
 	return c.srv.URL + "/#token=" + m[1]
 }
@@ -282,4 +283,18 @@ func TestEndToEndDisconnectLeavesUnknownResult(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatalf("audit log has no unknown-result record after disconnect:\n%s", rig.auditText(t))
+}
+
+// redactedBody summarizes a response body without echoing pages that may
+// contain a pairing code or a one-time token.
+func redactedBody(raw []byte) string {
+	return fmt.Sprintf("body_len=%d", len(raw))
+}
+
+func TestRedactedBodyHidesCredentials(t *testing.T) {
+	page := []byte("配对码 ABCD-12 · https://relay.example.test/#token=SYNTHETICTOKENVALUE")
+	out := redactedBody(page)
+	if strings.Contains(out, "ABCD-12") || strings.Contains(out, "SYNTHETICTOKENVALUE") {
+		t.Fatalf("redacted body leaks credential-shaped values: %s", out)
+	}
 }

@@ -58,7 +58,7 @@ flowchart LR
 | `--session-ttl` | | 30m | 会话寿命，从批准时刻起算，到期自动拆除 |
 | `--token-ttl` | | 5m | 一次性令牌有效期，且不超过会话剩余期限 |
 | `--code-ttl` | | 10m | 配对码有效期；过期后 pending 会话被回收 |
-| `--trusted-proxy-header` | `QUICKRELAY_TRUSTED_PROXY_HEADER` | 空 | 显式开启后才信任该转发头里的客户端 IP；默认忽略，防伪造绕限速 |
+| `--trusted-proxy-header` | `QUICKRELAY_TRUSTED_PROXY_HEADER` | 空 | 仅单层可信反代可开启；只取该头最右一跳（反代写入值），默认忽略。随附 nginx/Caddy 模板均覆盖该头 |
 
 用户机（`cmd/host`）：正式产物用构建期 `-ldflags` 烧录服务端地址；`--print-server` 打印烧录值，`--server` 或 `QUICKRELAY_SERVER` 只用于调试覆盖，两者都没有时退出码 2。`--session-ttl`（默认 30m）是 relay 未给 deadline 时的兜底。`--audit-timeout` 默认 10s，超过仍未收到 ack 就暂停命令。macOS/Linux 非 root 时通过 `sudo` 重启自身；Windows 发布产物内置 `requireAdministrator` manifest，双击即弹 UAC，没有运行时提权兜底。
 

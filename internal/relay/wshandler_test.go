@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -705,7 +706,7 @@ func TestUpgradeReservesHandshakeBudget(t *testing.T) {
 		t.Fatalf("admitted connection stopped working: %v", err)
 	}
 	if !strings.Contains(string(raw), "registered") {
-		t.Fatalf("admitted connection reply = %s", raw)
+		t.Fatal("admitted connection did not receive a registered frame")
 	}
 
 	// Closing the handshake releases the slot.
@@ -722,5 +723,101 @@ func TestUpgradeReservesHandshakeBudget(t *testing.T) {
 	}
 	if !recovered {
 		t.Fatal("handshake slot was not released after the connection closed")
+	}
+}
+
+func TestForgedLeadingForwardedValueIsIgnored(t *testing.T) {
+	st := NewStore(Config{SessionTTL: time.Minute, TokenTTL: time.Minute, ExternalURL: "https://relay.example.test", RegisterBurst: 100})
+	defer st.Stop()
+	mux := NewHandlerConfig(st, HandlerConfig{
+		Audit:              &fakeAudit{},
+		MaxAuthFailures:    2,
+		AuthFailureWindow:  time.Minute,
+		TrustedProxyHeader: "X-Forwarded-For",
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	// An append-style proxy leaves client input first and appends the real
+	// source last; the forged prefix must not become a separate budget key.
+	for i := 0; i < 2; i++ {
+		header := fmt.Sprintf("203.0.113.%d, 198.51.100.77", 50+i)
+		if err := badAgentAuth(t, srv, "X-Forwarded-For", header); err != nil {
+			t.Fatalf("attempt %d: %v", i, err)
+		}
+	}
+	if _, resp, err := dialWithHeader(t, srv, "/ws/agent", "X-Forwarded-For", "203.0.113.99, 198.51.100.77"); err == nil || resp == nil || resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("forged leading value bypassed the real-source budget: err=%v resp=%v", err, resp)
+	}
+	ws, _, err := dialWithHeader(t, srv, "/ws/agent", "X-Forwarded-For", "203.0.113.1, 198.51.100.78")
+	if err != nil {
+		t.Fatalf("different real source was refused: %v", err)
+	}
+	_ = ws.Close(websocket.StatusNormalClosure, "")
+}
+
+func TestDeployProxyTemplatesOverwriteForwardedFor(t *testing.T) {
+	nginx, err := os.ReadFile("../../deploy/nginx.conf.tmpl")
+	if err != nil {
+		t.Fatalf("read nginx template: %v", err)
+	}
+	if strings.Contains(string(nginx), "$proxy_add_x_forwarded_for") {
+		t.Fatal("nginx template still appends client-supplied X-Forwarded-For")
+	}
+	if got := strings.Count(string(nginx), "proxy_set_header X-Forwarded-For $remote_addr;"); got != 2 {
+		t.Fatalf("nginx template overrides X-Forwarded-For %d times, want 2", got)
+	}
+	caddy, err := os.ReadFile("../../deploy/Caddyfile.tmpl")
+	if err != nil {
+		t.Fatalf("read Caddy template: %v", err)
+	}
+	if !strings.Contains(string(caddy), "header_up X-Forwarded-For {remote_host}") {
+		t.Fatal("Caddy template does not overwrite X-Forwarded-For")
+	}
+}
+
+func TestAuthFailureSourcesAreReclaimedAndBounded(t *testing.T) {
+	clock := newFakeClock()
+	h := &Handler{
+		cfg:      HandlerConfig{Now: clock.Now, AuthFailureWindow: time.Minute, MaxAuthFailures: 1},
+		failures: make(map[string][]time.Time),
+	}
+	h.lastFailurePrune = clock.Now()
+
+	// Merely checking a source must not create an entry.
+	for i := 0; i < 500; i++ {
+		if h.authFailureExceeded(fmt.Sprintf("source-%d", i)) {
+			t.Fatalf("fresh source %d was already limited", i)
+		}
+	}
+	if got := h.failureSources(); got != 0 {
+		t.Fatalf("read-only checks created %d failure entries", got)
+	}
+
+	for i := 0; i < 500; i++ {
+		h.recordAuthFailure(fmt.Sprintf("source-%d", i))
+	}
+	if got := h.failureSources(); got != 500 {
+		t.Fatalf("failure sources = %d, want 500", got)
+	}
+	clock.Advance(2 * time.Minute)
+	_ = h.authFailureExceeded("another-source")
+	if got := h.failureSources(); got != 0 {
+		t.Fatalf("expired failure sources kept: %d", got)
+	}
+
+	// A successful login clears its source.
+	h.recordAuthFailure("successful-source")
+	h.clearAuthFailures("successful-source")
+	if got := h.failureSources(); got != 0 {
+		t.Fatalf("successful login left %d sources", got)
+	}
+
+	// The table stays bounded under a source flood.
+	for i := 0; i < maxAuthSources+200; i++ {
+		h.recordAuthFailure(fmt.Sprintf("flood-%d", i))
+	}
+	if got := h.failureSources(); got > maxAuthSources {
+		t.Fatalf("failure sources = %d, want <= %d", got, maxAuthSources)
 	}
 }
