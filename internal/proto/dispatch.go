@@ -22,9 +22,19 @@ const (
 	DefaultStreamBudget = 4 << 20
 )
 
+// DefaultControlSendQueue bounds queued outbound control frames.
+// DefaultUrgentSendQueue holds close/ack/cmd-error frames that must not sit
+// behind ordinary control traffic.
+const (
+	DefaultControlSendQueue = 64
+	DefaultUrgentSendQueue  = 8
+	DefaultStreamWriteQueue = 4
+)
+
 var (
-	errControlOverflow = fmt.Errorf("proto: control queue overflow")
-	errStreamOverflow  = fmt.Errorf("proto: stream backpressure overflow")
+	errControlOverflow     = fmt.Errorf("proto: control queue overflow")
+	errStreamOverflow      = fmt.Errorf("proto: stream backpressure overflow")
+	errControlSendOverflow = fmt.Errorf("proto: control send queue overflow")
 )
 
 // Dispatch is the only reader of one FrameConn. It runs a single read loop
@@ -41,14 +51,35 @@ type Dispatch struct {
 	done    chan struct{}
 	once    sync.Once
 
-	budget  int
-	binMu   sync.Mutex
-	queued  int
-	writeMu sync.Mutex
+	budget int
+	binMu  sync.Mutex
+	queued int
+
+	urgentQ      chan sendReq
+	sendQ        chan sendReq
+	streamWriteQ chan binaryWrite
+	writerDone   chan struct{}
+
+	// sendMu guards channel sends/closes so the reader and the writer can
+	// both end the session without a send-on-closed-channel panic.
+	sendMu     sync.RWMutex
+	sendClosed bool
 
 	mu       sync.Mutex
 	err      error
 	finished bool
+}
+
+type sendReq struct {
+	frame  Frame
+	urgent bool
+	done   chan error
+}
+
+type binaryWrite struct {
+	frame Frame
+	ctx   context.Context
+	done  chan error
 }
 
 // NewDispatch starts the single reader for fc with the protocol's fixed
@@ -76,16 +107,21 @@ func newDispatchLimits(parent context.Context, fc FrameConn, controlCap, streamC
 	}
 	ctx, cancel := context.WithCancel(parent)
 	d := &Dispatch{
-		fc:      fc,
-		ctx:     ctx,
-		cancel:  cancel,
-		control: make(chan Frame, controlCap),
-		binary:  make(chan []byte, streamCap),
-		done:    make(chan struct{}),
-		budget:  streamBudget,
+		fc:           fc,
+		ctx:          ctx,
+		cancel:       cancel,
+		control:      make(chan Frame, controlCap),
+		binary:       make(chan []byte, streamCap),
+		done:         make(chan struct{}),
+		budget:       streamBudget,
+		urgentQ:      make(chan sendReq, DefaultUrgentSendQueue),
+		sendQ:        make(chan sendReq, DefaultControlSendQueue),
+		streamWriteQ: make(chan binaryWrite, DefaultStreamWriteQueue),
+		writerDone:   make(chan struct{}),
 	}
 	d.stream = &BinaryStream{dispatch: d, fc: fc}
 	go d.readLoop()
+	go d.writeLoop()
 	return d
 }
 
@@ -110,25 +146,18 @@ func (d *Dispatch) readLoop() {
 			}
 			d.queued += len(f.Binary)
 			d.binMu.Unlock()
-			select {
-			case d.binary <- f.Binary:
-			default:
+			if !d.deliverBinary(f.Binary) {
 				d.finish(errStreamOverflow, "stream-backpressure")
 				return
 			}
 		case f.Type == FrameClose:
 			// Deliver the close frame so the consumer can read the reason,
-			// then end the reader. A full queue still ends the session.
-			select {
-			case d.control <- f:
-			default:
-			}
+			// then end the session. A full queue still ends it.
+			_ = d.deliverControl(f)
 			d.finish(io.EOF, "peer-closed")
 			return
 		default:
-			select {
-			case d.control <- f:
-			default:
+			if !d.deliverControl(f) {
 				d.finish(errControlOverflow, "control-overflow")
 				return
 			}
@@ -145,6 +174,37 @@ func (d *Dispatch) takeQueued(n int) {
 	d.binMu.Unlock()
 }
 
+// deliverControl sends one control frame to the bounded queue without
+// blocking. It reports false when the session is already closed or the queue
+// is full.
+func (d *Dispatch) deliverControl(f Frame) bool {
+	d.sendMu.RLock()
+	defer d.sendMu.RUnlock()
+	if d.sendClosed {
+		return false
+	}
+	select {
+	case d.control <- f:
+		return true
+	default:
+		return false
+	}
+}
+
+func (d *Dispatch) deliverBinary(b []byte) bool {
+	d.sendMu.RLock()
+	defer d.sendMu.RUnlock()
+	if d.sendClosed {
+		return false
+	}
+	select {
+	case d.binary <- b:
+		return true
+	default:
+		return false
+	}
+}
+
 func (d *Dispatch) finish(err error, reason string) {
 	d.once.Do(func() {
 		d.mu.Lock()
@@ -152,12 +212,14 @@ func (d *Dispatch) finish(err error, reason string) {
 		d.finished = true
 		d.mu.Unlock()
 		d.cancel()
+		d.sendMu.Lock()
+		d.sendClosed = true
 		close(d.binary)
 		close(d.control)
+		d.sendMu.Unlock()
 		close(d.done)
-		// The reader is the only goroutine that closes the queues; the
-		// FrameConn teardown happens after they are closed so external
-		// Close callers never race a concurrent channel send.
+		// The FrameConn teardown happens after the queues are closed so
+		// external Close callers never race a concurrent channel send.
 		_ = d.fc.Close(reason)
 	})
 }
@@ -180,21 +242,152 @@ func (d *Dispatch) ReadControl(ctx context.Context) (Frame, error) {
 	}
 }
 
-// SendControl writes one control frame through the dispatch's connection.
-// Handshake frames use this path so the same Dispatch instance owns the
-// connection from the first frame onward. Control and binary writes share
-// one mutex so frames from the two paths never interleave.
+// SendControl queues one control frame for the connection's single writer
+// and returns as soon as the frame is queued. It never waits for an
+// in-flight binary write, so a slow peer cannot block acks or teardown
+// close frames. Urgent frames (close, ack, cmd-error) use a separate queue
+// the writer drains first. A full queue ends the session instead of
+// dropping the frame; an expired context is reported before enqueueing.
 func (d *Dispatch) SendControl(ctx context.Context, f Frame) error {
-	d.writeMu.Lock()
-	defer d.writeMu.Unlock()
-	return d.fc.WriteFrame(ctx, f)
+	return d.enqueueControl(ctx, f, nil)
 }
 
-// writeFrame is the binary-stream write path, serialized with SendControl.
+// SendControlSync queues a control frame and waits until the writer has
+// written it (or failed). Teardown close frames use it so the reason reaches
+// the peer before the connection is closed; the wait respects ctx.
+func (d *Dispatch) SendControlSync(ctx context.Context, f Frame) error {
+	done := make(chan error, 1)
+	if err := d.enqueueControl(ctx, f, done); err != nil {
+		return err
+	}
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-d.ctx.Done():
+		return d.Err()
+	}
+}
+
+func (d *Dispatch) enqueueControl(ctx context.Context, f Frame, done chan error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	select {
+	case <-d.ctx.Done():
+		return d.Err()
+	default:
+	}
+	req := sendReq{frame: f, urgent: urgentControl(f), done: done}
+	if req.urgent {
+		select {
+		case d.urgentQ <- req:
+			return nil
+		default:
+		}
+		// An urgent frame must not be dropped silently; treat a full
+		// urgent queue as a dead peer.
+		d.finish(errControlSendOverflow, "control-send-overflow")
+		return errControlSendOverflow
+	}
+	select {
+	case d.sendQ <- req:
+		return nil
+	default:
+		d.finish(errControlSendOverflow, "control-send-overflow")
+		return errControlSendOverflow
+	}
+}
+
+func urgentControl(f Frame) bool {
+	switch f.Type {
+	case FrameClose, FrameAck, FrameCmdError:
+		return true
+	default:
+		return false
+	}
+}
+
+// writeLoop is the connection's only writer. Binary frames are written one
+// at a time, and urgent control frames jump ahead of queued ordinary
+// control frames between fragments.
+func (d *Dispatch) writeLoop() {
+	defer close(d.writerDone)
+	for {
+		select {
+		case req := <-d.urgentQ:
+			d.writeControl(req)
+			continue
+		default:
+		}
+		select {
+		case req := <-d.urgentQ:
+			d.writeControl(req)
+		case req := <-d.sendQ:
+			d.writeControl(req)
+		case req := <-d.streamWriteQ:
+			d.writeBinary(req)
+		case <-d.ctx.Done():
+			return
+		}
+	}
+}
+
+// writeControl writes one queued control frame under the dispatch's own
+// lifetime, not the caller's; the caller's context only gates enqueueing so
+// a deferred cancel cannot drop an already queued ack.
+func (d *Dispatch) writeControl(req sendReq) {
+	err := d.fc.WriteFrame(d.ctx, req.frame)
+	if err != nil && d.ctx.Err() == nil {
+		d.finish(err, "write-failed")
+	}
+	if req.done != nil {
+		select {
+		case req.done <- err:
+		default:
+		}
+	}
+}
+
+func (d *Dispatch) writeBinary(req binaryWrite) {
+	var err error
+	if req.ctx.Err() != nil {
+		err = req.ctx.Err()
+	} else if err = d.fc.WriteFrame(req.ctx, req.frame); err != nil && req.ctx.Err() == nil {
+		d.finish(err, "write-failed")
+	}
+	req.done <- err
+}
+
+// writeFrame submits one binary frame to the writer and waits for it. The
+// caller's context cancels the wait and the in-flight frame write.
 func (d *Dispatch) writeFrame(ctx context.Context, f Frame) error {
-	d.writeMu.Lock()
-	defer d.writeMu.Unlock()
-	return d.fc.WriteFrame(ctx, f)
+	req := binaryWrite{frame: f, ctx: ctx, done: make(chan error, 1)}
+	select {
+	case d.streamWriteQ <- req:
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-d.ctx.Done():
+		return d.Err()
+	}
+	select {
+	case err := <-req.done:
+		if err == nil {
+			return nil
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if d.Err() != nil {
+			return d.Err()
+		}
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-d.ctx.Done():
+		return d.Err()
+	}
 }
 
 // Stream returns the SSH-facing net.Conn. It is the only consumer of binary
@@ -217,8 +410,7 @@ func (d *Dispatch) Err() error {
 	return d.err
 }
 
-// Close shuts the reader and the underlying connection down. The read loop
-// performs the actual close so it is the only closer of the queues.
+// Close shuts the reader, the writer and the underlying connection down.
 func (d *Dispatch) Close() error {
 	d.cancel()
 	_ = d.fc.Close("dispatch-closed")
@@ -226,7 +418,20 @@ func (d *Dispatch) Close() error {
 	case <-d.done:
 	case <-time.After(2 * time.Second):
 	}
+	select {
+	case <-d.writerDone:
+	case <-time.After(2 * time.Second):
+	}
 	return nil
+}
+
+// streamErr never returns nil to a blocked SSH reader: a closed session with
+// no recorded error is reported as io.EOF.
+func streamErr(d *Dispatch) error {
+	if err := d.Err(); err != nil {
+		return err
+	}
+	return io.EOF
 }
 
 // BinaryStream adapts one Dispatch to a net.Conn for x/crypto/ssh. Writes
@@ -259,7 +464,7 @@ func (s *BinaryStream) Read(p []byte) (int, error) {
 		}
 		if s.closed {
 			s.mu.Unlock()
-			return 0, s.dispatch.Err()
+			return 0, streamErr(s.dispatch)
 		}
 		s.mu.Unlock()
 
@@ -293,7 +498,7 @@ func (s *BinaryStream) Write(p []byte) (int, error) {
 	for len(p) > 0 {
 		select {
 		case <-s.dispatch.ctx.Done():
-			return written, s.dispatch.Err()
+			return written, streamErr(s.dispatch)
 		default:
 		}
 		n := len(p)

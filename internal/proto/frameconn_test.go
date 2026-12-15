@@ -1,6 +1,7 @@
 package proto
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -132,6 +133,42 @@ func TestSSHOverDispatchStreams(t *testing.T) {
 	}
 }
 
+// TestInboundExactlyMaxBinaryFrameAccepted pins the boundary: a message of
+// exactly MaxBinaryFrame bytes is valid, while the default coder/websocket
+// limit (32 KiB) would have rejected it.
+func TestInboundExactlyMaxBinaryFrameAccepted(t *testing.T) {
+	payload := make([]byte, MaxBinaryFrame)
+	for i := range payload {
+		payload[i] = byte(i)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ws, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_ = ws.Write(ctx, websocket.MessageBinary, payload)
+		_ = ws.Close(websocket.StatusNormalClosure, "")
+	}))
+	defer srv.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	ws, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(srv.URL, "http"), nil)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer ws.Close(websocket.StatusNormalClosure, "")
+	f, err := NewFrameConn(ws).ReadFrame(ctx)
+	if err != nil {
+		t.Fatalf("ReadFrame rejected an exactly 1 MiB frame: %v", err)
+	}
+	if len(f.Binary) != MaxBinaryFrame {
+		t.Fatalf("frame length = %d, want %d", len(f.Binary), MaxBinaryFrame)
+	}
+}
+
 // TestInboundBinaryFrameLimit proves the 1 MiB protocol ceiling is applied
 // by the WebSocket layer before the oversized message can be buffered.
 func TestInboundBinaryFrameLimit(t *testing.T) {
@@ -158,4 +195,77 @@ func TestInboundBinaryFrameLimit(t *testing.T) {
 	if _, err := NewFrameConn(ws).ReadFrame(ctx); err == nil {
 		t.Fatal("ReadFrame accepted an inbound frame above the 1 MiB ceiling")
 	}
+}
+
+// TestStreamFragmentationOverWebSocket writes 2.5 MiB through a real
+// WebSocket and checks that the receiver reassembles the exact bytes while
+// the sender splits the write into three bounded binary frames.
+func TestStreamFragmentationOverWebSocket(t *testing.T) {
+	payload := make([]byte, 2*MaxBinaryFrame+MaxBinaryFrame/2)
+	for i := range payload {
+		payload[i] = byte(i % 251)
+	}
+	frames := make(chan int, 1)
+	errs := make(chan error, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ws, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		var count int
+		fc := &countWrites{FrameConn: NewFrameConn(ws), n: &count}
+		d := NewDispatch(fc)
+		defer d.Close()
+		// Wait until the client asks for the payload, then write it.
+		time.Sleep(20 * time.Millisecond)
+		if _, err := d.Stream().Write(payload); err != nil {
+			errs <- err
+			frames <- count
+			return
+		}
+		frames <- count
+	}))
+	defer srv.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	ws, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(srv.URL, "http"), nil)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	d := NewDispatch(NewFrameConn(ws))
+	defer d.Close()
+
+	got := make([]byte, 0, len(payload))
+	buf := make([]byte, 128*1024)
+	for len(got) < len(payload) {
+		n, err := d.Stream().Read(buf)
+		got = append(got, buf[:n]...)
+		if err != nil {
+			t.Fatalf("read after %d bytes: %v", len(got), err)
+		}
+	}
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("reassembled %d bytes, payload differs", len(got))
+	}
+	if n := <-frames; n != 3 {
+		t.Fatalf("2.5 MiB write produced %d binary frames, want 3", n)
+	}
+	select {
+	case err := <-errs:
+		t.Fatalf("server write: %v", err)
+	default:
+	}
+}
+
+type countWrites struct {
+	FrameConn
+	n *int
+}
+
+func (c *countWrites) WriteFrame(ctx context.Context, f Frame) error {
+	if f.Binary != nil {
+		*c.n++
+	}
+	return c.FrameConn.WriteFrame(ctx, f)
 }

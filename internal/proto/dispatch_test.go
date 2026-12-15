@@ -1,11 +1,13 @@
 package proto
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
 	"net"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -400,12 +402,20 @@ func TestDispatchSerializesMixedWrites(t *testing.T) {
 	if maxActive != 1 {
 		t.Fatalf("max concurrent writes = %d, want 1", maxActive)
 	}
+	// SendControl only queues, so the writer may still be draining.
+	deadline := time.Now().Add(2 * time.Second)
+	for len(fc.writes) < writers*2 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
 	if got := len(fc.writes); got != writers*2 {
 		t.Fatalf("received %d frames, want %d", got, writers*2)
 	}
 }
 
-func TestSendControlCompletesDuringBlockedStreamWrite(t *testing.T) {
+// SendControl must queue and return while a binary frame write is blocked;
+// the frame itself is written by the single writer once the stream write
+// releases, without interleaving.
+func TestSendControlReturnsDuringBlockedStreamWrite(t *testing.T) {
 	fc := newSerialFC()
 	block := make(chan struct{})
 	fc.blockNext = block
@@ -425,14 +435,186 @@ func TestSendControlCompletesDuringBlockedStreamWrite(t *testing.T) {
 	}()
 	select {
 	case err := <-controlDone:
-		t.Fatalf("SendControl completed (%v) before the blocked stream write released", err)
-	case <-time.After(50 * time.Millisecond):
+		if err != nil {
+			t.Fatalf("SendControl: %v", err)
+		}
+	case <-time.After(200 * time.Millisecond):
+		t.Fatal("SendControl did not return while the stream write was blocked")
 	}
 	close(block)
 	if err := <-streamDone; err != nil {
 		t.Fatalf("stream write: %v", err)
 	}
-	if err := <-controlDone; err != nil {
-		t.Fatalf("SendControl: %v", err)
+	deadline := time.Now().Add(2 * time.Second)
+	for len(fc.writes) < 2 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
 	}
+	if got := len(fc.writes); got != 2 {
+		t.Fatalf("wrote %d frames, want binary + ack", got)
+	}
+	fc.mu.Lock()
+	maxActive := fc.maxActive
+	fc.mu.Unlock()
+	if maxActive != 1 {
+		t.Fatalf("max concurrent writes = %d, want 1", maxActive)
+	}
+}
+
+func TestSendControlExpiredContextReturnsError(t *testing.T) {
+	fc := newChannelFC()
+	d := newDispatchContext(context.Background(), fc, 4, 4)
+	defer d.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	err := d.SendControl(ctx, Frame{Type: FramePing})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("SendControl with an expired context = %v, want context.Canceled", err)
+	}
+}
+
+func TestSendControlQueueOverflowClosesSession(t *testing.T) {
+	fc := newSerialFC()
+	block := make(chan struct{})
+	fc.blockNext = block
+	d := newDispatchContext(context.Background(), fc, 4, 4)
+	defer d.Close()
+
+	streamDone := make(chan error, 1)
+	go func() {
+		_, err := d.Stream().Write([]byte("blocked-binary"))
+		streamDone <- err
+	}()
+	<-fc.started
+
+	var overflow error
+	for i := 0; i < DefaultControlSendQueue+DefaultUrgentSendQueue+4; i++ {
+		if err := d.SendControl(context.Background(), Frame{Type: FramePing}); err != nil {
+			overflow = err
+			break
+		}
+	}
+	if !errors.Is(overflow, errControlSendOverflow) {
+		t.Fatalf("queue overflow error = %v, want errControlSendOverflow", overflow)
+	}
+	select {
+	case <-d.Done():
+	case <-time.After(time.Second):
+		t.Fatal("session stayed open after the control send queue overflowed")
+	}
+	close(block)
+	<-streamDone
+}
+
+func TestUrgentControlJumpsOrdinaryQueue(t *testing.T) {
+	fc := newSerialFC()
+	block := make(chan struct{})
+	fc.blockNext = block
+	d := newDispatchContext(context.Background(), fc, 4, 4)
+	defer d.Close()
+
+	streamDone := make(chan error, 1)
+	go func() {
+		_, err := d.Stream().Write([]byte("blocked-binary"))
+		streamDone <- err
+	}()
+	<-fc.started
+	if err := d.SendControl(context.Background(), Frame{Type: FramePing}); err != nil {
+		t.Fatalf("send ping: %v", err)
+	}
+	if err := d.SendControl(context.Background(), Frame{Type: FrameAck, JSON: []byte(`{"id":1}`)}); err != nil {
+		t.Fatalf("send ack: %v", err)
+	}
+	close(block)
+	if err := <-streamDone; err != nil {
+		t.Fatalf("stream write: %v", err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for len(fc.writes) < 3 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if len(fc.writes) != 3 {
+		t.Fatalf("wrote %d frames, want 3", len(fc.writes))
+	}
+	<-fc.writes // binary
+	first := <-fc.writes
+	second := <-fc.writes
+	if first.Type != FrameAck || second.Type != FramePing {
+		t.Fatalf("control order = %q then %q, want ack then ping", first.Type, second.Type)
+	}
+}
+
+type countingFC struct {
+	FrameConn
+	frames *atomic.Int32
+}
+
+func (c *countingFC) WriteFrame(ctx context.Context, f Frame) error {
+	if f.Binary != nil {
+		c.frames.Add(1)
+	}
+	return c.FrameConn.WriteFrame(ctx, f)
+}
+
+func TestStreamWriteSplitsAndReassembles(t *testing.T) {
+	a, b := newMemoryPair()
+	var frames atomic.Int32
+	da := NewDispatch(&countingFC{FrameConn: a, frames: &frames})
+	db := NewDispatch(b)
+	defer da.Close()
+	defer db.Close()
+
+	payload := make([]byte, 2*MaxBinaryFrame+MaxBinaryFrame/2)
+	for i := range payload {
+		payload[i] = byte(i % 251)
+	}
+
+	writeDone := make(chan error, 1)
+	go func() {
+		_, err := da.Stream().Write(payload)
+		writeDone <- err
+	}()
+
+	got := make([]byte, 0, len(payload))
+	buf := make([]byte, 64*1024)
+	for len(got) < len(payload) {
+		n, err := db.Stream().Read(buf)
+		got = append(got, buf[:n]...)
+		if err != nil {
+			t.Fatalf("read after %d bytes: %v", len(got), err)
+		}
+	}
+	if err := <-writeDone; err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("reassembled stream differs: got %d bytes", len(got))
+	}
+	if n := frames.Load(); n != 3 {
+		t.Fatalf("2.5 MiB write used %d binary frames, want 3", n)
+	}
+}
+
+func TestSendControlSyncHonoursContext(t *testing.T) {
+	fc := newSerialFC()
+	block := make(chan struct{})
+	fc.blockNext = block
+	d := newDispatchContext(context.Background(), fc, 4, 4)
+	defer d.Close()
+
+	streamDone := make(chan error, 1)
+	go func() {
+		_, err := d.Stream().Write([]byte("blocked-binary"))
+		streamDone <- err
+	}()
+	<-fc.started
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	err := d.SendControlSync(ctx, Frame{Type: FrameAck, JSON: []byte(`{"id":1}`)})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("SendControlSync = %v, want context deadline exceeded", err)
+	}
+	close(block)
+	<-streamDone
 }
