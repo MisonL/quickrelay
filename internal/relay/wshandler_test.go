@@ -213,7 +213,7 @@ func (r *testRig) registerHost(t *testing.T, pubkey string) (wsPair, registeredP
 	})
 	f := readFrame(t, host)
 	if f.Type != proto.FrameRegistered {
-		t.Fatalf("host got %q, want %q (%+v)", f.Type, proto.FrameRegistered, f)
+		t.Fatalf("host got %q, want %q (frame_len=%d)", f.Type, proto.FrameRegistered, len(f.JSON))
 	}
 	var reg registeredPayload
 	if err := json.Unmarshal(f.JSON, &reg); err != nil {
@@ -229,7 +229,7 @@ func (r *testRig) connectAgent(t *testing.T, token string) (wsPair, readyPayload
 	writeJSON(t, agent.fc, proto.FrameAgentHello, map[string]string{"token": token, "pubkey": wsAgentPubkey})
 	f := readFrame(t, agent)
 	if f.Type != proto.FrameReady {
-		t.Fatalf("agent got %q, want ready (%+v)", f.Type, f)
+		t.Fatalf("agent got %q, want ready (frame_len=%d)", f.Type, len(f.JSON))
 	}
 	var ready readyPayload
 	if err := json.Unmarshal(f.JSON, &ready); err != nil {
@@ -362,7 +362,7 @@ func TestHostDisconnectTearsDownAgent(t *testing.T) {
 	}
 	got, _ := rig.store.Get(reg.SessionID)
 	if got.State != StateClosed || got.CloseReason != "host-lost" {
-		t.Fatalf("session = %+v", got)
+		t.Fatalf("session state=%q reason=%q, want closed/host-lost", got.State, got.CloseReason)
 	}
 }
 
@@ -568,7 +568,7 @@ func TestPendingCapEnforced(t *testing.T) {
 	f := readFrame(t, second)
 	var cp closePayload
 	if f.Type != proto.FrameClose || json.Unmarshal(f.JSON, &cp) != nil || cp.Reason != "too-many-pending" {
-		t.Fatalf("over-cap registration frame = %+v", f)
+		t.Fatalf("over-cap registration frame type=%q frame_len=%d, want close/too-many-pending", f.Type, len(f.JSON))
 	}
 }
 
@@ -847,6 +847,40 @@ func TestJanitorReclaimsAuthSourcesWithoutRequests(t *testing.T) {
 			t.Fatalf("janitor left %d expired sources without requests", h.failureSources())
 		}
 		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func TestJanitorUsesAuthClockForFailureExpiry(t *testing.T) {
+	authClock := newFakeClock()
+	storeClock := newFakeClock()
+	storeClock.Advance(24 * time.Hour)
+
+	st := NewStore(Config{
+		SessionTTL:      time.Minute,
+		TokenTTL:        time.Minute,
+		ExternalURL:     "https://relay.example.test",
+		Now:             storeClock.Now,
+		JanitorInterval: time.Hour,
+	})
+	defer st.Stop()
+	h, _ := newHandler(st, HandlerConfig{Now: authClock.Now, AuthFailureWindow: time.Minute, MaxAuthFailures: 3})
+	for i := 0; i < 3; i++ {
+		h.recordAuthFailure("shared-src")
+	}
+	// The store clock is 24h ahead; a janitor sweep must not expire failures
+	// stamped by the handler's own clock.
+	st.reapNow()
+	if got := h.failureSources(); got != 1 {
+		t.Fatalf("reapNow with a skewed store clock dropped unexpired failures: sources=%d", got)
+	}
+	if !h.authFailureExceeded("shared-src") {
+		t.Fatal("unexpired failure budget was cleared by the store clock")
+	}
+	// Once the handler clock passes the window, the same sweep reclaims it.
+	authClock.Advance(2 * time.Minute)
+	st.reapNow()
+	if got := h.failureSources(); got != 0 {
+		t.Fatalf("reapNow left %d expired auth sources after the auth window", got)
 	}
 }
 

@@ -590,11 +590,13 @@ func (h *Handler) recordAuthFailure(ip string) {
 }
 
 // pruneFailures runs on the store janitor tick so expired sources are
-// reclaimed even while no authentication requests arrive.
-func (h *Handler) pruneFailures(now time.Time) {
+// reclaimed even while no authentication requests arrive. Failure timestamps
+// are stamped with cfg.Now, so expiry is always judged with that same clock;
+// the janitor's store time is ignored.
+func (h *Handler) pruneFailures(_ time.Time) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	h.pruneFailuresLocked(now, true)
+	h.pruneFailuresLocked(h.cfg.Now(), true)
 }
 
 // pruneFailuresLocked drops expired timestamps and empty source keys on a
