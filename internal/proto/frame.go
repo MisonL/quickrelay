@@ -1,0 +1,53 @@
+// Package proto defines the wire framing shared by the relay server, the
+// host client and the agent CLI.
+//
+// Control frames travel as WebSocket text messages and always carry a
+// non-empty type; byte-stream payloads travel as binary messages and are
+// reported as FrameData. FrameConn performs the message-type dispatch; no
+// fixed-type net.Conn adapter is used because the SSH stream and the JSON
+// control channel share one WebSocket connection.
+package proto
+
+import (
+	"encoding/json"
+)
+
+// Control frame types exchanged between relay, host and agent.
+const (
+	FrameHello       = "hello"
+	FrameRegistered  = "registered"
+	FrameAgentHello  = "agent-hello"
+	FrameAgentPubkey = "agent-pubkey"
+	FrameReady       = "ready"
+	FrameCmd         = "cmd"
+	FrameAck         = "ack"
+	FrameCmdError    = "cmd-error"
+	FrameClose       = "close"
+	FramePing        = "ping"
+)
+
+// FrameData is the implicit type reported for binary (byte stream) frames.
+const FrameData = "data"
+
+const (
+	// MaxControlFrame bounds a single JSON control message.
+	MaxControlFrame = 64 << 10
+	// MaxBinaryFrame bounds a single binary byte-stream message.
+	MaxBinaryFrame = 1 << 20
+)
+
+// Frame is one wire message. Control frames use Type/Seq/JSON; byte-stream
+// frames use Binary with Type reported as FrameData when read.
+type Frame struct {
+	Type   string
+	Seq    uint64
+	JSON   json.RawMessage
+	Binary []byte
+}
+
+// wireFrame is the JSON shape of a control frame.
+type wireFrame struct {
+	Type string          `json:"type"`
+	Seq  uint64          `json:"seq,omitempty"`
+	Data json.RawMessage `json:"data,omitempty"`
+}

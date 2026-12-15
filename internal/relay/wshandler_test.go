@@ -1,0 +1,905 @@
+package relay
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/coder/websocket"
+
+	"github.com/MisonL/quickrelay/internal/proto"
+)
+
+const (
+	wsHostPubkey  = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHOSTKEY ws-host"
+	wsAgentPubkey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAGENTKEY ws-agent"
+)
+
+type wsPair struct {
+	ws       *websocket.Conn
+	fc       proto.FrameConn
+	dispatch *proto.Dispatch
+}
+
+func wsURL(srv *httptest.Server, path string) string {
+	return "ws" + strings.TrimPrefix(srv.URL, "http") + path
+}
+
+func dialWS(t *testing.T, url string) wsPair {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	ws, _, err := websocket.Dial(ctx, url, nil)
+	if err != nil {
+		t.Fatalf("dial %s: %v", url, err)
+	}
+	fc := proto.NewFrameConn(ws)
+	dispatch := proto.NewDispatch(fc)
+	return wsPair{ws: ws, fc: fc, dispatch: dispatch}
+}
+
+func (p wsPair) close() {
+	_ = p.dispatch.Close()
+	_ = p.ws.Close(websocket.StatusNormalClosure, "")
+}
+
+func readFrame(t *testing.T, p wsPair) proto.Frame {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	f, err := p.dispatch.ReadControl(ctx)
+	if err != nil {
+		t.Fatalf("ReadControl: %v", err)
+	}
+	return f
+}
+
+func readStream(t *testing.T, p wsPair, n int) []byte {
+	t.Helper()
+	buf := make([]byte, n)
+	type result struct {
+		read int
+		err  error
+	}
+	ch := make(chan result, 1)
+	go func() {
+		read, err := p.dispatch.Stream().Read(buf)
+		ch <- result{read, err}
+	}()
+	select {
+	case res := <-ch:
+		if res.err != nil {
+			t.Fatalf("stream read: %v", res.err)
+		}
+		return buf[:res.read]
+	case <-time.After(3 * time.Second):
+		t.Fatalf("stream read of %d bytes timed out", n)
+		return nil
+	}
+}
+
+func writeFrame(t *testing.T, fc proto.FrameConn, f proto.Frame) {
+	t.Helper()
+	if err := fc.WriteFrame(context.Background(), f); err != nil {
+		t.Fatalf("WriteFrame: %v", err)
+	}
+}
+
+func writeJSON(t *testing.T, fc proto.FrameConn, typ string, v any) {
+	t.Helper()
+	raw, err := json.Marshal(v)
+	if err != nil {
+		t.Fatalf("marshal %s: %v", typ, err)
+	}
+	writeFrame(t, fc, proto.Frame{Type: typ, JSON: raw})
+}
+
+type testRig struct {
+	store   *Store
+	srv     *httptest.Server
+	audit   *fakeAudit
+	maxAuth int
+}
+
+type fakeAudit struct {
+	mu         sync.Mutex
+	starts     []cmdAuditPayload
+	results    []cmdAuditPayload
+	unknown    []uint64
+	failStart  bool
+	failResult bool
+}
+
+func (a *fakeAudit) counts() (int, int) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return len(a.starts), len(a.results)
+}
+
+func (a *fakeAudit) unknownIDs() []uint64 {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return append([]uint64(nil), a.unknown...)
+}
+
+func (a *fakeAudit) setFailStart(fail bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.failStart = fail
+}
+
+func (a *fakeAudit) setFailResult(fail bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.failResult = fail
+}
+
+func (a *fakeAudit) RecordCommandStart(sessionID string, payload json.RawMessage) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.failStart {
+		return fmt.Errorf("audit unavailable")
+	}
+	var cmd cmdAuditPayload
+	_ = json.Unmarshal(payload, &cmd)
+	a.starts = append(a.starts, cmd)
+	return nil
+}
+
+func (a *fakeAudit) RecordCommandResult(sessionID string, payload json.RawMessage) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.failResult {
+		return fmt.Errorf("audit result unavailable")
+	}
+	var cmd cmdAuditPayload
+	_ = json.Unmarshal(payload, &cmd)
+	a.results = append(a.results, cmd)
+	return nil
+}
+
+func (a *fakeAudit) RecordCommandUnknown(sessionID string, commandID uint64) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.unknown = append(a.unknown, commandID)
+	return nil
+}
+
+func newTestRig(t *testing.T) *testRig {
+	t.Helper()
+	st := NewStore(Config{
+		SessionTTL:    time.Minute,
+		TokenTTL:      time.Minute,
+		ExternalURL:   "https://relay.example.test",
+		RegisterBurst: 100,
+	})
+	audit := &fakeAudit{}
+	mux := NewHandlerConfig(st, HandlerConfig{Audit: audit})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(func() {
+		srv.Close()
+		st.Stop()
+	})
+	return &testRig{store: st, srv: srv, audit: audit, maxAuth: DefaultAuthBurst}
+}
+
+type helloPayload struct {
+	Hostname   string `json:"hostname"`
+	OS         string `json:"os"`
+	Arch       string `json:"arch"`
+	Version    string `json:"version"`
+	HostPubkey string `json:"host_pubkey"`
+}
+
+type closePayload struct {
+	Reason string `json:"reason"`
+}
+
+// registerHost dials /ws/host, sends hello with a host public key and reads
+// the registered frame.
+func (r *testRig) registerHost(t *testing.T, pubkey string) (wsPair, registeredPayload) {
+	t.Helper()
+	host := dialWS(t, wsURL(r.srv, "/ws/host"))
+	writeJSON(t, host.fc, proto.FrameHello, helloPayload{
+		Hostname: "PC-TEST", OS: "windows", Arch: "amd64", Version: "test", HostPubkey: pubkey,
+	})
+	f := readFrame(t, host)
+	if f.Type != proto.FrameRegistered {
+		t.Fatalf("host got %q, want %q (frame_len=%d)", f.Type, proto.FrameRegistered, len(f.JSON))
+	}
+	var reg registeredPayload
+	if err := json.Unmarshal(f.JSON, &reg); err != nil {
+		t.Fatalf("decode registered: %v", err)
+	}
+	return host, reg
+}
+
+// connectAgent dials /ws/agent and authenticates with the first frame.
+func (r *testRig) connectAgent(t *testing.T, token string) (wsPair, readyPayload) {
+	t.Helper()
+	agent := dialWS(t, wsURL(r.srv, "/ws/agent"))
+	writeJSON(t, agent.fc, proto.FrameAgentHello, map[string]string{"token": token, "pubkey": wsAgentPubkey})
+	f := readFrame(t, agent)
+	if f.Type != proto.FrameReady {
+		t.Fatalf("agent got %q, want ready (frame_len=%d)", f.Type, len(f.JSON))
+	}
+	var ready readyPayload
+	if err := json.Unmarshal(f.JSON, &ready); err != nil {
+		t.Fatalf("decode ready: %v", err)
+	}
+	return agent, ready
+}
+
+func (r *testRig) approve(t *testing.T, reg registeredPayload) string {
+	t.Helper()
+	sess, ok := r.store.Get(reg.SessionID)
+	if !ok {
+		t.Fatal("session missing from store")
+	}
+	token, err := r.store.Approve(reg.SessionID, sess.Code)
+	if err != nil {
+		t.Fatalf("Approve: %v", err)
+	}
+	return token
+}
+
+func TestHostAgentBridgeFlow(t *testing.T) {
+	rig := newTestRig(t)
+	host, reg := rig.registerHost(t, wsHostPubkey)
+	defer host.close()
+	if !validCode(reg.Code) {
+		t.Fatalf("registered code is invalid")
+	}
+	sess, _ := rig.store.Get(reg.SessionID)
+	if sess.HostPubkey != wsHostPubkey {
+		t.Fatalf("session host pubkey = %q", sess.HostPubkey)
+	}
+
+	token := rig.approve(t, reg)
+	agent, ready := rig.connectAgent(t, token)
+	defer agent.close()
+	if ready.HostPubkey != wsHostPubkey {
+		t.Fatalf("ready host_pubkey = %q, want %q", ready.HostPubkey, wsHostPubkey)
+	}
+	if ready.SessionID != reg.SessionID {
+		t.Fatalf("ready session = %q, want %q", ready.SessionID, reg.SessionID)
+	}
+
+	f := readFrame(t, host)
+	if f.Type != proto.FrameAgentPubkey {
+		t.Fatalf("host got %q, want agent-pubkey", f.Type)
+	}
+	var pk pubkeyPayload
+	if err := json.Unmarshal(f.JSON, &pk); err != nil || pk.Pubkey != wsAgentPubkey {
+		t.Fatalf("agent-pubkey payload = %+v, err %v", pk, err)
+	}
+	if pk.Deadline == "" {
+		t.Fatal("agent-pubkey carries no session deadline")
+	}
+
+	payload := []byte{0x00, 0x01, 0xff, 'S', 'S', 'H'}
+	writeFrame(t, agent.fc, proto.Frame{Type: proto.FrameData, Binary: payload})
+	if got := readStream(t, host, len(payload)); !bytes.Equal(got, payload) {
+		t.Fatalf("host received %v", got)
+	}
+	back := []byte("host-to-agent bytes")
+	writeFrame(t, host.fc, proto.Frame{Type: proto.FrameData, Binary: back})
+	if got := readStream(t, agent, len(back)); !bytes.Equal(got, back) {
+		t.Fatalf("agent received %v", got)
+	}
+}
+
+func TestAgentTokenReplayRejected(t *testing.T) {
+	rig := newTestRig(t)
+	host, reg := rig.registerHost(t, wsHostPubkey)
+	defer host.close()
+	token := rig.approve(t, reg)
+	agent, _ := rig.connectAgent(t, token)
+	defer agent.close()
+	_ = readFrame(t, host)
+
+	replay := dialWS(t, wsURL(rig.srv, "/ws/agent"))
+	defer replay.close()
+	writeJSON(t, replay.fc, proto.FrameAgentHello, map[string]string{"token": token, "pubkey": wsAgentPubkey})
+	f := readFrame(t, replay)
+	if f.Type != proto.FrameClose {
+		t.Fatalf("replay got %q, want close", f.Type)
+	}
+	var cp closePayload
+	if err := json.Unmarshal(f.JSON, &cp); err != nil || cp.Reason != "token-used" {
+		t.Fatalf("replay close = %+v, err %v", cp, err)
+	}
+}
+
+func TestAgentWithoutHostRejected(t *testing.T) {
+	rig := newTestRig(t)
+	host, reg := rig.registerHost(t, wsHostPubkey)
+	token := rig.approve(t, reg)
+	host.close() // host gone: session closes immediately
+
+	agent := dialWS(t, wsURL(rig.srv, "/ws/agent"))
+	defer agent.close()
+	writeJSON(t, agent.fc, proto.FrameAgentHello, map[string]string{"token": token, "pubkey": wsAgentPubkey})
+	f := readFrame(t, agent)
+	if f.Type != proto.FrameClose {
+		t.Fatalf("agent got %q, want close", f.Type)
+	}
+	var cp closePayload
+	if err := json.Unmarshal(f.JSON, &cp); err != nil || cp.Reason == "" {
+		t.Fatalf("close frame = %+v, err %v", cp, err)
+	}
+	got, _ := rig.store.Get(reg.SessionID)
+	if got.State != StateClosed {
+		t.Fatalf("session state = %q, want closed", got.State)
+	}
+}
+
+func TestHostDisconnectTearsDownAgent(t *testing.T) {
+	rig := newTestRig(t)
+	host, reg := rig.registerHost(t, wsHostPubkey)
+	token := rig.approve(t, reg)
+	agent, _ := rig.connectAgent(t, token)
+	defer agent.close()
+	_ = readFrame(t, host)
+
+	host.close()
+
+	f := readFrame(t, agent)
+	if f.Type != proto.FrameClose {
+		t.Fatalf("agent got %q after host drop, want close", f.Type)
+	}
+	var cp closePayload
+	if err := json.Unmarshal(f.JSON, &cp); err != nil || cp.Reason != "host-lost" {
+		t.Fatalf("agent close = %+v, err %v", cp, err)
+	}
+	got, _ := rig.store.Get(reg.SessionID)
+	if got.State != StateClosed || got.CloseReason != "host-lost" {
+		t.Fatalf("session state=%q reason=%q, want closed/host-lost", got.State, got.CloseReason)
+	}
+}
+
+func TestAgentDisconnectTearsDownHost(t *testing.T) {
+	rig := newTestRig(t)
+	host, reg := rig.registerHost(t, wsHostPubkey)
+	defer host.close()
+	token := rig.approve(t, reg)
+	agent, _ := rig.connectAgent(t, token)
+	_ = readFrame(t, host)
+
+	agent.close()
+
+	f := readFrame(t, host)
+	if f.Type != proto.FrameClose {
+		t.Fatalf("host got %q after agent drop, want close", f.Type)
+	}
+	var cp closePayload
+	if err := json.Unmarshal(f.JSON, &cp); err != nil || cp.Reason != "agent-lost" {
+		t.Fatalf("host close = %+v, err %v", cp, err)
+	}
+}
+
+func TestAuditTwoPhaseAck(t *testing.T) {
+	rig := newTestRig(t)
+	host, reg := rig.registerHost(t, wsHostPubkey)
+	defer host.close()
+	token := rig.approve(t, reg)
+	agent, _ := rig.connectAgent(t, token)
+	defer agent.close()
+	_ = readFrame(t, host)
+
+	writeJSON(t, host.fc, proto.FrameCmd, cmdAuditPayload{Phase: "start", ID: 7, Text: "echo hi"})
+	f := readFrame(t, host)
+	if f.Type != proto.FrameAck {
+		t.Fatalf("host got %q, want ack", f.Type)
+	}
+	var ack ackPayload
+	if err := json.Unmarshal(f.JSON, &ack); err != nil || ack.ID != 7 {
+		t.Fatalf("ack = %+v, err %v", ack, err)
+	}
+
+	writeJSON(t, host.fc, proto.FrameCmd, cmdAuditPayload{Phase: "result", ID: 7, Exit: 0})
+	f = readFrame(t, host)
+	if f.Type != proto.FrameAck {
+		t.Fatalf("host got %q after result, want ack", f.Type)
+	}
+	var resultAck ackPayload
+	if err := json.Unmarshal(f.JSON, &resultAck); err != nil || resultAck.ID != 7 || resultAck.Phase != "result" {
+		t.Fatalf("result ack = %+v, err %v", resultAck, err)
+	}
+	starts, results := rig.audit.counts()
+	if starts != 1 || results != 1 {
+		t.Fatalf("audit starts=%d results=%d", starts, results)
+	}
+}
+
+func TestAuditWriteFailureWithholdsAck(t *testing.T) {
+	rig := newTestRig(t)
+	rig.audit.setFailStart(true)
+	host, reg := rig.registerHost(t, wsHostPubkey)
+	defer host.close()
+	token := rig.approve(t, reg)
+	agent, _ := rig.connectAgent(t, token)
+	defer agent.close()
+	_ = readFrame(t, host)
+
+	writeJSON(t, host.fc, proto.FrameCmd, cmdAuditPayload{Phase: "start", ID: 3, Text: "echo hi"})
+	f := readFrame(t, host)
+	if f.Type != proto.FrameCmdError {
+		t.Fatalf("host got %q after audit failure, want cmd-error", f.Type)
+	}
+	var cmdErr map[string]string
+	if err := json.Unmarshal(f.JSON, &cmdErr); err != nil || cmdErr["reason"] == "" {
+		t.Fatalf("cmd-error payload = %+v, err %v", cmdErr, err)
+	}
+}
+
+func TestAuditResultFailureWithholdsAck(t *testing.T) {
+	rig := newTestRig(t)
+	rig.audit.setFailResult(true)
+	host, reg := rig.registerHost(t, wsHostPubkey)
+	defer host.close()
+	token := rig.approve(t, reg)
+	agent, _ := rig.connectAgent(t, token)
+	defer agent.close()
+	_ = readFrame(t, host)
+
+	writeJSON(t, host.fc, proto.FrameCmd, cmdAuditPayload{Phase: "start", ID: 4, Text: "echo hi"})
+	if f := readFrame(t, host); f.Type != proto.FrameAck {
+		t.Fatalf("start got %q, want ack", f.Type)
+	}
+	writeJSON(t, host.fc, proto.FrameCmd, cmdAuditPayload{Phase: "result", ID: 4, Exit: 0})
+	f := readFrame(t, host)
+	if f.Type != proto.FrameCmdError {
+		t.Fatalf("host got %q after a failed result write, want cmd-error", f.Type)
+	}
+}
+
+func TestAuditUnknownOnDisconnect(t *testing.T) {
+	rig := newTestRig(t)
+	host, reg := rig.registerHost(t, wsHostPubkey)
+	token := rig.approve(t, reg)
+	agent, _ := rig.connectAgent(t, token)
+	defer agent.close()
+	_ = readFrame(t, host)
+
+	writeJSON(t, host.fc, proto.FrameCmd, cmdAuditPayload{Phase: "start", ID: 11, Text: "sleep 60"})
+	_ = readFrame(t, host) // ack
+	host.close()
+
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if ids := rig.audit.unknownIDs(); len(ids) > 0 {
+			if ids[0] != 11 {
+				t.Fatalf("unknown ids = %v, want 11", ids)
+			}
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatal("interrupted command was not recorded as unknown")
+}
+
+func TestAgentAuthRateLimit(t *testing.T) {
+	rig := newTestRig(t)
+	for i := 0; i < rig.maxAuth; i++ {
+		pair := dialWS(t, wsURL(rig.srv, "/ws/agent"))
+		writeJSON(t, pair.fc, proto.FrameAgentHello, map[string]string{"token": fmt.Sprintf("bogus-%d", i), "pubkey": wsAgentPubkey})
+		f := readFrame(t, pair)
+		if f.Type != proto.FrameClose {
+			t.Fatalf("invalid token %d got %q, want close", i, f.Type)
+		}
+		pair.close()
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	ws, resp, err := websocket.Dial(ctx, wsURL(rig.srv, "/ws/agent"), nil)
+	if ws != nil {
+		_ = ws.Close(websocket.StatusNormalClosure, "")
+	}
+	if err == nil {
+		t.Fatal("dial after auth failure budget succeeded")
+	}
+	if resp == nil || resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("status = %+v, want 429", resp)
+	}
+}
+
+func TestRegistrationLimits(t *testing.T) {
+	st := NewStore(Config{
+		SessionTTL:     time.Minute,
+		TokenTTL:       time.Minute,
+		RegisterBurst:  2,
+		RegisterRefill: time.Minute,
+		MaxPending:     10,
+	})
+	mux := NewHandlerConfig(st, HandlerConfig{})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(func() { srv.Close(); st.Stop() })
+
+	for i := 0; i < 2; i++ {
+		host := dialWS(t, wsURL(srv, "/ws/host"))
+		writeJSON(t, host.fc, proto.FrameHello, helloPayload{Hostname: "PC", HostPubkey: wsHostPubkey})
+		if f := readFrame(t, host); f.Type != proto.FrameRegistered {
+			t.Fatalf("registration %d got %q", i, f.Type)
+		}
+		host.close()
+	}
+	third := dialWS(t, wsURL(srv, "/ws/host"))
+	defer third.close()
+	writeJSON(t, third.fc, proto.FrameHello, helloPayload{Hostname: "PC", HostPubkey: wsHostPubkey})
+	f := readFrame(t, third)
+	if f.Type != proto.FrameClose {
+		t.Fatalf("over-limit registration got %q, want close", f.Type)
+	}
+	var cp closePayload
+	if err := json.Unmarshal(f.JSON, &cp); err != nil || cp.Reason != "rate-limited" {
+		t.Fatalf("close = %+v, err %v", cp, err)
+	}
+}
+
+func TestPendingCapEnforced(t *testing.T) {
+	st := NewStore(Config{
+		SessionTTL:    time.Minute,
+		TokenTTL:      time.Minute,
+		RegisterBurst: 100,
+		MaxPending:    1,
+	})
+	mux := NewHandlerConfig(st, HandlerConfig{})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(func() { srv.Close(); st.Stop() })
+
+	first := dialWS(t, wsURL(srv, "/ws/host"))
+	defer first.close()
+	writeJSON(t, first.fc, proto.FrameHello, helloPayload{Hostname: "PC", HostPubkey: wsHostPubkey})
+	if f := readFrame(t, first); f.Type != proto.FrameRegistered {
+		t.Fatalf("first registration got %q", f.Type)
+	}
+	second := dialWS(t, wsURL(srv, "/ws/host"))
+	defer second.close()
+	writeJSON(t, second.fc, proto.FrameHello, helloPayload{Hostname: "PC2", HostPubkey: wsHostPubkey})
+	f := readFrame(t, second)
+	var cp closePayload
+	if f.Type != proto.FrameClose || json.Unmarshal(f.JSON, &cp) != nil || cp.Reason != "too-many-pending" {
+		t.Fatalf("over-cap registration frame type=%q frame_len=%d, want close/too-many-pending", f.Type, len(f.JSON))
+	}
+}
+
+// dialWithHeader upgrades with an optional forwarded-IP header and returns
+// the HTTP response on failure (nil on success).
+func dialWithHeader(t *testing.T, srv *httptest.Server, path, header, ip string) (*websocket.Conn, *http.Response, error) {
+	t.Helper()
+	opts := &websocket.DialOptions{}
+	if header != "" {
+		opts.HTTPHeader = http.Header{header: []string{ip}}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	return websocket.Dial(ctx, "ws"+strings.TrimPrefix(srv.URL, "http")+path, opts)
+}
+
+// badAgentAuth sends an invalid token and reports whether the relay answered
+// with a close frame. A close is the expected rejection; nil means the bad
+// token was accepted.
+func badAgentAuth(t *testing.T, srv *httptest.Server, header, ip string) error {
+	t.Helper()
+	ws, _, err := dialWithHeader(t, srv, "/ws/agent", header, ip)
+	if err != nil {
+		return err
+	}
+	defer ws.Close(websocket.StatusNormalClosure, "")
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	raw, _ := json.Marshal(map[string]string{"token": "not-a-token", "pubkey": wsAgentPubkey})
+	if err := ws.Write(ctx, websocket.MessageText, []byte(`{"type":"agent-hello","data":`+string(raw)+`}`)); err != nil {
+		return err
+	}
+	_, msg, err := ws.Read(ctx)
+	if err != nil {
+		return nil // transport close also means rejected
+	}
+	if !strings.Contains(string(msg), `"close"`) {
+		return fmt.Errorf("bad token was accepted: %s", msg)
+	}
+	return nil
+}
+
+func TestTrustedProxyHeaderKeysAuthLimits(t *testing.T) {
+	st := NewStore(Config{SessionTTL: time.Minute, TokenTTL: time.Minute, ExternalURL: "https://relay.example.test", RegisterBurst: 100})
+	defer st.Stop()
+	mux := NewHandlerConfig(st, HandlerConfig{
+		Audit:              &fakeAudit{},
+		MaxAuthFailures:    2,
+		AuthFailureWindow:  time.Minute,
+		TrustedProxyHeader: "X-Forwarded-For",
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	for i := 0; i < 2; i++ {
+		if err := badAgentAuth(t, srv, "X-Forwarded-For", "203.0.113.7"); err != nil {
+			t.Fatalf("attempt %d: %v", i, err)
+		}
+	}
+	if _, resp, err := dialWithHeader(t, srv, "/ws/agent", "X-Forwarded-For", "203.0.113.7"); err == nil || resp == nil || resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("same forwarded IP after two failures = %v, want 429", err)
+	}
+	// A different real client must keep its own budget.
+	ws, _, err := dialWithHeader(t, srv, "/ws/agent", "X-Forwarded-For", "203.0.113.8")
+	if err != nil {
+		t.Fatalf("different forwarded IP was refused: %v", err)
+	}
+	_ = ws.Close(websocket.StatusNormalClosure, "")
+}
+
+func TestForgedForwardedHeaderIgnoredByDefault(t *testing.T) {
+	st := NewStore(Config{SessionTTL: time.Minute, TokenTTL: time.Minute, ExternalURL: "https://relay.example.test", RegisterBurst: 100})
+	defer st.Stop()
+	mux := NewHandlerConfig(st, HandlerConfig{
+		Audit:             &fakeAudit{},
+		MaxAuthFailures:   2,
+		AuthFailureWindow: time.Minute,
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	for i, ip := range []string{"198.51.100.1", "198.51.100.2"} {
+		if err := badAgentAuth(t, srv, "X-Forwarded-For", ip); err != nil {
+			t.Fatalf("attempt %d: %v", i, err)
+		}
+	}
+	if _, resp, err := dialWithHeader(t, srv, "/ws/agent", "X-Forwarded-For", "198.51.100.3"); err == nil || resp == nil || resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("forged header bypassed the failure budget: err=%v resp=%v", err, resp)
+	}
+}
+
+func TestUpgradeReservesHandshakeBudget(t *testing.T) {
+	st := NewStore(Config{SessionTTL: time.Minute, TokenTTL: time.Minute, ExternalURL: "https://relay.example.test", RegisterBurst: 100})
+	defer st.Stop()
+	mux := NewHandlerConfig(st, HandlerConfig{
+		Audit:                  &fakeAudit{},
+		HandshakeTimeout:       5 * time.Second,
+		MaxInflightHandshakes:  1,
+		MaxHandshakesPerSource: 1,
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	first, _, err := dialWithHeader(t, srv, "/ws/host", "", "")
+	if err != nil {
+		t.Fatalf("first upgrade: %v", err)
+	}
+	defer first.Close(websocket.StatusNormalClosure, "")
+
+	rejected := false
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && !rejected {
+		second, resp, err := dialWithHeader(t, srv, "/ws/host", "", "")
+		if err != nil {
+			if resp != nil && resp.StatusCode == http.StatusTooManyRequests {
+				rejected = true
+				break
+			}
+			t.Fatalf("second upgrade error = %v", err)
+		}
+		_ = second.Close(websocket.StatusNormalClosure, "")
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !rejected {
+		t.Fatal("a second anonymous handshake was admitted past the budget")
+	}
+
+	// The admitted connection keeps working while the budget is saturated.
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	hello, _ := json.Marshal(helloPayload{HostPubkey: wsHostPubkey})
+	_ = first.Write(ctx, websocket.MessageText, []byte(`{"type":"hello","data":`+string(hello)+`}`))
+	_, raw, err := first.Read(ctx)
+	if err != nil {
+		t.Fatalf("admitted connection stopped working: %v", err)
+	}
+	if !strings.Contains(string(raw), "registered") {
+		t.Fatal("admitted connection did not receive a registered frame")
+	}
+
+	// Closing the handshake releases the slot.
+	_ = first.Close(websocket.StatusNormalClosure, "")
+	recovered := false
+	for time.Now().Before(deadline.Add(2*time.Second)) && !recovered {
+		ws, _, err := dialWithHeader(t, srv, "/ws/host", "", "")
+		if err == nil {
+			recovered = true
+			_ = ws.Close(websocket.StatusNormalClosure, "")
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !recovered {
+		t.Fatal("handshake slot was not released after the connection closed")
+	}
+}
+
+func TestForgedLeadingForwardedValueIsIgnored(t *testing.T) {
+	st := NewStore(Config{SessionTTL: time.Minute, TokenTTL: time.Minute, ExternalURL: "https://relay.example.test", RegisterBurst: 100})
+	defer st.Stop()
+	mux := NewHandlerConfig(st, HandlerConfig{
+		Audit:              &fakeAudit{},
+		MaxAuthFailures:    2,
+		AuthFailureWindow:  time.Minute,
+		TrustedProxyHeader: "X-Forwarded-For",
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	// An append-style proxy leaves client input first and appends the real
+	// source last; the forged prefix must not become a separate budget key.
+	for i := 0; i < 2; i++ {
+		header := fmt.Sprintf("203.0.113.%d, 198.51.100.77", 50+i)
+		if err := badAgentAuth(t, srv, "X-Forwarded-For", header); err != nil {
+			t.Fatalf("attempt %d: %v", i, err)
+		}
+	}
+	if _, resp, err := dialWithHeader(t, srv, "/ws/agent", "X-Forwarded-For", "203.0.113.99, 198.51.100.77"); err == nil || resp == nil || resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("forged leading value bypassed the real-source budget: err=%v resp=%v", err, resp)
+	}
+	ws, _, err := dialWithHeader(t, srv, "/ws/agent", "X-Forwarded-For", "203.0.113.1, 198.51.100.78")
+	if err != nil {
+		t.Fatalf("different real source was refused: %v", err)
+	}
+	_ = ws.Close(websocket.StatusNormalClosure, "")
+}
+
+func TestDeployProxyTemplatesOverwriteForwardedFor(t *testing.T) {
+	nginx, err := os.ReadFile("../../deploy/nginx.conf.tmpl")
+	if err != nil {
+		t.Fatalf("read nginx template: %v", err)
+	}
+	if strings.Contains(string(nginx), "$proxy_add_x_forwarded_for") {
+		t.Fatal("nginx template still appends client-supplied X-Forwarded-For")
+	}
+	if got := strings.Count(string(nginx), "proxy_set_header X-Forwarded-For $remote_addr;"); got != 2 {
+		t.Fatalf("nginx template overrides X-Forwarded-For %d times, want 2", got)
+	}
+	caddy, err := os.ReadFile("../../deploy/Caddyfile.tmpl")
+	if err != nil {
+		t.Fatalf("read Caddy template: %v", err)
+	}
+	if !strings.Contains(string(caddy), "header_up X-Forwarded-For {remote_host}") {
+		t.Fatal("Caddy template does not overwrite X-Forwarded-For")
+	}
+}
+
+func TestAuthFailureSourcesAreReclaimedAndBounded(t *testing.T) {
+	clock := newFakeClock()
+	h := &Handler{
+		cfg:      HandlerConfig{Now: clock.Now, AuthFailureWindow: time.Minute, MaxAuthFailures: 1},
+		failures: make(map[string][]time.Time),
+	}
+	h.lastFailurePrune = clock.Now()
+
+	// Merely checking a source must not create an entry.
+	for i := 0; i < 500; i++ {
+		if h.authFailureExceeded(fmt.Sprintf("source-%d", i)) {
+			t.Fatalf("fresh source %d was already limited", i)
+		}
+	}
+	if got := h.failureSources(); got != 0 {
+		t.Fatalf("read-only checks created %d failure entries", got)
+	}
+
+	for i := 0; i < 500; i++ {
+		h.recordAuthFailure(fmt.Sprintf("source-%d", i))
+	}
+	if got := h.failureSources(); got != 500 {
+		t.Fatalf("failure sources = %d, want 500", got)
+	}
+	clock.Advance(2 * time.Minute)
+	_ = h.authFailureExceeded("another-source")
+	if got := h.failureSources(); got != 0 {
+		t.Fatalf("expired failure sources kept: %d", got)
+	}
+
+	// A successful login clears its source.
+	h.recordAuthFailure("successful-source")
+	h.clearAuthFailures("successful-source")
+	if got := h.failureSources(); got != 0 {
+		t.Fatalf("successful login left %d sources", got)
+	}
+
+	// The table stays bounded under a source flood.
+	for i := 0; i < maxAuthSources+200; i++ {
+		h.recordAuthFailure(fmt.Sprintf("flood-%d", i))
+	}
+	if got := h.failureSources(); got > maxAuthSources {
+		t.Fatalf("failure sources = %d, want <= %d", got, maxAuthSources)
+	}
+}
+
+func TestJanitorReclaimsAuthSourcesWithoutRequests(t *testing.T) {
+	clock := newFakeClock()
+	st := NewStore(Config{
+		SessionTTL:      time.Minute,
+		TokenTTL:        time.Minute,
+		ExternalURL:     "https://relay.example.test",
+		Now:             clock.Now,
+		JanitorInterval: 10 * time.Millisecond,
+	})
+	defer st.Stop()
+	h, _ := newHandler(st, HandlerConfig{Now: clock.Now, AuthFailureWindow: time.Minute, MaxAuthFailures: 3})
+	for i := 0; i < 100; i++ {
+		h.recordAuthFailure(fmt.Sprintf("idle-src-%d", i))
+	}
+	if got := h.failureSources(); got != 100 {
+		t.Fatalf("failure sources = %d, want 100", got)
+	}
+	clock.Advance(2 * time.Minute)
+	// No authentication request is made: only the background janitor runs.
+	deadline := time.Now().Add(2 * time.Second)
+	for h.failureSources() != 0 {
+		if time.Now().After(deadline) {
+			t.Fatalf("janitor left %d expired sources without requests", h.failureSources())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func TestJanitorUsesAuthClockForFailureExpiry(t *testing.T) {
+	authClock := newFakeClock()
+	storeClock := newFakeClock()
+	storeClock.Advance(24 * time.Hour)
+
+	st := NewStore(Config{
+		SessionTTL:      time.Minute,
+		TokenTTL:        time.Minute,
+		ExternalURL:     "https://relay.example.test",
+		Now:             storeClock.Now,
+		JanitorInterval: time.Hour,
+	})
+	defer st.Stop()
+	h, _ := newHandler(st, HandlerConfig{Now: authClock.Now, AuthFailureWindow: time.Minute, MaxAuthFailures: 3})
+	for i := 0; i < 3; i++ {
+		h.recordAuthFailure("shared-src")
+	}
+	// The store clock is 24h ahead; a janitor sweep must not expire failures
+	// stamped by the handler's own clock.
+	st.reapNow()
+	if got := h.failureSources(); got != 1 {
+		t.Fatalf("reapNow with a skewed store clock dropped unexpired failures: sources=%d", got)
+	}
+	if !h.authFailureExceeded("shared-src") {
+		t.Fatal("unexpired failure budget was cleared by the store clock")
+	}
+	// Once the handler clock passes the window, the same sweep reclaims it.
+	authClock.Advance(2 * time.Minute)
+	st.reapNow()
+	if got := h.failureSources(); got != 0 {
+		t.Fatalf("reapNow left %d expired auth sources after the auth window", got)
+	}
+}
+
+func TestJanitorSweepReclaimsAuthSourcesImmediately(t *testing.T) {
+	clock := newFakeClock()
+	st := NewStore(Config{
+		SessionTTL:      time.Minute,
+		TokenTTL:        time.Minute,
+		ExternalURL:     "https://relay.example.test",
+		Now:             clock.Now,
+		JanitorInterval: time.Hour,
+	})
+	defer st.Stop()
+	h, _ := newHandler(st, HandlerConfig{Now: clock.Now, AuthFailureWindow: time.Minute, MaxAuthFailures: 3})
+	h.recordAuthFailure("idle-a")
+	h.recordAuthFailure("idle-b")
+	clock.Advance(2 * time.Minute)
+	st.reapNow()
+	if got := h.failureSources(); got != 0 {
+		t.Fatalf("reapNow left %d expired auth sources", got)
+	}
+}

@@ -1,0 +1,126 @@
+package host
+
+import (
+	"io"
+	"runtime"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+)
+
+// sentinelLine renders the marker line body for one command and exit code.
+func sentinelLine(uuid string, seq uint64, exit int) string {
+	var b strings.Builder
+	b.WriteString(sentinelPrefix)
+	b.WriteString(uuid)
+	b.WriteByte('_')
+	b.WriteString(strconv.FormatUint(seq, 10))
+	b.WriteString("__")
+	b.WriteString(strconv.Itoa(exit))
+	return b.String()
+}
+
+func TestParseSentinelLine(t *testing.T) {
+	line := sentinelLine("deadbeef", 7, 3)
+	seq, exit, ok := parseSentinelLine(line + "\r\n")
+	if !ok || seq != 7 || exit != 3 {
+		t.Fatalf("ParseSentinelLine(%q) = %d, %d, %v; want 7, 3, true", line, seq, exit, ok)
+	}
+	if _, _, ok := parseSentinelLine("hello world"); ok {
+		t.Fatal("ParseSentinelLine accepted a plain output line")
+	}
+}
+
+type shellResult struct {
+	output string
+	exit   int
+}
+
+func runShellCommand(t *testing.T, sh *persistentShell, uuid string, seq uint64, command string) shellResult {
+	t.Helper()
+	if _, err := io.WriteString(sh.stdin, wrapShellCommand(command, uuid, seq)+"\n"); err != nil {
+		t.Fatalf("write command: %v", err)
+	}
+	type lineResult struct {
+		output string
+		exit   int
+		err    error
+	}
+	done := make(chan lineResult, 1)
+	go func() {
+		var out strings.Builder
+		for {
+			line, err := sh.stdout.ReadString('\n')
+			if line != "" {
+				if gotSeq, exit, ok := parseSentinelLine(line); ok && gotSeq == seq {
+					done <- lineResult{output: out.String(), exit: exit}
+					return
+				}
+				out.WriteString(line)
+			}
+			if err != nil {
+				done <- lineResult{output: out.String(), err: err}
+				return
+			}
+		}
+	}()
+	select {
+	case res := <-done:
+		if res.err != nil {
+			t.Fatalf("read shell output: %v (output %q)", res.err, res.output)
+		}
+		return shellResult{output: res.output, exit: res.exit}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for sentinel of command %q", command)
+	}
+	return shellResult{}
+}
+
+func TestPersistentShell(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell assertions; Windows shell is covered on a real machine")
+	}
+	sh, err := startPersistentShell()
+	if err != nil {
+		t.Fatalf("startPersistentShell: %v", err)
+	}
+	defer killProcessTree(sh.cmd)
+	defer sh.stdin.Close()
+
+	res := runShellCommand(t, sh, "testuuid", 1, "echo hello")
+	if !strings.Contains(res.output, "hello") || res.exit != 0 {
+		t.Fatalf("echo hello: output %q exit %d", res.output, res.exit)
+	}
+
+	res = runShellCommand(t, sh, "testuuid", 2, "false")
+	if res.exit != 1 {
+		t.Fatalf("false exit = %d, want 1", res.exit)
+	}
+
+	res = runShellCommand(t, sh, "testuuid", 3, "printf '中文输出\\n'")
+	if !strings.Contains(res.output, "中文输出") || res.exit != 0 {
+		t.Fatalf("chinese output: %q exit %d", res.output, res.exit)
+	}
+
+	res = runShellCommand(t, sh, "testuuid", 4, `echo "a 'b' c"`)
+	if !strings.Contains(res.output, "a 'b' c") || res.exit != 0 {
+		t.Fatalf("quoted output: %q exit %d", res.output, res.exit)
+	}
+
+	res = runShellCommand(t, sh, "testuuid", 5, "cat <<'EOF'\n第一行\nline two\nEOF")
+	if !strings.Contains(res.output, "第一行") || !strings.Contains(res.output, "line two") {
+		t.Fatalf("heredoc output: %q", res.output)
+	}
+
+	runShellCommand(t, sh, "testuuid", 6, "cd /tmp")
+	res = runShellCommand(t, sh, "testuuid", 7, "pwd")
+	if !strings.Contains(res.output, "/tmp") {
+		t.Fatalf("cwd not preserved across commands: %q", res.output)
+	}
+
+	res = runShellCommand(t, sh, "testuuid", 8, "printf 'no-newline-output'")
+	if !strings.Contains(res.output, "no-newline-output") {
+		t.Fatalf("output without trailing newline lost: %q", res.output)
+	}
+}

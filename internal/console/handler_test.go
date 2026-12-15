@@ -1,0 +1,669 @@
+package console
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"net/http/cookiejar"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/MisonL/quickrelay/internal/clientip"
+	"github.com/MisonL/quickrelay/internal/relay"
+)
+
+type fakeClock struct {
+	mu  sync.Mutex
+	now time.Time
+}
+
+func newFakeClock() *fakeClock {
+	return &fakeClock{now: time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)}
+}
+
+func (c *fakeClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now
+}
+
+func (c *fakeClock) Advance(d time.Duration) {
+	c.mu.Lock()
+	c.now = c.now.Add(d)
+	c.mu.Unlock()
+}
+
+type emptyAudit struct {
+	sessions []AuditRecord
+	commands map[string][]CmdRecord
+}
+
+func (a *emptyAudit) Sessions() []AuditRecord               { return a.sessions }
+func (a *emptyAudit) Commands(sessionID string) []CmdRecord { return a.commands[sessionID] }
+
+const consoleExternalURL = "https://relay.example.test"
+
+// Synthetic admin credential for unit tests; it is not used by any deployment.
+const testConsolePassword = "test-only-synthetic-credential"
+
+type consoleRig struct {
+	srv   *httptest.Server
+	store *relay.Store
+	clock *fakeClock
+	logs  *bytes.Buffer
+	mux   *Mux
+	audit *emptyAudit
+}
+
+func newConsoleRig(t *testing.T) *consoleRig {
+	t.Helper()
+	clock := newFakeClock()
+	return newConsoleRigWith(t, clock, AuthConfig{Password: testConsolePassword, Now: clock.Now})
+}
+
+func newConsoleRigWith(t *testing.T, clock *fakeClock, auth AuthConfig) *consoleRig {
+	t.Helper()
+	st := relay.NewStore(relay.Config{
+		SessionTTL:    time.Minute,
+		TokenTTL:      time.Minute,
+		ExternalURL:   consoleExternalURL,
+		RegisterBurst: 100,
+		Now:           clock.Now,
+	})
+	audit := &emptyAudit{commands: make(map[string][]CmdRecord)}
+	m := NewMux(st, audit, auth)
+	var logs bytes.Buffer
+	m.SetLogger(log.New(&logs, "", 0))
+	srv := httptest.NewTLSServer(m)
+	t.Cleanup(func() {
+		srv.Close()
+		st.Stop()
+	})
+	return &consoleRig{srv: srv, store: st, clock: clock, logs: &logs, mux: m, audit: audit}
+}
+
+func (r *consoleRig) client(t *testing.T) *http.Client {
+	t.Helper()
+	client := r.srv.Client()
+	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+	jar, _ := cookiejar.New(nil)
+	client.Jar = jar
+	return client
+}
+
+// postForm submits an authenticated-or-not form with a same-origin header.
+func postForm(t *testing.T, client *http.Client, base, path string, values url.Values, origin string) *http.Response {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodPost, base+path, strings.NewReader(values.Encode()))
+	if err != nil {
+		t.Fatalf("build request: %v", err)
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	if origin != "" {
+		req.Header.Set("Origin", origin)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("POST %s: %v", path, err)
+	}
+	return resp
+}
+
+func body(t *testing.T, resp *http.Response) string {
+	t.Helper()
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read body: %v", err)
+	}
+	return string(raw)
+}
+
+func login(t *testing.T, r *consoleRig, client *http.Client) {
+	t.Helper()
+	resp := postForm(t, client, r.srv.URL, "/login", url.Values{"password": {testConsolePassword}}, r.srv.URL)
+	body(t, resp)
+	if resp.StatusCode != http.StatusFound {
+		t.Fatalf("login status = %d, want 302", resp.StatusCode)
+	}
+}
+
+func TestUnauthenticatedConsoleRedirectsToLogin(t *testing.T) {
+	rig := newConsoleRig(t)
+	client := rig.client(t)
+	resp, err := client.Get(rig.srv.URL + "/console")
+	if err != nil {
+		t.Fatalf("GET /console: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusFound || resp.Header.Get("Location") != "/login" {
+		t.Fatalf("status=%d location=%q", resp.StatusCode, resp.Header.Get("Location"))
+	}
+}
+
+func TestUnauthenticatedApproveRejected(t *testing.T) {
+	rig := newConsoleRig(t)
+	sess, err := rig.store.Register(relay.HostInfo{Hostname: "PC-X", HostPubkey: "ssh-ed25519 AAAA test", RemoteIP: "127.0.0.1"})
+	if err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	client := rig.client(t)
+	resp := postForm(t, client, rig.srv.URL, "/console/approve", url.Values{"session_id": {sess.ID}, "code": {sess.Code}}, rig.srv.URL)
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated approve status = %d, want 401", resp.StatusCode)
+	}
+	got, _ := rig.store.Get(sess.ID)
+	if got.State != relay.StatePending {
+		t.Fatalf("state = %q after rejected approve", got.State)
+	}
+}
+
+func TestLoginFailureBudgetAndSpoofedProxyHeader(t *testing.T) {
+	rig := newConsoleRig(t)
+	client := rig.client(t)
+
+	for i := 0; i < 5; i++ {
+		req, _ := http.NewRequest(http.MethodPost, rig.srv.URL+"/login", strings.NewReader("password=wrong"))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.Header.Set("Origin", rig.srv.URL)
+		req.Header.Set("X-Forwarded-For", "203.0.113."+string(rune('0'+i)))
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("wrong login %d: %v", i, err)
+		}
+		body(t, resp)
+		if resp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("wrong login %d status = %d, want 401", i, resp.StatusCode)
+		}
+	}
+
+	// Source budget exhausted: a correct password is refused with backoff,
+	// and spoofed X-Forwarded-For values do not create new budgets.
+	resp := postForm(t, client, rig.srv.URL, "/login", url.Values{"password": {testConsolePassword}}, rig.srv.URL)
+	body(t, resp)
+	if resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("login during backoff status = %d, want 429", resp.StatusCode)
+	}
+
+	rig.clock.Advance(10 * time.Minute)
+	login(t, rig, client)
+}
+
+func TestLoginWrongPassword(t *testing.T) {
+	rig := newConsoleRig(t)
+	client := rig.client(t)
+	resp := postForm(t, client, rig.srv.URL, "/login", url.Values{"password": {"wrong"}}, rig.srv.URL)
+	body(t, resp)
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("wrong password status = %d, want 401", resp.StatusCode)
+	}
+}
+
+func TestApproveFlowWithPairingCode(t *testing.T) {
+	rig := newConsoleRig(t)
+	sess, err := rig.store.Register(relay.HostInfo{Hostname: "PC-CONSOLE", OS: "windows", Arch: "amd64", HostPubkey: "ssh-ed25519 AAAA host", RemoteIP: "127.0.0.1"})
+	if err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	_ = rig.store.SetHostConnected(sess.ID, true)
+	client := rig.client(t)
+	login(t, rig, client)
+
+	resp, err := client.Get(rig.srv.URL + "/console")
+	if err != nil {
+		t.Fatalf("GET /console: %v", err)
+	}
+	page := body(t, resp)
+	if resp.StatusCode != http.StatusOK || !strings.Contains(page, sess.Code) || !strings.Contains(page, "PC-CONSOLE") {
+		t.Fatalf("console page missing pending session (%s)", redactedPage(page))
+	}
+
+	// Wrong code is rejected and the session stays pending.
+	resp = postForm(t, client, rig.srv.URL, "/console/approve", url.Values{"session_id": {sess.ID}, "code": {"WRNG-00"}}, rig.srv.URL)
+	badPage := body(t, resp)
+	if resp.StatusCode != http.StatusBadRequest || !strings.Contains(badPage, "配对码错误") {
+		t.Fatalf("wrong code approve status=%d", resp.StatusCode)
+	}
+	if got, _ := rig.store.Get(sess.ID); got.State != relay.StatePending {
+		t.Fatalf("state after wrong code = %q", got.State)
+	}
+
+	resp = postForm(t, client, rig.srv.URL, "/console/approve", url.Values{"session_id": {sess.ID}, "code": {sess.Code}}, rig.srv.URL)
+	goodPage := body(t, resp)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("approve status = %d", resp.StatusCode)
+	}
+	if cd := resp.Header.Get("Cache-Control"); cd != "no-store" {
+		t.Fatalf("Cache-Control = %q, want no-store", cd)
+	}
+	if rp := resp.Header.Get("Referrer-Policy"); rp != "no-referrer" {
+		t.Fatalf("Referrer-Policy = %q", rp)
+	}
+	re := regexp.MustCompile(regexp.QuoteMeta(consoleExternalURL) + `/#token=([A-Za-z0-9_-]+)`)
+	m := re.FindStringSubmatch(goodPage)
+	if m == nil {
+		t.Fatalf("approve page has no display link")
+	}
+	token := m[1]
+	if strings.Contains(rig.logs.String(), token) {
+		t.Fatalf("console log leaks the token")
+	}
+
+	// The approved session appears in the approved section and can be
+	// re-issued; the old token then fails.
+	resp, err = client.Get(rig.srv.URL + "/console")
+	if err != nil {
+		t.Fatalf("console reload: %v", err)
+	}
+	page = body(t, resp)
+	if !strings.Contains(page, "/console/reissue") {
+		t.Fatalf("approved section missing reissue form")
+	}
+
+	beforeReissue, _ := rig.store.Get(sess.ID)
+	resp = postForm(t, client, rig.srv.URL, "/console/reissue", url.Values{"session_id": {sess.ID}}, rig.srv.URL)
+	reissuePage := body(t, resp)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("reissue status = %d", resp.StatusCode)
+	}
+	if cd := resp.Header.Get("Cache-Control"); cd != "no-store" {
+		t.Fatalf("reissue Cache-Control = %q, want no-store", cd)
+	}
+	if rp := resp.Header.Get("Referrer-Policy"); rp != "no-referrer" {
+		t.Fatalf("reissue Referrer-Policy = %q", rp)
+	}
+	m2 := re.FindStringSubmatch(reissuePage)
+	if m2 == nil || m2[1] == token {
+		t.Fatalf("reissue did not produce a new link")
+	}
+	afterReissue, _ := rig.store.Get(sess.ID)
+	if !afterReissue.Deadline.Equal(beforeReissue.Deadline) {
+		t.Fatalf("reissue moved the session deadline %v -> %v", beforeReissue.Deadline, afterReissue.Deadline)
+	}
+	if strings.Contains(rig.logs.String(), m2[1]) {
+		t.Fatalf("console log leaks the reissued token")
+	}
+	if _, err := rig.store.ConsumeToken(token, "agent-key"); !errors.Is(err, relay.ErrTokenInvalid) {
+		t.Fatalf("old token after reissue = %v, want ErrTokenInvalid", err)
+	}
+	if _, err := rig.store.ConsumeToken(m2[1], "agent-key"); err != nil {
+		t.Fatalf("new token consume: %v", err)
+	}
+}
+
+func TestPostWithoutSameOriginRejected(t *testing.T) {
+	rig := newConsoleRig(t)
+	sess, err := rig.store.Register(relay.HostInfo{Hostname: "PC", HostPubkey: "ssh-ed25519 AAAA host", RemoteIP: "127.0.0.1"})
+	if err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+
+	client := rig.client(t)
+	resp := postForm(t, client, rig.srv.URL, "/login", url.Values{"password": {testConsolePassword}}, "https://evil.example")
+	body(t, resp)
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("cross-origin login status = %d, want 403", resp.StatusCode)
+	}
+
+	resp = postForm(t, client, rig.srv.URL, "/login", url.Values{"password": {testConsolePassword}}, "")
+	body(t, resp)
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("missing-Origin login status = %d, want 403", resp.StatusCode)
+	}
+
+	login(t, rig, client)
+	resp = postForm(t, client, rig.srv.URL, "/console/approve", url.Values{"session_id": {sess.ID}, "code": {sess.Code}}, "https://evil.example")
+	body(t, resp)
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("cross-origin approve status = %d, want 403", resp.StatusCode)
+	}
+	if got, _ := rig.store.Get(sess.ID); got.State != relay.StatePending {
+		t.Fatalf("state = %q after cross-origin approve", got.State)
+	}
+}
+
+func TestForgedCookieRejected(t *testing.T) {
+	rig := newConsoleRig(t)
+	client := rig.client(t)
+	req, _ := http.NewRequest(http.MethodGet, rig.srv.URL+"/console", nil)
+	req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: "forged-value.deadbeef"})
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("GET /console: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusFound || resp.Header.Get("Location") != "/login" {
+		t.Fatalf("forged cookie status=%d location=%q", resp.StatusCode, resp.Header.Get("Location"))
+	}
+}
+
+func TestExpiredCookieRejected(t *testing.T) {
+	rig := newConsoleRig(t)
+	client := rig.client(t)
+	login(t, rig, client)
+	rig.clock.Advance(13 * time.Hour)
+	resp, err := client.Get(rig.srv.URL + "/console")
+	if err != nil {
+		t.Fatalf("GET /console: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusFound {
+		t.Fatalf("expired cookie status = %d, want 302", resp.StatusCode)
+	}
+}
+
+func TestAuditPageRenders(t *testing.T) {
+	rig := newConsoleRig(t)
+	rig.audit.sessions = []AuditRecord{{SessionID: "s1", Hostname: "PC", State: relay.StateClosed, CreatedAt: "2026-12-15T12:00:00Z"}}
+	rig.audit.commands = map[string][]CmdRecord{"s1": {{SessionID: "s1", ID: 1, Text: "echo hi", Status: "unknown", At: "2026-12-15T12:00:01Z"}}}
+	client := rig.client(t)
+	login(t, rig, client)
+	resp, err := client.Get(rig.srv.URL + "/console/audit")
+	if err != nil {
+		t.Fatalf("GET audit: %v", err)
+	}
+	page := body(t, resp)
+	if resp.StatusCode != http.StatusOK || !strings.Contains(page, "审计") || !strings.Contains(page, "结果未知") {
+		t.Fatalf("audit page status=%d page_len=%d has_title=%v has_unknown=%v", resp.StatusCode, len(page), strings.Contains(page, "审计"), strings.Contains(page, "结果未知"))
+	}
+}
+
+func TestAuditLogStartIsDurable(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "audit.jsonl")
+	st := relay.NewStore(relay.Config{SessionTTL: time.Minute, TokenTTL: time.Minute})
+	defer st.Stop()
+	audit, err := OpenAuditLog(path, st)
+	if err != nil {
+		t.Fatalf("OpenAuditLog: %v", err)
+	}
+	payload := []byte(`{"phase":"start","id":1,"text":"echo hi"}`)
+	if err := audit.RecordCommandStart("s1", payload); err != nil {
+		t.Fatalf("RecordCommandStart: %v", err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read audit: %v", err)
+	}
+	if !strings.Contains(string(raw), `"kind":"command-start"`) || !strings.Contains(string(raw), `"text":"echo hi"`) {
+		t.Fatalf("durable record missing kind/text (len=%d)", len(raw))
+	}
+	// A replayed start is rejected and does not add a second record; the host
+	// refuses id reuse before execution, so this is a protocol violation.
+	if err := audit.RecordCommandStart("s1", payload); err == nil {
+		t.Fatal("duplicate start was acknowledged")
+	}
+	audit.RecordCommandResult("s1", []byte(`{"phase":"result","id":1,"exit":0}`))
+	audit.RecordCommandResult("s1", []byte(`{"phase":"result","id":1,"exit":0}`))
+	if err := audit.RecordCommandResult("s1", []byte(`{"phase":"result","id":1,"exit":3}`)); err == nil {
+		t.Fatal("conflicting result exit was acknowledged")
+	}
+	audit.Close()
+
+	audit2, err := OpenAuditLog(path, st)
+	if err != nil {
+		t.Fatalf("reopen audit: %v", err)
+	}
+	defer audit2.Close()
+	cmds := audit2.Commands("s1")
+	if len(cmds) != 1 || cmds[0].Text != "echo hi" || cmds[0].Status != "completed" || cmds[0].Exit != 0 {
+		t.Fatalf("reloaded commands = %+v", cmds)
+	}
+}
+
+func TestAuditLogSyncFailureWithholdsStart(t *testing.T) {
+	dir := t.TempDir()
+	st := relay.NewStore(relay.Config{SessionTTL: time.Minute, TokenTTL: time.Minute})
+	defer st.Stop()
+	audit, err := OpenAuditLog(filepath.Join(dir, "audit.jsonl"), st)
+	if err != nil {
+		t.Fatalf("OpenAuditLog: %v", err)
+	}
+	if err := audit.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if err := audit.RecordCommandStart("s1", []byte(`{"phase":"start","id":1,"text":"x"}`)); err == nil {
+		t.Fatal("RecordCommandStart on a closed file returned nil, want error (no ack)")
+	}
+}
+
+func TestLoginInflightVerificationBudget(t *testing.T) {
+	clock := newFakeClock()
+	entered := make(chan struct{}, 16)
+	release := make(chan struct{})
+	rig := newConsoleRigWith(t, clock, AuthConfig{
+		Now:         clock.Now,
+		MaxInflight: 2,
+		Verify: func(string) bool {
+			entered <- struct{}{}
+			<-release
+			return true
+		},
+	})
+
+	const attempts = 10
+	base := *rig.srv.Client()
+	base.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	client := &base
+	codes := make(chan int, attempts)
+	for i := 0; i < attempts; i++ {
+		go func() {
+			resp := postForm(t, client, rig.srv.URL, "/login", url.Values{"password": {"x"}}, rig.srv.URL)
+			body(t, resp)
+			codes <- resp.StatusCode
+		}()
+	}
+
+	for i := 0; i < 2; i++ {
+		select {
+		case <-entered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("verifications never entered")
+		}
+	}
+	time.Sleep(100 * time.Millisecond) // let the excess attempts be rejected
+	close(release)
+
+	redirects, throttled := 0, 0
+	for i := 0; i < attempts; i++ {
+		select {
+		case code := <-codes:
+			switch code {
+			case http.StatusFound, http.StatusSeeOther:
+				redirects++
+			case http.StatusTooManyRequests:
+				throttled++
+			default:
+				t.Fatalf("unexpected login status %d", code)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("login request never completed")
+		}
+	}
+	if redirects != 2 || throttled != attempts-2 {
+		t.Fatalf("redirects=%d throttled=%d, want 2/%d", redirects, throttled, attempts-2)
+	}
+	if len(entered) != 0 {
+		t.Fatalf("%d extra verifications entered Argon2id", len(entered))
+	}
+}
+
+func TestReissueRejectsExpiredSession(t *testing.T) {
+	rig := newConsoleRig(t)
+	sess, err := rig.store.Register(relay.HostInfo{Hostname: "PC", HostPubkey: "ssh-ed25519 AAAA host", RemoteIP: "127.0.0.1"})
+	if err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	_ = rig.store.SetHostConnected(sess.ID, true)
+	if _, err := rig.store.Approve(sess.ID, sess.Code); err != nil {
+		t.Fatalf("Approve: %v", err)
+	}
+	client := rig.client(t)
+	login(t, rig, client)
+
+	rig.clock.Advance(2 * time.Minute)
+	resp := postForm(t, client, rig.srv.URL, "/console/reissue", url.Values{"session_id": {sess.ID}}, rig.srv.URL)
+	body(t, resp)
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("reissue on an expired session status = %d, want 409", resp.StatusCode)
+	}
+}
+
+func TestAuditLogCommandIdentityIsBound(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.jsonl")
+	st := relay.NewStore(relay.Config{SessionTTL: time.Minute, TokenTTL: time.Minute})
+	defer st.Stop()
+	audit, err := OpenAuditLog(path, st)
+	if err != nil {
+		t.Fatalf("OpenAuditLog: %v", err)
+	}
+	defer audit.Close()
+
+	start := []byte(`{"phase":"start","id":1,"text":"echo one"}`)
+	if err := audit.RecordCommandStart("s1", start); err != nil {
+		t.Fatalf("first start: %v", err)
+	}
+	if err := audit.RecordCommandStart("s1", start); err == nil {
+		t.Fatal("identical start replay was acknowledged")
+	}
+	if err := audit.RecordCommandStart("s1", []byte(`{"phase":"start","id":1,"text":"echo two"}`)); err == nil {
+		t.Fatal("same id with different content was accepted; want a conflict error")
+	}
+	if err := audit.RecordCommandStart("s2", []byte(`{"phase":"start","id":1,"text":"echo other"}`)); err != nil {
+		t.Fatalf("same id in another session must be independent: %v", err)
+	}
+
+	audit.RecordCommandResult("s1", []byte(`{"phase":"result","id":1,"exit":0}`))
+	audit.RecordCommandResult("s1", []byte(`{"phase":"result","id":1,"exit":0}`))
+	if err := audit.RecordCommandResult("s1", []byte(`{"phase":"result","id":1,"exit":3}`)); err == nil {
+		t.Fatal("conflicting result exit was acknowledged")
+	}
+
+	cmd1 := audit.Commands("s1")
+	if len(cmd1) != 1 || cmd1[0].Text != "echo one" || cmd1[0].Exit != 0 {
+		t.Fatalf("s1 commands invalid: count=%d", len(cmd1))
+	}
+	cmd2 := audit.Commands("s2")
+	if len(cmd2) != 1 || cmd2[0].Text != "echo other" {
+		t.Fatalf("s2 commands invalid: count=%d", len(cmd2))
+	}
+
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read audit: %v", err)
+	}
+	if n := strings.Count(string(raw), `"kind":"command-start"`); n != 2 {
+		t.Fatalf("audit has %d start records, want 2 (one per session)", n)
+	}
+	if n := strings.Count(string(raw), `"kind":"command-result"`); n != 1 {
+		t.Fatalf("audit has %d result records, want 1", n)
+	}
+}
+
+func TestLogoutClearsSessionCookie(t *testing.T) {
+	rig := newConsoleRig(t)
+	client := rig.client(t)
+	login(t, rig, client)
+
+	page, err := client.Get(rig.srv.URL + "/console")
+	if err != nil {
+		t.Fatalf("console page: %v", err)
+	}
+	markup := body(t, page)
+	if !strings.Contains(markup, `action="/console/logout"`) {
+		t.Fatal("console page has no logout entry")
+	}
+
+	resp := postForm(t, client, rig.srv.URL, "/console/logout", nil, rig.srv.URL)
+	body(t, resp)
+	if resp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("logout status = %d, want 303", resp.StatusCode)
+	}
+	page, err = client.Get(rig.srv.URL + "/console")
+	if err != nil {
+		t.Fatalf("console after logout: %v", err)
+	}
+	body(t, page)
+	if page.StatusCode != http.StatusFound {
+		t.Fatalf("console after logout = %d, want redirect to login", page.StatusCode)
+	}
+}
+
+func TestExpiredPairingCodeIsClientError(t *testing.T) {
+	rig := newConsoleRig(t)
+	client := rig.client(t)
+	login(t, rig, client)
+
+	sess, err := rig.store.Register(relay.HostInfo{Hostname: "expired", HostPubkey: "ssh-ed25519 AAAA expired", RemoteIP: "10.0.0.9"})
+	if err != nil {
+		t.Fatalf("register: %v", err)
+	}
+	rig.clock.Advance(11 * time.Minute)
+	resp := postForm(t, client, rig.srv.URL, "/console/approve", url.Values{"session_id": {sess.ID}, "code": {sess.Code}}, rig.srv.URL)
+	body(t, resp)
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expired code status = %d, want 400", resp.StatusCode)
+	}
+}
+
+func TestAuditFailuresAreVisible(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "audit.jsonl")
+	st := relay.NewStore(relay.Config{SessionTTL: time.Minute, TokenTTL: time.Minute, ExternalURL: consoleExternalURL})
+	defer st.Stop()
+	audit, err := OpenAuditLog(path, st)
+	if err != nil {
+		t.Fatalf("open audit: %v", err)
+	}
+	defer audit.Close()
+	if err := audit.file.Close(); err != nil {
+		t.Fatalf("close underlying file: %v", err)
+	}
+	if err := audit.RecordCommandUnknown("session-x", 7); err == nil {
+		t.Fatal("RecordCommandUnknown swallowed a write failure")
+	}
+	if !audit.AuditUnavailable() {
+		t.Fatal("audit did not mark itself unavailable")
+	}
+	if err := audit.RecordConsoleEvent("login-failed"); err == nil {
+		t.Fatal("RecordConsoleEvent swallowed a write failure")
+	}
+}
+
+func TestClientIPUsesRightmostForwardedHop(t *testing.T) {
+	req := httptest.NewRequest(http.MethodGet, "/login", nil)
+	req.RemoteAddr = "127.0.0.1:1234"
+	req.Header.Set("X-Forwarded-For", "203.0.113.66, 198.51.100.9")
+	if got := clientip.ClientIP(req, "X-Forwarded-For"); got != "198.51.100.9" {
+		t.Fatalf("clientIP = %q, want the rightmost (edge-written) hop", got)
+	}
+	if got := clientip.ClientIP(req, ""); got != "127.0.0.1" {
+		t.Fatalf("clientIP without a trusted header = %q, want RemoteAddr", got)
+	}
+}
+
+// redactedPage summarizes a page without echoing pairing codes or tokens.
+func redactedPage(page string) string {
+	return fmt.Sprintf("page_len=%d", len(page))
+}
+
+func TestRedactedPageHidesCredentials(t *testing.T) {
+	page := "配对码 ABCD-12 · https://relay.example.test/#token=SYNTHETICTOKENVALUE"
+	out := redactedPage(page)
+	if strings.Contains(out, "ABCD-12") || strings.Contains(out, "SYNTHETICTOKENVALUE") {
+		t.Fatalf("redacted page leaks credential-shaped values: %s", out)
+	}
+}

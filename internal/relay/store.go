@@ -1,0 +1,634 @@
+package relay
+
+import (
+	"crypto/subtle"
+	"errors"
+	"sync"
+	"time"
+)
+
+// SessionState is the lifecycle state of one host/agent session.
+type SessionState string
+
+const (
+	StatePending  SessionState = "pending"
+	StateApproved SessionState = "approved"
+	StateActive   SessionState = "active"
+	StateClosed   SessionState = "closed"
+)
+
+// Sentinel errors returned by the store.
+var (
+	ErrSessionNotFound = errors.New("relay: session not found")
+	ErrCodeMismatch    = errors.New("relay: pairing code mismatch")
+	ErrInvalidState    = errors.New("relay: session is not in the required state")
+	ErrTokenInvalid    = errors.New("relay: token invalid")
+	ErrTokenUsed       = errors.New("relay: token already used")
+	ErrTokenExpired    = errors.New("relay: token expired")
+	ErrRateLimited     = errors.New("relay: registration rate limited")
+	ErrPendingFull     = errors.New("relay: too many pending sessions")
+	// ErrTooManyPending is kept as an alias for earlier callers.
+	ErrTooManyPending = ErrPendingFull
+	ErrCodeExpired    = errors.New("relay: pairing code expired")
+)
+
+// HostInfo is what a host reports about itself on registration. The host
+// public key binds the session to the temporary SSH host key.
+type HostInfo struct {
+	Hostname   string
+	OS         string
+	Arch       string
+	Version    string
+	HostPubkey string
+	RemoteIP   string
+}
+
+// Session is the server-side record of one pairing session.
+type Session struct {
+	ID            string
+	Code          string
+	Hostname      string
+	OS            string
+	Arch          string
+	Version       string
+	HostPubkey    string
+	AgentPubkey   string
+	RemoteIP      string
+	State         SessionState
+	CreatedAt     time.Time
+	CodeExpiresAt time.Time
+	ApprovedAt    time.Time
+	Deadline      time.Time
+	ClosedAt      time.Time
+	CloseReason   string
+}
+
+// Config holds store timings, the external base URL and resource bounds.
+type Config struct {
+	SessionTTL  time.Duration
+	TokenTTL    time.Duration
+	ExternalURL string
+	// Now is the clock used for expiry checks and the rate limiter; nil
+	// means time.Now.
+	Now func() time.Time
+	// OnSessionEvent, when set, is called asynchronously for "registered",
+	// "approved" and "closed" events.
+	OnSessionEvent func(Session, string)
+	// MaxPending caps sessions waiting for approval.
+	MaxPending int
+	// RegisterBurst and RegisterRefill configure the per-source token bucket.
+	RegisterBurst  int
+	RegisterRefill time.Duration
+	// CodeTTL bounds how long a pending pairing code stays valid.
+	CodeTTL time.Duration
+	// JanitorInterval is how often approved sessions are checked against
+	// their deadline; zero selects DefaultJanitorInterval. Pending sessions
+	// are additionally reaped lazily by Register and Pending.
+	JanitorInterval time.Duration
+	// ClosedRetention is how long closed sessions remain visible to the
+	// console before they are dropped; zero selects DefaultClosedRetention.
+	ClosedRetention time.Duration
+}
+
+type tokenEntry struct {
+	sessionID string
+	expiresAt time.Time
+	used      bool
+}
+
+// Store keeps sessions and one-time tokens in memory. All exported methods
+// are safe for concurrent use.
+type Store struct {
+	mu         sync.Mutex
+	cfg        Config
+	sessions   map[string]*Session
+	codes      map[string]string
+	tokens     map[string]*tokenEntry
+	sessToken  map[string]string
+	stop       chan struct{}
+	hostLive   map[string]bool
+	now        func() time.Time
+	limiter    *Limiter
+	closeSub   []func(id, reason string)
+	janitorFns []func(time.Time)
+}
+
+// NewStore creates a store and starts per-session TTL timers when a session
+// is approved. Call Stop when the store is no longer needed.
+func NewStore(cfg Config) *Store {
+	now := cfg.Now
+	if now == nil {
+		now = time.Now
+	}
+	if cfg.MaxPending <= 0 {
+		cfg.MaxPending = DefaultMaxPendingSessions
+	}
+	if cfg.RegisterBurst <= 0 {
+		cfg.RegisterBurst = DefaultRegisterBurst
+	}
+	if cfg.RegisterRefill <= 0 {
+		cfg.RegisterRefill = DefaultRegisterRefill
+	}
+	if cfg.CodeTTL <= 0 {
+		cfg.CodeTTL = DefaultCodeTTL
+	}
+	if cfg.ClosedRetention <= 0 {
+		cfg.ClosedRetention = DefaultClosedRetention
+	}
+	st := &Store{
+		cfg:       cfg,
+		sessions:  make(map[string]*Session),
+		codes:     make(map[string]string),
+		tokens:    make(map[string]*tokenEntry),
+		sessToken: make(map[string]string),
+		stop:      make(chan struct{}),
+		hostLive:  make(map[string]bool),
+		now:       now,
+		limiter:   NewLimiter(now, cfg.RegisterBurst, cfg.RegisterRefill),
+	}
+	go st.janitor(cfg.JanitorInterval)
+	return st
+}
+
+// ExternalURL returns the configured public base URL used in remote links.
+func (s *Store) ExternalURL() string {
+	return s.cfg.ExternalURL
+}
+
+// Stop ends the expiry janitor. The store remains readable.
+func (s *Store) Stop() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	select {
+	case <-s.stop:
+	default:
+		close(s.stop)
+	}
+}
+
+// janitor closes pending sessions whose pairing code expired and approved or
+// active sessions whose deadline has passed. It uses the injected clock so
+// tests can advance time deterministically.
+func (s *Store) janitor(interval time.Duration) {
+	if interval <= 0 {
+		interval = DefaultJanitorInterval
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-s.stop:
+			return
+		case <-ticker.C:
+		}
+		now := s.now()
+		type expiry struct {
+			id     string
+			reason string
+		}
+		var due []expiry
+		s.mu.Lock()
+		s.reapClosedLocked(now)
+		s.mu.Unlock()
+		s.limiter.Prune(DefaultLimiterIdle)
+		s.runJanitors(now)
+		s.mu.Lock()
+		for id, sess := range s.sessions {
+			switch sess.State {
+			case StatePending:
+				if !sess.CodeExpiresAt.IsZero() && !now.Before(sess.CodeExpiresAt) {
+					due = append(due, expiry{id, "code-expired"})
+				}
+			case StateApproved, StateActive:
+				if !sess.Deadline.IsZero() && !now.Before(sess.Deadline) {
+					due = append(due, expiry{id, "ttl"})
+				}
+			}
+		}
+		s.mu.Unlock()
+		for _, e := range due {
+			_ = s.Close(e.id, e.reason)
+		}
+	}
+}
+
+// reapClosedLocked drops closed sessions past the retention window and
+// revokes any tokens that still point at them. The caller holds the lock.
+func (s *Store) reapClosedLocked(now time.Time) {
+	retention := s.cfg.ClosedRetention
+	for id, sess := range s.sessions {
+		if sess.State != StateClosed {
+			continue
+		}
+		if sess.ClosedAt.IsZero() || now.Sub(sess.ClosedAt) < retention {
+			continue
+		}
+		delete(s.sessions, id)
+		delete(s.codes, sess.Code)
+		delete(s.hostLive, id)
+		if tok, ok := s.sessToken[id]; ok {
+			delete(s.tokens, tok)
+			delete(s.sessToken, id)
+		}
+	}
+}
+
+// reapNow runs one expiry/retention sweep on the injected clock. Tests use
+// it to advance time deterministically instead of waiting for the ticker.
+func (s *Store) reapNow() {
+	now := s.now()
+	s.mu.Lock()
+	s.reapClosedLocked(now)
+	var closed []Session
+	for id, sess := range s.sessions {
+		if sess.State == StatePending && !sess.CodeExpiresAt.IsZero() && !now.Before(sess.CodeExpiresAt) {
+			sess.State = StateClosed
+			sess.ClosedAt = now
+			sess.CloseReason = "code-expired"
+			delete(s.codes, sess.Code)
+			delete(s.hostLive, id)
+			closed = append(closed, *copySession(sess))
+		}
+	}
+	var due []string
+	for id, sess := range s.sessions {
+		if (sess.State == StateApproved || sess.State == StateActive) && !sess.Deadline.IsZero() && !now.Before(sess.Deadline) {
+			due = append(due, id)
+		}
+	}
+	s.mu.Unlock()
+	s.limiter.Prune(DefaultLimiterIdle)
+	s.runJanitors(now)
+	s.notifyClosed(closed)
+	for _, id := range due {
+		_ = s.Close(id, "ttl")
+	}
+}
+
+// AddJanitor registers a callback run on every janitor tick with the store's
+// injected clock. The handler uses it to reclaim per-source auth state even
+// when no requests are arriving.
+func (s *Store) AddJanitor(fn func(now time.Time)) {
+	if fn == nil {
+		return
+	}
+	s.mu.Lock()
+	s.janitorFns = append(s.janitorFns, fn)
+	s.mu.Unlock()
+}
+
+func (s *Store) runJanitors(now time.Time) {
+	s.mu.Lock()
+	fns := append([]func(time.Time){}, s.janitorFns...)
+	s.mu.Unlock()
+	for _, fn := range fns {
+		fn(now)
+	}
+}
+
+// SubscribeClose registers a callback invoked asynchronously after a session
+// closes. The WebSocket handler uses it to tear down peer connections.
+func (s *Store) SubscribeClose(fn func(id, reason string)) {
+	if fn == nil {
+		return
+	}
+	s.mu.Lock()
+	s.closeSub = append(s.closeSub, fn)
+	s.mu.Unlock()
+}
+
+// Register creates a new pending session with a fresh pairing code. It
+// applies the per-source registration bucket and the pending-session cap.
+func (s *Store) Register(info HostInfo) (*Session, error) {
+	s.mu.Lock()
+	now := s.now()
+	expired := s.expirePendingLocked(now)
+	pending := 0
+	for _, sess := range s.sessions {
+		if sess.State == StatePending {
+			pending++
+		}
+	}
+	if pending >= s.cfg.MaxPending {
+		s.mu.Unlock()
+		s.notifyClosed(expired)
+		return nil, ErrPendingFull
+	}
+	if !s.limiter.Allow(info.RemoteIP) {
+		s.mu.Unlock()
+		s.notifyClosed(expired)
+		return nil, ErrRateLimited
+	}
+
+	sess := &Session{
+		ID:            newSessionID(),
+		Hostname:      info.Hostname,
+		OS:            info.OS,
+		Arch:          info.Arch,
+		Version:       info.Version,
+		HostPubkey:    info.HostPubkey,
+		RemoteIP:      info.RemoteIP,
+		State:         StatePending,
+		CreatedAt:     now,
+		CodeExpiresAt: now.Add(s.cfg.CodeTTL),
+	}
+	for s.codes[sess.Code] != "" || sess.Code == "" {
+		sess.Code = newPairingCode()
+	}
+	s.sessions[sess.ID] = sess
+	s.codes[sess.Code] = sess.ID
+	cp := copySession(sess)
+	s.mu.Unlock()
+	s.notifyClosed(expired)
+	if cb := s.cfg.OnSessionEvent; cb != nil {
+		go cb(*cp, "registered")
+	}
+	return cp, nil
+}
+
+// expirePendingLocked closes pending sessions whose pairing code expired so
+// they neither count against the pending cap nor appear in listings. The
+// caller emits the returned records after releasing the lock.
+func (s *Store) expirePendingLocked(now time.Time) []Session {
+	var expired []Session
+	for id, sess := range s.sessions {
+		if sess.State != StatePending {
+			continue
+		}
+		if sess.CodeExpiresAt.IsZero() || now.Before(sess.CodeExpiresAt) {
+			continue
+		}
+		sess.State = StateClosed
+		sess.ClosedAt = now
+		sess.CloseReason = "code-expired"
+		delete(s.codes, sess.Code)
+		delete(s.hostLive, id)
+		expired = append(expired, *copySession(sess))
+	}
+	return expired
+}
+
+// notifyClosed emits close events and close subscribers for lazily reaped
+// sessions. It must be called without the store lock held.
+func (s *Store) notifyClosed(list []Session) {
+	if len(list) == 0 {
+		return
+	}
+	cb := s.cfg.OnSessionEvent
+	s.mu.Lock()
+	subs := append([]func(string, string){}, s.closeSub...)
+	s.mu.Unlock()
+	for _, sess := range list {
+		cp := sess
+		if cb != nil {
+			go cb(cp, "closed")
+		}
+		for _, fn := range subs {
+			fn := fn
+			go fn(cp.ID, "code-expired")
+		}
+	}
+}
+
+// Approve validates the pairing code entered by the operator, moves the
+// session to approved and issues a one-time link token. The session TTL
+// starts at the approval instant.
+func (s *Store) Approve(id, code string) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	sess, ok := s.sessions[id]
+	if !ok {
+		return "", ErrSessionNotFound
+	}
+	if sess.State != StatePending {
+		return "", ErrInvalidState
+	}
+	if !sess.CodeExpiresAt.IsZero() && !s.now().Before(sess.CodeExpiresAt) {
+		return "", ErrCodeExpired
+	}
+	if subtle.ConstantTimeCompare([]byte(sess.Code), []byte(code)) != 1 {
+		return "", ErrCodeMismatch
+	}
+	token, err := newToken()
+	if err != nil {
+		return "", err
+	}
+	now := s.now()
+	sess.State = StateApproved
+	sess.ApprovedAt = now
+	sess.Deadline = now.Add(s.cfg.SessionTTL)
+	s.tokens[token] = &tokenEntry{sessionID: id, expiresAt: earliest(now.Add(s.cfg.TokenTTL), sess.Deadline)}
+	s.sessToken[id] = token
+	cp := copySession(sess)
+	cb := s.cfg.OnSessionEvent
+	go func() {
+		if cb != nil {
+			cb(*cp, "approved")
+		}
+	}()
+	return token, nil
+}
+
+// IssueNewLink revokes the current link token of an approved session and
+// issues a fresh one atomically. Active sessions cannot be re-issued.
+func (s *Store) IssueNewLink(id string) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	sess, ok := s.sessions[id]
+	if !ok {
+		return "", ErrSessionNotFound
+	}
+	if sess.State != StateApproved {
+		return "", ErrInvalidState
+	}
+	now := s.now()
+	if !sess.Deadline.IsZero() && !now.Before(sess.Deadline) {
+		return "", ErrInvalidState
+	}
+	if !s.hostLive[id] {
+		return "", ErrInvalidState
+	}
+	if old, ok := s.sessToken[id]; ok {
+		delete(s.tokens, old)
+		delete(s.sessToken, id)
+	}
+	token, err := newToken()
+	if err != nil {
+		return "", err
+	}
+	s.tokens[token] = &tokenEntry{sessionID: id, expiresAt: earliest(now.Add(s.cfg.TokenTTL), sess.Deadline)}
+	s.sessToken[id] = token
+	return token, nil
+}
+
+// ConsumeToken atomically redeems a one-time token, binds the agent public
+// key and activates the session. It requires an approved session whose host
+// connection is live; a replayed or forged token, a closed session or a
+// different key all fail without consuming the token.
+func (s *Store) ConsumeToken(token, agentPubkey string) (*Session, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	entry, ok := s.tokens[token]
+	if !ok {
+		return nil, ErrTokenInvalid
+	}
+	now := s.now()
+	if !now.Before(entry.expiresAt) {
+		return nil, ErrTokenExpired
+	}
+	if entry.used {
+		return nil, ErrTokenUsed
+	}
+	sess, ok := s.sessions[entry.sessionID]
+	if !ok {
+		return nil, ErrTokenInvalid
+	}
+	if !sess.Deadline.IsZero() && !now.Before(sess.Deadline) {
+		return nil, ErrTokenExpired
+	}
+	if sess.State != StateApproved || !s.hostLive[sess.ID] {
+		return nil, ErrInvalidState
+	}
+	if sess.AgentPubkey != "" && sess.AgentPubkey != agentPubkey {
+		return nil, ErrInvalidState
+	}
+	sess.AgentPubkey = agentPubkey
+	sess.State = StateActive
+	entry.used = true
+	return copySession(sess), nil
+}
+
+// SetHostConnected records whether the host WebSocket is currently attached.
+func (s *Store) SetHostConnected(id string, connected bool) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.sessions[id]; !ok {
+		return ErrSessionNotFound
+	}
+	s.hostLive[id] = connected
+	return nil
+}
+
+// Close terminates a session, revokes its link token, stops the TTL timer and
+// notifies close subscribers. Closing an already closed session is a no-op.
+func (s *Store) Close(id, reason string) error {
+	s.mu.Lock()
+	sess, ok := s.sessions[id]
+	if !ok {
+		s.mu.Unlock()
+		return ErrSessionNotFound
+	}
+	if sess.State == StateClosed {
+		s.mu.Unlock()
+		return nil
+	}
+	sess.State = StateClosed
+	sess.ClosedAt = s.now()
+	sess.CloseReason = reason
+	if tok, ok := s.sessToken[id]; ok {
+		delete(s.tokens, tok)
+		delete(s.sessToken, id)
+	}
+	delete(s.codes, sess.Code)
+	delete(s.hostLive, id)
+	cp := copySession(sess)
+	cb := s.cfg.OnSessionEvent
+	subs := append([]func(string, string){}, s.closeSub...)
+	s.mu.Unlock()
+
+	if cb != nil {
+		go cb(*cp, "closed")
+	}
+	for _, fn := range subs {
+		go fn(id, reason)
+	}
+	return nil
+}
+
+// Get returns a copy of the session with the given ID.
+func (s *Store) Get(id string) (*Session, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	sess, ok := s.sessions[id]
+	if !ok {
+		return nil, false
+	}
+	return copySession(sess), true
+}
+
+// All returns a copy of every session the store has seen.
+func (s *Store) All() []*Session {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]*Session, 0, len(s.sessions))
+	for _, sess := range s.sessions {
+		out = append(out, copySession(sess))
+	}
+	sortSessions(out)
+	return out
+}
+
+// Pending lists sessions waiting for approval. Expired pairing codes are
+// reaped first so they never appear in the list.
+func (s *Store) Pending() []*Session {
+	now := s.now()
+	s.mu.Lock()
+	expired := s.expirePendingLocked(now)
+	var out []*Session
+	for _, sess := range s.sessions {
+		if sess.State == StatePending {
+			out = append(out, copySession(sess))
+		}
+	}
+	s.mu.Unlock()
+	s.notifyClosed(expired)
+	sortSessions(out)
+	return out
+}
+
+// Approved lists approved sessions that have not yet been consumed by an
+// agent; their links can still be re-issued.
+func (s *Store) Approved() []*Session {
+	return s.byState(StateApproved)
+}
+
+// Active lists sessions with an attached agent.
+func (s *Store) Active() []*Session {
+	return s.byState(StateActive)
+}
+
+func (s *Store) byState(state SessionState) []*Session {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []*Session
+	for _, sess := range s.sessions {
+		if sess.State == state {
+			out = append(out, copySession(sess))
+		}
+	}
+	sortSessions(out)
+	return out
+}
+
+func earliest(a, b time.Time) time.Time {
+	if a.IsZero() || (!b.IsZero() && b.Before(a)) {
+		return b
+	}
+	return a
+}
+
+func copySession(sess *Session) *Session {
+	cp := *sess
+	return &cp
+}
+
+func sortSessions(list []*Session) {
+	for i := 1; i < len(list); i++ {
+		for j := i; j > 0 && list[j].CreatedAt.Before(list[j-1].CreatedAt); j-- {
+			list[j], list[j-1] = list[j-1], list[j]
+		}
+	}
+}

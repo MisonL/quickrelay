@@ -1,0 +1,22 @@
+# QuickRelay self-hosted example. Copy to .env or export the two required
+# variables before `docker compose up -d`; never commit real values.
+services:
+  quickrelay:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    image: quickrelay-server:latest
+    restart: unless-stopped
+    environment:
+      QUICKRELAY_EXTERNAL_URL: ${QUICKRELAY_EXTERNAL_URL:?set QUICKRELAY_EXTERNAL_URL, e.g. https://relay.example.com}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?set ADMIN_PASSWORD for the console}
+      QUICKRELAY_DATA_DIR: /data
+      QUICKRELAY_DOWNLOADS_DIR: /srv/downloads
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - quickrelay-data:/data
+      - ${QUICKRELAY_DOWNLOADS_DIR:-./downloads}:/srv/downloads:ro
+
+volumes:
+  quickrelay-data:

@@ -1,0 +1,9 @@
+# QuickRelay behind Caddy (TLS is automatic).
+# Replace relay.example.com; the upstream is the plain-HTTP relay container.
+relay.example.com {
+    encode zstd gzip
+    reverse_proxy 127.0.0.1:8080 {
+        # Overwrite, never append: this must be the only trusted edge.
+        header_up X-Forwarded-For {remote_host}
+    }
+}

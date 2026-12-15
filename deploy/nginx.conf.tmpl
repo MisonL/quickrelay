@@ -1,0 +1,40 @@
+# QuickRelay behind a shared nginx that routes 443 by SNI/Host.
+# Replace relay.example.com, certificate paths and the upstream port.
+#
+# For nginx < 1.25.1 use `listen 443 ssl http2;` instead of `http2 on;`.
+upstream quickrelay {
+    server 127.0.0.1:8080;
+    keepalive 16;
+}
+
+server {
+    listen 443 ssl;
+    http2 on;
+    server_name relay.example.com;
+
+    ssl_certificate     /etc/nginx/certs/relay.example.com.pem;
+    ssl_certificate_key /etc/nginx/certs/relay.example.com.key;
+    ssl_protocols       TLSv1.2 TLSv1.3;
+
+    client_max_body_size 64m;
+    proxy_read_timeout   3600s;
+    proxy_send_timeout   3600s;
+
+    # WebSocket matchmaking and the relayed SSH byte stream.
+    location /ws/ {
+        proxy_pass http://quickrelay;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_buffering off;
+    }
+
+    # Console, download page and remote links.
+    location / {
+        proxy_pass http://quickrelay;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $remote_addr;
+    }
+}

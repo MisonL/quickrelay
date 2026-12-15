@@ -1,0 +1,300 @@
+package relay_test
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"net/http/cookiejar"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/MisonL/quickrelay/internal/agent"
+	"github.com/MisonL/quickrelay/internal/console"
+	"github.com/MisonL/quickrelay/internal/host"
+	"github.com/MisonL/quickrelay/internal/relay"
+)
+
+const (
+	integrationPassword = "test-only-synthetic-credential"
+	integrationExternal = "https://relay.example.test"
+)
+
+type chainOptions struct {
+	failAudit bool
+}
+
+type fullChain struct {
+	store     *relay.Store
+	srv       *httptest.Server
+	audit     *console.AuditLog
+	auditPath string
+	logs      *bytes.Buffer
+	host      *host.Conn
+	serveErr  chan error
+	client    *http.Client
+}
+
+func startFullChain(t *testing.T, opts chainOptions) *fullChain {
+	t.Helper()
+	dir := t.TempDir()
+	auditPath := filepath.Join(dir, "audit.jsonl")
+	audit, err := console.OpenAuditLog(auditPath, nil)
+	if err != nil {
+		t.Fatalf("OpenAuditLog: %v", err)
+	}
+	if opts.failAudit {
+		if err := audit.Close(); err != nil {
+			t.Fatalf("Close audit for failure injection: %v", err)
+		}
+	}
+	st := relay.NewStore(relay.Config{
+		SessionTTL:     time.Minute,
+		TokenTTL:       time.Minute,
+		CodeTTL:        time.Minute,
+		ExternalURL:    integrationExternal,
+		RegisterBurst:  1000,
+		MaxPending:     100,
+		OnSessionEvent: audit.OnSessionEvent,
+	})
+	audit.SetStore(st)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(func() {
+		cancel()
+		st.Stop()
+		if !opts.failAudit {
+			audit.Close()
+		}
+	})
+
+	consoleMux := console.NewMux(st, audit, console.AuthConfig{Password: integrationPassword})
+	var logs bytes.Buffer
+	consoleMux.SetLogger(log.New(&logs, "", 0))
+	consoleMux.SetEventSink(audit)
+	root := http.NewServeMux()
+	root.Handle("/ws/", relay.NewHandler(st, audit))
+	root.Handle("/", consoleMux)
+	srv := httptest.NewServer(root)
+	t.Cleanup(srv.Close)
+
+	hostConn, err := host.Connect(ctx, host.Config{ServerURL: srv.URL, WakeBudget: 5 * time.Second})
+	if err != nil {
+		t.Fatalf("host.Connect: %v", err)
+	}
+	t.Cleanup(hostConn.Close)
+	serveErr := make(chan error, 1)
+	go func() {
+		serveErr <- host.Serve(ctx, hostConn, host.Options{
+			SessionTTL:   time.Minute,
+			AuditTimeout: 2 * time.Second,
+			SFTP:         host.SFTPSubsystem,
+		})
+	}()
+
+	client := srv.Client()
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	jar, _ := cookiejar.New(nil)
+	client.Jar = jar
+
+	return &fullChain{
+		store:     st,
+		srv:       srv,
+		audit:     audit,
+		auditPath: auditPath,
+		logs:      &logs,
+		host:      hostConn,
+		serveErr:  serveErr,
+		client:    client,
+	}
+}
+
+func (c *fullChain) login(t *testing.T) {
+	t.Helper()
+	req, _ := http.NewRequest(http.MethodPost, c.srv.URL+"/login", strings.NewReader(url.Values{"password": {integrationPassword}}.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Origin", c.srv.URL)
+	resp, err := c.client.Do(req)
+	if err != nil {
+		t.Fatalf("login: %v", err)
+	}
+	defer resp.Body.Close()
+	io.Copy(io.Discard, resp.Body)
+	if resp.StatusCode != http.StatusFound {
+		t.Fatalf("login status = %d", resp.StatusCode)
+	}
+}
+
+// approve enters the pairing code in the console and returns the display
+// link, proving the code-gated path is the one operators use.
+func (c *fullChain) approve(t *testing.T) string {
+	t.Helper()
+	session, ok := c.store.Get(c.host.SessionID())
+	if !ok {
+		t.Fatal("host session missing from the store")
+	}
+	c.login(t)
+	form := url.Values{"session_id": {session.ID}, "code": {session.Code}}
+	req, _ := http.NewRequest(http.MethodPost, c.srv.URL+"/console/approve", strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Origin", c.srv.URL)
+	resp, err := c.client.Do(req)
+	if err != nil {
+		t.Fatalf("approve: %v", err)
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("approve status = %d (%s)", resp.StatusCode, redactedBody(raw))
+	}
+	re := regexp.MustCompile(regexp.QuoteMeta(integrationExternal) + `/#token=([A-Za-z0-9_-]+)`)
+	m := re.FindStringSubmatch(string(raw))
+	if m == nil {
+		t.Fatalf("approve page has no display link (%s)", redactedBody(raw))
+	}
+	if !strings.Contains(session.Code, "-") {
+		t.Fatalf("pairing code has an unexpected shape")
+	}
+	return c.srv.URL + "/#token=" + m[1]
+}
+
+func (c *fullChain) connectAgent(t *testing.T, link string) *agent.Session {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	sess, err := agent.Connect(ctx, link)
+	if err != nil {
+		t.Fatalf("agent.Connect: %v", err)
+	}
+	t.Cleanup(sess.Close)
+	return sess
+}
+
+func (c *fullChain) auditText(t *testing.T) string {
+	t.Helper()
+	raw, err := os.ReadFile(c.auditPath)
+	if err != nil {
+		t.Fatalf("read audit log: %v", err)
+	}
+	return string(raw)
+}
+
+func TestEndToEndCommandIsAudited(t *testing.T) {
+	rig := startFullChain(t, chainOptions{})
+	link := rig.approve(t)
+	sess := rig.connectAgent(t, link)
+
+	var out bytes.Buffer
+	exit, err := sess.Exec("echo chain-audited", false, &out)
+	if err != nil || exit != 0 {
+		t.Fatalf("Exec = %d, %v (out %q)", exit, err, out.String())
+	}
+	if !strings.Contains(out.String(), `"stdout_tail":"chain-audited`) {
+		t.Fatalf("exec output lacks chain-audited (len=%d)", out.Len())
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		raw := rig.auditText(t)
+		if strings.Contains(raw, `"kind":"command-start"`) && strings.Contains(raw, `"kind":"command-result"`) {
+			if !strings.Contains(raw, `"text":"echo chain-audited"`) {
+				t.Fatalf("audit start record lacks the command text")
+			}
+			if !strings.Contains(raw, `"status":"completed"`) {
+				t.Fatalf("audit result record lacks completed status")
+			}
+			// The audit trail must never carry pairing codes or tokens.
+			session, _ := rig.store.Get(rig.host.SessionID())
+			for i, secret := range []string{session.Code, strings.TrimPrefix(link, rig.srv.URL+"/#token=")} {
+				if secret != "" && strings.Contains(raw, secret) {
+					t.Fatalf("audit log leaks a credential (field=%d)", i)
+				}
+			}
+			if logs := rig.logs.String(); strings.Contains(logs, strings.TrimPrefix(link, rig.srv.URL+"/#token=")) {
+				t.Fatalf("console log leaks the token")
+			}
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("audit log lacks a reconciled start/result pair")
+}
+
+func TestEndToEndAuditFailureBlocksExecution(t *testing.T) {
+	rig := startFullChain(t, chainOptions{failAudit: true})
+	link := rig.approve(t)
+	sess := rig.connectAgent(t, link)
+
+	marker := filepath.Join(t.TempDir(), "must-not-exist")
+	var out bytes.Buffer
+	_, err := sess.Exec("touch "+marker, false, &out)
+	if err == nil {
+		t.Fatalf("exec succeeded although audit persistence failed (out %q)", out.String())
+	}
+	if _, statErr := os.Stat(marker); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("command ran without a durable audit record: stat err = %v", statErr)
+	}
+}
+
+func TestEndToEndDisconnectLeavesUnknownResult(t *testing.T) {
+	rig := startFullChain(t, chainOptions{})
+	link := rig.approve(t)
+	sess := rig.connectAgent(t, link)
+
+	done := make(chan struct{})
+	var out bytes.Buffer
+	go func() {
+		defer close(done)
+		_, _ = sess.Exec("sleep 5", false, &out)
+	}()
+
+	// Wait until the start record is durable, then cut the agent connection.
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if strings.Contains(rig.auditText(t), `"text":"sleep 5"`) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !strings.Contains(rig.auditText(t), `"text":"sleep 5"`) {
+		t.Fatalf("start record for the interrupted command never appeared (audit_len=%d)", len(rig.auditText(t)))
+	}
+	sess.Close()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("interrupted exec did not return")
+	}
+
+	deadline = time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if strings.Contains(rig.auditText(t), `"status":"unknown"`) {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("audit log has no unknown-result record after disconnect (audit_len=%d)", len(rig.auditText(t)))
+}
+
+// redactedBody summarizes a response body without echoing pages that may
+// contain a pairing code or a one-time token.
+func redactedBody(raw []byte) string {
+	return fmt.Sprintf("body_len=%d", len(raw))
+}
+
+func TestRedactedBodyHidesCredentials(t *testing.T) {
+	page := []byte("配对码 ABCD-12 · https://relay.example.test/#token=SYNTHETICTOKENVALUE")
+	out := redactedBody(page)
+	if strings.Contains(out, "ABCD-12") || strings.Contains(out, "SYNTHETICTOKENVALUE") {
+		t.Fatalf("redacted body leaks credential-shaped values: %s", out)
+	}
+}
