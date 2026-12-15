@@ -119,7 +119,7 @@ func newDispatchLimits(parent context.Context, fc FrameConn, controlCap, streamC
 		streamWriteQ: make(chan binaryWrite, DefaultStreamWriteQueue),
 		writerDone:   make(chan struct{}),
 	}
-	d.stream = &BinaryStream{dispatch: d, fc: fc}
+	d.stream = &BinaryStream{dispatch: d}
 	go d.readLoop()
 	go d.writeLoop()
 	return d
@@ -412,8 +412,9 @@ func (d *Dispatch) Err() error {
 
 // Close shuts the reader, the writer and the underlying connection down.
 func (d *Dispatch) Close() error {
-	d.cancel()
-	_ = d.fc.Close("dispatch-closed")
+	// Going through finish guarantees Err() is non-nil (io.EOF unless the
+	// reader already recorded a real error) before Close returns.
+	d.finish(io.EOF, "dispatch-closed")
 	select {
 	case <-d.done:
 	case <-time.After(2 * time.Second):
@@ -438,7 +439,6 @@ func streamErr(d *Dispatch) error {
 // are split into bounded binary frames; reads splice frames back together.
 type BinaryStream struct {
 	dispatch *Dispatch
-	fc       FrameConn
 
 	mu     sync.Mutex
 	buf    []byte
@@ -474,7 +474,7 @@ func (s *BinaryStream) Read(p []byte) (int, error) {
 		case b, ok := <-s.dispatch.binary:
 			stopTimer(timer)
 			if !ok {
-				return 0, s.dispatch.Err()
+				return 0, streamErr(s.dispatch)
 			}
 			s.dispatch.takeQueued(len(b))
 			s.mu.Lock()
@@ -486,7 +486,7 @@ func (s *BinaryStream) Read(p []byte) (int, error) {
 			return 0, deadlineError("read")
 		case <-s.dispatch.ctx.Done():
 			stopTimer(timer)
-			return 0, s.dispatch.Err()
+			return 0, streamErr(s.dispatch)
 		}
 	}
 }
