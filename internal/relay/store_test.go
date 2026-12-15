@@ -336,7 +336,7 @@ func TestCloseRevokesToken(t *testing.T) {
 	}
 	got, _ := st.Get(sess.ID)
 	if got.State != StateClosed || got.CloseReason != "agent-lost" {
-		t.Fatalf("closed session = %+v", got)
+		t.Fatalf("closed session state=%q reason=%q, want closed/agent-lost", got.State, got.CloseReason)
 	}
 	if _, err := st.ConsumeToken(token, testAgentPubkey); !errors.Is(err, ErrTokenInvalid) {
 		t.Fatalf("ConsumeToken after close = %v, want ErrTokenInvalid", err)
@@ -510,7 +510,7 @@ func TestApprovalClockDeadlineClosesWithoutAgent(t *testing.T) {
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
-	t.Fatalf("approved session without an agent was not closed by the clock: %+v", got)
+	t.Fatalf("approved session not closed by the clock: state=%q reason=%q", got.State, got.CloseReason)
 }
 
 func TestTokenNeverOutlivesSessionDeadline(t *testing.T) {
@@ -602,11 +602,12 @@ func TestExpiredPendingReapedLazilyOnRegister(t *testing.T) {
 	}
 	got, _ := st.Get(first.ID)
 	if got.State != StateClosed || got.CloseReason != "code-expired" {
-		t.Fatalf("expired pending = %+v, want closed/code-expired", got)
+		t.Fatalf("expired pending state=%q reason=%q, want closed/code-expired", got.State, got.CloseReason)
 	}
 	pending := st.Pending()
 	if len(pending) != 1 || pending[0].ID != second.ID {
-		t.Fatalf("Pending = %+v, want only the new session", pending)
+		t.Fatalf("Pending count=%d matchesSecond=%v, want only the new session",
+			len(pending), len(pending) == 1 && pending[0].ID == second.ID)
 	}
 }
 
@@ -623,11 +624,11 @@ func TestExpiredPendingReapedLazilyOnPendingList(t *testing.T) {
 	clock.Advance(2 * time.Minute)
 
 	if pending := st.Pending(); len(pending) != 0 {
-		t.Fatalf("Pending still lists expired sessions: %+v", pending)
+		t.Fatalf("Pending still lists %d expired sessions, want 0", len(pending))
 	}
 	got, _ := st.Get(sess.ID)
 	if got.State != StateClosed || got.CloseReason != "code-expired" {
-		t.Fatalf("expired pending after listing = %+v", got)
+		t.Fatalf("expired pending after listing state=%q reason=%q, want closed/code-expired", got.State, got.CloseReason)
 	}
 }
 
