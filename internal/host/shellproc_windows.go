@@ -46,22 +46,14 @@ func startPersistentShell() (*persistentShell, error) {
 // shell sentinel: a native command's $LASTEXITCODE, otherwise $? mapped to
 // 0/1.
 func freshExecCmd(command string) *exec.Cmd {
-	script := "$global:LASTEXITCODE = $null\n" + command + "\n" + psExitPrelude + "exit $__qr_exit\n"
-	return exec.Command("powershell.exe", "-NoLogo", "-NoProfile", "-Command", script)
+	return exec.Command("powershell.exe", "-NoLogo", "-NoProfile", "-Command", psFreshScript(command))
 }
-
-// psExitPrelude captures both exit-code semantics immediately after the
-// command: $? for cmdlets, $LASTEXITCODE for native programs.
-const psExitPrelude = "$__qr_ok = $?\n" +
-	"$__qr_native = $LASTEXITCODE\n" +
-	"$__qr_exit = if ($null -ne $__qr_native) { $__qr_native } elseif ($__qr_ok) { 0 } else { 1 }\n"
 
 // wrapShellCommand appends the host-owned sentinel line with $LASTEXITCODE;
 // a missing $LASTEXITCODE (no native command ran) is reported as 0.
 func wrapShellCommand(command, uuid string, seq uint64) string {
 	seqStr := strconv.FormatUint(seq, 10)
-	return "$global:LASTEXITCODE = $null\n" + command + "\n" + psExitPrelude +
-		"Write-Output ('`n" + sentinelPrefix + uuid + "_" + seqStr + "__' + $__qr_exit)\n"
+	return psWrapCommand(command, sentinelPrefix+uuid+"_"+seqStr+"__")
 }
 
 // killProcessTree kills the PowerShell process and its own child processes.

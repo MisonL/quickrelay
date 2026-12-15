@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"sync"
 	"time"
 
@@ -30,10 +29,16 @@ type messageConn interface {
 type wsFrameConn struct {
 	mc messageConn
 	ws *websocket.Conn
+	// mu serializes control-frame and stream-frame writers that share one
+	// connection (relay acks vs. bridged SSH bytes).
+	mu sync.Mutex
 }
 
-// NewFrameConn wraps a live WebSocket connection.
+// NewFrameConn wraps a live WebSocket connection. The inbound read limit is
+// the protocol's fixed 1 MiB binary ceiling, enforced by the WebSocket layer
+// before a message is buffered in memory.
 func NewFrameConn(ws *websocket.Conn) FrameConn {
+	ws.SetReadLimit(MaxBinaryFrame)
 	return &wsFrameConn{mc: ws, ws: ws}
 }
 
@@ -79,6 +84,8 @@ func decodeControlFrame(data []byte) (Frame, error) {
 
 // WriteFrame sends one Frame as a WebSocket message.
 func (c *wsFrameConn) WriteFrame(ctx context.Context, f Frame) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	if f.Binary != nil {
 		if f.Type != "" && f.Type != FrameData {
 			return fmt.Errorf("proto: binary frame must not carry control type %q", f.Type)
@@ -118,112 +125,4 @@ func (c *wsFrameConn) Close(reason string) error {
 // closeInfo is the payload of a close control frame.
 type closeInfo struct {
 	Reason string `json:"reason"`
-}
-
-// BinaryStream adapts a FrameConn to the byte stream x/crypto/ssh consumes.
-// Writes are split into bounded binary frames; reads splice frames back into
-// the caller's buffer. Control frames other than close are consumed here, so
-// a close cancels the stream and shifts both ends to EOF symmetrically.
-type BinaryStream struct {
-	fc     FrameConn
-	ctx    context.Context
-	cancel context.CancelFunc
-
-	chunkSize int
-
-	mu     sync.Mutex
-	buf    []byte
-	closed bool
-	once   sync.Once
-}
-
-// NewBinaryStream adapts a FrameConn to an io.ReadWriteCloser with no parent
-// deadline. Close ends the underlying connection.
-func NewBinaryStream(fc FrameConn) io.ReadWriteCloser {
-	return NewBinaryStreamContext(context.Background(), fc)
-}
-
-// NewBinaryStreamContext is NewBinaryStream bound to a parent context: when
-// the parent is canceled, the stream closes the underlying connection.
-func NewBinaryStreamContext(ctx context.Context, fc FrameConn) io.ReadWriteCloser {
-	streamCtx, cancel := context.WithCancel(context.Background())
-	s := &BinaryStream{fc: fc, ctx: streamCtx, cancel: cancel, chunkSize: MaxBinaryFrame}
-	if ctx.Done() != nil {
-		go func() {
-			select {
-			case <-ctx.Done():
-				_ = s.Close()
-			case <-streamCtx.Done():
-			}
-		}()
-	}
-	return s
-}
-
-// Read returns bytes from the current binary frame, reading further frames as
-// needed. Control frames are skipped; a close frame reports io.EOF.
-func (s *BinaryStream) Read(p []byte) (int, error) {
-	for {
-		s.mu.Lock()
-		if len(s.buf) > 0 {
-			n := copy(p, s.buf)
-			s.buf = s.buf[n:]
-			s.mu.Unlock()
-			return n, nil
-		}
-		if s.closed {
-			s.mu.Unlock()
-			return 0, io.EOF
-		}
-		s.mu.Unlock()
-
-		f, err := s.fc.ReadFrame(s.ctx)
-		if err != nil {
-			if s.ctx.Err() != nil {
-				return 0, io.EOF
-			}
-			return 0, err
-		}
-		switch f.Type {
-		case FrameData:
-			s.mu.Lock()
-			s.buf = f.Binary
-			s.mu.Unlock()
-		case FrameClose:
-			s.mu.Lock()
-			s.closed = true
-			s.mu.Unlock()
-			return 0, io.EOF
-		}
-	}
-}
-
-// Write splits p into binary frames no larger than MaxBinaryFrame.
-func (s *BinaryStream) Write(p []byte) (int, error) {
-	written := 0
-	for len(p) > 0 {
-		n := len(p)
-		if n > s.chunkSize {
-			n = s.chunkSize
-		}
-		if err := s.fc.WriteFrame(s.ctx, Frame{Binary: p[:n]}); err != nil {
-			return written, err
-		}
-		written += n
-		p = p[n:]
-	}
-	return written, nil
-}
-
-// Close cancels pending reads and closes the underlying FrameConn once.
-func (s *BinaryStream) Close() error {
-	var err error
-	s.once.Do(func() {
-		s.mu.Lock()
-		s.closed = true
-		s.mu.Unlock()
-		s.cancel()
-		err = s.fc.Close("stream-closed")
-	})
-	return err
 }

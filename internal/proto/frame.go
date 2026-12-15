@@ -33,7 +33,7 @@ const (
 	// MaxControlFrame bounds a single JSON control message.
 	MaxControlFrame = 64 << 10
 	// MaxBinaryFrame bounds a single binary byte-stream message.
-	MaxBinaryFrame = 16 << 20
+	MaxBinaryFrame = 1 << 20
 )
 
 // Frame is one wire message. Control frames use Type/Seq/JSON; byte-stream

@@ -41,10 +41,14 @@ func (s *testAuditSink) RecordCommandStart(_ string, payload json.RawMessage) er
 	return nil
 }
 
-func (s *testAuditSink) RecordCommandResult(_ string, payload json.RawMessage) {
+func (s *testAuditSink) RecordCommandResult(_ string, payload json.RawMessage) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.fail {
+		return io.ErrClosedPipe
+	}
 	s.results = append(s.results, append(json.RawMessage(nil), payload...))
+	return nil
 }
 
 func (s *testAuditSink) RecordCommandUnknown(_ string, id uint64) {
@@ -71,7 +75,7 @@ type secureRig struct {
 	audit    *testAuditSink
 	conn     *Conn
 	signer   ssh.Signer
-	agentFC  proto.FrameConn
+	agentD   *proto.Dispatch
 	agentWS  *websocket.Conn
 	ready    hostReady
 	serveErr chan error
@@ -116,7 +120,7 @@ func newSecureRigWith(t *testing.T, storeTTL time.Duration, opts Options) *secur
 	}
 
 	signer, pubkey := newAgentKey(t)
-	ws, fc, ready := connectAgent(t, srv, token, pubkey)
+	ws, dispatch, ready := connectAgent(t, srv, token, pubkey)
 	t.Cleanup(func() { _ = ws.Close(websocket.StatusNormalClosure, "") })
 
 	serveErr := make(chan error, 1)
@@ -129,7 +133,7 @@ func newSecureRigWith(t *testing.T, storeTTL time.Duration, opts Options) *secur
 		audit:    audit,
 		conn:     conn,
 		signer:   signer,
-		agentFC:  fc,
+		agentD:   dispatch,
 		agentWS:  ws,
 		ready:    ready,
 		serveErr: serveErr,
@@ -152,52 +156,6 @@ func newAgentKey(t *testing.T) (ssh.Signer, string) {
 	}
 	return signer, strings.TrimSpace(string(ssh.MarshalAuthorizedKey(sshPub)))
 }
-
-// agentStream adapts the agent WebSocket to the io.ReadWriter SSH expects.
-type agentStream struct {
-	fc  proto.FrameConn
-	ctx context.Context
-	buf []byte
-}
-
-func (s *agentStream) Read(p []byte) (int, error) {
-	for {
-		if len(s.buf) > 0 {
-			n := copy(p, s.buf)
-			s.buf = s.buf[n:]
-			return n, nil
-		}
-		f, err := s.fc.ReadFrame(s.ctx)
-		if err != nil {
-			return 0, err
-		}
-		if f.Type == proto.FrameClose {
-			return 0, io.EOF
-		}
-		if len(f.Binary) > 0 {
-			s.buf = f.Binary
-		}
-	}
-}
-
-func (s *agentStream) Write(p []byte) (int, error) {
-	if err := s.fc.WriteFrame(s.ctx, proto.Frame{Binary: p}); err != nil {
-		return 0, err
-	}
-	return len(p), nil
-}
-
-func (s *agentStream) Close() error                       { return nil }
-func (s *agentStream) LocalAddr() net.Addr                { return testAddr{} }
-func (s *agentStream) RemoteAddr() net.Addr               { return testAddr{} }
-func (s *agentStream) SetDeadline(t time.Time) error      { return nil }
-func (s *agentStream) SetReadDeadline(t time.Time) error  { return nil }
-func (s *agentStream) SetWriteDeadline(t time.Time) error { return nil }
-
-type testAddr struct{}
-
-func (testAddr) Network() string { return "websocket" }
-func (testAddr) String() string  { return "test" }
 
 // pinnedHostKey enforces the relay-forwarded host key in the test client.
 func pinnedHostKey(t *testing.T, ready hostReady) ssh.HostKeyCallback {
@@ -224,14 +182,13 @@ type shellClient struct {
 
 func dialShell(t *testing.T, rig *secureRig) *shellClient {
 	t.Helper()
-	stream := &agentStream{fc: rig.agentFC, ctx: context.Background()}
 	cfg := &ssh.ClientConfig{
 		User:            "operator",
 		Auth:            []ssh.AuthMethod{ssh.PublicKeys(rig.signer)},
 		HostKeyCallback: pinnedHostKey(t, rig.ready),
 		Timeout:         5 * time.Second,
 	}
-	sshConn, chans, reqs, err := ssh.NewClientConn(stream, "quickrelay", cfg)
+	sshConn, chans, reqs, err := ssh.NewClientConn(rig.agentD.Stream(), "quickrelay", cfg)
 	if err != nil {
 		t.Fatalf("ssh handshake: %v", err)
 	}
@@ -381,8 +338,7 @@ func TestSSHRejectsUnauthorizedKey(t *testing.T) {
 		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
 		Timeout:         3 * time.Second,
 	}
-	stream := &agentStream{fc: rig.agentFC, ctx: context.Background()}
-	if _, _, _, err := ssh.NewClientConn(stream, "quickrelay", cfg); err == nil {
+	if _, _, _, err := ssh.NewClientConn(rig.agentD.Stream(), "quickrelay", cfg); err == nil {
 		t.Fatal("SSH handshake succeeded with an unauthorized key")
 	}
 }

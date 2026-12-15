@@ -81,6 +81,10 @@ type Config struct {
 	RegisterRefill time.Duration
 	// CodeTTL bounds how long a pending pairing code stays valid.
 	CodeTTL time.Duration
+	// JanitorInterval is how often approved sessions are checked against
+	// their deadline; zero selects DefaultJanitorInterval. Pending sessions
+	// are additionally reaped lazily by Register and Pending.
+	JanitorInterval time.Duration
 }
 
 type tokenEntry struct {
@@ -135,7 +139,7 @@ func NewStore(cfg Config) *Store {
 		now:       now,
 		limiter:   NewLimiter(now, cfg.RegisterBurst, cfg.RegisterRefill),
 	}
-	go st.janitor()
+	go st.janitor(cfg.JanitorInterval)
 	return st
 }
 
@@ -158,8 +162,11 @@ func (s *Store) Stop() {
 // janitor closes pending sessions whose pairing code expired and approved or
 // active sessions whose deadline has passed. It uses the injected clock so
 // tests can advance time deterministically.
-func (s *Store) janitor() {
-	ticker := time.NewTicker(DefaultJanitorInterval)
+func (s *Store) janitor(interval time.Duration) {
+	if interval <= 0 {
+		interval = DefaultJanitorInterval
+	}
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
 		select {
@@ -208,6 +215,8 @@ func (s *Store) SubscribeClose(fn func(id, reason string)) {
 // applies the per-source registration bucket and the pending-session cap.
 func (s *Store) Register(info HostInfo) (*Session, error) {
 	s.mu.Lock()
+	now := s.now()
+	expired := s.expirePendingLocked(now)
 	pending := 0
 	for _, sess := range s.sessions {
 		if sess.State == StatePending {
@@ -216,14 +225,15 @@ func (s *Store) Register(info HostInfo) (*Session, error) {
 	}
 	if pending >= s.cfg.MaxPending {
 		s.mu.Unlock()
+		s.notifyClosed(expired)
 		return nil, ErrPendingFull
 	}
 	if !s.limiter.Allow(info.RemoteIP) {
 		s.mu.Unlock()
+		s.notifyClosed(expired)
 		return nil, ErrRateLimited
 	}
 
-	now := s.now()
 	sess := &Session{
 		ID:            newSessionID(),
 		Hostname:      info.Hostname,
@@ -242,12 +252,56 @@ func (s *Store) Register(info HostInfo) (*Session, error) {
 	s.sessions[sess.ID] = sess
 	s.codes[sess.Code] = sess.ID
 	cp := copySession(sess)
-	cb := s.cfg.OnSessionEvent
 	s.mu.Unlock()
-	if cb != nil {
+	s.notifyClosed(expired)
+	if cb := s.cfg.OnSessionEvent; cb != nil {
 		go cb(*cp, "registered")
 	}
 	return cp, nil
+}
+
+// expirePendingLocked closes pending sessions whose pairing code expired so
+// they neither count against the pending cap nor appear in listings. The
+// caller emits the returned records after releasing the lock.
+func (s *Store) expirePendingLocked(now time.Time) []Session {
+	var expired []Session
+	for id, sess := range s.sessions {
+		if sess.State != StatePending {
+			continue
+		}
+		if sess.CodeExpiresAt.IsZero() || now.Before(sess.CodeExpiresAt) {
+			continue
+		}
+		sess.State = StateClosed
+		sess.ClosedAt = now
+		sess.CloseReason = "code-expired"
+		delete(s.codes, sess.Code)
+		delete(s.hostLive, id)
+		expired = append(expired, *copySession(sess))
+	}
+	return expired
+}
+
+// notifyClosed emits close events and close subscribers for lazily reaped
+// sessions. It must be called without the store lock held.
+func (s *Store) notifyClosed(list []Session) {
+	if len(list) == 0 {
+		return
+	}
+	cb := s.cfg.OnSessionEvent
+	s.mu.Lock()
+	subs := append([]func(string, string){}, s.closeSub...)
+	s.mu.Unlock()
+	for _, sess := range list {
+		cp := sess
+		if cb != nil {
+			go cb(cp, "closed")
+		}
+		for _, fn := range subs {
+			fn := fn
+			go fn(cp.ID, "code-expired")
+		}
+	}
 }
 
 // Approve validates the pairing code entered by the operator, moves the
@@ -438,9 +492,22 @@ func (s *Store) All() []*Session {
 	return out
 }
 
-// Pending lists sessions waiting for approval.
+// Pending lists sessions waiting for approval. Expired pairing codes are
+// reaped first so they never appear in the list.
 func (s *Store) Pending() []*Session {
-	return s.byState(StatePending)
+	now := s.now()
+	s.mu.Lock()
+	expired := s.expirePendingLocked(now)
+	var out []*Session
+	for _, sess := range s.sessions {
+		if sess.State == StatePending {
+			out = append(out, copySession(sess))
+		}
+	}
+	s.mu.Unlock()
+	s.notifyClosed(expired)
+	sortSessions(out)
+	return out
 }
 
 // Approved lists approved sessions that have not yet been consumed by an

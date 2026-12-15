@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/url"
 	"os"
 	"runtime"
@@ -55,8 +56,9 @@ type Approval struct {
 // code, the temporary SSH host key and, once paired, the byte stream that
 // carries SSH traffic.
 type Conn struct {
-	fc proto.FrameConn
-	ui UI
+	fc       proto.FrameConn
+	dispatch *proto.Dispatch
+	ui       UI
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -66,8 +68,7 @@ type Conn struct {
 	signer     ssh.Signer
 	hostPubkey string
 
-	binary    chan []byte
-	acks      chan uint64
+	acks      chan Ack
 	approved  chan struct{}
 	done      chan struct{}
 	auditSeen chan string
@@ -76,7 +77,13 @@ type Conn struct {
 	approval  Approval
 	err       error
 	auditFail bool
-	buf       []byte
+}
+
+// Ack is one relay acknowledgement: ID identifies the command, Phase is
+// "start" or "result".
+type Ack struct {
+	ID    uint64
+	Phase string
 }
 
 type helloPayload struct {
@@ -90,6 +97,11 @@ type helloPayload struct {
 type registeredPayload struct {
 	Code      string `json:"code"`
 	SessionID string `json:"session_id"`
+}
+
+type ackPayload struct {
+	ID    uint64 `json:"id"`
+	Phase string `json:"phase,omitempty"`
 }
 
 type approvalPayload struct {
@@ -190,6 +202,15 @@ func connectOnce(parent context.Context, endpoint string, ui UI, signer ssh.Sign
 		return nil, fmt.Errorf("host: dial relay: %w", err)
 	}
 	fc := proto.NewFrameConn(ws)
+	ctx, cancel := context.WithCancel(parent)
+	dispatch := proto.NewDispatch(fc)
+	owned := false
+	defer func() {
+		if !owned {
+			cancel()
+			_ = dispatch.Close()
+		}
+	}()
 
 	hostname, _ := os.Hostname()
 	hello, _ := json.Marshal(helloPayload{
@@ -198,19 +219,16 @@ func connectOnce(parent context.Context, endpoint string, ui UI, signer ssh.Sign
 	})
 	hsCtx, cancelHS := context.WithTimeout(parent, 10*time.Second)
 	defer cancelHS()
-	if err := fc.WriteFrame(hsCtx, proto.Frame{Type: proto.FrameHello, JSON: hello}); err != nil {
-		_ = fc.Close("hello-write-failed")
+	if err := dispatch.SendControl(hsCtx, proto.Frame{Type: proto.FrameHello, JSON: hello}); err != nil {
 		return nil, fmt.Errorf("host: send hello: %w", err)
 	}
-	f, err := fc.ReadFrame(hsCtx)
+	f, err := dispatch.ReadControl(hsCtx)
 	if err != nil {
-		_ = fc.Close("registered-read-failed")
 		return nil, fmt.Errorf("host: read registered: %w", err)
 	}
 	if f.Type == proto.FrameClose {
 		var cp closePayload
 		_ = json.Unmarshal(f.JSON, &cp)
-		_ = fc.Close("")
 		return nil, fmt.Errorf("host: relay refused registration: %s", cp.Reason)
 	}
 	if f.Type != proto.FrameRegistered {
@@ -221,9 +239,9 @@ func connectOnce(parent context.Context, endpoint string, ui UI, signer ssh.Sign
 		return nil, fmt.Errorf("host: malformed registered frame: %v", err)
 	}
 
-	ctx, cancel := context.WithCancel(parent)
 	c := &Conn{
 		fc:         fc,
+		dispatch:   dispatch,
 		ui:         ui,
 		ctx:        ctx,
 		cancel:     cancel,
@@ -231,12 +249,12 @@ func connectOnce(parent context.Context, endpoint string, ui UI, signer ssh.Sign
 		code:       reg.Code,
 		signer:     signer,
 		hostPubkey: hostPubkey,
-		binary:     make(chan []byte, 16),
-		acks:       make(chan uint64, 64),
+		acks:       make(chan Ack, 64),
 		approved:   make(chan struct{}),
 		done:       make(chan struct{}),
 		auditSeen:  make(chan string, 1),
 	}
+	owned = true
 	if ui != nil {
 		ui.Show(reg.Code)
 	}
@@ -282,7 +300,7 @@ func (c *Conn) readLoop() {
 	defer close(c.done)
 	defer c.fc.Close("")
 	for {
-		f, err := c.fc.ReadFrame(c.ctx)
+		f, err := c.dispatch.ReadControl(c.ctx)
 		if err != nil {
 			if c.ctx.Err() != nil {
 				c.setErr(c.ctx.Err())
@@ -292,12 +310,6 @@ func (c *Conn) readLoop() {
 			return
 		}
 		switch f.Type {
-		case proto.FrameData:
-			select {
-			case c.binary <- f.Binary:
-			case <-c.ctx.Done():
-				return
-			}
 		case proto.FrameAgentPubkey:
 			var ap approvalPayload
 			if err := json.Unmarshal(f.JSON, &ap); err != nil || ap.Pubkey == "" {
@@ -317,7 +329,7 @@ func (c *Conn) readLoop() {
 			var ack ackPayload
 			if err := json.Unmarshal(f.JSON, &ack); err == nil {
 				select {
-				case c.acks <- ack.ID:
+				case c.acks <- Ack{ID: ack.ID, Phase: ack.Phase}:
 				default:
 				}
 			}
@@ -357,45 +369,30 @@ func (c *Conn) connErr() error {
 	return ErrConnClosed
 }
 
-// Read implements io.Reader over binary frames once the session is paired.
-func (c *Conn) Read(p []byte) (int, error) {
-	for {
-		if len(c.buf) > 0 {
-			n := copy(p, c.buf)
-			c.buf = c.buf[n:]
-			return n, nil
-		}
-		select {
-		case b := <-c.binary:
-			c.buf = b
-		case <-c.ctx.Done():
-			return 0, c.connErr()
-		case <-c.done:
-			select {
-			case b := <-c.binary:
-				c.buf = b
-			default:
-				return 0, c.connErr()
-			}
-		}
-	}
-}
+// Stream returns the SSH-facing byte stream. It is the only consumer of
+// binary frames on this connection.
+func (c *Conn) Stream() net.Conn { return c.dispatch.Stream() }
 
-// Write implements io.Writer by sending one binary frame per write.
-func (c *Conn) Write(p []byte) (int, error) {
-	ctx, cancel := context.WithTimeout(c.ctx, 10*time.Second)
-	defer cancel()
-	if err := c.fc.WriteFrame(ctx, proto.Frame{Binary: p}); err != nil {
-		return 0, err
-	}
-	return len(p), nil
-}
+// Read implements io.Reader over the bridged byte stream.
+func (c *Conn) Read(p []byte) (int, error) { return c.dispatch.Stream().Read(p) }
+
+// Write implements io.Writer over the bridged byte stream.
+func (c *Conn) Write(p []byte) (int, error) { return c.dispatch.Stream().Write(p) }
 
 // FrameConn exposes the control channel for the audit client.
 func (c *Conn) FrameConn() proto.FrameConn { return c.fc }
 
+// SendControl writes one control frame through the session's Dispatch. Tests
+// that build a bare Conn without a Dispatch fall back to the FrameConn.
+func (c *Conn) SendControl(ctx context.Context, f proto.Frame) error {
+	if c.dispatch != nil {
+		return c.dispatch.SendControl(ctx, f)
+	}
+	return c.fc.WriteFrame(ctx, f)
+}
+
 // Acks exposes relay acknowledgements for the audit gate.
-func (c *Conn) Acks() <-chan uint64 { return c.acks }
+func (c *Conn) Acks() <-chan Ack { return c.acks }
 
 // Err returns the reason the relay connection ended, or nil while it is
 // still alive.
@@ -423,6 +420,9 @@ func (c *Conn) AuditFailed() bool {
 // Close tears down the relay connection.
 func (c *Conn) Close() {
 	c.cancel()
+	if c.dispatch != nil {
+		_ = c.dispatch.Close()
+	}
 	_ = c.fc.Close("host-exit")
 }
 

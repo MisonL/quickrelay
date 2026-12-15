@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"io"
 	"log"
-	"net"
 	"os/exec"
 	"sync"
 	"sync/atomic"
@@ -110,7 +109,7 @@ func Serve(ctx context.Context, conn *Conn, opts Options) error {
 	audit := newAuditGate(conn, opts.AuditTimeout)
 	go audit.RunAcks(ctx)
 
-	sshConn, chans, reqs, err := ssh.NewServerConn(wsNetConn{Conn: conn}, serverConfig)
+	sshConn, chans, reqs, err := ssh.NewServerConn(conn.Stream(), serverConfig)
 	if err != nil {
 		return fmt.Errorf("host: ssh handshake: %w", err)
 	}
@@ -145,24 +144,6 @@ func Serve(ctx context.Context, conn *Conn, opts Options) error {
 	wg.Wait()
 	return nil
 }
-
-// wsNetConn adapts the WebSocket byte stream to the net.Conn interface the
-// SSH server expects. The WebSocket framing itself stays in proto.FrameConn.
-type wsNetConn struct {
-	*Conn
-}
-
-func (c wsNetConn) Close() error                       { c.Conn.Close(); return nil }
-func (c wsNetConn) LocalAddr() net.Addr                { return wsAddr{} }
-func (c wsNetConn) RemoteAddr() net.Addr               { return wsAddr{} }
-func (c wsNetConn) SetDeadline(t time.Time) error      { return nil }
-func (c wsNetConn) SetReadDeadline(t time.Time) error  { return nil }
-func (c wsNetConn) SetWriteDeadline(t time.Time) error { return nil }
-
-type wsAddr struct{}
-
-func (wsAddr) Network() string { return "websocket" }
-func (wsAddr) String() string  { return "quickrelay" }
 
 func equalPublicKeys(a, b ssh.PublicKey) bool {
 	return string(a.Marshal()) == string(b.Marshal())

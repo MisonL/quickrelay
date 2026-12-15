@@ -23,8 +23,9 @@ const (
 )
 
 type wsPair struct {
-	ws *websocket.Conn
-	fc proto.FrameConn
+	ws       *websocket.Conn
+	fc       proto.FrameConn
+	dispatch *proto.Dispatch
 }
 
 func wsURL(srv *httptest.Server, path string) string {
@@ -39,22 +40,49 @@ func dialWS(t *testing.T, url string) wsPair {
 	if err != nil {
 		t.Fatalf("dial %s: %v", url, err)
 	}
-	return wsPair{ws: ws, fc: proto.NewFrameConn(ws)}
+	fc := proto.NewFrameConn(ws)
+	dispatch := proto.NewDispatch(fc)
+	return wsPair{ws: ws, fc: fc, dispatch: dispatch}
 }
 
 func (p wsPair) close() {
+	_ = p.dispatch.Close()
 	_ = p.ws.Close(websocket.StatusNormalClosure, "")
 }
 
-func readFrame(t *testing.T, fc proto.FrameConn) proto.Frame {
+func readFrame(t *testing.T, p wsPair) proto.Frame {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	f, err := fc.ReadFrame(ctx)
+	f, err := p.dispatch.ReadControl(ctx)
 	if err != nil {
-		t.Fatalf("ReadFrame: %v", err)
+		t.Fatalf("ReadControl: %v", err)
 	}
 	return f
+}
+
+func readStream(t *testing.T, p wsPair, n int) []byte {
+	t.Helper()
+	buf := make([]byte, n)
+	type result struct {
+		read int
+		err  error
+	}
+	ch := make(chan result, 1)
+	go func() {
+		read, err := p.dispatch.Stream().Read(buf)
+		ch <- result{read, err}
+	}()
+	select {
+	case res := <-ch:
+		if res.err != nil {
+			t.Fatalf("stream read: %v", res.err)
+		}
+		return buf[:res.read]
+	case <-time.After(3 * time.Second):
+		t.Fatalf("stream read of %d bytes timed out", n)
+		return nil
+	}
 }
 
 func writeFrame(t *testing.T, fc proto.FrameConn, f proto.Frame) {
@@ -81,11 +109,12 @@ type testRig struct {
 }
 
 type fakeAudit struct {
-	mu        sync.Mutex
-	starts    []cmdAuditPayload
-	results   []cmdAuditPayload
-	unknown   []uint64
-	failStart bool
+	mu         sync.Mutex
+	starts     []cmdAuditPayload
+	results    []cmdAuditPayload
+	unknown    []uint64
+	failStart  bool
+	failResult bool
 }
 
 func (a *fakeAudit) counts() (int, int) {
@@ -106,6 +135,12 @@ func (a *fakeAudit) setFailStart(fail bool) {
 	a.failStart = fail
 }
 
+func (a *fakeAudit) setFailResult(fail bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.failResult = fail
+}
+
 func (a *fakeAudit) RecordCommandStart(sessionID string, payload json.RawMessage) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -118,12 +153,16 @@ func (a *fakeAudit) RecordCommandStart(sessionID string, payload json.RawMessage
 	return nil
 }
 
-func (a *fakeAudit) RecordCommandResult(sessionID string, payload json.RawMessage) {
+func (a *fakeAudit) RecordCommandResult(sessionID string, payload json.RawMessage) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if a.failResult {
+		return fmt.Errorf("audit result unavailable")
+	}
 	var cmd cmdAuditPayload
 	_ = json.Unmarshal(payload, &cmd)
 	a.results = append(a.results, cmd)
+	return nil
 }
 
 func (a *fakeAudit) RecordCommandUnknown(sessionID string, commandID uint64) {
@@ -170,7 +209,7 @@ func (r *testRig) registerHost(t *testing.T, pubkey string) (wsPair, registeredP
 	writeJSON(t, host.fc, proto.FrameHello, helloPayload{
 		Hostname: "PC-TEST", OS: "windows", Arch: "amd64", Version: "test", HostPubkey: pubkey,
 	})
-	f := readFrame(t, host.fc)
+	f := readFrame(t, host)
 	if f.Type != proto.FrameRegistered {
 		t.Fatalf("host got %q, want %q (%+v)", f.Type, proto.FrameRegistered, f)
 	}
@@ -186,7 +225,7 @@ func (r *testRig) connectAgent(t *testing.T, token string) (wsPair, readyPayload
 	t.Helper()
 	agent := dialWS(t, wsURL(r.srv, "/ws/agent"))
 	writeJSON(t, agent.fc, proto.FrameAgentHello, map[string]string{"token": token, "pubkey": wsAgentPubkey})
-	f := readFrame(t, agent.fc)
+	f := readFrame(t, agent)
 	if f.Type != proto.FrameReady {
 		t.Fatalf("agent got %q, want ready (%+v)", f.Type, f)
 	}
@@ -232,7 +271,7 @@ func TestHostAgentBridgeFlow(t *testing.T) {
 		t.Fatalf("ready session = %q, want %q", ready.SessionID, reg.SessionID)
 	}
 
-	f := readFrame(t, host.fc)
+	f := readFrame(t, host)
 	if f.Type != proto.FrameAgentPubkey {
 		t.Fatalf("host got %q, want agent-pubkey", f.Type)
 	}
@@ -245,16 +284,14 @@ func TestHostAgentBridgeFlow(t *testing.T) {
 	}
 
 	payload := []byte{0x00, 0x01, 0xff, 'S', 'S', 'H'}
-	writeFrame(t, agent.fc, proto.Frame{Binary: payload})
-	got := readFrame(t, host.fc)
-	if got.Type != proto.FrameData || !bytes.Equal(got.Binary, payload) {
-		t.Fatalf("host received %+v", got)
+	writeFrame(t, agent.fc, proto.Frame{Type: proto.FrameData, Binary: payload})
+	if got := readStream(t, host, len(payload)); !bytes.Equal(got, payload) {
+		t.Fatalf("host received %v", got)
 	}
 	back := []byte("host-to-agent bytes")
-	writeFrame(t, host.fc, proto.Frame{Binary: back})
-	got = readFrame(t, agent.fc)
-	if !bytes.Equal(got.Binary, back) {
-		t.Fatalf("agent received %+v", got)
+	writeFrame(t, host.fc, proto.Frame{Type: proto.FrameData, Binary: back})
+	if got := readStream(t, agent, len(back)); !bytes.Equal(got, back) {
+		t.Fatalf("agent received %v", got)
 	}
 }
 
@@ -265,12 +302,12 @@ func TestAgentTokenReplayRejected(t *testing.T) {
 	token := rig.approve(t, reg)
 	agent, _ := rig.connectAgent(t, token)
 	defer agent.close()
-	_ = readFrame(t, host.fc)
+	_ = readFrame(t, host)
 
 	replay := dialWS(t, wsURL(rig.srv, "/ws/agent"))
 	defer replay.close()
 	writeJSON(t, replay.fc, proto.FrameAgentHello, map[string]string{"token": token, "pubkey": wsAgentPubkey})
-	f := readFrame(t, replay.fc)
+	f := readFrame(t, replay)
 	if f.Type != proto.FrameClose {
 		t.Fatalf("replay got %q, want close", f.Type)
 	}
@@ -289,7 +326,7 @@ func TestAgentWithoutHostRejected(t *testing.T) {
 	agent := dialWS(t, wsURL(rig.srv, "/ws/agent"))
 	defer agent.close()
 	writeJSON(t, agent.fc, proto.FrameAgentHello, map[string]string{"token": token, "pubkey": wsAgentPubkey})
-	f := readFrame(t, agent.fc)
+	f := readFrame(t, agent)
 	if f.Type != proto.FrameClose {
 		t.Fatalf("agent got %q, want close", f.Type)
 	}
@@ -309,11 +346,11 @@ func TestHostDisconnectTearsDownAgent(t *testing.T) {
 	token := rig.approve(t, reg)
 	agent, _ := rig.connectAgent(t, token)
 	defer agent.close()
-	_ = readFrame(t, host.fc)
+	_ = readFrame(t, host)
 
 	host.close()
 
-	f := readFrame(t, agent.fc)
+	f := readFrame(t, agent)
 	if f.Type != proto.FrameClose {
 		t.Fatalf("agent got %q after host drop, want close", f.Type)
 	}
@@ -333,11 +370,11 @@ func TestAgentDisconnectTearsDownHost(t *testing.T) {
 	defer host.close()
 	token := rig.approve(t, reg)
 	agent, _ := rig.connectAgent(t, token)
-	_ = readFrame(t, host.fc)
+	_ = readFrame(t, host)
 
 	agent.close()
 
-	f := readFrame(t, host.fc)
+	f := readFrame(t, host)
 	if f.Type != proto.FrameClose {
 		t.Fatalf("host got %q after agent drop, want close", f.Type)
 	}
@@ -354,10 +391,10 @@ func TestAuditTwoPhaseAck(t *testing.T) {
 	token := rig.approve(t, reg)
 	agent, _ := rig.connectAgent(t, token)
 	defer agent.close()
-	_ = readFrame(t, host.fc)
+	_ = readFrame(t, host)
 
 	writeJSON(t, host.fc, proto.FrameCmd, cmdAuditPayload{Phase: "start", ID: 7, Text: "echo hi"})
-	f := readFrame(t, host.fc)
+	f := readFrame(t, host)
 	if f.Type != proto.FrameAck {
 		t.Fatalf("host got %q, want ack", f.Type)
 	}
@@ -367,16 +404,17 @@ func TestAuditTwoPhaseAck(t *testing.T) {
 	}
 
 	writeJSON(t, host.fc, proto.FrameCmd, cmdAuditPayload{Phase: "result", ID: 7, Exit: 0})
-	deadline := time.Now().Add(time.Second)
-	for {
-		starts, results := rig.audit.counts()
-		if results > 0 || time.Now().After(deadline) {
-			if starts != 1 || results != 1 {
-				t.Fatalf("audit starts=%d results=%d", starts, results)
-			}
-			return
-		}
-		time.Sleep(5 * time.Millisecond)
+	f = readFrame(t, host)
+	if f.Type != proto.FrameAck {
+		t.Fatalf("host got %q after result, want ack", f.Type)
+	}
+	var resultAck ackPayload
+	if err := json.Unmarshal(f.JSON, &resultAck); err != nil || resultAck.ID != 7 || resultAck.Phase != "result" {
+		t.Fatalf("result ack = %+v, err %v", resultAck, err)
+	}
+	starts, results := rig.audit.counts()
+	if starts != 1 || results != 1 {
+		t.Fatalf("audit starts=%d results=%d", starts, results)
 	}
 }
 
@@ -388,10 +426,10 @@ func TestAuditWriteFailureWithholdsAck(t *testing.T) {
 	token := rig.approve(t, reg)
 	agent, _ := rig.connectAgent(t, token)
 	defer agent.close()
-	_ = readFrame(t, host.fc)
+	_ = readFrame(t, host)
 
 	writeJSON(t, host.fc, proto.FrameCmd, cmdAuditPayload{Phase: "start", ID: 3, Text: "echo hi"})
-	f := readFrame(t, host.fc)
+	f := readFrame(t, host)
 	if f.Type != proto.FrameCmdError {
 		t.Fatalf("host got %q after audit failure, want cmd-error", f.Type)
 	}
@@ -401,16 +439,37 @@ func TestAuditWriteFailureWithholdsAck(t *testing.T) {
 	}
 }
 
+func TestAuditResultFailureWithholdsAck(t *testing.T) {
+	rig := newTestRig(t)
+	rig.audit.setFailResult(true)
+	host, reg := rig.registerHost(t, wsHostPubkey)
+	defer host.close()
+	token := rig.approve(t, reg)
+	agent, _ := rig.connectAgent(t, token)
+	defer agent.close()
+	_ = readFrame(t, host)
+
+	writeJSON(t, host.fc, proto.FrameCmd, cmdAuditPayload{Phase: "start", ID: 4, Text: "echo hi"})
+	if f := readFrame(t, host); f.Type != proto.FrameAck {
+		t.Fatalf("start got %q, want ack", f.Type)
+	}
+	writeJSON(t, host.fc, proto.FrameCmd, cmdAuditPayload{Phase: "result", ID: 4, Exit: 0})
+	f := readFrame(t, host)
+	if f.Type != proto.FrameCmdError {
+		t.Fatalf("host got %q after a failed result write, want cmd-error", f.Type)
+	}
+}
+
 func TestAuditUnknownOnDisconnect(t *testing.T) {
 	rig := newTestRig(t)
 	host, reg := rig.registerHost(t, wsHostPubkey)
 	token := rig.approve(t, reg)
 	agent, _ := rig.connectAgent(t, token)
 	defer agent.close()
-	_ = readFrame(t, host.fc)
+	_ = readFrame(t, host)
 
 	writeJSON(t, host.fc, proto.FrameCmd, cmdAuditPayload{Phase: "start", ID: 11, Text: "sleep 60"})
-	_ = readFrame(t, host.fc) // ack
+	_ = readFrame(t, host) // ack
 	host.close()
 
 	deadline := time.Now().Add(time.Second)
@@ -431,7 +490,7 @@ func TestAgentAuthRateLimit(t *testing.T) {
 	for i := 0; i < rig.maxAuth; i++ {
 		pair := dialWS(t, wsURL(rig.srv, "/ws/agent"))
 		writeJSON(t, pair.fc, proto.FrameAgentHello, map[string]string{"token": fmt.Sprintf("bogus-%d", i), "pubkey": wsAgentPubkey})
-		f := readFrame(t, pair.fc)
+		f := readFrame(t, pair)
 		if f.Type != proto.FrameClose {
 			t.Fatalf("invalid token %d got %q, want close", i, f.Type)
 		}
@@ -466,7 +525,7 @@ func TestRegistrationLimits(t *testing.T) {
 	for i := 0; i < 2; i++ {
 		host := dialWS(t, wsURL(srv, "/ws/host"))
 		writeJSON(t, host.fc, proto.FrameHello, helloPayload{Hostname: "PC", HostPubkey: wsHostPubkey})
-		if f := readFrame(t, host.fc); f.Type != proto.FrameRegistered {
+		if f := readFrame(t, host); f.Type != proto.FrameRegistered {
 			t.Fatalf("registration %d got %q", i, f.Type)
 		}
 		host.close()
@@ -474,7 +533,7 @@ func TestRegistrationLimits(t *testing.T) {
 	third := dialWS(t, wsURL(srv, "/ws/host"))
 	defer third.close()
 	writeJSON(t, third.fc, proto.FrameHello, helloPayload{Hostname: "PC", HostPubkey: wsHostPubkey})
-	f := readFrame(t, third.fc)
+	f := readFrame(t, third)
 	if f.Type != proto.FrameClose {
 		t.Fatalf("over-limit registration got %q, want close", f.Type)
 	}
@@ -498,13 +557,13 @@ func TestPendingCapEnforced(t *testing.T) {
 	first := dialWS(t, wsURL(srv, "/ws/host"))
 	defer first.close()
 	writeJSON(t, first.fc, proto.FrameHello, helloPayload{Hostname: "PC", HostPubkey: wsHostPubkey})
-	if f := readFrame(t, first.fc); f.Type != proto.FrameRegistered {
+	if f := readFrame(t, first); f.Type != proto.FrameRegistered {
 		t.Fatalf("first registration got %q", f.Type)
 	}
 	second := dialWS(t, wsURL(srv, "/ws/host"))
 	defer second.close()
 	writeJSON(t, second.fc, proto.FrameHello, helloPayload{Hostname: "PC2", HostPubkey: wsHostPubkey})
-	f := readFrame(t, second.fc)
+	f := readFrame(t, second)
 	var cp closePayload
 	if f.Type != proto.FrameClose || json.Unmarshal(f.JSON, &cp) != nil || cp.Reason != "too-many-pending" {
 		t.Fatalf("over-cap registration frame = %+v", f)

@@ -109,7 +109,7 @@ type hostReady struct {
 	Deadline   string `json:"deadline"`
 }
 
-func connectAgent(t *testing.T, srv *httptest.Server, token, pubkey string) (*websocket.Conn, proto.FrameConn, hostReady) {
+func connectAgent(t *testing.T, srv *httptest.Server, token, pubkey string) (*websocket.Conn, *proto.Dispatch, hostReady) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -118,11 +118,12 @@ func connectAgent(t *testing.T, srv *httptest.Server, token, pubkey string) (*we
 		t.Fatalf("agent dial: %v", err)
 	}
 	fc := proto.NewFrameConn(ws)
+	dispatch := proto.NewDispatch(fc)
 	hello, _ := json.Marshal(map[string]string{"token": token, "pubkey": pubkey})
 	if err := fc.WriteFrame(ctx, proto.Frame{Type: proto.FrameAgentHello, JSON: hello}); err != nil {
 		t.Fatalf("agent-hello: %v", err)
 	}
-	f, err := fc.ReadFrame(ctx)
+	f, err := dispatch.ReadControl(ctx)
 	if err != nil || f.Type != proto.FrameReady {
 		t.Fatalf("agent ready frame = %+v, err %v", f, err)
 	}
@@ -130,7 +131,7 @@ func connectAgent(t *testing.T, srv *httptest.Server, token, pubkey string) (*we
 	if err := json.Unmarshal(f.JSON, &ready); err != nil {
 		t.Fatalf("decode ready: %v", err)
 	}
-	return ws, fc, ready
+	return ws, dispatch, ready
 }
 
 func TestWaitApprovedReturnsAgentPubkeyAndDeadline(t *testing.T) {

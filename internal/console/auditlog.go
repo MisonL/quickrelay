@@ -202,15 +202,16 @@ func (a *AuditLog) RecordCommandStart(sessionID string, payload json.RawMessage)
 	}, true)
 }
 
-// RecordCommandResult appends the deduplicated result record (best effort;
-// the command already ran).
-func (a *AuditLog) RecordCommandResult(sessionID string, payload json.RawMessage) {
+// RecordCommandResult appends the deduplicated result record. A nil return
+// is the precondition for the relay's result ack; a persistence failure is
+// reported so the host pauses before running the next command.
+func (a *AuditLog) RecordCommandResult(sessionID string, payload json.RawMessage) error {
 	var cmd struct {
 		ID   uint64 `json:"id"`
 		Exit int    `json:"exit"`
 	}
 	if err := json.Unmarshal(payload, &cmd); err != nil {
-		return
+		return fmt.Errorf("console: malformed command-result payload: %w", err)
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -218,9 +219,9 @@ func (a *AuditLog) RecordCommandResult(sessionID string, payload json.RawMessage
 		if exit != cmd.Exit {
 			_ = a.appendLine(auditLine{Kind: "console", Event: "command-result-conflict"}, false)
 		}
-		return
+		return nil
 	}
-	_ = a.appendLine(auditLine{
+	return a.appendLine(auditLine{
 		Kind:      "command-result",
 		SessionID: sessionID,
 		ID:        cmd.ID,

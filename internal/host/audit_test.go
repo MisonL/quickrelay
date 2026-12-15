@@ -45,7 +45,7 @@ func (f *fakeFC) snapshot() []proto.Frame {
 
 func newAuditTestConn() (*Conn, *fakeFC) {
 	fc := &fakeFC{}
-	return &Conn{fc: fc, acks: make(chan uint64, 8), auditSeen: make(chan string, 1)}, fc
+	return &Conn{fc: fc, acks: make(chan Ack, 8), auditSeen: make(chan string, 1)}, fc
 }
 
 func decodeAudit(t *testing.T, f proto.Frame) auditFrame {
@@ -86,14 +86,19 @@ func TestAuditGateWaitsForAckBeforeExecution(t *testing.T) {
 	case <-time.After(50 * time.Millisecond):
 	}
 
-	gate.Ack(7)
+	gate.Ack(7, "start")
 	select {
 	case res := <-beginReturned:
 		if !res.ok {
 			t.Fatal("begin reported failure after the relay ack")
 		}
 	}
-	gate.result(7, 0)
+	resultDone := make(chan bool, 1)
+	go func() { resultDone <- gate.result(7, 0) }()
+	deadline = time.Now().Add(time.Second)
+	for len(fc.snapshot()) < 2 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
 	frames = fc.snapshot()
 	if len(frames) != 2 {
 		t.Fatalf("frames after result = %d, want 2", len(frames))
@@ -101,6 +106,15 @@ func TestAuditGateWaitsForAckBeforeExecution(t *testing.T) {
 	result := decodeAudit(t, frames[1])
 	if result.Phase != "result" || result.ID != 7 || result.Exit != 0 {
 		t.Fatalf("result frame = %+v", result)
+	}
+	select {
+	case ok := <-resultDone:
+		t.Fatalf("result returned %v before the relay acked the result", ok)
+	default:
+	}
+	gate.Ack(7, "result")
+	if ok := <-resultDone; !ok {
+		t.Fatal("result reported failure after its ack")
 	}
 }
 
@@ -122,11 +136,11 @@ func TestAuditGateNoAckPausesCommands(t *testing.T) {
 	}
 
 	// A late ack proves the relay channel recovered and unpauses the gate.
-	gate.Ack(1)
+	gate.Ack(1, "start")
 	acked := make(chan struct{})
 	go func() {
 		time.Sleep(10 * time.Millisecond)
-		gate.Ack(4)
+		gate.Ack(4, "start")
 		close(acked)
 	}()
 	if !gate.begin(context.Background(), 4, "echo resumed") {
@@ -156,7 +170,12 @@ func TestAuditResultRetriesOnce(t *testing.T) {
 	fc.failWrites = 1
 	gate := newAuditGate(conn, time.Second)
 
-	gate.result(9, 4)
+	done := make(chan bool, 1)
+	go func() { done <- gate.result(9, 4) }()
+	deadline := time.Now().Add(time.Second)
+	for len(fc.snapshot()) == 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
 	frames := fc.snapshot()
 	if len(frames) != 1 {
 		t.Fatalf("result retry produced %d frames, want 1 successful write", len(frames))
@@ -164,6 +183,10 @@ func TestAuditResultRetriesOnce(t *testing.T) {
 	result := decodeAudit(t, frames[0])
 	if result.Phase != "result" || result.ID != 9 || result.Exit != 4 {
 		t.Fatalf("result frame = %+v", result)
+	}
+	gate.Ack(9, "result")
+	if ok := <-done; !ok {
+		t.Fatal("result reported failure after its ack")
 	}
 }
 
@@ -206,7 +229,7 @@ func TestAuditGatePausesAfterCmdError(t *testing.T) {
 		t.Fatal("begin did not abort after cmd-error")
 	}
 	// A late ack must not resume a gate stopped by cmd-error.
-	gate2.Ack(2)
+	gate2.Ack(2, "start")
 	if gate2.begin(context.Background(), 3, "echo blocked") {
 		t.Fatal("gate resumed after a cmd-error")
 	}
@@ -222,7 +245,7 @@ func TestAuditRunAcksPumpsRelayAcks(t *testing.T) {
 	done := make(chan bool, 1)
 	go func() { done <- gate.begin(context.Background(), 5, "echo acked") }()
 	time.Sleep(20 * time.Millisecond)
-	conn.acks <- 5
+	conn.acks <- Ack{ID: 5, Phase: "start"}
 	select {
 	case ok := <-done:
 		if !ok {
@@ -230,5 +253,61 @@ func TestAuditRunAcksPumpsRelayAcks(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("RunAcks did not deliver the acknowledgement")
+	}
+}
+
+func TestAuditResultBackpressure(t *testing.T) {
+	conn, fc := newAuditTestConn()
+	gate := newAuditGate(conn, 2*time.Second)
+
+	done := make(chan bool, 1)
+	go func() { done <- gate.begin(context.Background(), 1, "echo first") }()
+	deadline := time.Now().Add(time.Second)
+	for len(fc.snapshot()) == 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	gate.Ack(1, "start")
+	if ok := <-done; !ok {
+		t.Fatal("first command was not admitted")
+	}
+
+	resultDone := make(chan bool, 1)
+	go func() { resultDone <- gate.result(1, 0) }()
+	deadline = time.Now().Add(time.Second)
+	for len(fc.snapshot()) < 2 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if gate.begin(context.Background(), 2, "echo second") {
+		t.Fatal("gate admitted a command while the previous result was unacknowledged")
+	}
+	gate.Ack(1, "result")
+	if ok := <-resultDone; !ok {
+		t.Fatal("result was not acknowledged")
+	}
+	secondDone := make(chan bool, 1)
+	go func() { secondDone <- gate.begin(context.Background(), 2, "echo second") }()
+	deadline = time.Now().Add(time.Second)
+	for len(fc.snapshot()) < 3 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	gate.Ack(2, "start")
+	if ok := <-secondDone; !ok {
+		t.Fatal("gate did not admit the next command after the result ack")
+	}
+}
+
+func TestAuditResultWriteFailurePauses(t *testing.T) {
+	conn, fc := newAuditTestConn()
+	fc.failWrites = 2 // both result write attempts fail
+	gate := newAuditGate(conn, time.Second)
+
+	if gate.result(9, 0) {
+		t.Fatal("result reported success although every write failed")
+	}
+	if !gate.paused || !gate.hardPaused {
+		t.Fatal("gate should be hard-paused after a result write failure")
+	}
+	if gate.begin(context.Background(), 10, "echo blocked") {
+		t.Fatal("paused gate admitted a command")
 	}
 }

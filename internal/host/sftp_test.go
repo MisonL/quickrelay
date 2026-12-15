@@ -1,7 +1,6 @@
 package host
 
 import (
-	"context"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -17,14 +16,13 @@ import (
 
 func dialSFTP(t *testing.T, rig *secureRig) *sftp.Client {
 	t.Helper()
-	stream := &agentStream{fc: rig.agentFC, ctx: context.Background()}
 	cfg := &ssh.ClientConfig{
 		User:            "operator",
 		Auth:            []ssh.AuthMethod{ssh.PublicKeys(rig.signer)},
 		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
 		Timeout:         5 * time.Second,
 	}
-	sshConn, chans, reqs, err := ssh.NewClientConn(stream, "quickrelay", cfg)
+	sshConn, chans, reqs, err := ssh.NewClientConn(rig.agentD.Stream(), "quickrelay", cfg)
 	if err != nil {
 		t.Fatalf("ssh handshake: %v", err)
 	}

@@ -7,7 +7,6 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"errors"
-	"net"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -27,9 +26,9 @@ import (
 
 type ackAudit struct{}
 
-func (ackAudit) RecordCommandStart(string, json.RawMessage) error { return nil }
-func (ackAudit) RecordCommandResult(string, json.RawMessage)      {}
-func (ackAudit) RecordCommandUnknown(string, uint64)              {}
+func (ackAudit) RecordCommandStart(string, json.RawMessage) error  { return nil }
+func (ackAudit) RecordCommandResult(string, json.RawMessage) error { return nil }
+func (ackAudit) RecordCommandUnknown(string, uint64)               {}
 
 type chain struct {
 	store  *relay.Store
@@ -201,51 +200,6 @@ func rawHostKey(t *testing.T) (ssh.Signer, string) {
 	return signer, strings.TrimSpace(string(ssh.MarshalAuthorizedKey(sshPub)))
 }
 
-type wsNetConn struct {
-	fc  proto.FrameConn
-	ctx context.Context
-	buf []byte
-}
-
-func (c *wsNetConn) Read(p []byte) (int, error) {
-	for {
-		if len(c.buf) > 0 {
-			n := copy(p, c.buf)
-			c.buf = c.buf[n:]
-			return n, nil
-		}
-		f, err := c.fc.ReadFrame(c.ctx)
-		if err != nil {
-			return 0, err
-		}
-		if f.Type == proto.FrameClose {
-			return 0, errors.New("relay closed")
-		}
-		if len(f.Binary) > 0 {
-			c.buf = f.Binary
-		}
-	}
-}
-
-func (c *wsNetConn) Write(p []byte) (int, error) {
-	if err := c.fc.WriteFrame(c.ctx, proto.Frame{Binary: p}); err != nil {
-		return 0, err
-	}
-	return len(p), nil
-}
-
-func (c *wsNetConn) Close() error                     { return nil }
-func (c *wsNetConn) LocalAddr() net.Addr              { return hostAddr{} }
-func (c *wsNetConn) RemoteAddr() net.Addr             { return hostAddr{} }
-func (c *wsNetConn) SetDeadline(time.Time) error      { return nil }
-func (c *wsNetConn) SetReadDeadline(time.Time) error  { return nil }
-func (c *wsNetConn) SetWriteDeadline(time.Time) error { return nil }
-
-type hostAddr struct{}
-
-func (hostAddr) Network() string { return "websocket" }
-func (hostAddr) String() string  { return "test-host" }
-
 func TestHostKeyMismatchAbortsBeforeCommands(t *testing.T) {
 	st := relay.NewStore(relay.Config{SessionTTL: time.Minute, TokenTTL: time.Minute, RegisterBurst: 100})
 	mux := relay.NewHandler(st, ackAudit{})
@@ -266,13 +220,14 @@ func TestHostKeyMismatchAbortsBeforeCommands(t *testing.T) {
 	}
 	defer ws.Close(websocket.StatusNormalClosure, "")
 	fc := proto.NewFrameConn(ws)
+	dispatch := proto.NewDispatch(fc)
 	hello, _ := json.Marshal(map[string]string{
 		"hostname": "decoy", "os": "windows", "arch": "amd64", "version": "test", "host_pubkey": decoyPubkey,
 	})
 	if err := fc.WriteFrame(ctx, proto.Frame{Type: proto.FrameHello, JSON: hello}); err != nil {
 		t.Fatalf("raw hello: %v", err)
 	}
-	f, err := fc.ReadFrame(ctx)
+	f, err := dispatch.ReadControl(ctx)
 	if err != nil || f.Type != proto.FrameRegistered {
 		t.Fatalf("raw registered = %+v, err %v", f, err)
 	}
@@ -290,27 +245,23 @@ func TestHostKeyMismatchAbortsBeforeCommands(t *testing.T) {
 
 	var shellStarted atomic.Bool
 	go func() {
-		stream := &wsNetConn{fc: fc, ctx: ctx}
 		// The real host serves SSH only after the relay forwards the agent
 		// key; the first server banner must therefore come after the agent is
 		// attached, or the relay has nobody to forward it to.
 		for {
-			f, err := fc.ReadFrame(ctx)
+			f, err := dispatch.ReadControl(ctx)
 			if err != nil {
 				return
 			}
 			if f.Type == proto.FrameAgentPubkey {
 				break
 			}
-			if f.Type == proto.FrameData {
-				stream.buf = append(stream.buf, f.Binary...)
-			}
 		}
 		cfg := &ssh.ServerConfig{PublicKeyCallback: func(ssh.ConnMetadata, ssh.PublicKey) (*ssh.Permissions, error) {
 			return nil, nil
 		}}
 		cfg.AddHostKey(servedKey)
-		conn, chans, reqs, err := ssh.NewServerConn(stream, cfg)
+		conn, chans, reqs, err := ssh.NewServerConn(dispatch.Stream(), cfg)
 		if err != nil {
 			return
 		}

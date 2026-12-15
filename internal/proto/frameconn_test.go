@@ -2,154 +2,160 @@ package proto
 
 import (
 	"context"
-	"errors"
-	"io"
+	"crypto/ed25519"
+	"crypto/rand"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/coder/websocket"
+	"golang.org/x/crypto/ssh"
 )
 
-// scriptedFC is an in-memory FrameConn for stream adapter tests.
-type scriptedFC struct {
-	mu       sync.Mutex
-	frames   []Frame
-	index    int
-	writes   []Frame
-	closes   []string
-	blocked  bool
-	readDone chan struct{}
+// memoryFrameConn is one end of a duplex in-memory FrameConn pair. Frames
+// written on one end are read on the other, preserving control/binary type.
+type memoryFrameConn struct {
+	in       chan Frame
+	out      chan Frame
+	once     sync.Once
+	closed   chan struct{}
+	closeErr error
 }
 
-func (f *scriptedFC) ReadFrame(ctx context.Context) (Frame, error) {
-	if f.blocked {
-		<-ctx.Done()
+func newMemoryPair() (*memoryFrameConn, *memoryFrameConn) {
+	aToB := make(chan Frame, 32)
+	bToA := make(chan Frame, 32)
+	a := &memoryFrameConn{in: bToA, out: aToB, closed: make(chan struct{})}
+	b := &memoryFrameConn{in: aToB, out: bToA, closed: make(chan struct{})}
+	return a, b
+}
+
+func (c *memoryFrameConn) ReadFrame(ctx context.Context) (Frame, error) {
+	select {
+	case f, ok := <-c.in:
+		if !ok {
+			return Frame{}, context.Canceled
+		}
+		return f, nil
+	case <-c.closed:
+		return Frame{}, context.Canceled
+	case <-ctx.Done():
 		return Frame{}, ctx.Err()
 	}
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if f.index >= len(f.frames) {
-		return Frame{}, io.EOF
-	}
-	fr := f.frames[f.index]
-	f.index++
-	return fr, nil
 }
 
-func (f *scriptedFC) WriteFrame(ctx context.Context, fr Frame) error {
-	if err := ctx.Err(); err != nil {
-		return err
+func (c *memoryFrameConn) WriteFrame(ctx context.Context, f Frame) error {
+	if f.Binary != nil {
+		f.Binary = append([]byte(nil), f.Binary...)
 	}
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.writes = append(f.writes, fr)
-	return nil
-}
-
-func (f *scriptedFC) Close(reason string) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.closes = append(f.closes, reason)
-	return nil
-}
-
-func (f *scriptedFC) written() []Frame {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return append([]Frame(nil), f.writes...)
-}
-
-func TestBinaryStreamReadsAcrossFrames(t *testing.T) {
-	fc := &scriptedFC{frames: []Frame{
-		{Type: FrameData, Binary: []byte("abc")},
-		{Type: FramePing},
-		{Type: FrameData, Binary: []byte("defg")},
-		{Type: FrameClose, JSON: []byte(`{"reason":"bye"}`)},
-	}}
-	stream := NewBinaryStream(fc)
-	got, err := io.ReadAll(stream)
-	if err != nil {
-		t.Fatalf("ReadAll: %v", err)
-	}
-	if string(got) != "abcdefg" {
-		t.Fatalf("spliced stream = %q, want %q", got, "abcdefg")
-	}
-
-	// A short read must not lose the rest of the current frame.
-	fc2 := &scriptedFC{frames: []Frame{{Type: FrameData, Binary: []byte("hello")}}}
-	stream2 := NewBinaryStream(fc2)
-	buf := make([]byte, 2)
-	n, err := stream2.Read(buf)
-	if err != nil || string(buf[:n]) != "he" {
-		t.Fatalf("first short read = %q, %v", buf[:n], err)
-	}
-	n, err = stream2.Read(buf)
-	if err != nil || string(buf[:n]) != "ll" {
-		t.Fatalf("second short read = %q, %v", buf[:n], err)
-	}
-}
-
-func TestBinaryStreamWriteSplitsFrames(t *testing.T) {
-	fc := &scriptedFC{}
-	stream := NewBinaryStream(fc).(*BinaryStream)
-	stream.chunkSize = 4
-	payload := []byte("abcdefghij")
-	n, err := stream.Write(payload)
-	if err != nil || n != len(payload) {
-		t.Fatalf("Write = %d, %v", n, err)
-	}
-	frames := fc.written()
-	if len(frames) != 3 {
-		t.Fatalf("wrote %d frames, want 3", len(frames))
-	}
-	var joined []byte
-	for _, f := range frames {
-		if f.Type != "" && f.Type != FrameData {
-			t.Fatalf("binary stream wrote control type %q", f.Type)
-		}
-		joined = append(joined, f.Binary...)
-	}
-	if string(joined) != string(payload) {
-		t.Fatalf("frames joined = %q", joined)
-	}
-}
-
-func TestBinaryStreamCloseAndContextCancel(t *testing.T) {
-	fc := &scriptedFC{blocked: true}
-	ctx, cancel := context.WithCancel(context.Background())
-	stream := NewBinaryStreamContext(ctx, fc)
-	errCh := make(chan error, 1)
-	go func() {
-		_, err := stream.Read(make([]byte, 4))
-		errCh <- err
-	}()
-	cancel()
 	select {
-	case err := <-errCh:
-		if !errors.Is(err, io.EOF) {
-			t.Fatalf("Read after context cancel = %v, want io.EOF", err)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("Read did not return after the parent context was canceled")
+	case c.out <- f:
+		return nil
+	case <-c.closed:
+		return context.Canceled
+	case <-ctx.Done():
+		return ctx.Err()
 	}
-	fc.mu.Lock()
-	if len(fc.closes) != 1 || fc.closes[0] != "stream-closed" {
-		t.Fatalf("closes = %v, want one stream-closed", fc.closes)
-	}
-	fc.mu.Unlock()
-
-	// Close is idempotent at the FrameConn level.
-	_ = stream.Close()
-	fc.mu.Lock()
-	if len(fc.closes) != 1 {
-		t.Fatalf("Close ran %d times, want once", len(fc.closes))
-	}
-	fc.mu.Unlock()
 }
 
-func TestBinaryStreamCloseFrameIsEOF(t *testing.T) {
-	fc := &scriptedFC{frames: []Frame{{Type: FrameClose, JSON: []byte(`{"reason":"ttl"}`)}}}
-	stream := NewBinaryStream(fc)
-	if _, err := stream.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
-		t.Fatalf("Read of a close frame = %v, want io.EOF", err)
+func (c *memoryFrameConn) Close(reason string) error {
+	c.once.Do(func() {
+		close(c.closed)
+		close(c.out)
+	})
+	return nil
+}
+
+// TestSSHOverDispatchStreams runs a real SSH handshake through the public
+// Dispatch.Stream net.Conn on both ends.
+func TestSSHOverDispatchStreams(t *testing.T) {
+	a, b := newMemoryPair()
+	dClient := NewDispatch(a)
+	dServer := NewDispatch(b)
+	t.Cleanup(func() {
+		_ = dClient.Close()
+		_ = dServer.Close()
+	})
+
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("host key: %v", err)
+	}
+	hostSigner, err := ssh.NewSignerFromKey(priv)
+	if err != nil {
+		t.Fatalf("host signer: %v", err)
+	}
+	if _, err := ssh.NewPublicKey(pub); err != nil {
+		t.Fatalf("host public: %v", err)
+	}
+
+	serverErr := make(chan error, 1)
+	go func() {
+		cfg := &ssh.ServerConfig{NoClientAuth: true}
+		cfg.AddHostKey(hostSigner)
+		conn, chans, reqs, err := ssh.NewServerConn(dServer.Stream(), cfg)
+		if err != nil {
+			serverErr <- err
+			return
+		}
+		go ssh.DiscardRequests(reqs)
+		go func() {
+			for range chans {
+			}
+		}()
+		serverErr <- conn.Close()
+	}()
+
+	clientCfg := &ssh.ClientConfig{
+		User:            "probe",
+		HostKeyCallback: func(string, net.Addr, ssh.PublicKey) error { return nil },
+		Timeout:         5 * time.Second,
+	}
+	client, chans, reqs, err := ssh.NewClientConn(dClient.Stream(), "quickrelay", clientCfg)
+	if err != nil {
+		t.Fatalf("client handshake: %v", err)
+	}
+	go ssh.DiscardRequests(reqs)
+	go func() {
+		for range chans {
+		}
+	}()
+	_ = client.Close()
+	select {
+	case <-serverErr:
+	case <-time.After(5 * time.Second):
+		t.Fatal("server did not return after client close")
+	}
+}
+
+// TestInboundBinaryFrameLimit proves the 1 MiB protocol ceiling is applied
+// by the WebSocket layer before the oversized message can be buffered.
+func TestInboundBinaryFrameLimit(t *testing.T) {
+	oversized := make([]byte, MaxBinaryFrame+1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ws, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = ws.Write(ctx, websocket.MessageBinary, oversized)
+		_ = ws.Close(websocket.StatusNormalClosure, "")
+	}))
+	defer srv.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	ws, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(srv.URL, "http"), nil)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer ws.Close(websocket.StatusNormalClosure, "")
+	if _, err := NewFrameConn(ws).ReadFrame(ctx); err == nil {
+		t.Fatal("ReadFrame accepted an inbound frame above the 1 MiB ceiling")
 	}
 }

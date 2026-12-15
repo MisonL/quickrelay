@@ -582,3 +582,51 @@ func TestIssueNewLinkRejectsExpiredApprovedSession(t *testing.T) {
 		t.Fatalf("IssueNewLink on an expired session = %v, want ErrInvalidState", err)
 	}
 }
+
+func TestExpiredPendingReapedLazilyOnRegister(t *testing.T) {
+	clock := newFakeClock()
+	cfg := testConfig()
+	cfg.Now = clock.Now
+	cfg.CodeTTL = time.Minute
+	cfg.MaxPending = 1
+	cfg.JanitorInterval = time.Hour // isolate lazy reaping from the background janitor
+	st := NewStore(cfg)
+	defer st.Stop()
+
+	first := mustRegister(t, st, (&infoBuilder{}).next())
+	clock.Advance(2 * time.Minute)
+
+	second, err := st.Register((&infoBuilder{}).next())
+	if err != nil {
+		t.Fatalf("Register after the pending code expired = %v, want success", err)
+	}
+	got, _ := st.Get(first.ID)
+	if got.State != StateClosed || got.CloseReason != "code-expired" {
+		t.Fatalf("expired pending = %+v, want closed/code-expired", got)
+	}
+	pending := st.Pending()
+	if len(pending) != 1 || pending[0].ID != second.ID {
+		t.Fatalf("Pending = %+v, want only the new session", pending)
+	}
+}
+
+func TestExpiredPendingReapedLazilyOnPendingList(t *testing.T) {
+	clock := newFakeClock()
+	cfg := testConfig()
+	cfg.Now = clock.Now
+	cfg.CodeTTL = time.Minute
+	cfg.JanitorInterval = time.Hour
+	st := NewStore(cfg)
+	defer st.Stop()
+
+	sess := mustRegister(t, st, (&infoBuilder{}).next())
+	clock.Advance(2 * time.Minute)
+
+	if pending := st.Pending(); len(pending) != 0 {
+		t.Fatalf("Pending still lists expired sessions: %+v", pending)
+	}
+	got, _ := st.Get(sess.ID)
+	if got.State != StateClosed || got.CloseReason != "code-expired" {
+		t.Fatalf("expired pending after listing = %+v", got)
+	}
+}

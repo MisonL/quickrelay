@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -21,7 +22,7 @@ import (
 // host. A start that cannot be persisted produces a cmd-error control frame.
 type AuditWriter interface {
 	RecordCommandStart(sessionID string, payload json.RawMessage) error
-	RecordCommandResult(sessionID string, payload json.RawMessage)
+	RecordCommandResult(sessionID string, payload json.RawMessage) error
 	RecordCommandUnknown(sessionID string, commandID uint64)
 }
 
@@ -88,16 +89,28 @@ type Handler struct {
 	logger   *log.Logger
 }
 
-// peer is one live WebSocket connection (host or agent).
+// peer is one live WebSocket connection (host or agent). Its Dispatch is the
+// only reader; control frames come from Control() and SSH bytes from
+// Stream().
 type peer struct {
-	id string
-	fc proto.FrameConn
+	id       string
+	fc       proto.FrameConn
+	dispatch *proto.Dispatch
 }
 
-func newPeer(id string, fc proto.FrameConn) *peer { return &peer{id: id, fc: fc} }
+func newPeer(id string, fc proto.FrameConn, dispatch *proto.Dispatch) *peer {
+	return &peer{id: id, fc: fc, dispatch: dispatch}
+}
 
+func (p *peer) stream() net.Conn { return p.dispatch.Stream() }
+
+// close tells the peer why the session ended and then shuts the stream down.
 func (p *peer) close(reason string) {
-	_ = p.fc.Close(reason)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	raw, _ := json.Marshal(closeInfo{Reason: reason})
+	_ = p.dispatch.SendControl(ctx, proto.Frame{Type: proto.FrameClose, JSON: raw})
+	cancel()
+	_ = p.dispatch.Close()
 }
 
 type hostHello struct {
@@ -130,7 +143,8 @@ type pubkeyPayload struct {
 }
 
 type ackPayload struct {
-	ID uint64 `json:"id"`
+	ID    uint64 `json:"id"`
+	Phase string `json:"phase,omitempty"`
 }
 
 type cmdAuditPayload struct {
@@ -157,13 +171,14 @@ func (h *Handler) handleHost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	fc := proto.NewFrameConn(ws)
-	p := newPeer("", fc)
 	runCtx, cancel := context.WithCancel(context.Background())
+	dispatch := proto.NewDispatch(fc)
+	p := newPeer("", fc, dispatch)
 	defer cancel()
 	defer p.close("host-closed")
 
 	hsCtx, cancelHS := context.WithTimeout(runCtx, h.cfg.HandshakeTimeout)
-	f, err := fc.ReadFrame(hsCtx)
+	f, err := dispatch.ReadControl(hsCtx)
 	cancelHS()
 	if err != nil {
 		return
@@ -201,7 +216,7 @@ func (h *Handler) handleHost(w http.ResponseWriter, r *http.Request) {
 
 	regRaw, _ := json.Marshal(registeredPayload{Code: sess.Code, SessionID: sess.ID})
 	writeCtx, cancelWrite := context.WithTimeout(runCtx, 10*time.Second)
-	err = fc.WriteFrame(writeCtx, proto.Frame{Type: proto.FrameRegistered, JSON: regRaw})
+	err = dispatch.SendControl(writeCtx, proto.Frame{Type: proto.FrameRegistered, JSON: regRaw})
 	cancelWrite()
 	if err != nil {
 		h.hostGone(sess.ID, p)
@@ -211,14 +226,12 @@ func (h *Handler) handleHost(w http.ResponseWriter, r *http.Request) {
 	go heartbeat(runCtx, p)
 
 	for {
-		f, err := fc.ReadFrame(runCtx)
+		f, err := dispatch.ReadControl(runCtx)
 		if err != nil {
 			h.hostGone(sess.ID, p)
 			return
 		}
 		switch f.Type {
-		case proto.FrameData:
-			h.forwardToAgent(sess.ID, f)
 		case proto.FrameCmd:
 			h.handleAuditFrame(sess.ID, p, runCtx, f.JSON)
 		case proto.FrameClose:
@@ -239,13 +252,14 @@ func (h *Handler) handleAgent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	fc := proto.NewFrameConn(ws)
-	p := newPeer("", fc)
 	runCtx, cancel := context.WithCancel(context.Background())
+	dispatch := proto.NewDispatch(fc)
+	p := newPeer("", fc, dispatch)
 	defer cancel()
 	defer p.close("agent-closed")
 
 	hsCtx, cancelHS := context.WithTimeout(runCtx, h.cfg.HandshakeTimeout)
-	f, err := fc.ReadFrame(hsCtx)
+	f, err := dispatch.ReadControl(hsCtx)
 	cancelHS()
 	if err != nil {
 		return
@@ -279,7 +293,7 @@ func (h *Handler) handleAgent(w http.ResponseWriter, r *http.Request) {
 		Deadline:   sess.Deadline.UTC().Format(time.RFC3339),
 	})
 	writeCtx, cancelWrite := context.WithTimeout(runCtx, 10*time.Second)
-	err = fc.WriteFrame(writeCtx, proto.Frame{Type: proto.FrameReady, JSON: readyRaw})
+	err = dispatch.SendControl(writeCtx, proto.Frame{Type: proto.FrameReady, JSON: readyRaw})
 	cancelWrite()
 	if err != nil {
 		h.agentGone(sess.ID, p)
@@ -300,21 +314,42 @@ func (h *Handler) handleAgent(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	if host == nil {
+		h.agentGone(sess.ID, p)
+		return
+	}
+	go h.bridge(sess.ID, host, p)
+
 	go heartbeat(runCtx, p)
 	for {
-		f, err := fc.ReadFrame(runCtx)
+		f, err := dispatch.ReadControl(runCtx)
 		if err != nil {
 			h.agentGone(sess.ID, p)
 			return
 		}
-		switch f.Type {
-		case proto.FrameData:
-			h.forwardToHost(sess.ID, f)
-		case proto.FrameClose:
+		if f.Type == proto.FrameClose {
 			h.agentGone(sess.ID, p)
 			return
 		}
 	}
+}
+
+// bridge copies SSH bytes in both directions between the two Dispatch
+// streams. A finished copy tears the session down: there is no reconnect and
+// no half-open tunnel.
+func (h *Handler) bridge(sessionID string, host, agent *peer) {
+	done := make(chan struct{}, 2)
+	go func() {
+		_, _ = io.Copy(agent.stream(), host.stream())
+		h.hostGone(sessionID, host)
+		done <- struct{}{}
+	}()
+	go func() {
+		_, _ = io.Copy(host.stream(), agent.stream())
+		h.agentGone(sessionID, agent)
+		done <- struct{}{}
+	}()
+	<-done
 }
 
 // handleAuditFrame implements the relay side of the two-phase audit: a start
@@ -340,17 +375,24 @@ func (h *Handler) handleAuditFrame(sessionID string, p *peer, ctx context.Contex
 		}
 		h.pending[sessionID][cmd.ID] = struct{}{}
 		h.mu.Unlock()
-		ackRaw, _ := json.Marshal(ackPayload{ID: cmd.ID})
+		ackRaw, _ := json.Marshal(ackPayload{ID: cmd.ID, Phase: "start"})
 		_ = writePeer(ctx, p, proto.Frame{Type: proto.FrameAck, JSON: ackRaw})
 	case "result":
 		if h.cfg.Audit != nil {
-			h.cfg.Audit.RecordCommandResult(sessionID, raw)
+			if err := h.cfg.Audit.RecordCommandResult(sessionID, raw); err != nil {
+				h.logger.Printf("relay: audit result failed for session %s: %v", Fingerprint(sessionID), err)
+				reason, _ := json.Marshal(map[string]string{"reason": "audit-unavailable"})
+				_ = writePeer(ctx, p, proto.Frame{Type: proto.FrameCmdError, JSON: reason})
+				return
+			}
 		}
 		h.mu.Lock()
 		if m := h.pending[sessionID]; m != nil {
 			delete(m, cmd.ID)
 		}
 		h.mu.Unlock()
+		ackRaw, _ := json.Marshal(ackPayload{ID: cmd.ID, Phase: "result"})
+		_ = writePeer(ctx, p, proto.Frame{Type: proto.FrameAck, JSON: ackRaw})
 	}
 }
 
@@ -407,38 +449,10 @@ func (h *Handler) teardown(sessionID, reason string) {
 	}
 }
 
-func (h *Handler) forwardToAgent(sessionID string, f proto.Frame) {
-	h.mu.Lock()
-	dst := h.agents[sessionID]
-	h.mu.Unlock()
-	h.forward(dst, f)
-}
-
-func (h *Handler) forwardToHost(sessionID string, f proto.Frame) {
-	h.mu.Lock()
-	dst := h.hosts[sessionID]
-	h.mu.Unlock()
-	h.forward(dst, f)
-}
-
-// forward bridges one binary frame; a slow or dead peer tears the session
-// down rather than buffering without bound.
-func (h *Handler) forward(dst *peer, f proto.Frame) {
-	if dst == nil {
-		return
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	err := dst.fc.WriteFrame(ctx, f)
-	cancel()
-	if err != nil {
-		dst.close("bridge-error")
-	}
-}
-
 func writePeer(ctx context.Context, p *peer, f proto.Frame) error {
 	writeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	return p.fc.WriteFrame(writeCtx, f)
+	return p.dispatch.SendControl(writeCtx, f)
 }
 
 // heartbeat sends an application-level ping every 30 seconds so idle
@@ -452,7 +466,7 @@ func heartbeat(ctx context.Context, p *peer) {
 			return
 		case <-ticker.C:
 			pingCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-			err := p.fc.WriteFrame(pingCtx, proto.Frame{Type: proto.FramePing})
+			err := p.dispatch.SendControl(pingCtx, proto.Frame{Type: proto.FramePing})
 			cancel()
 			if err != nil {
 				p.close("heartbeat-timeout")

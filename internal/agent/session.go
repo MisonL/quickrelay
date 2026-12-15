@@ -35,11 +35,12 @@ var ErrHostKeyMismatch = errors.New("agent: host key does not match the relay-fo
 // Session is one connected operator session: an SSH client over the relay
 // bridge plus the persistent shell channel it drives.
 type Session struct {
-	fc     proto.FrameConn
-	stream io.ReadWriteCloser
-	client *ssh.Client
-	sftp   *sftp.Client
-	shell  *ssh.Session
+	fc      proto.FrameConn
+	streams *proto.Dispatch
+	stream  net.Conn
+	client  *ssh.Client
+	sftp    *sftp.Client
+	shell   *ssh.Session
 
 	in     io.WriteCloser
 	reader *bufio.Reader
@@ -48,10 +49,9 @@ type Session struct {
 	// persistent shell.
 	Fresh bool
 
-	mu     sync.Mutex
-	seq    uint64
-	stop   sync.Once
-	cancel context.CancelFunc
+	mu   sync.Mutex
+	seq  uint64
+	stop sync.Once
 }
 
 type readyPayload struct {
@@ -137,54 +137,47 @@ func Connect(ctx context.Context, remoteURL string) (*Session, error) {
 		return nil, fmt.Errorf("agent: dial relay: %w", err)
 	}
 	fc := proto.NewFrameConn(ws)
+	dispatch := proto.NewDispatch(fc)
+	owned := false
+	defer func() {
+		if !owned {
+			_ = dispatch.Close()
+		}
+	}()
 
 	signer, authKey, err := newEphemeralKey()
 	if err != nil {
-		_ = fc.Close("")
 		return nil, err
 	}
 
 	hsCtx, cancelHS := context.WithTimeout(ctx, 10*time.Second)
 	defer cancelHS()
 	hello, _ := json.Marshal(map[string]string{"token": token, "pubkey": authKey})
-	if err := fc.WriteFrame(hsCtx, proto.Frame{Type: proto.FrameAgentHello, JSON: hello}); err != nil {
-		_ = fc.Close("auth-write-failed")
+	if err := dispatch.SendControl(hsCtx, proto.Frame{Type: proto.FrameAgentHello, JSON: hello}); err != nil {
 		return nil, fmt.Errorf("agent: send agent-hello: %w", err)
 	}
-	f, err := fc.ReadFrame(hsCtx)
+	f, err := dispatch.ReadControl(hsCtx)
 	if err != nil {
-		_ = fc.Close("")
 		return nil, fmt.Errorf("agent: read ready: %w", err)
 	}
 	if f.Type == proto.FrameClose {
 		var cp closePayload
 		_ = json.Unmarshal(f.JSON, &cp)
-		_ = fc.Close("")
 		return nil, fmt.Errorf("%w: %s", ErrTokenRejected, cp.Reason)
 	}
 	if f.Type != proto.FrameReady {
-		_ = fc.Close("unexpected-frame")
 		return nil, fmt.Errorf("agent: relay sent %q, want %q", f.Type, proto.FrameReady)
 	}
 	var ready readyPayload
 	if err := json.Unmarshal(f.JSON, &ready); err != nil || ready.HostPubkey == "" {
-		_ = fc.Close("bad-ready")
 		return nil, fmt.Errorf("agent: ready frame lacks the host public key: %v", err)
 	}
 	pinned, _, _, _, err := ssh.ParseAuthorizedKey([]byte(ready.HostPubkey))
 	if err != nil {
-		_ = fc.Close("bad-host-key")
 		return nil, fmt.Errorf("agent: parse host public key: %w", err)
 	}
 
-	streamCtx, streamCancel := context.WithCancel(context.Background())
-	stream := streamNetConn{proto.NewBinaryStreamContext(streamCtx, fc)}
-	streamOwned := false
-	defer func() {
-		if !streamOwned {
-			streamCancel()
-		}
-	}()
+	stream := dispatch.Stream()
 	sshCfg := &ssh.ClientConfig{
 		User: "quickrelay-agent",
 		Auth: []ssh.AuthMethod{ssh.PublicKeys(signer)},
@@ -198,7 +191,6 @@ func Connect(ctx context.Context, remoteURL string) (*Session, error) {
 	}
 	sshConn, chans, reqs, err := ssh.NewClientConn(stream, "quickrelay", sshCfg)
 	if err != nil {
-		_ = fc.Close("ssh-handshake-failed")
 		if errors.Is(err, ErrHostKeyMismatch) {
 			return nil, err
 		}
@@ -239,35 +231,18 @@ func Connect(ctx context.Context, remoteURL string) (*Session, error) {
 		return nil, fmt.Errorf("agent: request shell: %w", err)
 	}
 
-	streamOwned = true
+	owned = true
 	return &Session{
-		fc:     fc,
-		stream: stream,
-		client: client,
-		sftp:   sftpClient,
-		shell:  shell,
-		in:     stdin,
-		reader: bufio.NewReader(stdoutPipe),
-		cancel: streamCancel,
+		fc:      fc,
+		streams: dispatch,
+		stream:  stream,
+		client:  client,
+		sftp:    sftpClient,
+		shell:   shell,
+		in:      stdin,
+		reader:  bufio.NewReader(stdoutPipe),
 	}, nil
 }
-
-// streamNetConn gives the SSH client the net.Conn shape it requires while the
-// byte-stream splicing stays in proto.BinaryStream.
-type streamNetConn struct {
-	io.ReadWriteCloser
-}
-
-func (streamNetConn) LocalAddr() net.Addr                { return wsAddr{} }
-func (streamNetConn) RemoteAddr() net.Addr               { return wsAddr{} }
-func (streamNetConn) SetDeadline(t time.Time) error      { return nil }
-func (streamNetConn) SetReadDeadline(t time.Time) error  { return nil }
-func (streamNetConn) SetWriteDeadline(t time.Time) error { return nil }
-
-type wsAddr struct{}
-
-func (wsAddr) Network() string { return "websocket" }
-func (wsAddr) String() string  { return "quickrelay" }
 
 func equalPublicKeys(a, b ssh.PublicKey) bool {
 	return string(a.Marshal()) == string(b.Marshal())
@@ -351,14 +326,11 @@ func (s *Session) Close() {
 		if s.sftp != nil {
 			_ = s.sftp.Close()
 		}
-		if s.cancel != nil {
-			s.cancel()
-		}
 		if s.client != nil {
 			_ = s.client.Close()
 		}
-		if s.stream != nil {
-			_ = s.stream.Close()
+		if s.streams != nil {
+			_ = s.streams.Close()
 		}
 		if s.fc != nil {
 			_ = s.fc.Close("agent-exit")
