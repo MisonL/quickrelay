@@ -46,6 +46,35 @@ type Config struct {
 // ErrConnClosed reports that the relay connection ended before approval.
 var ErrConnClosed = errors.New("host: connection to relay closed")
 
+// RelayCloseError reports that the relay closed the session and carries the
+// relay's wire-level close reason (for example "code-expired").
+type RelayCloseError struct {
+	Reason string
+}
+
+func (e *RelayCloseError) Error() string {
+	return "host: relay closed the session: " + e.Reason
+}
+
+// CloseNotice renders the end of a session for the person running host.
+// Known relay close reasons get a Chinese next-step hint; anything else keeps
+// the original error text unchanged.
+func CloseNotice(err error) string {
+	var closed *RelayCloseError
+	if errors.As(err, &closed) {
+		switch closed.Reason {
+		case "code-expired":
+			return "配对码已过期（有效期 10 分钟），请重新运行本程序获取新配对码。"
+		case "agent-lost":
+			return "运维端已断开，会话结束。"
+		}
+	}
+	if err == nil {
+		return ""
+	}
+	return err.Error()
+}
+
 // Approval is what the relay forwards once an agent is admitted.
 type Approval struct {
 	Pubkey   string
@@ -349,7 +378,7 @@ func (c *Conn) readLoop() {
 		case proto.FrameClose:
 			var cp closePayload
 			_ = json.Unmarshal(f.JSON, &cp)
-			c.setErr(fmt.Errorf("host: relay closed the session: %s", cp.Reason))
+			c.setErr(&RelayCloseError{Reason: cp.Reason})
 			return
 		}
 	}

@@ -94,11 +94,11 @@ func run(args []string, stdout, stderr io.Writer) int {
 		Logger:       log.New(stderr, "host: ", log.LstdFlags),
 	})
 	if err != nil && ctx.Err() == nil {
-		fmt.Fprintln(stderr, "host: "+err.Error())
+		fmt.Fprintln(stderr, "host: "+host.CloseNotice(err))
 		return 1
 	}
 	if reason := conn.Err(); reason != nil {
-		fmt.Fprintln(stdout, "会话已结束："+reason.Error())
+		fmt.Fprintln(stdout, "会话已结束："+host.CloseNotice(reason))
 	} else {
 		fmt.Fprintln(stdout, "会话已结束，本程序退出。")
 	}

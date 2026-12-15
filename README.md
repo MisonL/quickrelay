@@ -29,6 +29,8 @@ go build -o agent ./cmd/agent && ./agent connect 'http://localhost:8080/#token=<
 
 批准后 Agent 进入 REPL：`exec <命令>`、`push <本地> <远程>`、`pull <远程> <本地>`、`quit`。一次性进程用连接级 `agent connect ... --fresh`，或在 JSON 请求里写 `{"op":"exec","fresh":true,"cmd":"..."}`；裸行糖不支持 `--fresh`。远程链接一次性有效，会话默认 30 分钟后自动拆除；任一端断线立即拆除，没有重连窗口。
 
+局域网内想跳过 Docker 直接试跑，按 [`docs/deploy-lan.md`](docs/deploy-lan.md) 用 `build.sh` 构建、systemd 常驻，并把内网地址烧进 host；同一套步骤包含端口冲突处理与端到端验收清单。
+
 ## 架构
 
 ```mermaid
@@ -43,6 +45,17 @@ flowchart LR
 - host 在用户机内嵌 SSH server，通道内是管理员 shell；SSH 载荷在正常转发时端到端加密，relay 只做字节桥接，不解析命令内容。host 与 agent 各生成临时 ed25519 密钥：host 公钥在注册时绑定会话，agent 通过 `ready` 帧拿到并严格执行 HostKeyCallback，不匹配就不打开命令通道。
 - 授权链路：控制台管理员口令 -> 输入配对码批准 -> 一次性远程链接（短期 token，走首帧提交）-> Agent 零密钥接入。
 - 审计落在服务端 `data/audit.jsonl`（会话事件、控制台操作、命令 start/result 两阶段记录），写盘并 fsync 后才回 ack；未确认时 host 暂停执行命令，断线中断的命令记为「结果未知」。用户机本地零残留。
+
+## 审计记录
+
+审计文件是 `<data-dir>/audit.jsonl`（默认 `data/audit.jsonl`），每行一个 JSON 对象，按 `kind` 区分：
+
+- `session`：会话生命周期事件 `registered` / `closed`，带会话 ID、机器名和状态；关闭事件带 `reason`（如 `code-expired`、`ttl`、`agent-lost`、`host-lost`）。
+- `command-start`：命令开始，带会话 ID、命令 ID、命令全文 `text` 与 `text_sha256`。写盘并 fsync 成功后才回 ack，未确认前 host 不执行。
+- `command-result`：命令结果，带命令 ID 和退出码 `exit`；结果回报前会话断开时记 `status` 为 `unknown`。
+- `console`：控制台操作，`login-accepted`、`login-failed`、`login-throttled`、`logout`、`approve-failed`、`approve session <指纹>`、`reissue-failed`、`reissue session <指纹>`，以及重放/冲突标记 `command-start-replay`、`command-result-replay`、`command-result-conflict`。指纹是 SHA-256 前 8 字节（16 位十六进制）。
+
+控制台 `/console/audit` 展示会话与命令历史；审计文本、配对码、token 和远程链接都只记指纹，不落明文。文件传输（`push`/`pull`）目前不计入审计，对应的文件传输审计 PR 尚未合入，合入后再补充传输记录格式。
 
 ## 配置
 
@@ -79,6 +92,7 @@ Agent（`cmd/agent`）：`agent connect <远程链接> [--fresh]`，链接只在
 ## 部署
 
 - 自托管：`deploy/docker-compose.yml`、`deploy/nginx.conf.tmpl`、`deploy/Caddyfile.tmpl`
+- 局域网单机（systemd 直跑、明文 HTTP）：`docs/deploy-lan.md`
 - 免费 PaaS：`docs/deploy-paas.md`（Fly.io、Railway、Render、Koyeb）
 - 域名与证书：`docs/deploy-domain.md`（Cloudflare、阿里云 DNS、DNSPod，任意可解析域名均可）
 - 威胁模型：`docs/threat-model.md`
