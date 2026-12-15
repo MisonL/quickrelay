@@ -4,6 +4,7 @@ on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -24,10 +25,21 @@ jobs:
       - name: Test
         run: go test ./...
 
+      - name: Resolve build metadata
+        id: meta
+        run: |
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+            echo "deploytag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=0.0.0-dispatch.${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+            echo "deploytag=dispatch-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Build release artifacts
         env:
           QUICKRELAY_SERVER_URL: ${{ vars.QUICKRELAY_SERVER_URL }}
-        run: VERSION="${GITHUB_REF_NAME#v}" ./build.sh --server-url "$QUICKRELAY_SERVER_URL" --deploytag "${GITHUB_REF_NAME}"
+        run: VERSION="${{ steps.meta.outputs.version }}" ./build.sh --server-url "$QUICKRELAY_SERVER_URL" --deploytag "${{ steps.meta.outputs.deploytag }}"
 
       # signing: enable when company cert available
       # - name: Sign Windows binaries
@@ -41,7 +53,16 @@ jobs:
       #       -out dist/host_windows_amd64-<deploytag>.exe.signed
       #     mv dist/host_windows_amd64-<deploytag>.exe.signed dist/host_windows_amd64-<deploytag>.exe
 
+      - name: Upload verification artifacts
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v4
+        with:
+          name: quickrelay-build-${{ github.sha }}
+          path: dist/*
+          if-no-files-found: error
+
       - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
           files: dist/*

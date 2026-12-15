@@ -1,4 +1,7 @@
-# 免费 PaaS 部署（Fly.io / Railway / Render / Koyeb）
+# PaaS 部署（Fly.io 正式验证；Railway / Render / Koyeb 社区示例）
+
+Fly.io 是唯一做过完整部署验证的平台。Railway、Render、Koyeb 的段落是社区适配
+示例，按平台文档自行调整，不承诺正式支持；任何平台只要满足下面三条即可运行。
 
 relay 与 Web 控制台是同一个进程，只监听明文 HTTP/WS。PaaS 平台的边缘负责 TLS，
 进程需要的只有：
@@ -57,7 +60,7 @@ WebSocket 不需要额外配置：所有平台都支持 HTTP/1.1 Upgrade，relay
    挂到 `/data`（`[mounts] source = "quickrelay_data" destination = "/data"`）。
    `auto_stop_machines = false` 与 `min_machines_running = 1` 是隧道可用的前提。
 
-## Railway
+## Railway（社区示例）
 
 1. New Project -> Deploy from GitHub repo，Railway 自动识别 `Dockerfile`。
 2. 在 Variables 里设置 `ADMIN_PASSWORD`、`QUICKRELAY_EXTERNAL_URL=https://<app>.up.railway.app`、
@@ -65,19 +68,27 @@ WebSocket 不需要额外配置：所有平台都支持 HTTP/1.1 Upgrade，relay
 3. Networking 里生成 HTTPS 域名后，用该域名填 `QUICKRELAY_EXTERNAL_URL` 并重新部署。
 4. 挂载 Volume 到 `/data`；免费额度下实例可能休眠，休眠期间隧道不可用。
 
-## Render
+以上来自社区实践，未做正式回归；平台行为变化时不保证与 Fly.io 相同的体验。
+
+## Render（社区示例）
 
 1. New -> Web Service -> Docker，仓库根目录的 `Dockerfile` 会被使用。
 2. Environment 里设置与上面相同的三个变量；Render 注入 `PORT`。
 3. 健康检查路径填 `/login`。
 4. 免费实例闲置后会休眠；需要稳定隧道时选择常驻实例。持久磁盘挂到 `/data`。
 
-## Koyeb
+## Koyeb（社区示例）
 
 1. Create Service -> GitHub -> Dockerfile 构建，端口填 `8080`（Koyeb 同时注入 `PORT`）。
 2. 环境变量同上；Region 选就近区域。
 3. Scale 设为固定 1 个实例，关闭 autoscaling/scale-to-zero。
 4. 需要审计跨重启保留时挂载卷到 `/data`。
+
+## 社区平台通用说明
+
+Railway、Render、Koyeb 及类似平台未纳入仓库的正式验证矩阵。部署前按上文通用限制
+核对三点：单副本、常驻不休眠、持久卷；然后按平台自己的 WebSocket/端口文档验证。
+发现问题请开 issue 描述平台与现象，而不是把它当作已支持契约。
 
 ## 部署后自检
 
