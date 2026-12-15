@@ -21,11 +21,19 @@ type downloadEntry struct {
 }
 
 type downloadPage struct {
-	Files []downloadEntry
-	Error string
+	Files            []downloadEntry
+	Error            string
+	DownloadsEnabled bool
 }
 
 var downloadNamePattern = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
+
+// DownloadsEnabled reports whether a download directory has been configured.
+func (m *Mux) DownloadsEnabled() bool {
+	m.downloadsMu.RLock()
+	defer m.downloadsMu.RUnlock()
+	return m.downloadDir != ""
+}
 
 // EnableDownloads scans dir once, builds the download manifest and registers
 // the download routes. Files added after this call are not served.
@@ -43,7 +51,6 @@ func (m *Mux) EnableDownloads(dir string) error {
 	m.downloadsMu.Unlock()
 
 	m.downloadOnce.Do(func() {
-		m.mux.HandleFunc("GET /console/download", m.requireAuth(m.handleDownload))
 		m.mux.HandleFunc("GET /dl/{file}", m.handleDownloadFile)
 	})
 	return nil
@@ -125,6 +132,7 @@ func (m *Mux) handleDownload(w http.ResponseWriter, r *http.Request) {
 	for _, e := range m.downloads {
 		files = append(files, e)
 	}
+	enabled := m.downloadDir != ""
 	m.downloadsMu.RUnlock()
 	sort.Slice(files, func(i, j int) bool {
 		if files[i].Platform != files[j].Platform {
@@ -132,7 +140,11 @@ func (m *Mux) handleDownload(w http.ResponseWriter, r *http.Request) {
 		}
 		return files[i].Name < files[j].Name
 	})
-	m.render(w, "download.tmpl", downloadPage{Files: files})
+	page := downloadPage{Files: files, DownloadsEnabled: enabled}
+	if !enabled {
+		page.Error = "未配置客户端下载目录，本页面不提供下载。"
+	}
+	m.render(w, "download.tmpl", page)
 }
 
 func (m *Mux) handleDownloadFile(w http.ResponseWriter, r *http.Request) {

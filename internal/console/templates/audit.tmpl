@@ -23,7 +23,7 @@ pre{margin:0;white-space:pre-wrap;word-break:break-word;font-family:ui-monospace
 <main>
 <h1>审计</h1>
 {{if .Unavailable}}<p class="muted">警告：审计写入失败，部分记录可能未持久化。请检查数据目录与磁盘空间。</p>{{end}}
-<nav><a href="/console">会话</a><a href="/console/download">下载客户端</a><a href="/console/audit">审计</a><form class="inline" method="post" action="/console/logout"><button class="logout" type="submit">退出</button></form></nav>
+<nav><a href="/console">会话</a>{{if .DownloadsEnabled}}<a href="/console/download">下载客户端</a>{{end}}<a href="/console/audit">审计</a><form class="inline" method="post" action="/console/logout"><button class="logout" type="submit">退出</button></form></nav>
 {{if .Records}}
 {{range .Records}}
 <section>

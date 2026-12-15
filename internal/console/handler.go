@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/MisonL/quickrelay/internal/clientip"
 	"github.com/MisonL/quickrelay/internal/relay"
 )
 
@@ -88,6 +89,7 @@ func NewMux(st *relay.Store, audit AuditReader, cfg AuthConfig) *Mux {
 	m.mux.HandleFunc("POST /console/approve", m.requireAuth(m.requireOrigin(m.handleApprove)))
 	m.mux.HandleFunc("POST /console/reissue", m.requireAuth(m.requireOrigin(m.handleReissue)))
 	m.mux.HandleFunc("GET /console/audit", m.requireAuth(m.handleAudit))
+	m.mux.HandleFunc("GET /console/download", m.requireAuth(m.handleDownload))
 	m.mux.HandleFunc("POST /console/logout", m.requireAuth(m.requireOrigin(m.handleLogout)))
 	return m
 }
@@ -167,11 +169,12 @@ func (m *Mux) requireOrigin(next http.HandlerFunc) http.HandlerFunc {
 }
 
 type consolePage struct {
-	Pending   []*relay.Session
-	Approved  []*relay.Session
-	Active    []*relay.Session
-	RemoteURL string
-	Error     string
+	Pending          []*relay.Session
+	Approved         []*relay.Session
+	Active           []*relay.Session
+	RemoteURL        string
+	Error            string
+	DownloadsEnabled bool
 }
 
 type loginPage struct {
@@ -179,9 +182,10 @@ type loginPage struct {
 }
 
 type auditPage struct {
-	Records     []AuditRecord
-	Commands    map[string][]CmdRecord
-	Unavailable bool
+	Records          []AuditRecord
+	Commands         map[string][]CmdRecord
+	Unavailable      bool
+	DownloadsEnabled bool
 }
 
 func (m *Mux) handleLoginGet(w http.ResponseWriter, r *http.Request) {
@@ -189,7 +193,7 @@ func (m *Mux) handleLoginGet(w http.ResponseWriter, r *http.Request) {
 }
 
 func (m *Mux) handleLoginPost(w http.ResponseWriter, r *http.Request) {
-	ip := clientIP(r, m.trustedHeader)
+	ip := clientip.ClientIP(r, m.trustedHeader)
 	if !m.auth.guard.allowed(ip) {
 		m.log.Printf("console: login throttled")
 		m.emit("login throttled")
@@ -311,10 +315,11 @@ func (m *Mux) handleReissue(w http.ResponseWriter, r *http.Request) {
 
 func (m *Mux) page(errMsg string) consolePage {
 	return consolePage{
-		Pending:  m.store.Pending(),
-		Approved: m.store.Approved(),
-		Active:   m.store.Active(),
-		Error:    errMsg,
+		Pending:          m.store.Pending(),
+		Approved:         m.store.Approved(),
+		Active:           m.store.Active(),
+		Error:            errMsg,
+		DownloadsEnabled: m.DownloadsEnabled(),
 	}
 }
 
@@ -331,7 +336,7 @@ func (m *Mux) renderLink(w http.ResponseWriter, page consolePage) {
 }
 
 func (m *Mux) handleAudit(w http.ResponseWriter, r *http.Request) {
-	data := auditPage{Commands: make(map[string][]CmdRecord)}
+	data := auditPage{Commands: make(map[string][]CmdRecord), DownloadsEnabled: m.DownloadsEnabled()}
 	if m.audit != nil {
 		if checker, ok := m.audit.(interface{ AuditUnavailable() bool }); ok {
 			data.Unavailable = checker.AuditUnavailable()

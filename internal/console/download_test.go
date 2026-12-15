@@ -35,7 +35,7 @@ func setupDownloads(t *testing.T) (srvURL string, client *http.Client, dir strin
 }
 
 func TestDownloadPageListsFilesWithChecksums(t *testing.T) {
-	srvURL, client, dir := setupDownloads(t)
+	srvURL, client, _ := setupDownloads(t)
 	resp, err := client.Get(srvURL + "/console/download")
 	if err != nil {
 		t.Fatalf("GET download page: %v", err)
@@ -45,7 +45,10 @@ func TestDownloadPageListsFilesWithChecksums(t *testing.T) {
 		t.Fatalf("download page status = %d, want 200", resp.StatusCode)
 	}
 	if !strings.Contains(page, "host_windows_amd64.exe") || !strings.Contains(page, "agent_linux_amd64") {
-		t.Fatalf("download page missing files:\n%s", page)
+		t.Fatalf("download page missing files (page_len=%d)", len(page))
+	}
+	if !strings.Contains(page, `href="/console/download"`) {
+		t.Fatalf("enabled download page missing nav link (page_len=%d)", len(page))
 	}
 	for name, content := range map[string]string{
 		"host_windows_amd64.exe": "windows-binary-content",
@@ -54,12 +57,11 @@ func TestDownloadPageListsFilesWithChecksums(t *testing.T) {
 		sum := sha256.Sum256([]byte(content))
 		want := hex.EncodeToString(sum[:])
 		if !strings.Contains(page, want) {
-			raw, _ := os.ReadFile(filepath.Join(dir, name))
-			t.Fatalf("download page missing sha256 %s for %s (fixture %q):\n%s", want, name, raw, page)
+			t.Fatalf("download page missing sha256 for %s (page_len=%d)", name, len(page))
 		}
 	}
 	if !strings.Contains(page, "Windows") || !strings.Contains(page, "Linux") {
-		t.Fatalf("download page missing platform grouping:\n%s", page)
+		t.Fatalf("download page missing platform grouping (page_len=%d)", len(page))
 	}
 }
 
@@ -78,7 +80,7 @@ func TestDownloadFileServesContent(t *testing.T) {
 		t.Fatalf("read file: %v", err)
 	}
 	if string(raw) != "windows-binary-content" {
-		t.Fatalf("file body = %q", raw)
+		t.Fatalf("file body mismatch (len=%d)", len(raw))
 	}
 	if cd := resp.Header.Get("Content-Disposition"); !strings.Contains(cd, "attachment") {
 		t.Fatalf("Content-Disposition = %q, want attachment", cd)
@@ -108,6 +110,37 @@ func TestDownloadHeadRequest(t *testing.T) {
 	}
 }
 
+func TestDownloadDisabledHidesNavAndExplains(t *testing.T) {
+	rig := newConsoleRig(t)
+	client := rig.client(t)
+	login(t, rig, client)
+	for _, path := range []string{"/console", "/console/audit"} {
+		resp, err := client.Get(rig.srv.URL + path)
+		if err != nil {
+			t.Fatalf("GET %s: %v", path, err)
+		}
+		if resp.StatusCode != http.StatusOK {
+			resp.Body.Close()
+			t.Fatalf("GET %s status = %d, want 200", path, resp.StatusCode)
+		}
+		page := body(t, resp)
+		if strings.Contains(page, `href="/console/download"`) {
+			t.Fatalf("%s renders the download nav link with downloads disabled (page_len=%d)", path, len(page))
+		}
+	}
+	resp, err := client.Get(rig.srv.URL + "/console/download")
+	if err != nil {
+		t.Fatalf("GET download page: %v", err)
+	}
+	page := body(t, resp)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("disabled download page status = %d, want 200", resp.StatusCode)
+	}
+	if !strings.Contains(page, "未配置客户端下载目录") {
+		t.Fatalf("disabled download page has no explanation (page_len=%d)", len(page))
+	}
+}
+
 func TestDownloadPathTraversalAndUnknownFile(t *testing.T) {
 	srvURL, client, dir := setupDownloads(t)
 	secret := filepath.Join(dir, "..", "secret.txt")
@@ -128,7 +161,7 @@ func TestDownloadPathTraversalAndUnknownFile(t *testing.T) {
 		}
 		bodyText := body(t, resp)
 		if resp.StatusCode != http.StatusNotFound {
-			t.Fatalf("GET %s status = %d, want 404 (body %q)", path, resp.StatusCode, bodyText)
+			t.Fatalf("GET %s status = %d, want 404 (body_len=%d)", path, resp.StatusCode, len(bodyText))
 		}
 		if strings.Contains(bodyText, "must-not-leak") {
 			t.Fatalf("GET %s leaked the traversal target", path)

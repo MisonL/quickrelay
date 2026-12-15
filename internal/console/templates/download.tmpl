@@ -22,9 +22,9 @@ a{color:#c96f4a}
 <body>
 <main>
 <h1>客户端下载</h1>
-<nav><a href="/console">会话</a><a href="/console/download">下载客户端</a><a href="/console/audit">审计</a><form class="inline" method="post" action="/console/logout"><button class="logout" type="submit">退出</button></form></nav>
+<nav><a href="/console">会话</a>{{if .DownloadsEnabled}}<a href="/console/download">下载客户端</a>{{end}}<a href="/console/audit">审计</a><form class="inline" method="post" action="/console/logout"><button class="logout" type="submit">退出</button></form></nav>
 <p class="muted">host 为用户机免安装客户端；agent 为运维侧 CLI。发布前请核对 SHA-256。</p>
-{{if .Files}}
+{{if .Error}}<p class="muted">{{.Error}}</p>{{else if .Files}}
 <table>
 <thead><tr><th>平台</th><th>文件</th><th>大小</th><th>SHA-256</th></tr></thead>
 <tbody>

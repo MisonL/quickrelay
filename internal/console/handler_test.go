@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/MisonL/quickrelay/internal/clientip"
 	"github.com/MisonL/quickrelay/internal/relay"
 )
 
@@ -376,7 +377,7 @@ func TestAuditPageRenders(t *testing.T) {
 	}
 	page := body(t, resp)
 	if resp.StatusCode != http.StatusOK || !strings.Contains(page, "审计") || !strings.Contains(page, "结果未知") {
-		t.Fatalf("audit page status=%d body=%s", resp.StatusCode, page)
+		t.Fatalf("audit page status=%d page_len=%d has_title=%v has_unknown=%v", resp.StatusCode, len(page), strings.Contains(page, "审计"), strings.Contains(page, "结果未知"))
 	}
 }
 
@@ -398,7 +399,7 @@ func TestAuditLogStartIsDurable(t *testing.T) {
 		t.Fatalf("read audit: %v", err)
 	}
 	if !strings.Contains(string(raw), `"kind":"command-start"`) || !strings.Contains(string(raw), `"text":"echo hi"`) {
-		t.Fatalf("durable record missing: %s", raw)
+		t.Fatalf("durable record missing kind/text (len=%d)", len(raw))
 	}
 	// A replayed start is rejected and does not add a second record; the host
 	// refuses id reuse before execution, so this is a protocol violation.
@@ -553,11 +554,11 @@ func TestAuditLogCommandIdentityIsBound(t *testing.T) {
 
 	cmd1 := audit.Commands("s1")
 	if len(cmd1) != 1 || cmd1[0].Text != "echo one" || cmd1[0].Exit != 0 {
-		t.Fatalf("s1 commands = %+v", cmd1)
+		t.Fatalf("s1 commands invalid: count=%d", len(cmd1))
 	}
 	cmd2 := audit.Commands("s2")
 	if len(cmd2) != 1 || cmd2[0].Text != "echo other" {
-		t.Fatalf("s2 commands = %+v", cmd2)
+		t.Fatalf("s2 commands invalid: count=%d", len(cmd2))
 	}
 
 	raw, err := os.ReadFile(path)
@@ -565,10 +566,10 @@ func TestAuditLogCommandIdentityIsBound(t *testing.T) {
 		t.Fatalf("read audit: %v", err)
 	}
 	if n := strings.Count(string(raw), `"kind":"command-start"`); n != 2 {
-		t.Fatalf("audit has %d start records, want 2 (one per session):\n%s", n, raw)
+		t.Fatalf("audit has %d start records, want 2 (one per session)", n)
 	}
 	if n := strings.Count(string(raw), `"kind":"command-result"`); n != 1 {
-		t.Fatalf("audit has %d result records, want 1:\n%s", n, raw)
+		t.Fatalf("audit has %d result records, want 1", n)
 	}
 }
 
@@ -646,10 +647,10 @@ func TestClientIPUsesRightmostForwardedHop(t *testing.T) {
 	req := httptest.NewRequest(http.MethodGet, "/login", nil)
 	req.RemoteAddr = "127.0.0.1:1234"
 	req.Header.Set("X-Forwarded-For", "203.0.113.66, 198.51.100.9")
-	if got := clientIP(req, "X-Forwarded-For"); got != "198.51.100.9" {
+	if got := clientip.ClientIP(req, "X-Forwarded-For"); got != "198.51.100.9" {
 		t.Fatalf("clientIP = %q, want the rightmost (edge-written) hop", got)
 	}
-	if got := clientIP(req, ""); got != "127.0.0.1" {
+	if got := clientip.ClientIP(req, ""); got != "127.0.0.1" {
 		t.Fatalf("clientIP without a trusted header = %q, want RemoteAddr", got)
 	}
 }

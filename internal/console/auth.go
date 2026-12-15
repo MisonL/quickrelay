@@ -317,25 +317,3 @@ func parseOrigin(origin string) (string, error) {
 	}
 	return rest, nil
 }
-
-// clientIP resolves the source address; forwarded headers only count when a
-// trusted proxy header is explicitly configured.
-func clientIP(r *http.Request, trustedHeader string) string {
-	if trustedHeader != "" {
-		if v := r.Header.Get(trustedHeader); v != "" {
-			// Only the rightmost hop is written by the single trusted edge;
-			// client-supplied leading values are not a source identity.
-			if idx := strings.LastIndexByte(v, ','); idx >= 0 {
-				v = v[idx+1:]
-			}
-			if v = strings.TrimSpace(v); v != "" {
-				return v
-			}
-		}
-	}
-	host := r.RemoteAddr
-	if idx := strings.LastIndex(host, ":"); idx > 0 {
-		host = host[:idx]
-	}
-	return strings.Trim(host, "[]")
-}
