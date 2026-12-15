@@ -1,9 +1,7 @@
-// Package relay implements the server side of QuickRelay: the in-memory
-// session store with one-time tokens and TTL teardown, the WebSocket
-// matchmaking handler and the byte bridge between host and agent.
 package relay
 
 import (
+	"crypto/subtle"
 	"errors"
 	"sync"
 	"time"
@@ -22,55 +20,69 @@ const (
 // Sentinel errors returned by the store.
 var (
 	ErrSessionNotFound = errors.New("relay: session not found")
-	ErrAlreadyApproved = errors.New("relay: session already approved")
-	ErrSessionClosed   = errors.New("relay: session closed")
-	ErrNotApproved     = errors.New("relay: session not approved")
+	ErrCodeMismatch    = errors.New("relay: pairing code mismatch")
+	ErrInvalidState    = errors.New("relay: session is not in the required state")
 	ErrTokenInvalid    = errors.New("relay: token invalid")
 	ErrTokenUsed       = errors.New("relay: token already used")
 	ErrTokenExpired    = errors.New("relay: token expired")
+	ErrRateLimited     = errors.New("relay: registration rate limited")
+	ErrPendingFull     = errors.New("relay: too many pending sessions")
+	// ErrTooManyPending is kept as an alias for earlier callers.
+	ErrTooManyPending = ErrPendingFull
+	ErrCodeExpired    = errors.New("relay: pairing code expired")
 )
 
-// HostInfo is what a host reports about itself on registration.
+// HostInfo is what a host reports about itself on registration. The host
+// public key binds the session to the temporary SSH host key.
 type HostInfo struct {
-	Hostname string
-	OS       string
-	Arch     string
-	Version  string
-	RemoteIP string
+	Hostname   string
+	OS         string
+	Arch       string
+	Version    string
+	HostPubkey string
+	RemoteIP   string
 }
 
 // Session is the server-side record of one pairing session.
 type Session struct {
-	ID          string
-	Code        string
-	Hostname    string
-	OS          string
-	Arch        string
-	Version     string
-	RemoteIP    string
-	State       SessionState
-	AgentPubkey string
-	CreatedAt   time.Time
-	ApprovedAt  time.Time
-	Deadline    time.Time
-	ClosedAt    time.Time
-	CloseReason string
+	ID            string
+	Code          string
+	Hostname      string
+	OS            string
+	Arch          string
+	Version       string
+	HostPubkey    string
+	AgentPubkey   string
+	RemoteIP      string
+	State         SessionState
+	CreatedAt     time.Time
+	CodeExpiresAt time.Time
+	ApprovedAt    time.Time
+	Deadline      time.Time
+	ClosedAt      time.Time
+	CloseReason   string
 }
 
-// Config holds store timings and the externally visible base URL used to
-// build remote links.
+// Config holds store timings, the external base URL and resource bounds.
 type Config struct {
 	SessionTTL  time.Duration
 	TokenTTL    time.Duration
 	ExternalURL string
-	// Now is the clock used for token expiry checks; nil means time.Now.
+	// Now is the clock used for expiry checks and the rate limiter; nil
+	// means time.Now.
 	Now func() time.Time
-	// OnSessionEvent, when set, is called asynchronously for every session
-	// registration ("registered") and close ("closed").
+	// OnSessionEvent, when set, is called asynchronously for "registered",
+	// "approved" and "closed" events.
 	OnSessionEvent func(Session, string)
+	// MaxPending caps sessions waiting for approval.
+	MaxPending int
+	// RegisterBurst and RegisterRefill configure the per-source token bucket.
+	RegisterBurst  int
+	RegisterRefill time.Duration
+	// CodeTTL bounds how long a pending pairing code stays valid.
+	CodeTTL time.Duration
 }
 
-// tokenEntry is one outstanding one-time token.
 type tokenEntry struct {
 	sessionID string
 	expiresAt time.Time
@@ -80,79 +92,168 @@ type tokenEntry struct {
 // Store keeps sessions and one-time tokens in memory. All exported methods
 // are safe for concurrent use.
 type Store struct {
-	mu       sync.Mutex
-	cfg      Config
-	sessions map[string]*Session
-	codes    map[string]string
-	tokens   map[string]*tokenEntry
-	timers   map[string]*time.Timer
-	now      func() time.Time
+	mu        sync.Mutex
+	cfg       Config
+	sessions  map[string]*Session
+	codes     map[string]string
+	tokens    map[string]*tokenEntry
+	sessToken map[string]string
+	stop      chan struct{}
+	hostLive  map[string]bool
+	now       func() time.Time
+	limiter   *Limiter
+	closeSub  []func(id, reason string)
 }
 
-// NewStore creates a store and starts per-session TTL timers as sessions
-// register. Call Stop when the store is no longer needed.
+// NewStore creates a store and starts per-session TTL timers when a session
+// is approved. Call Stop when the store is no longer needed.
 func NewStore(cfg Config) *Store {
 	now := cfg.Now
 	if now == nil {
 		now = time.Now
 	}
-	return &Store{
-		cfg:      cfg,
-		sessions: make(map[string]*Session),
-		codes:    make(map[string]string),
-		tokens:   make(map[string]*tokenEntry),
-		timers:   make(map[string]*time.Timer),
-		now:      now,
+	if cfg.MaxPending <= 0 {
+		cfg.MaxPending = DefaultMaxPendingSessions
 	}
+	if cfg.RegisterBurst <= 0 {
+		cfg.RegisterBurst = DefaultRegisterBurst
+	}
+	if cfg.RegisterRefill <= 0 {
+		cfg.RegisterRefill = DefaultRegisterRefill
+	}
+	if cfg.CodeTTL <= 0 {
+		cfg.CodeTTL = DefaultCodeTTL
+	}
+	st := &Store{
+		cfg:       cfg,
+		sessions:  make(map[string]*Session),
+		codes:     make(map[string]string),
+		tokens:    make(map[string]*tokenEntry),
+		sessToken: make(map[string]string),
+		stop:      make(chan struct{}),
+		hostLive:  make(map[string]bool),
+		now:       now,
+		limiter:   NewLimiter(now, cfg.RegisterBurst, cfg.RegisterRefill),
+	}
+	go st.janitor()
+	return st
 }
 
-// Stop cancels every pending TTL timer. The store remains readable.
+// ExternalURL returns the configured public base URL used in remote links.
+func (s *Store) ExternalURL() string {
+	return s.cfg.ExternalURL
+}
+
+// Stop ends the expiry janitor. The store remains readable.
 func (s *Store) Stop() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for id, timer := range s.timers {
-		timer.Stop()
-		delete(s.timers, id)
+	select {
+	case <-s.stop:
+	default:
+		close(s.stop)
 	}
 }
 
-// Register creates a new pending session with a fresh pairing code.
-func (s *Store) Register(info HostInfo) *Session {
+// janitor closes pending sessions whose pairing code expired and approved or
+// active sessions whose deadline has passed. It uses the injected clock so
+// tests can advance time deterministically.
+func (s *Store) janitor() {
+	ticker := time.NewTicker(DefaultJanitorInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-s.stop:
+			return
+		case <-ticker.C:
+		}
+		now := s.now()
+		type expiry struct {
+			id     string
+			reason string
+		}
+		var due []expiry
+		s.mu.Lock()
+		for id, sess := range s.sessions {
+			switch sess.State {
+			case StatePending:
+				if !sess.CodeExpiresAt.IsZero() && !now.Before(sess.CodeExpiresAt) {
+					due = append(due, expiry{id, "code-expired"})
+				}
+			case StateApproved, StateActive:
+				if !sess.Deadline.IsZero() && !now.Before(sess.Deadline) {
+					due = append(due, expiry{id, "ttl"})
+				}
+			}
+		}
+		s.mu.Unlock()
+		for _, e := range due {
+			_ = s.Close(e.id, e.reason)
+		}
+	}
+}
+
+// SubscribeClose registers a callback invoked asynchronously after a session
+// closes. The WebSocket handler uses it to tear down peer connections.
+func (s *Store) SubscribeClose(fn func(id, reason string)) {
+	if fn == nil {
+		return
+	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.closeSub = append(s.closeSub, fn)
+	s.mu.Unlock()
+}
+
+// Register creates a new pending session with a fresh pairing code. It
+// applies the per-source registration bucket and the pending-session cap.
+func (s *Store) Register(info HostInfo) (*Session, error) {
+	s.mu.Lock()
+	pending := 0
+	for _, sess := range s.sessions {
+		if sess.State == StatePending {
+			pending++
+		}
+	}
+	if pending >= s.cfg.MaxPending {
+		s.mu.Unlock()
+		return nil, ErrPendingFull
+	}
+	if !s.limiter.Allow(info.RemoteIP) {
+		s.mu.Unlock()
+		return nil, ErrRateLimited
+	}
 
 	now := s.now()
 	sess := &Session{
-		ID:        newSessionID(),
-		Hostname:  info.Hostname,
-		OS:        info.OS,
-		Arch:      info.Arch,
-		Version:   info.Version,
-		RemoteIP:  info.RemoteIP,
-		State:     StatePending,
-		CreatedAt: now,
-		Deadline:  now.Add(s.cfg.SessionTTL),
+		ID:            newSessionID(),
+		Hostname:      info.Hostname,
+		OS:            info.OS,
+		Arch:          info.Arch,
+		Version:       info.Version,
+		HostPubkey:    info.HostPubkey,
+		RemoteIP:      info.RemoteIP,
+		State:         StatePending,
+		CreatedAt:     now,
+		CodeExpiresAt: now.Add(s.cfg.CodeTTL),
 	}
 	for s.codes[sess.Code] != "" || sess.Code == "" {
 		sess.Code = newPairingCode()
 	}
 	s.sessions[sess.ID] = sess
 	s.codes[sess.Code] = sess.ID
-
-	id := sess.ID
-	s.timers[id] = time.AfterFunc(s.cfg.SessionTTL, func() {
-		_ = s.Close(id, "ttl")
-	})
 	cp := copySession(sess)
-	if s.cfg.OnSessionEvent != nil {
-		go s.cfg.OnSessionEvent(*cp, "registered")
+	cb := s.cfg.OnSessionEvent
+	s.mu.Unlock()
+	if cb != nil {
+		go cb(*cp, "registered")
 	}
-	return cp
+	return cp, nil
 }
 
-// Approve moves a pending session to approved and issues a one-time remote
-// link token. Approving twice returns ErrAlreadyApproved.
-func (s *Store) Approve(id string) (string, error) {
+// Approve validates the pairing code entered by the operator, moves the
+// session to approved and issues a one-time link token. The session TTL
+// starts at the approval instant.
+func (s *Store) Approve(id, code string) (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -160,63 +261,73 @@ func (s *Store) Approve(id string) (string, error) {
 	if !ok {
 		return "", ErrSessionNotFound
 	}
-	switch sess.State {
-	case StatePending:
-	case StateClosed:
-		return "", ErrSessionClosed
-	default:
-		return "", ErrAlreadyApproved
+	if sess.State != StatePending {
+		return "", ErrInvalidState
+	}
+	if !sess.CodeExpiresAt.IsZero() && !s.now().Before(sess.CodeExpiresAt) {
+		return "", ErrCodeExpired
+	}
+	if subtle.ConstantTimeCompare([]byte(sess.Code), []byte(code)) != 1 {
+		return "", ErrCodeMismatch
 	}
 	token, err := newToken()
 	if err != nil {
 		return "", err
 	}
-	s.pruneTokensLocked()
-	s.tokens[token] = &tokenEntry{sessionID: id, expiresAt: s.now().Add(s.cfg.TokenTTL)}
+	now := s.now()
 	sess.State = StateApproved
-	sess.ApprovedAt = s.now()
-	return s.cfg.ExternalURL + "/r/" + token, nil
-}
-
-// IssueReconnect issues a fresh one-time token for an approved or active
-// session whose host connection dropped inside the reconnect window.
-func (s *Store) IssueReconnect(id string) (string, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	sess, ok := s.sessions[id]
-	if !ok {
-		return "", ErrSessionNotFound
-	}
-	switch sess.State {
-	case StateApproved, StateActive:
-	case StateClosed:
-		return "", ErrSessionClosed
-	default:
-		return "", ErrNotApproved
-	}
-	token, err := newToken()
-	if err != nil {
-		return "", err
-	}
-	s.pruneTokensLocked()
-	s.tokens[token] = &tokenEntry{sessionID: id, expiresAt: s.now().Add(s.cfg.TokenTTL)}
+	sess.ApprovedAt = now
+	sess.Deadline = now.Add(s.cfg.SessionTTL)
+	s.tokens[token] = &tokenEntry{sessionID: id, expiresAt: earliest(now.Add(s.cfg.TokenTTL), sess.Deadline)}
+	s.sessToken[id] = token
+	cp := copySession(sess)
+	cb := s.cfg.OnSessionEvent
+	go func() {
+		if cb != nil {
+			cb(*cp, "approved")
+		}
+	}()
 	return token, nil
 }
 
-// pruneTokensLocked drops redeemed or expired tokens. Callers hold s.mu.
-func (s *Store) pruneTokensLocked() {
-	now := s.now()
-	for tok, entry := range s.tokens {
-		if now.Sub(entry.expiresAt) > time.Hour {
-			delete(s.tokens, tok)
-		}
+// IssueNewLink revokes the current link token of an approved session and
+// issues a fresh one atomically. Active sessions cannot be re-issued.
+func (s *Store) IssueNewLink(id string) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	sess, ok := s.sessions[id]
+	if !ok {
+		return "", ErrSessionNotFound
 	}
+	if sess.State != StateApproved {
+		return "", ErrInvalidState
+	}
+	now := s.now()
+	if !sess.Deadline.IsZero() && !now.Before(sess.Deadline) {
+		return "", ErrInvalidState
+	}
+	if !s.hostLive[id] {
+		return "", ErrInvalidState
+	}
+	if old, ok := s.sessToken[id]; ok {
+		delete(s.tokens, old)
+		delete(s.sessToken, id)
+	}
+	token, err := newToken()
+	if err != nil {
+		return "", err
+	}
+	s.tokens[token] = &tokenEntry{sessionID: id, expiresAt: earliest(now.Add(s.cfg.TokenTTL), sess.Deadline)}
+	s.sessToken[id] = token
+	return token, nil
 }
 
-// ConsumeToken atomically redeems a one-time token and returns the session
-// it belongs to. A token can be consumed at most once.
-func (s *Store) ConsumeToken(token string) (*Session, error) {
+// ConsumeToken atomically redeems a one-time token, binds the agent public
+// key and activates the session. It requires an approved session whose host
+// connection is live; a replayed or forged token, a closed session or a
+// different key all fail without consuming the token.
+func (s *Store) ConsumeToken(token, agentPubkey string) (*Session, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -224,71 +335,82 @@ func (s *Store) ConsumeToken(token string) (*Session, error) {
 	if !ok {
 		return nil, ErrTokenInvalid
 	}
-	if !s.now().Before(entry.expiresAt) {
+	now := s.now()
+	if !now.Before(entry.expiresAt) {
 		return nil, ErrTokenExpired
 	}
 	if entry.used {
 		return nil, ErrTokenUsed
 	}
-	entry.used = true
 	sess, ok := s.sessions[entry.sessionID]
 	if !ok {
 		return nil, ErrTokenInvalid
 	}
-	if sess.State == StateClosed {
-		return nil, ErrSessionClosed
+	if !sess.Deadline.IsZero() && !now.Before(sess.Deadline) {
+		return nil, ErrTokenExpired
 	}
+	if sess.State != StateApproved || !s.hostLive[sess.ID] {
+		return nil, ErrInvalidState
+	}
+	if sess.AgentPubkey != "" && sess.AgentPubkey != agentPubkey {
+		return nil, ErrInvalidState
+	}
+	sess.AgentPubkey = agentPubkey
+	sess.State = StateActive
+	entry.used = true
 	return copySession(sess), nil
 }
 
-// AttachAgent records the agent's SSH public key and marks the session
-// active. It returns ErrNotApproved if the session is still pending.
-func (s *Store) AttachAgent(id, pubkey string) error {
+// SetHostConnected records whether the host WebSocket is currently attached.
+func (s *Store) SetHostConnected(id string, connected bool) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-
-	sess, ok := s.sessions[id]
-	if !ok {
+	if _, ok := s.sessions[id]; !ok {
 		return ErrSessionNotFound
 	}
-	switch sess.State {
-	case StateApproved, StateActive:
-	case StateClosed:
-		return ErrSessionClosed
-	default:
-		return ErrNotApproved
-	}
-	sess.AgentPubkey = pubkey
-	sess.State = StateActive
+	s.hostLive[id] = connected
 	return nil
 }
 
-// Close terminates a session. Closing an already closed session is a no-op.
-func (s *Store) Close(id, reason string) error {
+// HostConnected reports whether the host WebSocket is currently attached.
+func (s *Store) HostConnected(id string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.closeLocked(id, reason)
+	return s.hostLive[id]
 }
 
-func (s *Store) closeLocked(id, reason string) error {
+// Close terminates a session, revokes its link token, stops the TTL timer and
+// notifies close subscribers. Closing an already closed session is a no-op.
+func (s *Store) Close(id, reason string) error {
+	s.mu.Lock()
 	sess, ok := s.sessions[id]
 	if !ok {
+		s.mu.Unlock()
 		return ErrSessionNotFound
 	}
 	if sess.State == StateClosed {
+		s.mu.Unlock()
 		return nil
 	}
 	sess.State = StateClosed
 	sess.ClosedAt = s.now()
 	sess.CloseReason = reason
-	cp := copySession(sess)
-	delete(s.codes, sess.Code)
-	if timer, ok := s.timers[id]; ok {
-		timer.Stop()
-		delete(s.timers, id)
+	if tok, ok := s.sessToken[id]; ok {
+		delete(s.tokens, tok)
+		delete(s.sessToken, id)
 	}
-	if s.cfg.OnSessionEvent != nil {
-		go s.cfg.OnSessionEvent(*cp, "closed")
+	delete(s.codes, sess.Code)
+	delete(s.hostLive, id)
+	cp := copySession(sess)
+	cb := s.cfg.OnSessionEvent
+	subs := append([]func(string, string){}, s.closeSub...)
+	s.mu.Unlock()
+
+	if cb != nil {
+		go cb(*cp, "closed")
+	}
+	for _, fn := range subs {
+		go fn(id, reason)
 	}
 	return nil
 }
@@ -318,11 +440,26 @@ func (s *Store) All() []*Session {
 
 // Pending lists sessions waiting for approval.
 func (s *Store) Pending() []*Session {
+	return s.byState(StatePending)
+}
+
+// Approved lists approved sessions that have not yet been consumed by an
+// agent; their links can still be re-issued.
+func (s *Store) Approved() []*Session {
+	return s.byState(StateApproved)
+}
+
+// Active lists sessions with an attached agent.
+func (s *Store) Active() []*Session {
+	return s.byState(StateActive)
+}
+
+func (s *Store) byState(state SessionState) []*Session {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var out []*Session
 	for _, sess := range s.sessions {
-		if sess.State == StatePending {
+		if sess.State == state {
 			out = append(out, copySession(sess))
 		}
 	}
@@ -330,19 +467,11 @@ func (s *Store) Pending() []*Session {
 	return out
 }
 
-// Active lists approved and active sessions, including ones whose host is
-// temporarily disconnected and may reconnect inside the window.
-func (s *Store) Active() []*Session {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	var out []*Session
-	for _, sess := range s.sessions {
-		if sess.State == StateApproved || sess.State == StateActive {
-			out = append(out, copySession(sess))
-		}
+func earliest(a, b time.Time) time.Time {
+	if a.IsZero() || (!b.IsZero() && b.Before(a)) {
+		return b
 	}
-	sortSessions(out)
-	return out
+	return a
 }
 
 func copySession(sess *Session) *Session {

@@ -3,9 +3,9 @@ package relay_test
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"log"
-	"net"
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
@@ -23,136 +23,263 @@ import (
 	"github.com/MisonL/quickrelay/internal/relay"
 )
 
-func TestFullServerChain(t *testing.T) {
-	dataDir := t.TempDir()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
-	base := "http://" + ln.Addr().String()
-	auditPath := filepath.Join(dataDir, "audit.jsonl")
+const (
+	integrationPassword = "integration-pass"
+	integrationExternal = "https://relay.example.test"
+)
 
+type chainOptions struct {
+	failAudit bool
+}
+
+type fullChain struct {
+	store     *relay.Store
+	srv       *httptest.Server
+	audit     *console.AuditLog
+	auditPath string
+	logs      *bytes.Buffer
+	host      *host.Conn
+	serveErr  chan error
+	client    *http.Client
+}
+
+func startFullChain(t *testing.T, opts chainOptions) *fullChain {
+	t.Helper()
+	dir := t.TempDir()
+	auditPath := filepath.Join(dir, "audit.jsonl")
 	audit, err := console.OpenAuditLog(auditPath, nil)
 	if err != nil {
-		t.Fatalf("open audit log: %v", err)
+		t.Fatalf("OpenAuditLog: %v", err)
+	}
+	if opts.failAudit {
+		if err := audit.Close(); err != nil {
+			t.Fatalf("Close audit for failure injection: %v", err)
+		}
 	}
 	st := relay.NewStore(relay.Config{
 		SessionTTL:     time.Minute,
 		TokenTTL:       time.Minute,
-		ExternalURL:    base,
+		CodeTTL:        time.Minute,
+		ExternalURL:    integrationExternal,
+		RegisterBurst:  1000,
+		MaxPending:     100,
 		OnSessionEvent: audit.OnSessionEvent,
 	})
 	audit.SetStore(st)
-	wsHandler := relay.NewHandler(st, relay.HandlerConfig{
-		ReconnectWindow: 500 * time.Millisecond,
-		Audit:           audit,
-	})
-	webConsole := console.NewMux(st, audit, console.AuthConfig{Password: "integration-pass"})
-	webConsole.SetEventSink(audit)
-	webConsole.SetLogger(log.New(io.Discard, "", 0))
-
-	root := http.NewServeMux()
-	root.Handle("/ws/", wsHandler)
-	root.Handle("/", webConsole)
-	srv := &httptest.Server{Listener: ln, Config: &http.Server{Handler: root}}
-	srv.Start()
-	t.Cleanup(func() {
-		srv.Close()
-		wsHandler.Close()
-		st.Stop()
-		audit.Close()
-	})
 
 	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
+	t.Cleanup(func() {
+		cancel()
+		st.Stop()
+		if !opts.failAudit {
+			audit.Close()
+		}
+	})
 
-	hostConn, err := host.Connect(ctx, host.Config{ServerURL: srv.URL})
+	consoleMux := console.NewMux(st, audit, console.AuthConfig{Password: integrationPassword})
+	var logs bytes.Buffer
+	consoleMux.SetLogger(log.New(&logs, "", 0))
+	consoleMux.SetEventSink(audit)
+	root := http.NewServeMux()
+	root.Handle("/ws/", relay.NewHandler(st, audit))
+	root.Handle("/", consoleMux)
+	srv := httptest.NewServer(root)
+	t.Cleanup(srv.Close)
+
+	hostConn, err := host.Connect(ctx, host.Config{ServerURL: srv.URL, WakeBudget: 5 * time.Second})
 	if err != nil {
 		t.Fatalf("host.Connect: %v", err)
 	}
 	t.Cleanup(hostConn.Close)
+	serveErr := make(chan error, 1)
 	go func() {
-		_ = host.Serve(ctx, hostConn, host.Options{
-			Audit: host.NewReporter(hostConn),
-			SFTP:  host.SFTPSubsystem,
+		serveErr <- host.Serve(ctx, hostConn, host.Options{
+			SessionTTL:   time.Minute,
+			AuditTimeout: 2 * time.Second,
+			SFTP:         host.SFTPSubsystem,
 		})
 	}()
 
-	// Console: log in, see the pending session and approve it.
-	jar, _ := cookiejar.New(nil)
 	client := srv.Client()
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	jar, _ := cookiejar.New(nil)
 	client.Jar = jar
-	resp, err := client.PostForm(srv.URL+"/login", url.Values{"password": {"integration-pass"}})
+
+	return &fullChain{
+		store:     st,
+		srv:       srv,
+		audit:     audit,
+		auditPath: auditPath,
+		logs:      &logs,
+		host:      hostConn,
+		serveErr:  serveErr,
+		client:    client,
+	}
+}
+
+func (c *fullChain) login(t *testing.T) {
+	t.Helper()
+	req, _ := http.NewRequest(http.MethodPost, c.srv.URL+"/login", strings.NewReader(url.Values{"password": {integrationPassword}}.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Origin", c.srv.URL)
+	resp, err := c.client.Do(req)
 	if err != nil {
 		t.Fatalf("login: %v", err)
 	}
-	_, _ = io.Copy(io.Discard, resp.Body)
-	resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("login status = %d, want 200 after redirect", resp.StatusCode)
+	defer resp.Body.Close()
+	io.Copy(io.Discard, resp.Body)
+	if resp.StatusCode != http.StatusFound {
+		t.Fatalf("login status = %d", resp.StatusCode)
 	}
+}
 
-	resp, err = client.Get(srv.URL + "/console")
-	if err != nil {
-		t.Fatalf("console: %v", err)
+// approve enters the pairing code in the console and returns the display
+// link, proving the code-gated path is the one operators use.
+func (c *fullChain) approve(t *testing.T) string {
+	t.Helper()
+	session, ok := c.store.Get(c.host.SessionID())
+	if !ok {
+		t.Fatal("host session missing from the store")
 	}
-	page, _ := io.ReadAll(resp.Body)
-	resp.Body.Close()
-	if !strings.Contains(string(page), hostConn.Code()) {
-		t.Fatalf("console page lacks pairing code %q:\n%s", hostConn.Code(), page)
-	}
-
-	resp, err = client.PostForm(srv.URL+"/console/approve", url.Values{"session_id": {hostConn.SessionID()}})
+	c.login(t)
+	form := url.Values{"session_id": {session.ID}, "code": {session.Code}}
+	req, _ := http.NewRequest(http.MethodPost, c.srv.URL+"/console/approve", strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Origin", c.srv.URL)
+	resp, err := c.client.Do(req)
 	if err != nil {
 		t.Fatalf("approve: %v", err)
 	}
-	approvePage, _ := io.ReadAll(resp.Body)
-	resp.Body.Close()
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(resp.Body)
 	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("approve status = %d", resp.StatusCode)
+		t.Fatalf("approve status = %d body=%s", resp.StatusCode, raw)
 	}
-	linkRe := regexp.MustCompile(regexp.QuoteMeta(base) + `/r/[A-Za-z0-9_-]+`)
-	link := linkRe.FindString(string(approvePage))
-	if link == "" {
-		t.Fatalf("approve page carries no remote link:\n%s", approvePage)
+	re := regexp.MustCompile(regexp.QuoteMeta(integrationExternal) + `/#token=([A-Za-z0-9_-]+)`)
+	m := re.FindStringSubmatch(string(raw))
+	if m == nil {
+		t.Fatalf("approve page has no display link: %s", raw)
 	}
-	token := link[strings.LastIndex(link, "/")+1:]
+	if !strings.Contains(session.Code, "-") {
+		t.Fatalf("pairing code %q lacks the expected shape", session.Code)
+	}
+	return c.srv.URL + "/#token=" + m[1]
+}
 
-	// Agent: connect through the remote link and execute a command.
-	agentCtx, agentCancel := context.WithTimeout(ctx, 15*time.Second)
-	defer agentCancel()
-	sess, err := agent.Connect(agentCtx, link)
+func (c *fullChain) connectAgent(t *testing.T, link string) *agent.Session {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	sess, err := agent.Connect(ctx, link)
 	if err != nil {
 		t.Fatalf("agent.Connect: %v", err)
 	}
-	var out bytes.Buffer
-	if err := sess.Run(strings.NewReader("exec echo integration-audit-command\nquit\n"), &out); err != nil {
-		t.Fatalf("agent Run: %v", err)
+	t.Cleanup(sess.Close)
+	return sess
+}
+
+func (c *fullChain) auditText(t *testing.T) string {
+	t.Helper()
+	raw, err := os.ReadFile(c.auditPath)
+	if err != nil {
+		t.Fatalf("read audit log: %v", err)
 	}
-	sess.Close()
-	if !strings.Contains(out.String(), "integration-audit-command") {
-		t.Fatalf("agent output = %q", out.String())
+	return string(raw)
+}
+
+func TestEndToEndCommandIsAudited(t *testing.T) {
+	rig := startFullChain(t, chainOptions{})
+	link := rig.approve(t)
+	sess := rig.connectAgent(t, link)
+
+	var out bytes.Buffer
+	exit, err := sess.Exec("echo chain-audited", false, &out)
+	if err != nil || exit != 0 {
+		t.Fatalf("Exec = %d, %v (out %q)", exit, err, out.String())
+	}
+	if !strings.Contains(out.String(), `"stdout":"chain-audited`) {
+		t.Fatalf("exec output = %q", out.String())
 	}
 
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		raw, err := os.ReadFile(auditPath)
-		if err != nil {
-			t.Fatalf("read audit log: %v", err)
-		}
-		text := string(raw)
-		if strings.Contains(text, "integration-audit-command") && strings.Contains(text, `"kind":"console"`) {
-			if strings.Contains(text, token) {
-				t.Fatalf("audit log contains the remote token in plaintext")
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		raw := rig.auditText(t)
+		if strings.Contains(raw, `"kind":"command-start"`) && strings.Contains(raw, `"kind":"command-result"`) {
+			if !strings.Contains(raw, `"text":"echo chain-audited"`) {
+				t.Fatalf("audit start record lacks the command text:\n%s", raw)
 			}
-			if !strings.Contains(text, `"exit":0`) {
-				t.Fatalf("audit log lacks the exit code record:\n%s", text)
+			if !strings.Contains(raw, `"status":"completed"`) {
+				t.Fatalf("audit result record lacks completed status:\n%s", raw)
+			}
+			// The audit trail must never carry pairing codes or tokens.
+			session, _ := rig.store.Get(rig.host.SessionID())
+			for _, secret := range []string{session.Code, strings.TrimPrefix(link, rig.srv.URL+"/#token=")} {
+				if secret != "" && strings.Contains(raw, secret) {
+					t.Fatalf("audit log leaks a credential %q:\n%s", secret, raw)
+				}
+			}
+			if logs := rig.logs.String(); strings.Contains(logs, strings.TrimPrefix(link, rig.srv.URL+"/#token=")) {
+				t.Fatalf("console log leaks the token:\n%s", logs)
 			}
 			return
 		}
-		if time.Now().After(deadline) {
-			t.Fatalf("audit log missing records:\n%s", text)
-		}
-		time.Sleep(20 * time.Millisecond)
+		time.Sleep(10 * time.Millisecond)
 	}
+	t.Fatalf("audit log lacks a reconciled start/result pair:\n%s", rig.auditText(t))
+}
+
+func TestEndToEndAuditFailureBlocksExecution(t *testing.T) {
+	rig := startFullChain(t, chainOptions{failAudit: true})
+	link := rig.approve(t)
+	sess := rig.connectAgent(t, link)
+
+	marker := filepath.Join(t.TempDir(), "must-not-exist")
+	var out bytes.Buffer
+	_, err := sess.Exec("touch "+marker, false, &out)
+	if err == nil {
+		t.Fatalf("exec succeeded although audit persistence failed (out %q)", out.String())
+	}
+	if _, statErr := os.Stat(marker); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("command ran without a durable audit record: stat err = %v", statErr)
+	}
+}
+
+func TestEndToEndDisconnectLeavesUnknownResult(t *testing.T) {
+	rig := startFullChain(t, chainOptions{})
+	link := rig.approve(t)
+	sess := rig.connectAgent(t, link)
+
+	done := make(chan struct{})
+	var out bytes.Buffer
+	go func() {
+		defer close(done)
+		_, _ = sess.Exec("sleep 5", false, &out)
+	}()
+
+	// Wait until the start record is durable, then cut the agent connection.
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if strings.Contains(rig.auditText(t), `"text":"sleep 5"`) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !strings.Contains(rig.auditText(t), `"text":"sleep 5"`) {
+		t.Fatalf("start record for the interrupted command never appeared:\n%s", rig.auditText(t))
+	}
+	sess.Close()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("interrupted exec did not return")
+	}
+
+	deadline = time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if strings.Contains(rig.auditText(t), `"status":"unknown"`) {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("audit log has no unknown-result record after disconnect:\n%s", rig.auditText(t))
 }

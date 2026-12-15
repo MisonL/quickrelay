@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/crypto/argon2"
@@ -17,13 +18,31 @@ import (
 
 const sessionCookieName = "qr_console_session"
 
-// AuthConfig configures the single administrator password and the derived
-// console session cookie.
+// AuthConfig configures the administrator password, the console session
+// cookie and the login failure budget.
 type AuthConfig struct {
 	Password   string
 	SessionTTL time.Duration
 	Secret     []byte
 	Now        func() time.Time
+	// TrustedProxyHeader enables reading the source address from this header
+	// (for example "X-Forwarded-For") behind a trusted proxy. Empty means
+	// forwarded headers are ignored.
+	TrustedProxyHeader string
+	// MaxSourceFailures is the per-source login failure budget (default 5).
+	MaxSourceFailures int
+	// MaxGlobalFailures is the global login failure budget (default 20).
+	MaxGlobalFailures int
+	// BackoffBase is the first lockout duration (default 2s), doubling per
+	// additional failure up to BackoffMax (default 5m).
+	BackoffBase time.Duration
+	BackoffMax  time.Duration
+	// Verify overrides the Argon2id password check. Tests use it to hold a
+	// verification open and observe the in-flight budget.
+	Verify func(password string) bool
+	// MaxInflight bounds concurrent password verifications (default 4). A
+	// request beyond the bound is rejected without entering Argon2id.
+	MaxInflight int
 }
 
 type authState struct {
@@ -31,16 +50,126 @@ type authState struct {
 	secret       []byte
 	ttl          time.Duration
 	now          func() time.Time
+	guard        *loginGuard
+	verify       func(string) bool
+	inflight     chan struct{}
 }
 
 type sessionPayload struct {
 	ExpiresAt int64 `json:"exp"`
 }
 
+type failState struct {
+	count int
+	until time.Time
+}
+
+type loginGuard struct {
+	mu        sync.Mutex
+	now       func() time.Time
+	maxSource int
+	maxGlobal int
+	base      time.Duration
+	maxWait   time.Duration
+	source    map[string]*failState
+	global    failState
+}
+
+func newLoginGuard(cfg AuthConfig) *loginGuard {
+	maxSource := cfg.MaxSourceFailures
+	if maxSource <= 0 {
+		maxSource = 5
+	}
+	maxGlobal := cfg.MaxGlobalFailures
+	if maxGlobal <= 0 {
+		maxGlobal = 20
+	}
+	base := cfg.BackoffBase
+	if base <= 0 {
+		base = 2 * time.Second
+	}
+	maxWait := cfg.BackoffMax
+	if maxWait <= 0 {
+		maxWait = 5 * time.Minute
+	}
+	now := cfg.Now
+	if now == nil {
+		now = time.Now
+	}
+	return &loginGuard{
+		now:       now,
+		maxSource: maxSource,
+		maxGlobal: maxGlobal,
+		base:      base,
+		maxWait:   maxWait,
+		source:    make(map[string]*failState),
+	}
+}
+
+// allowed reports whether a login attempt may proceed.
+func (g *loginGuard) allowed(key string) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	now := g.now()
+	if g.global.until.After(now) {
+		return false
+	}
+	st := g.source[key]
+	if st == nil {
+		return true
+	}
+	if st.until.After(now) {
+		return false
+	}
+	if st.count >= g.maxSource {
+		// The lockout elapsed; give the source a fresh budget.
+		st.count = 0
+		st.until = time.Time{}
+	}
+	return true
+}
+
+func (g *loginGuard) failure(key string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	now := g.now()
+	st := g.source[key]
+	if st == nil {
+		st = &failState{}
+		g.source[key] = st
+	}
+	st.count++
+	if st.count >= g.maxSource {
+		st.until = now.Add(g.backoff(st.count - g.maxSource))
+	}
+	g.global.count++
+	if g.global.count >= g.maxGlobal {
+		g.global.until = now.Add(g.backoff(g.global.count - g.maxGlobal))
+	}
+}
+
+func (g *loginGuard) success(key string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	delete(g.source, key)
+	g.global = failState{}
+}
+
+func (g *loginGuard) backoff(extra int) time.Duration {
+	d := g.base
+	for i := 0; i < extra && d < g.maxWait; i++ {
+		d *= 2
+	}
+	if d > g.maxWait {
+		d = g.maxWait
+	}
+	return d
+}
+
 func newAuthState(cfg AuthConfig) *authState {
 	ttl := cfg.SessionTTL
 	if ttl <= 0 {
-		ttl = 8 * time.Hour
+		ttl = 12 * time.Hour
 	}
 	now := cfg.Now
 	if now == nil {
@@ -53,16 +182,40 @@ func newAuthState(cfg AuthConfig) *authState {
 			panic(fmt.Sprintf("console: crypto/rand unavailable: %v", err))
 		}
 	}
+	verify := cfg.Verify
+	if verify == nil {
+		hash := hashPassword(cfg.Password)
+		verify = func(password string) bool { return verifyPassword(password, hash) }
+	}
+	maxInflight := cfg.MaxInflight
+	if maxInflight <= 0 {
+		maxInflight = 4
+	}
 	return &authState{
 		passwordHash: hashPassword(cfg.Password),
 		secret:       secret,
 		ttl:          ttl,
 		now:          now,
+		guard:        newLoginGuard(cfg),
+		verify:       verify,
+		inflight:     make(chan struct{}, maxInflight),
 	}
 }
 
-// hashPassword derives an argon2id hash with a random salt, encoded as
-// $argon2id$v=19$m=65536,t=1,p=4$salt$hash.
+// acquire reserves one in-flight verification slot. It never blocks: a full
+// budget rejects the attempt before it reaches Argon2id.
+func (a *authState) acquire() bool {
+	select {
+	case a.inflight <- struct{}{}:
+		return true
+	default:
+		return false
+	}
+}
+
+func (a *authState) release() { <-a.inflight }
+
+// hashPassword derives an argon2id hash with a random salt.
 func hashPassword(password string) string {
 	salt := make([]byte, 16)
 	if _, err := rand.Read(salt); err != nil {
@@ -74,8 +227,7 @@ func hashPassword(password string) string {
 		base64.RawStdEncoding.EncodeToString(key))
 }
 
-// verifyPassword checks password against an encoded argon2id hash in
-// constant time.
+// verifyPassword checks password against an encoded argon2id hash.
 func verifyPassword(password, encoded string) bool {
 	parts := strings.Split(encoded, "$")
 	if len(parts) != 6 || parts[1] != "argon2id" {
@@ -99,7 +251,8 @@ func (a *authState) sign(payload string) string {
 	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
 }
 
-// issueCookie signs a session payload and sets it as an HttpOnly cookie.
+// issueCookie signs an expiry-bearing payload and sets it as a
+// Secure+HttpOnly+SameSite=Strict cookie.
 func (a *authState) issueCookie(w http.ResponseWriter, r *http.Request) {
 	raw, _ := json.Marshal(sessionPayload{ExpiresAt: a.now().Add(a.ttl).Unix()})
 	payload := base64.RawURLEncoding.EncodeToString(raw)
@@ -108,8 +261,9 @@ func (a *authState) issueCookie(w http.ResponseWriter, r *http.Request) {
 		Value:    payload + "." + a.sign(payload),
 		Path:     "/",
 		HttpOnly: true,
+		Secure:   true,
 		SameSite: http.SameSiteStrictMode,
-		Secure:   r.TLS != nil,
+		MaxAge:   int(a.ttl / time.Second),
 	})
 }
 
@@ -136,4 +290,50 @@ func (a *authState) authenticated(r *http.Request) bool {
 		return false
 	}
 	return a.now().Unix() < sp.ExpiresAt
+}
+
+// sameOrigin enforces that a state-changing POST comes from the same origin.
+func sameOrigin(r *http.Request) bool {
+	origin := r.Header.Get("Origin")
+	if origin == "" {
+		return false
+	}
+	u, err := parseOrigin(origin)
+	if err != nil {
+		return false
+	}
+	return strings.EqualFold(u, r.Host)
+}
+
+func parseOrigin(origin string) (string, error) {
+	idx := strings.Index(origin, "://")
+	if idx < 0 {
+		return "", fmt.Errorf("console: malformed origin")
+	}
+	rest := origin[idx+3:]
+	if slash := strings.IndexByte(rest, '/'); slash >= 0 {
+		rest = rest[:slash]
+	}
+	if rest == "" {
+		return "", fmt.Errorf("console: origin has no host")
+	}
+	return rest, nil
+}
+
+// clientIP resolves the source address; forwarded headers only count when a
+// trusted proxy header is explicitly configured.
+func clientIP(r *http.Request, trustedHeader string) string {
+	if trustedHeader != "" {
+		if v := r.Header.Get(trustedHeader); v != "" {
+			if idx := strings.IndexByte(v, ','); idx >= 0 {
+				v = v[:idx]
+			}
+			return strings.TrimSpace(v)
+		}
+	}
+	host := r.RemoteAddr
+	if idx := strings.LastIndex(host, ":"); idx > 0 {
+		host = host[:idx]
+	}
+	return strings.Trim(host, "[]")
 }

@@ -5,7 +5,6 @@ import (
 	"encoding/hex"
 	"io"
 	"net/http"
-	"net/http/cookiejar"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -26,25 +25,13 @@ func setupDownloads(t *testing.T) (srvURL string, client *http.Client, dir strin
 		}
 	}
 
-	ts, st, _ := newConsoleTestServer(t)
-	_ = st
-	mux := ts.Config.Handler.(*Mux)
-	if err := mux.EnableDownloads(dir); err != nil {
+	rig := newConsoleRig(t)
+	if err := rig.mux.EnableDownloads(dir); err != nil {
 		t.Fatalf("EnableDownloads: %v", err)
 	}
-
-	client = ts.Client()
-	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
-		return http.ErrUseLastResponse
-	}
-	jar, _ := cookiejar.New(nil)
-	client.Jar = jar
-	resp := postForm(t, client, ts.URL+"/login", url.Values{"password": {"s3cret-pass"}})
-	body(t, resp)
-	if resp.StatusCode != http.StatusFound {
-		t.Fatalf("login status = %d", resp.StatusCode)
-	}
-	return ts.URL, client, dir
+	client = rig.client(t)
+	login(t, rig, client)
+	return rig.srv.URL, client, dir
 }
 
 func TestDownloadPageListsFilesWithChecksums(t *testing.T) {
@@ -154,13 +141,12 @@ func TestDownloadRequiresLogin(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "agent_linux_amd64"), []byte("x"), 0o644); err != nil {
 		t.Fatalf("write fixture: %v", err)
 	}
-	ts, _, _ := newConsoleTestServer(t)
-	mux := ts.Config.Handler.(*Mux)
-	if err := mux.EnableDownloads(dir); err != nil {
+	rig := newConsoleRig(t)
+	if err := rig.mux.EnableDownloads(dir); err != nil {
 		t.Fatalf("EnableDownloads: %v", err)
 	}
-	client := noRedirectClient(ts)
-	resp, err := client.Get(ts.URL + "/console/download")
+	client := rig.client(t)
+	resp, err := client.Get(rig.srv.URL + "/console/download")
 	if err != nil {
 		t.Fatalf("GET download page: %v", err)
 	}

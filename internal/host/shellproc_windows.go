@@ -8,12 +8,10 @@ import (
 	"io"
 	"os/exec"
 	"strconv"
-
-	"github.com/MisonL/quickrelay/internal/proto"
 )
 
-// startPersistentShell runs one long-lived Administrator PowerShell.
-// The console is switched to UTF-8 before any command output is read.
+// startPersistentShell runs one long-lived Administrator PowerShell. The
+// console is switched to UTF-8 before any command output is read.
 func startPersistentShell() (*persistentShell, error) {
 	cmd := exec.Command("powershell.exe", "-NoLogo", "-NoProfile", "-Command", "-")
 	stdin, err := cmd.StdinPipe()
@@ -44,16 +42,26 @@ func startPersistentShell() (*persistentShell, error) {
 }
 
 // freshExecCmd builds a one-shot PowerShell command for the exec request.
+// The process exit code follows the same dual semantics as the persistent
+// shell sentinel: a native command's $LASTEXITCODE, otherwise $? mapped to
+// 0/1.
 func freshExecCmd(command string) *exec.Cmd {
-	return exec.Command("powershell.exe", "-NoLogo", "-NoProfile", "-Command", command)
+	script := "$global:LASTEXITCODE = $null\n" + command + "\n" + psExitPrelude + "exit $__qr_exit\n"
+	return exec.Command("powershell.exe", "-NoLogo", "-NoProfile", "-Command", script)
 }
 
-// wrapShellCommand appends the sentinel line with $LASTEXITCODE. A missing
-// $LASTEXITCODE (no native command ran) is reported as 0.
+// psExitPrelude captures both exit-code semantics immediately after the
+// command: $? for cmdlets, $LASTEXITCODE for native programs.
+const psExitPrelude = "$__qr_ok = $?\n" +
+	"$__qr_native = $LASTEXITCODE\n" +
+	"$__qr_exit = if ($null -ne $__qr_native) { $__qr_native } elseif ($__qr_ok) { 0 } else { 1 }\n"
+
+// wrapShellCommand appends the host-owned sentinel line with $LASTEXITCODE;
+// a missing $LASTEXITCODE (no native command ran) is reported as 0.
 func wrapShellCommand(command, uuid string, seq uint64) string {
 	seqStr := strconv.FormatUint(seq, 10)
-	return command + "\n" +
-		"Write-Output ('`n" + proto.SentinelPrefix + uuid + "_" + seqStr + "__' + $(if ($LASTEXITCODE -eq $null) {0} else {$LASTEXITCODE}))\n"
+	return "$global:LASTEXITCODE = $null\n" + command + "\n" + psExitPrelude +
+		"Write-Output ('`n" + sentinelPrefix + uuid + "_" + seqStr + "__' + $__qr_exit)\n"
 }
 
 // killProcessTree kills the PowerShell process and its own child processes.

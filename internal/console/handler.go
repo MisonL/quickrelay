@@ -1,6 +1,6 @@
 // Package console implements the server-side web console: administrator
-// login, the pending/active session lists, pairing approval, the audit view
-// and the binary download page.
+// login with a failure budget, code-gated pairing approval, link reissue,
+// the audit view and the binary download page.
 package console
 
 import (
@@ -29,11 +29,14 @@ type AuditRecord struct {
 	CloseReason string
 }
 
-// CmdRecord is one executed command as exposed to the audit view.
+// CmdRecord is one executed command as exposed to the audit view. Status is
+// "unknown" when the session ended before the result was reported.
 type CmdRecord struct {
 	SessionID string
+	ID        uint64
 	Text      string
 	Exit      int
+	Status    string
 	At        string
 }
 
@@ -43,21 +46,22 @@ type AuditReader interface {
 	Commands(sessionID string) []CmdRecord
 }
 
-// Mux is the console's HTTP handler. Use SetLogger to route the redacted
-// action log.
 // EventSink receives redacted console operations for the audit log.
 type EventSink interface {
 	RecordConsoleEvent(event string)
 }
 
+// Mux is the console's HTTP handler. Use SetLogger to route the redacted
+// action log.
 type Mux struct {
-	store     *relay.Store
-	audit     AuditReader
-	auth      *authState
-	tmpl      *template.Template
-	mux       *http.ServeMux
-	log       *log.Logger
-	eventSink EventSink
+	store         *relay.Store
+	audit         AuditReader
+	auth          *authState
+	tmpl          *template.Template
+	mux           *http.ServeMux
+	log           *log.Logger
+	eventSink     EventSink
+	trustedHeader string
 
 	downloadsMu  sync.RWMutex
 	downloads    map[string]downloadEntry
@@ -65,28 +69,26 @@ type Mux struct {
 	downloadOnce sync.Once
 }
 
-// NewMux builds the console routes. Every state-changing or session-listing
-// route requires an authenticated console cookie.
+// NewMux builds the console routes. Every session-listing or state-changing
+// route requires an authenticated console cookie; every POST also requires a
+// same-origin Origin header.
 func NewMux(st *relay.Store, audit AuditReader, cfg AuthConfig) *Mux {
 	m := &Mux{
-		store: st,
-		audit: audit,
-		auth:  newAuthState(cfg),
-		tmpl:  template.Must(template.ParseFS(templateFS, "templates/*.tmpl")),
-		mux:   http.NewServeMux(),
-		log:   log.New(io.Discard, "", 0),
+		store:         st,
+		audit:         audit,
+		auth:          newAuthState(cfg),
+		tmpl:          template.Must(template.ParseFS(templateFS, "templates/*.tmpl")),
+		mux:           http.NewServeMux(),
+		log:           log.New(io.Discard, "", 0),
+		trustedHeader: cfg.TrustedProxyHeader,
 	}
 	m.mux.HandleFunc("GET /login", m.handleLoginGet)
-	m.mux.HandleFunc("POST /login", m.handleLoginPost)
+	m.mux.HandleFunc("POST /login", m.requireOrigin(m.handleLoginPost))
 	m.mux.HandleFunc("GET /console", m.requireAuth(m.handleConsole))
-	m.mux.HandleFunc("POST /console/approve", m.requireAuth(m.handleApprove))
+	m.mux.HandleFunc("POST /console/approve", m.requireAuth(m.requireOrigin(m.handleApprove)))
+	m.mux.HandleFunc("POST /console/reissue", m.requireAuth(m.requireOrigin(m.handleReissue)))
 	m.mux.HandleFunc("GET /console/audit", m.requireAuth(m.handleAudit))
 	return m
-}
-
-// SetEventSink wires console operations into the persistent audit log.
-func (m *Mux) SetEventSink(sink EventSink) {
-	m.eventSink = sink
 }
 
 // SetLogger sets the destination of the redacted console action log.
@@ -96,9 +98,13 @@ func (m *Mux) SetLogger(l *log.Logger) {
 	}
 }
 
+// SetEventSink wires console operations into the persistent audit log.
+func (m *Mux) SetEventSink(sink EventSink) {
+	m.eventSink = sink
+}
+
 // ServeHTTP implements http.Handler. Download paths are checked for
-// traversal before ServeMux can redirect them to a cleaned path, so a
-// traversal attempt always answers 404.
+// traversal before ServeMux can redirect them to a cleaned path.
 func (m *Mux) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if strings.HasPrefix(r.URL.Path, "/dl/") && !cleanDownloadPath(r.URL.Path) {
 		http.NotFound(w, r)
@@ -121,6 +127,12 @@ func cleanDownloadPath(path string) bool {
 	return true
 }
 
+func (m *Mux) emit(event string) {
+	if m.eventSink != nil {
+		m.eventSink.RecordConsoleEvent(event)
+	}
+}
+
 // requireAuth redirects browser GETs to the login page and answers
 // state-changing requests with 401 when no valid console cookie is present.
 func (m *Mux) requireAuth(next http.HandlerFunc) http.HandlerFunc {
@@ -137,8 +149,20 @@ func (m *Mux) requireAuth(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
+// requireOrigin rejects cross-site POSTs (and requests without an Origin).
+func (m *Mux) requireOrigin(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !sameOrigin(r) {
+			http.Error(w, "跨站请求被拒绝", http.StatusForbidden)
+			return
+		}
+		next(w, r)
+	}
+}
+
 type consolePage struct {
 	Pending   []*relay.Session
+	Approved  []*relay.Session
 	Active    []*relay.Session
 	RemoteURL string
 	Error     string
@@ -158,32 +182,78 @@ func (m *Mux) handleLoginGet(w http.ResponseWriter, r *http.Request) {
 }
 
 func (m *Mux) handleLoginPost(w http.ResponseWriter, r *http.Request) {
+	ip := clientIP(r, m.trustedHeader)
+	if !m.auth.guard.allowed(ip) {
+		m.log.Printf("console: login throttled")
+		m.emit("login throttled")
+		http.Error(w, "尝试过于频繁，请稍后再试", http.StatusTooManyRequests)
+		return
+	}
 	if err := r.ParseForm(); err != nil {
 		http.Error(w, "请求格式错误", http.StatusBadRequest)
 		return
 	}
-	if !verifyPassword(r.PostFormValue("password"), m.auth.passwordHash) {
+	if !m.auth.acquire() {
+		m.log.Printf("console: login verification budget exhausted")
+		m.emit("login-throttled")
+		http.Error(w, "登录尝试并发过多，请稍后再试", http.StatusTooManyRequests)
+		return
+	}
+	ok := m.auth.verify(r.PostFormValue("password"))
+	m.auth.release()
+	if !ok {
+		m.auth.guard.failure(ip)
 		m.log.Printf("console: login rejected")
+		m.emit("login-failed")
 		w.WriteHeader(http.StatusUnauthorized)
 		m.render(w, "login.tmpl", loginPage{Error: "口令错误"})
 		return
 	}
+	m.auth.guard.success(ip)
 	m.auth.issueCookie(w, r)
 	m.log.Printf("console: login accepted")
-	if m.eventSink != nil {
-		m.eventSink.RecordConsoleEvent("login accepted")
-	}
+	m.emit("login-accepted")
 	http.Redirect(w, r, "/console", http.StatusFound)
 }
 
 func (m *Mux) handleConsole(w http.ResponseWriter, r *http.Request) {
-	m.render(w, "console.tmpl", consolePage{
-		Pending: m.store.Pending(),
-		Active:  m.store.Active(),
-	})
+	m.render(w, "console.tmpl", m.page(""))
 }
 
 func (m *Mux) handleApprove(w http.ResponseWriter, r *http.Request) {
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, "请求格式错误", http.StatusBadRequest)
+		return
+	}
+	id := r.PostFormValue("session_id")
+	code := strings.TrimSpace(r.PostFormValue("code"))
+	if id == "" || code == "" {
+		http.Error(w, "缺少 session_id 或配对码", http.StatusBadRequest)
+		return
+	}
+	token, err := m.store.Approve(id, code)
+	if err != nil {
+		m.log.Printf("console: approve failed for session %s: %v", relay.Fingerprint(id), err)
+		m.emit("approve-failed")
+		switch {
+		case errors.Is(err, relay.ErrSessionNotFound):
+			http.Error(w, "会话不存在", http.StatusNotFound)
+		case errors.Is(err, relay.ErrCodeMismatch):
+			w.WriteHeader(http.StatusBadRequest)
+			m.render(w, "console.tmpl", m.page("配对码错误，请与用户核对后重试"))
+		case errors.Is(err, relay.ErrInvalidState):
+			http.Error(w, "会话已批准或已关闭", http.StatusConflict)
+		default:
+			http.Error(w, "批准失败", http.StatusInternalServerError)
+		}
+		return
+	}
+	m.log.Printf("console: approved session %s token-fp %s", relay.Fingerprint(id), relay.Fingerprint(token))
+	m.emit("approve session " + relay.Fingerprint(id))
+	m.renderLink(w, m.page(linkFor(m.store.ExternalURL(), token)))
+}
+
+func (m *Mux) handleReissue(w http.ResponseWriter, r *http.Request) {
 	if err := r.ParseForm(); err != nil {
 		http.Error(w, "请求格式错误", http.StatusBadRequest)
 		return
@@ -193,29 +263,44 @@ func (m *Mux) handleApprove(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "缺少 session_id", http.StatusBadRequest)
 		return
 	}
-	remoteURL, err := m.store.Approve(id)
+	token, err := m.store.IssueNewLink(id)
 	if err != nil {
-		m.log.Printf("console: approve failed for session %s: %v", relay.Fingerprint(id), err)
+		m.log.Printf("console: reissue failed for session %s: %v", relay.Fingerprint(id), err)
+		m.emit("reissue-failed")
 		switch {
 		case errors.Is(err, relay.ErrSessionNotFound):
 			http.Error(w, "会话不存在", http.StatusNotFound)
-		case errors.Is(err, relay.ErrAlreadyApproved), errors.Is(err, relay.ErrSessionClosed):
-			http.Error(w, "会话已批准或已关闭", http.StatusConflict)
+		case errors.Is(err, relay.ErrInvalidState):
+			http.Error(w, "只有待接入（已批准）会话可以重签链接", http.StatusConflict)
 		default:
-			http.Error(w, "批准失败", http.StatusInternalServerError)
+			http.Error(w, "重签失败", http.StatusInternalServerError)
 		}
 		return
 	}
-	token := remoteURL[strings.LastIndex(remoteURL, "/")+1:]
-	m.log.Printf("console: approved session %s token-fp %s", relay.Fingerprint(id), relay.Fingerprint(token))
-	if m.eventSink != nil {
-		m.eventSink.RecordConsoleEvent("approve session " + relay.Fingerprint(id))
+	m.log.Printf("console: reissued session %s token-fp %s", relay.Fingerprint(id), relay.Fingerprint(token))
+	m.emit("reissue session " + relay.Fingerprint(id))
+	m.renderLink(w, m.page(linkFor(m.store.ExternalURL(), token)))
+}
+
+func (m *Mux) page(errMsg string) consolePage {
+	return consolePage{
+		Pending:  m.store.Pending(),
+		Approved: m.store.Approved(),
+		Active:   m.store.Active(),
+		Error:    errMsg,
 	}
-	m.render(w, "console.tmpl", consolePage{
-		Pending:   m.store.Pending(),
-		Active:    m.store.Active(),
-		RemoteURL: remoteURL,
-	})
+}
+
+// linkFor builds the display-only remote link. Agents parse the token from
+// the fragment locally; the server never serves a token-bearing route.
+func linkFor(external, token string) string {
+	return strings.TrimRight(external, "/") + "/#token=" + token
+}
+
+func (m *Mux) renderLink(w http.ResponseWriter, page consolePage) {
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	m.render(w, "console.tmpl", page)
 }
 
 func (m *Mux) handleAudit(w http.ResponseWriter, r *http.Request) {

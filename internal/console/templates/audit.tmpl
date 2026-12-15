@@ -30,10 +30,10 @@ pre{margin:0;white-space:pre-wrap;word-break:break-word;font-family:ui-monospace
 {{$cmds := index $.Commands .SessionID}}
 {{if $cmds}}
 <table>
-<thead><tr><th>时间</th><th>命令</th><th>退出码</th></tr></thead>
+<thead><tr><th>时间</th><th>命令</th><th>状态</th><th>退出码</th></tr></thead>
 <tbody>
 {{range $cmds}}
-<tr><td>{{.At}}</td><td><pre>{{.Text}}</pre></td><td>{{.Exit}}</td></tr>
+<tr><td>{{.At}}</td><td><pre>{{.Text}}</pre></td><td>{{if eq .Status "unknown"}}结果未知{{else}}{{.Status}}{{end}}</td><td>{{if eq .Status "unknown"}}-{{else}}{{.Exit}}{{end}}</td></tr>
 {{end}}
 </tbody>
 </table>

@@ -37,6 +37,8 @@ func main() {
 	dataDir := flag.String("data-dir", envOr("QUICKRELAY_DATA_DIR", "data"), "directory for the persisted audit log")
 	sessionTTL := flag.Duration("session-ttl", 30*time.Minute, "session lifetime before automatic teardown")
 	tokenTTL := flag.Duration("token-ttl", 5*time.Minute, "one-time remote link token lifetime")
+	codeTTL := flag.Duration("code-ttl", 10*time.Minute, "pairing-code validity before a pending session expires")
+	trustedProxy := flag.String("trusted-proxy-header", os.Getenv("QUICKRELAY_TRUSTED_PROXY_HEADER"), "optional header carrying the real client IP behind a trusted proxy; empty ignores forwarded headers")
 	flag.Parse()
 
 	if *externalURL == "" {
@@ -58,19 +60,18 @@ func main() {
 		SessionTTL:     *sessionTTL,
 		TokenTTL:       *tokenTTL,
 		ExternalURL:    strings.TrimRight(*externalURL, "/"),
+		CodeTTL:        *codeTTL,
 		OnSessionEvent: audit.OnSessionEvent,
 	})
 	audit.SetStore(st)
 	defer st.Stop()
 	defer audit.Close()
 
-	wsHandler := relay.NewHandler(st, relay.HandlerConfig{
-		ReconnectWindow:  60 * time.Second,
-		RateLimitWindow:  time.Minute,
-		MaxInvalidTokens: 10,
-		Audit:            audit,
+	wsHandler := relay.NewHandler(st, audit)
+	webConsole := console.NewMux(st, audit, console.AuthConfig{
+		Password:           *adminPassword,
+		TrustedProxyHeader: *trustedProxy,
 	})
-	webConsole := console.NewMux(st, audit, console.AuthConfig{Password: *adminPassword})
 	webConsole.SetEventSink(audit)
 	webConsole.SetLogger(logger)
 	if *downloadsDir != "" {

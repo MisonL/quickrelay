@@ -6,17 +6,15 @@ import (
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/MisonL/quickrelay/internal/proto"
 )
 
 func TestParseSentinelLine(t *testing.T) {
-	line := proto.SentinelLine("deadbeef", 7, 3)
-	seq, exit, ok := proto.ParseSentinelLine(line + "\r\n")
+	line := sentinelLine("deadbeef", 7, 3)
+	seq, exit, ok := parseSentinelLine(line + "\r\n")
 	if !ok || seq != 7 || exit != 3 {
 		t.Fatalf("ParseSentinelLine(%q) = %d, %d, %v; want 7, 3, true", line, seq, exit, ok)
 	}
-	if _, _, ok := proto.ParseSentinelLine("hello world"); ok {
+	if _, _, ok := parseSentinelLine("hello world"); ok {
 		t.Fatal("ParseSentinelLine accepted a plain output line")
 	}
 }
@@ -42,7 +40,7 @@ func runShellCommand(t *testing.T, sh *persistentShell, uuid string, seq uint64,
 		for {
 			line, err := sh.stdout.ReadString('\n')
 			if line != "" {
-				if gotSeq, exit, ok := proto.ParseSentinelLine(line); ok && gotSeq == seq {
+				if gotSeq, exit, ok := parseSentinelLine(line); ok && gotSeq == seq {
 					done <- lineResult{output: out.String(), exit: exit}
 					return
 				}

@@ -3,8 +3,11 @@ package relay
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"log"
 	"net"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -13,7 +16,100 @@ import (
 	"github.com/MisonL/quickrelay/internal/proto"
 )
 
-type pubkeyPayload struct {
+// AuditWriter receives two-phase command audit reports from hosts. Start
+// must return nil only after the record is durable; the relay then acks the
+// host. A start that cannot be persisted produces a cmd-error control frame.
+type AuditWriter interface {
+	RecordCommandStart(sessionID string, payload json.RawMessage) error
+	RecordCommandResult(sessionID string, payload json.RawMessage)
+	RecordCommandUnknown(sessionID string, commandID uint64)
+}
+
+// HandlerConfig tunes handshake timeouts, audit delivery and auth failure
+// limits. Zero values select the documented defaults.
+type HandlerConfig struct {
+	Audit             AuditSink
+	Now               func() time.Time
+	HandshakeTimeout  time.Duration
+	MaxAuthFailures   int
+	AuthFailureWindow time.Duration
+}
+
+// AuditSink is kept as an alias for the earlier name.
+type AuditSink = AuditWriter
+
+// NewHandler builds the matchmaking routes around one audit writer.
+func NewHandler(st *Store, audit AuditWriter) *http.ServeMux {
+	return NewHandlerConfig(st, HandlerConfig{Audit: audit})
+}
+
+// NewHandlerConfig is NewHandler with explicit handshake limits. It
+// subscribes to session close notifications so a close tears down both
+// WebSocket peers.
+func NewHandlerConfig(st *Store, cfg HandlerConfig) *http.ServeMux {
+	if cfg.HandshakeTimeout <= 0 {
+		cfg.HandshakeTimeout = DefaultHandshakeTimeout
+	}
+	if cfg.MaxAuthFailures <= 0 {
+		cfg.MaxAuthFailures = DefaultAuthBurst
+	}
+	if cfg.AuthFailureWindow <= 0 {
+		cfg.AuthFailureWindow = DefaultAuthRefill
+	}
+	if cfg.Now == nil {
+		cfg.Now = time.Now
+	}
+	h := &Handler{
+		st:       st,
+		cfg:      cfg,
+		hosts:    make(map[string]*peer),
+		agents:   make(map[string]*peer),
+		pending:  make(map[string]map[uint64]struct{}),
+		failures: make(map[string][]time.Time),
+		logger:   log.Default(),
+	}
+	st.SubscribeClose(h.teardown)
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /ws/host", h.handleHost)
+	mux.HandleFunc("GET /ws/agent", h.handleAgent)
+	return mux
+}
+
+// Handler owns the live peer maps for the matchmaking routes.
+type Handler struct {
+	st  *Store
+	cfg HandlerConfig
+
+	mu       sync.Mutex
+	hosts    map[string]*peer
+	agents   map[string]*peer
+	pending  map[string]map[uint64]struct{}
+	failures map[string][]time.Time
+	logger   *log.Logger
+}
+
+// peer is one live WebSocket connection (host or agent).
+type peer struct {
+	id string
+	fc proto.FrameConn
+}
+
+func newPeer(id string, fc proto.FrameConn) *peer { return &peer{id: id, fc: fc} }
+
+func (p *peer) close(reason string) {
+	_ = p.fc.Close(reason)
+}
+
+type hostHello struct {
+	Hostname   string `json:"hostname"`
+	OS         string `json:"os"`
+	Arch       string `json:"arch"`
+	Version    string `json:"version"`
+	HostPubkey string `json:"host_pubkey"`
+}
+
+type agentHello struct {
+	Token  string `json:"token"`
 	Pubkey string `json:"pubkey"`
 }
 
@@ -23,80 +119,29 @@ type registeredPayload struct {
 }
 
 type readyPayload struct {
-	SessionID string `json:"session_id"`
+	SessionID  string `json:"session_id"`
+	HostPubkey string `json:"host_pubkey"`
+	Deadline   string `json:"deadline"`
 }
 
-type helloPayload struct {
-	Hostname  string `json:"hostname"`
-	OS        string `json:"os"`
-	Arch      string `json:"arch"`
-	Version   string `json:"version"`
-	SessionID string `json:"session_id,omitempty"`
+type pubkeyPayload struct {
+	Pubkey   string `json:"pubkey"`
+	Deadline string `json:"deadline,omitempty"`
 }
 
-// Handler serves the host and agent WebSocket endpoints and bridges their
-// binary frames once a session is paired.
-type Handler struct {
-	st  *Store
-	cfg HandlerConfig
-	mux *http.ServeMux
-
-	mu         sync.Mutex
-	hosts      map[string]*peer
-	agents     map[string]*peer
-	lostTimers map[string]*time.Timer
-	failures   map[string][]time.Time
-	closed     bool
+type ackPayload struct {
+	ID uint64 `json:"id"`
 }
 
-// HandlerConfig tunes matchmaking, reconnect and rate limiting. Zero values
-// select the documented defaults (60s reconnect, 10 failures/minute).
-type HandlerConfig struct {
-	ReconnectWindow  time.Duration
-	RateLimitWindow  time.Duration
-	MaxInvalidTokens int
-	Now              func() time.Time
-	Upgrader         Upgrader
-	Audit            AuditSink
+type cmdAuditPayload struct {
+	Phase string `json:"phase"`
+	ID    uint64 `json:"id"`
+	Text  string `json:"text,omitempty"`
+	Exit  int    `json:"exit,omitempty"`
 }
 
-// Upgrader performs the HTTP to WebSocket upgrade.
-type Upgrader func(w http.ResponseWriter, r *http.Request) (*websocket.Conn, error)
-
-// AuditSink receives command audit frames reported by hosts.
-type AuditSink interface {
-	RecordCommand(sessionID string, payload json.RawMessage)
-}
-
-// NewHandler builds the matchmaking HTTP handler.
-func NewHandler(st *Store, cfg HandlerConfig) *Handler {
-	if cfg.ReconnectWindow <= 0 {
-		cfg.ReconnectWindow = 60 * time.Second
-	}
-	if cfg.RateLimitWindow <= 0 {
-		cfg.RateLimitWindow = time.Minute
-	}
-	if cfg.MaxInvalidTokens <= 0 {
-		cfg.MaxInvalidTokens = 10
-	}
-	if cfg.Now == nil {
-		cfg.Now = time.Now
-	}
-	if cfg.Upgrader == nil {
-		cfg.Upgrader = defaultUpgrader
-	}
-	h := &Handler{
-		st:         st,
-		cfg:        cfg,
-		mux:        http.NewServeMux(),
-		hosts:      make(map[string]*peer),
-		agents:     make(map[string]*peer),
-		lostTimers: make(map[string]*time.Timer),
-		failures:   make(map[string][]time.Time),
-	}
-	h.mux.HandleFunc("GET /ws/host", h.handleHost)
-	h.mux.HandleFunc("GET /ws/agent", h.handleAgent)
-	return h
+type closeInfo struct {
+	Reason string `json:"reason"`
 }
 
 func defaultUpgrader(w http.ResponseWriter, r *http.Request) (*websocket.Conn, error) {
@@ -106,334 +151,365 @@ func defaultUpgrader(w http.ResponseWriter, r *http.Request) (*websocket.Conn, e
 	})
 }
 
-// ServeHTTP dispatches to the matchmaking routes.
-func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	h.mux.ServeHTTP(w, r)
-}
-
-// Close stops reconnect timers. Active connections keep running until their
-// peers disconnect.
-func (h *Handler) Close() {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	h.closed = true
-	for id, timer := range h.lostTimers {
-		timer.Stop()
-		delete(h.lostTimers, id)
-	}
-}
-
 func (h *Handler) handleHost(w http.ResponseWriter, r *http.Request) {
-	ws, err := h.cfg.Upgrader(w, r)
+	ws, err := defaultUpgrader(w, r)
 	if err != nil {
 		return
 	}
-	p := newPeer("", ws)
-	defer func() { _ = ws.Close(websocket.StatusNormalClosure, "") }()
+	fc := proto.NewFrameConn(ws)
+	p := newPeer("", fc)
+	runCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	defer p.close("host-closed")
 
-	ctx, cancel := withTimeout(10 * time.Second)
-	f, err := p.pc.ReadFrame(ctx)
-	cancel()
+	hsCtx, cancelHS := context.WithTimeout(runCtx, h.cfg.HandshakeTimeout)
+	f, err := fc.ReadFrame(hsCtx)
+	cancelHS()
 	if err != nil {
-		closeWithReason(p, "protocol-error")
 		return
 	}
 	if f.Type != proto.FrameHello {
-		closeWithReason(p, "protocol-error")
+		p.close("protocol-error")
 		return
 	}
-	var hello helloPayload
-	if err := json.Unmarshal(f.JSON, &hello); err != nil {
-		closeWithReason(p, "protocol-error")
+	var hello hostHello
+	if err := json.Unmarshal(f.JSON, &hello); err != nil || hello.HostPubkey == "" {
+		p.close("protocol-error")
 		return
 	}
-
-	var sess *Session
-	if hello.SessionID != "" {
-		// Host reconnecting inside the host-lost window.
-		existing, ok := h.st.Get(hello.SessionID)
-		if !ok {
-			closeWithReason(p, "session-not-found")
-			return
-		}
-		if existing.State == StateClosed {
-			closeWithReason(p, "session-closed")
-			return
-		}
-		sess = existing
-	} else {
-		sess = h.st.Register(HostInfo{
-			Hostname: hello.Hostname,
-			OS:       hello.OS,
-			Arch:     hello.Arch,
-			Version:  hello.Version,
-			RemoteIP: clientIP(r),
-		})
+	sess, err := h.st.Register(HostInfo{
+		Hostname:   hello.Hostname,
+		OS:         hello.OS,
+		Arch:       hello.Arch,
+		Version:    hello.Version,
+		HostPubkey: hello.HostPubkey,
+		RemoteIP:   clientIP(r, ""),
+	})
+	if err != nil {
+		p.close(registerErrorReason(err))
+		return
 	}
 	p.id = sess.ID
 
 	h.mu.Lock()
 	h.hosts[sess.ID] = p
-	h.cancelLostLocked(sess.ID)
-	agent := h.agents[sess.ID]
 	h.mu.Unlock()
-
-	regRaw, _ := json.Marshal(registeredPayload{Code: sess.Code, SessionID: sess.ID})
-	ctx, cancel = withTimeout(10 * time.Second)
-	err = p.pc.WriteFrame(ctx, proto.Frame{Type: proto.FrameRegistered, JSON: regRaw})
-	cancel()
-	if err != nil {
-		h.hostLost(sess.ID, p)
+	if err := h.st.SetHostConnected(sess.ID, true); err != nil {
+		h.finishSession(sess.ID)
 		return
 	}
-	// Resume: the agent may already be waiting for us.
-	if agent != nil {
-		sendAgentPubkey(p, sess.AgentPubkey)
+
+	regRaw, _ := json.Marshal(registeredPayload{Code: sess.Code, SessionID: sess.ID})
+	writeCtx, cancelWrite := context.WithTimeout(runCtx, 10*time.Second)
+	err = fc.WriteFrame(writeCtx, proto.Frame{Type: proto.FrameRegistered, JSON: regRaw})
+	cancelWrite()
+	if err != nil {
+		h.hostGone(sess.ID, p)
+		return
 	}
 
-	runCtx, runCancel := context.WithCancel(context.Background())
-	defer runCancel()
 	go heartbeat(runCtx, p)
 
 	for {
-		f, err := p.pc.ReadFrame(runCtx)
+		f, err := fc.ReadFrame(runCtx)
 		if err != nil {
-			h.hostLost(sess.ID, p)
+			h.hostGone(sess.ID, p)
 			return
 		}
 		switch f.Type {
 		case proto.FrameData:
 			h.forwardToAgent(sess.ID, f)
 		case proto.FrameCmd:
-			if h.cfg.Audit != nil && len(f.JSON) > 0 {
-				h.cfg.Audit.RecordCommand(sess.ID, f.JSON)
-			}
+			h.handleAuditFrame(sess.ID, p, runCtx, f.JSON)
 		case proto.FrameClose:
-			h.hostLost(sess.ID, p)
+			h.hostGone(sess.ID, p)
 			return
-		case proto.FramePing:
-			// Application-level pings are answered with a ping frame.
-			pong, _ := json.Marshal(pingPayload{})
-			ctx, cancel := withTimeout(10 * time.Second)
-			_ = p.pc.WriteFrame(ctx, proto.Frame{Type: proto.FramePing, JSON: pong})
-			cancel()
 		}
 	}
 }
 
-type pingPayload struct{}
-
 func (h *Handler) handleAgent(w http.ResponseWriter, r *http.Request) {
-	ip := clientIP(r)
-	if h.rateLimited(ip) {
-		http.Error(w, "too many invalid tokens", http.StatusTooManyRequests)
+	ip := clientIP(r, "")
+	if h.authFailureExceeded(ip) {
+		http.Error(w, "too many failed authentications", http.StatusTooManyRequests)
 		return
 	}
-	ws, err := h.cfg.Upgrader(w, r)
+	ws, err := defaultUpgrader(w, r)
 	if err != nil {
 		return
 	}
-	p := newPeer("", ws)
-	defer func() { _ = ws.Close(websocket.StatusNormalClosure, "") }()
+	fc := proto.NewFrameConn(ws)
+	p := newPeer("", fc)
+	runCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	defer p.close("agent-closed")
 
-	token := r.URL.Query().Get("token")
-	if token == "" {
-		h.recordFailure(ip)
-		closeWithReason(p, "missing-token")
-		return
-	}
-	sess, err := h.st.ConsumeToken(token)
+	hsCtx, cancelHS := context.WithTimeout(runCtx, h.cfg.HandshakeTimeout)
+	f, err := fc.ReadFrame(hsCtx)
+	cancelHS()
 	if err != nil {
-		h.recordFailure(ip)
-		closeWithReason(p, tokenErrorReason(err))
 		return
 	}
+	if f.Type != proto.FrameAgentHello {
+		p.close("protocol-error")
+		return
+	}
+	var hello agentHello
+	if err := json.Unmarshal(f.JSON, &hello); err != nil || hello.Token == "" || hello.Pubkey == "" {
+		h.recordAuthFailure(ip)
+		p.close("auth-required")
+		return
+	}
+	sess, err := h.st.ConsumeToken(hello.Token, hello.Pubkey)
+	if err != nil {
+		h.recordAuthFailure(ip)
+		p.close(tokenErrorReason(err))
+		return
+	}
+	h.clearAuthFailures(ip)
 	p.id = sess.ID
 
-	readyRaw, _ := json.Marshal(readyPayload{SessionID: sess.ID})
-	ctx, cancel := withTimeout(10 * time.Second)
-	err = p.pc.WriteFrame(ctx, proto.Frame{Type: proto.FrameReady, JSON: readyRaw})
-	cancel()
-	if err != nil {
-		closeWithReason(p, "protocol-error")
-		return
-	}
+	h.mu.Lock()
+	h.agents[sess.ID] = p
+	h.mu.Unlock()
 
-	ctx, cancel = withTimeout(10 * time.Second)
-	f, err := p.pc.ReadFrame(ctx)
-	cancel()
-	if err != nil || f.Type != proto.FrameAgentHello {
-		closeWithReason(p, "protocol-error")
-		return
-	}
-	var hello pubkeyPayload
-	if err := json.Unmarshal(f.JSON, &hello); err != nil || hello.Pubkey == "" {
-		closeWithReason(p, "protocol-error")
-		return
-	}
-	if err := h.st.AttachAgent(sess.ID, hello.Pubkey); err != nil {
-		closeWithReason(p, tokenErrorReason(err))
+	readyRaw, _ := json.Marshal(readyPayload{
+		SessionID:  sess.ID,
+		HostPubkey: sess.HostPubkey,
+		Deadline:   sess.Deadline.UTC().Format(time.RFC3339),
+	})
+	writeCtx, cancelWrite := context.WithTimeout(runCtx, 10*time.Second)
+	err = fc.WriteFrame(writeCtx, proto.Frame{Type: proto.FrameReady, JSON: readyRaw})
+	cancelWrite()
+	if err != nil {
+		h.agentGone(sess.ID, p)
 		return
 	}
 
 	h.mu.Lock()
-	h.agents[sess.ID] = p
 	host := h.hosts[sess.ID]
 	h.mu.Unlock()
+	pubRaw, _ := json.Marshal(pubkeyPayload{
+		Pubkey:   hello.Pubkey,
+		Deadline: sess.Deadline.UTC().Format(time.RFC3339),
+	})
 	if host != nil {
-		sendAgentPubkey(host, hello.Pubkey)
+		if err := writePeer(runCtx, host, proto.Frame{Type: proto.FrameAgentPubkey, JSON: pubRaw}); err != nil {
+			h.hostGone(sess.ID, host)
+			return
+		}
 	}
 
-	runCtx, runCancel := context.WithCancel(context.Background())
-	defer runCancel()
 	go heartbeat(runCtx, p)
-
 	for {
-		f, err := p.pc.ReadFrame(runCtx)
+		f, err := fc.ReadFrame(runCtx)
 		if err != nil {
-			h.agentLost(sess.ID, p)
+			h.agentGone(sess.ID, p)
 			return
 		}
 		switch f.Type {
 		case proto.FrameData:
 			h.forwardToHost(sess.ID, f)
 		case proto.FrameClose:
-			h.agentLost(sess.ID, p)
+			h.agentGone(sess.ID, p)
 			return
 		}
 	}
 }
 
+// handleAuditFrame implements the relay side of the two-phase audit: a start
+// record is written durably before the host receives its ack.
+func (h *Handler) handleAuditFrame(sessionID string, p *peer, ctx context.Context, raw json.RawMessage) {
+	var cmd cmdAuditPayload
+	if err := json.Unmarshal(raw, &cmd); err != nil {
+		return
+	}
+	switch cmd.Phase {
+	case "start":
+		if h.cfg.Audit != nil {
+			if err := h.cfg.Audit.RecordCommandStart(sessionID, raw); err != nil {
+				h.logger.Printf("relay: audit start failed for session %s: %v", Fingerprint(sessionID), err)
+				reason, _ := json.Marshal(map[string]string{"reason": "audit-unavailable"})
+				_ = writePeer(ctx, p, proto.Frame{Type: proto.FrameCmdError, JSON: reason})
+				return
+			}
+		}
+		h.mu.Lock()
+		if h.pending[sessionID] == nil {
+			h.pending[sessionID] = make(map[uint64]struct{})
+		}
+		h.pending[sessionID][cmd.ID] = struct{}{}
+		h.mu.Unlock()
+		ackRaw, _ := json.Marshal(ackPayload{ID: cmd.ID})
+		_ = writePeer(ctx, p, proto.Frame{Type: proto.FrameAck, JSON: ackRaw})
+	case "result":
+		if h.cfg.Audit != nil {
+			h.cfg.Audit.RecordCommandResult(sessionID, raw)
+		}
+		h.mu.Lock()
+		if m := h.pending[sessionID]; m != nil {
+			delete(m, cmd.ID)
+		}
+		h.mu.Unlock()
+	}
+}
+
+// finishSession records interrupted commands as unknown and drops pending
+// bookkeeping. Safe to call more than once.
+func (h *Handler) finishSession(sessionID string) {
+	h.mu.Lock()
+	ids := h.pending[sessionID]
+	delete(h.pending, sessionID)
+	h.mu.Unlock()
+	if h.cfg.Audit != nil {
+		for id := range ids {
+			h.cfg.Audit.RecordCommandUnknown(sessionID, id)
+		}
+	}
+}
+
+func (h *Handler) hostGone(sessionID string, p *peer) {
+	h.mu.Lock()
+	if h.hosts[sessionID] == p {
+		delete(h.hosts, sessionID)
+	}
+	h.mu.Unlock()
+	_ = h.st.SetHostConnected(sessionID, false)
+	h.finishSession(sessionID)
+	_ = h.st.Close(sessionID, "host-lost")
+}
+
+func (h *Handler) agentGone(sessionID string, p *peer) {
+	h.mu.Lock()
+	if h.agents[sessionID] == p {
+		delete(h.agents, sessionID)
+	}
+	h.mu.Unlock()
+	h.finishSession(sessionID)
+	_ = h.st.Close(sessionID, "agent-lost")
+}
+
+// teardown is the store close subscriber: it closes both peers with the
+// session's close reason and records interrupted commands as unknown.
+func (h *Handler) teardown(sessionID, reason string) {
+	h.mu.Lock()
+	host := h.hosts[sessionID]
+	agent := h.agents[sessionID]
+	delete(h.hosts, sessionID)
+	delete(h.agents, sessionID)
+	h.mu.Unlock()
+	h.finishSession(sessionID)
+	if host != nil {
+		host.close(reason)
+	}
+	if agent != nil {
+		agent.close(reason)
+	}
+}
+
+func (h *Handler) forwardToAgent(sessionID string, f proto.Frame) {
+	h.mu.Lock()
+	dst := h.agents[sessionID]
+	h.mu.Unlock()
+	h.forward(dst, f)
+}
+
+func (h *Handler) forwardToHost(sessionID string, f proto.Frame) {
+	h.mu.Lock()
+	dst := h.hosts[sessionID]
+	h.mu.Unlock()
+	h.forward(dst, f)
+}
+
+// forward bridges one binary frame; a slow or dead peer tears the session
+// down rather than buffering without bound.
+func (h *Handler) forward(dst *peer, f proto.Frame) {
+	if dst == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	err := dst.fc.WriteFrame(ctx, f)
+	cancel()
+	if err != nil {
+		dst.close("bridge-error")
+	}
+}
+
+func writePeer(ctx context.Context, p *peer, f proto.Frame) error {
+	writeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	return p.fc.WriteFrame(writeCtx, f)
+}
+
+// heartbeat sends an application-level ping every 30 seconds so idle
+// sessions detect a dead edge; a failed ping closes the connection.
+func heartbeat(ctx context.Context, p *peer) {
+	ticker := time.NewTicker(30 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			pingCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			err := p.fc.WriteFrame(pingCtx, proto.Frame{Type: proto.FramePing})
+			cancel()
+			if err != nil {
+				p.close("heartbeat-timeout")
+				return
+			}
+		}
+	}
+}
+
+func registerErrorReason(err error) string {
+	switch {
+	case errors.Is(err, ErrRateLimited):
+		return "rate-limited"
+	case errors.Is(err, ErrTooManyPending):
+		return "too-many-pending"
+	default:
+		return "registration-failed"
+	}
+}
+
 func tokenErrorReason(err error) string {
-	switch err {
-	case ErrTokenUsed:
+	switch {
+	case errors.Is(err, ErrTokenUsed):
 		return "token-used"
-	case ErrTokenExpired:
+	case errors.Is(err, ErrTokenExpired):
 		return "token-expired"
-	case ErrTokenInvalid:
+	case errors.Is(err, ErrTokenInvalid):
 		return "token-invalid"
-	case ErrSessionClosed:
-		return "session-closed"
+	case errors.Is(err, ErrInvalidState):
+		return "session-not-ready"
 	default:
 		return "rejected"
 	}
 }
 
-func (h *Handler) forwardToAgent(id string, f proto.Frame) {
+func (h *Handler) authFailureExceeded(ip string) bool {
 	h.mu.Lock()
-	dst := h.agents[id]
-	h.mu.Unlock()
-	forwardBinary(dst, f)
+	defer h.mu.Unlock()
+	h.failures[ip] = pruneTimes(h.failures[ip], h.cfg.Now().Add(-h.cfg.AuthFailureWindow))
+	return len(h.failures[ip]) >= h.cfg.MaxAuthFailures
 }
 
-func (h *Handler) forwardToHost(id string, f proto.Frame) {
-	h.mu.Lock()
-	dst := h.hosts[id]
-	h.mu.Unlock()
-	forwardBinary(dst, f)
-}
-
-// hostLost handles a dropped host connection: notify the agent, keep the
-// session open for the reconnect window, then tear it down.
-func (h *Handler) hostLost(id string, p *peer) {
-	sess, ok := h.st.Get(id)
-	if !ok || sess.State == StateClosed {
-		return
-	}
-
-	h.mu.Lock()
-	if h.hosts[id] == p {
-		delete(h.hosts, id)
-	}
-	agent := h.agents[id]
-	delete(h.agents, id)
-	if h.closed {
-		h.mu.Unlock()
-		return
-	}
-	if sess.State == StatePending {
-		h.mu.Unlock()
-		_ = h.st.Close(id, "host-lost")
-		if agent != nil {
-			closeWithReason(agent, "host-lost")
-		}
-		return
-	}
-	if h.lostTimers[id] == nil {
-		h.lostTimers[id] = time.AfterFunc(h.cfg.ReconnectWindow, func() { h.expireLost(id) })
-	}
-	h.mu.Unlock()
-
-	if agent != nil {
-		closeWithReason(agent, "host-lost")
-	}
-}
-
-// agentLost handles a dropped agent connection: the session ends immediately.
-func (h *Handler) agentLost(id string, p *peer) {
-	h.mu.Lock()
-	if h.agents[id] == p {
-		delete(h.agents, id)
-	}
-	host := h.hosts[id]
-	delete(h.hosts, id)
-	if timer, ok := h.lostTimers[id]; ok {
-		timer.Stop()
-		delete(h.lostTimers, id)
-	}
-	h.mu.Unlock()
-
-	sess, ok := h.st.Get(id)
-	if ok && sess.State != StateClosed {
-		_ = h.st.Close(id, "agent-lost")
-	}
-	if host != nil {
-		closeWithReason(host, "agent-lost")
-	}
-}
-
-// expireLost tears a session down once the host reconnect window elapsed.
-func (h *Handler) expireLost(id string) {
-	h.mu.Lock()
-	delete(h.lostTimers, id)
-	agent := h.agents[id]
-	delete(h.agents, id)
-	h.mu.Unlock()
-
-	sess, ok := h.st.Get(id)
-	if ok && sess.State != StateClosed {
-		_ = h.st.Close(id, "host-lost")
-	}
-	if agent != nil {
-		closeWithReason(agent, "host-lost")
-	}
-}
-
-func (h *Handler) cancelLostLocked(id string) {
-	if timer, ok := h.lostTimers[id]; ok {
-		timer.Stop()
-		delete(h.lostTimers, id)
-	}
-}
-
-func (h *Handler) rateLimited(ip string) bool {
+func (h *Handler) recordAuthFailure(ip string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	now := h.cfg.Now()
-	list := pruneFailures(h.failures[ip], now.Add(-h.cfg.RateLimitWindow))
-	h.failures[ip] = list
-	return len(list) >= h.cfg.MaxInvalidTokens
-}
-
-func (h *Handler) recordFailure(ip string) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	now := h.cfg.Now()
-	list := pruneFailures(h.failures[ip], now.Add(-h.cfg.RateLimitWindow))
+	list := pruneTimes(h.failures[ip], now.Add(-h.cfg.AuthFailureWindow))
 	h.failures[ip] = append(list, now)
 }
 
-func pruneFailures(list []time.Time, cutoff time.Time) []time.Time {
+func (h *Handler) clearAuthFailures(ip string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	delete(h.failures, ip)
+}
+
+func pruneTimes(list []time.Time, cutoff time.Time) []time.Time {
 	out := list[:0]
 	for _, ts := range list {
 		if ts.After(cutoff) {
@@ -443,7 +519,17 @@ func pruneFailures(list []time.Time, cutoff time.Time) []time.Time {
 	return out
 }
 
-func clientIP(r *http.Request) string {
+// clientIP resolves the source address for limits. Forwarded headers are
+// only consulted when a trusted proxy header is explicitly configured.
+func clientIP(r *http.Request, trustedHeader string) string {
+	if trustedHeader != "" {
+		if v := r.Header.Get(trustedHeader); v != "" {
+			if idx := strings.IndexByte(v, ','); idx >= 0 {
+				v = v[:idx]
+			}
+			return strings.TrimSpace(v)
+		}
+	}
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
 		return r.RemoteAddr

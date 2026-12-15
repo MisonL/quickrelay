@@ -9,8 +9,6 @@ import (
 	"os/exec"
 	"strconv"
 	"syscall"
-
-	"github.com/MisonL/quickrelay/internal/proto"
 )
 
 func shellPath() string {
@@ -20,7 +18,7 @@ func shellPath() string {
 	return "/bin/sh"
 }
 
-// startPersistentShell runs one interactive shell process per session.
+// startPersistentShell runs one long-lived shell process per session.
 func startPersistentShell() (*persistentShell, error) {
 	cmd := exec.Command(shellPath())
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
@@ -54,10 +52,11 @@ func freshExecCmd(command string) *exec.Cmd {
 	return cmd
 }
 
-// wrapShellCommand appends the sentinel line that reports the exit status.
+// wrapShellCommand appends the host-owned sentinel line carrying the exit
+// status.
 func wrapShellCommand(command, uuid string, seq uint64) string {
 	return command +
-		"\nprintf '\\n" + proto.SentinelPrefix + "%s_%d__%s\\n' '" + uuid + "' '" +
+		"\nprintf '\\n" + sentinelPrefix + "%s_%d__%s\\n' '" + uuid + "' '" +
 		strconv.FormatUint(seq, 10) + "' \"$?\"\n"
 }
 

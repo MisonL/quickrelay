@@ -15,12 +15,12 @@ import (
 	"github.com/MisonL/quickrelay/internal/agent"
 )
 
-func dialSFTP(t *testing.T, rig *secureRig, signer ssh.Signer) *sftp.Client {
+func dialSFTP(t *testing.T, rig *secureRig) *sftp.Client {
 	t.Helper()
-	stream := &agentStream{pc: rig.agent.pc, ctx: context.Background()}
+	stream := &agentStream{fc: rig.agentFC, ctx: context.Background()}
 	cfg := &ssh.ClientConfig{
 		User:            "operator",
-		Auth:            []ssh.AuthMethod{ssh.PublicKeys(signer)},
+		Auth:            []ssh.AuthMethod{ssh.PublicKeys(rig.signer)},
 		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
 		Timeout:         5 * time.Second,
 	}
@@ -43,11 +43,8 @@ func TestSFTPPushPull(t *testing.T) {
 		t.Skip("POSIX shell/path assertions; Windows covered on a real machine")
 	}
 	rig := newSecureRig(t)
-	signer, pubkey := newAgentKey(t)
-	rig.sendAgentHello(t, pubkey)
-	_ = startServe(t, rig, Options{SFTP: SFTPSubsystem})
 
-	client := dialSFTP(t, rig, signer)
+	client := dialSFTP(t, rig)
 	root := t.TempDir()
 
 	localSrc := filepath.Join(root, "源文件 中文.txt")
@@ -82,11 +79,8 @@ func TestSFTPPushPull(t *testing.T) {
 
 func TestSFTPOverwriteGuard(t *testing.T) {
 	rig := newSecureRig(t)
-	signer, pubkey := newAgentKey(t)
-	rig.sendAgentHello(t, pubkey)
-	_ = startServe(t, rig, Options{SFTP: SFTPSubsystem})
 
-	client := dialSFTP(t, rig, signer)
+	client := dialSFTP(t, rig)
 	root := t.TempDir()
 	local := filepath.Join(root, "src.txt")
 	if err := os.WriteFile(local, []byte("new-content"), 0o644); err != nil {

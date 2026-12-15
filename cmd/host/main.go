@@ -7,8 +7,10 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"log"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -16,11 +18,26 @@ import (
 )
 
 func main() {
-	server := flag.String("server", os.Getenv("QUICKRELAY_SERVER"), "relay server base URL, e.g. https://relay.example.com")
-	sessionTTL := flag.Duration("session-ttl", 30*time.Minute, "maximum session lifetime before the host exits")
+	server := flag.String("server", os.Getenv("QUICKRELAY_SERVER"), "debug-only relay override; release builds bake the URL with -ldflags")
+	printServer := flag.Bool("print-server", false, "print the resolved relay URL and exit")
+	sessionTTL := flag.Duration("session-ttl", 30*time.Minute, "fallback session lifetime when the relay supplies no deadline")
+	auditTimeout := flag.Duration("audit-timeout", 10*time.Second, "how long to wait for a relay audit ack before pausing commands")
 	flag.Parse()
-	if *server == "" {
-		fmt.Fprintln(os.Stderr, "host: --server or QUICKRELAY_SERVER is required")
+
+	resolved := strings.TrimSpace(*server)
+	if resolved == "" {
+		resolved = strings.TrimSpace(host.DefaultServerURL)
+	}
+	if *printServer {
+		if resolved == "" {
+			fmt.Fprintln(os.Stderr, "host: 本构建未烧录服务端地址")
+			os.Exit(2)
+		}
+		fmt.Println(resolved)
+		return
+	}
+	if resolved == "" {
+		fmt.Fprintln(os.Stderr, "host: 本构建未烧录服务端地址；请使用 --server-url 重新构建，或调试时传 --server")
 		os.Exit(2)
 	}
 
@@ -40,7 +57,7 @@ func main() {
 	defer stop()
 
 	ui := host.ConsoleUI{Out: os.Stdout}
-	conn, err := host.Connect(ctx, host.Config{ServerURL: *server, UI: ui})
+	conn, err := host.Connect(ctx, host.Config{ServerURL: resolved, UI: ui})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "host: "+err.Error())
 		os.Exit(1)
@@ -48,13 +65,18 @@ func main() {
 	defer conn.Close()
 
 	err = host.Serve(ctx, conn, host.Options{
-		SessionTTL: *sessionTTL,
-		Audit:      host.NewReporter(conn),
-		SFTP:       host.SFTPSubsystem,
+		SessionTTL:   *sessionTTL,
+		AuditTimeout: *auditTimeout,
+		SFTP:         host.SFTPSubsystem,
+		Logger:       log.New(os.Stderr, "host: ", log.LstdFlags),
 	})
 	if err != nil && ctx.Err() == nil {
 		fmt.Fprintln(os.Stderr, "host: "+err.Error())
 		os.Exit(1)
 	}
-	fmt.Fprintln(os.Stdout, "会话已结束，本程序退出。")
+	if reason := conn.Err(); reason != nil {
+		fmt.Fprintln(os.Stdout, "会话已结束："+reason.Error())
+	} else {
+		fmt.Fprintln(os.Stdout, "会话已结束，本程序退出。")
+	}
 }

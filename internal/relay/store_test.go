@@ -5,11 +5,16 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
 
-const testCodeCharset = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+const (
+	testCodeCharset = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+	testHostPubkey  = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHOSTKEY host"
+	testAgentPubkey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAGENTKEY agent"
+)
 
 func validCode(code string) bool {
 	if len(code) != 7 || code[4] != '-' {
@@ -26,77 +31,199 @@ func validCode(code string) bool {
 	return true
 }
 
+// fakeClock is an injectable clock for rate-limit and expiry tests.
+type fakeClock struct {
+	mu  sync.Mutex
+	now time.Time
+}
+
+func newFakeClock() *fakeClock {
+	return &fakeClock{now: time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)}
+}
+
+func (c *fakeClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now
+}
+
+func (c *fakeClock) Advance(d time.Duration) {
+	c.mu.Lock()
+	c.now = c.now.Add(d)
+	c.mu.Unlock()
+}
+
 func testConfig() Config {
 	return Config{
-		SessionTTL:  5 * time.Second,
-		TokenTTL:    2 * time.Second,
+		SessionTTL:  time.Minute,
+		TokenTTL:    time.Minute,
 		ExternalURL: "https://relay.example.test",
 	}
 }
 
-func TestRegisterCreatesPendingSessionWithValidCode(t *testing.T) {
-	st := NewStore(testConfig())
-	defer st.Stop()
+type infoBuilder struct{ n int }
 
-	before := time.Now()
-	s := st.Register(HostInfo{Hostname: "PC-01", OS: "windows", Arch: "amd64", Version: "0.0.1"})
-	if s.ID == "" {
-		t.Fatal("session has empty ID")
-	}
-	if !validCode(s.Code) {
-		t.Fatalf("code %q is not a valid pairing code", s.Code)
-	}
-	if s.State != StatePending {
-		t.Fatalf("state = %q, want %q", s.State, StatePending)
-	}
-	if s.Hostname != "PC-01" || s.OS != "windows" || s.Arch != "amd64" {
-		t.Fatalf("host info not propagated: %+v", s)
-	}
-	if s.Deadline.Before(before.Add(5*time.Second - time.Second)) {
-		t.Fatalf("deadline %v not derived from SessionTTL", s.Deadline)
-	}
-	pending := st.Pending()
-	if len(pending) != 1 || pending[0].ID != s.ID {
-		t.Fatalf("Pending() = %+v, want the registered session", pending)
-	}
-
-	s2 := st.Register(HostInfo{Hostname: "PC-02"})
-	if s2.ID == s.ID || s2.Code == s.Code {
-		t.Fatalf("second registration collided: %+v vs %+v", s, s2)
+func (b *infoBuilder) next() HostInfo {
+	b.n++
+	return HostInfo{
+		Hostname:   fmt.Sprintf("PC-%03d", b.n),
+		OS:         "windows",
+		Arch:       "amd64",
+		Version:    "test",
+		HostPubkey: testHostPubkey,
+		RemoteIP:   fmt.Sprintf("10.0.0.%d", b.n%250+1),
 	}
 }
 
-func TestApproveIssuesOneTimeToken(t *testing.T) {
+func mustRegister(t *testing.T, st *Store, info HostInfo) *Session {
+	t.Helper()
+	sess, err := st.Register(info)
+	if err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	return sess
+}
+
+func TestRegisterCreatesPendingSession(t *testing.T) {
+	st := NewStore(testConfig())
+	defer st.Stop()
+
+	sess := mustRegister(t, st, (&infoBuilder{}).next())
+	if sess.State != StatePending {
+		t.Fatalf("state = %q, want pending", sess.State)
+	}
+	if !validCode(sess.Code) {
+		t.Fatalf("pairing code %q is not valid", sess.Code)
+	}
+	if sess.HostPubkey != testHostPubkey {
+		t.Fatalf("host pubkey = %q, want %q", sess.HostPubkey, testHostPubkey)
+	}
+	if !sess.Deadline.IsZero() {
+		t.Fatalf("pending session must not have a deadline yet, got %v", sess.Deadline)
+	}
+	if len(st.Pending()) != 1 {
+		t.Fatalf("Pending() = %d, want 1", len(st.Pending()))
+	}
+}
+
+func TestRegisterRateLimit(t *testing.T) {
+	clock := newFakeClock()
 	cfg := testConfig()
+	cfg.Now = clock.Now
+	cfg.RegisterBurst = 2
+	cfg.RegisterRefill = time.Second
 	st := NewStore(cfg)
 	defer st.Stop()
 
-	s := st.Register(HostInfo{Hostname: "PC-01"})
-	remoteURL, err := st.Approve(s.ID)
+	info := HostInfo{Hostname: "PC", HostPubkey: testHostPubkey, RemoteIP: "203.0.113.9"}
+	if _, err := st.Register(info); err != nil {
+		t.Fatalf("first Register: %v", err)
+	}
+	if _, err := st.Register(info); err != nil {
+		t.Fatalf("second Register: %v", err)
+	}
+	if _, err := st.Register(info); !errors.Is(err, ErrRateLimited) {
+		t.Fatalf("third Register = %v, want ErrRateLimited", err)
+	}
+	clock.Advance(1100 * time.Millisecond)
+	if _, err := st.Register(info); err != nil {
+		t.Fatalf("Register after refill: %v", err)
+	}
+}
+
+func TestRegisterPendingCap(t *testing.T) {
+	st := NewStore(Config{SessionTTL: time.Minute, TokenTTL: time.Minute, MaxPending: 2})
+	defer st.Stop()
+	b := &infoBuilder{}
+	mustRegister(t, st, b.next())
+	mustRegister(t, st, b.next())
+	if _, err := st.Register(b.next()); !errors.Is(err, ErrTooManyPending) {
+		t.Fatalf("Register over pending cap = %v, want ErrTooManyPending", err)
+	}
+}
+
+func TestApproveRequiresMatchingCode(t *testing.T) {
+	st := NewStore(testConfig())
+	defer st.Stop()
+	sess := mustRegister(t, st, (&infoBuilder{}).next())
+
+	if _, err := st.Approve(sess.ID, "WRNG-00"); !errors.Is(err, ErrCodeMismatch) {
+		t.Fatalf("Approve(wrong code) = %v, want ErrCodeMismatch", err)
+	}
+	got, _ := st.Get(sess.ID)
+	if got.State != StatePending {
+		t.Fatalf("state after wrong code = %q, want pending", got.State)
+	}
+
+	token, err := st.Approve(sess.ID, sess.Code)
+	if err != nil {
+		t.Fatalf("Approve(correct code): %v", err)
+	}
+	if token == "" {
+		t.Fatal("Approve returned empty token")
+	}
+	got, _ = st.Get(sess.ID)
+	if got.State != StateApproved {
+		t.Fatalf("state = %q, want approved", got.State)
+	}
+	if got.Deadline.IsZero() {
+		t.Fatal("approved session has no deadline")
+	}
+	if diff := got.Deadline.Sub(got.ApprovedAt); diff != time.Minute {
+		t.Fatalf("deadline offset = %v, want 1m", diff)
+	}
+	if _, err := st.Approve(sess.ID, sess.Code); !errors.Is(err, ErrInvalidState) {
+		t.Fatalf("second Approve = %v, want ErrInvalidState", err)
+	}
+}
+
+func TestConsumeTokenBindsAgentKeyOnce(t *testing.T) {
+	st := NewStore(testConfig())
+	defer st.Stop()
+	sess := mustRegister(t, st, (&infoBuilder{}).next())
+	token, err := st.Approve(sess.ID, sess.Code)
 	if err != nil {
 		t.Fatalf("Approve: %v", err)
 	}
-	prefix := cfg.ExternalURL + "/r/"
-	if !strings.HasPrefix(remoteURL, prefix) {
-		t.Fatalf("remote URL %q missing prefix %q", remoteURL, prefix)
-	}
-	token := strings.TrimPrefix(remoteURL, prefix)
-	if token == "" {
-		t.Fatal("remote URL carries empty token")
+	if err := st.SetHostConnected(sess.ID, true); err != nil {
+		t.Fatalf("SetHostConnected: %v", err)
 	}
 
-	got, err := st.ConsumeToken(token)
+	got, err := st.ConsumeToken(token, testAgentPubkey)
 	if err != nil {
 		t.Fatalf("ConsumeToken: %v", err)
 	}
-	if got.ID != s.ID {
-		t.Fatalf("consumed session %q, want %q", got.ID, s.ID)
+	if got.State != StateActive {
+		t.Fatalf("state = %q, want active", got.State)
 	}
-	if _, err := st.ConsumeToken(token); !errors.Is(err, ErrTokenUsed) {
-		t.Fatalf("second ConsumeToken error = %v, want ErrTokenUsed", err)
+	if got.AgentPubkey != testAgentPubkey {
+		t.Fatalf("agent pubkey = %q", got.AgentPubkey)
 	}
-	if _, err := st.Approve(s.ID); !errors.Is(err, ErrAlreadyApproved) {
-		t.Fatalf("second Approve error = %v, want ErrAlreadyApproved", err)
+	if _, err := st.ConsumeToken(token, testAgentPubkey); !errors.Is(err, ErrTokenUsed) {
+		t.Fatalf("second ConsumeToken = %v, want ErrTokenUsed", err)
+	}
+	if _, err := st.IssueNewLink(sess.ID); !errors.Is(err, ErrInvalidState) {
+		t.Fatalf("IssueNewLink(active) = %v, want ErrInvalidState", err)
+	}
+}
+
+func TestConsumeRequiresLiveHost(t *testing.T) {
+	st := NewStore(testConfig())
+	defer st.Stop()
+	sess := mustRegister(t, st, (&infoBuilder{}).next())
+	token, err := st.Approve(sess.ID, sess.Code)
+	if err != nil {
+		t.Fatalf("Approve: %v", err)
+	}
+	if _, err := st.ConsumeToken(token, testAgentPubkey); !errors.Is(err, ErrInvalidState) {
+		t.Fatalf("ConsumeToken(host offline) = %v, want ErrInvalidState", err)
+	}
+	// The failed attempt must not burn the token.
+	if err := st.SetHostConnected(sess.ID, true); err != nil {
+		t.Fatalf("SetHostConnected: %v", err)
+	}
+	if _, err := st.ConsumeToken(token, testAgentPubkey); err != nil {
+		t.Fatalf("ConsumeToken after host returned: %v", err)
 	}
 }
 
@@ -105,15 +232,14 @@ func TestTokenExpiry(t *testing.T) {
 	cfg.TokenTTL = 30 * time.Millisecond
 	st := NewStore(cfg)
 	defer st.Stop()
-
-	s := st.Register(HostInfo{Hostname: "PC-01"})
-	remoteURL, err := st.Approve(s.ID)
+	sess := mustRegister(t, st, (&infoBuilder{}).next())
+	token, err := st.Approve(sess.ID, sess.Code)
 	if err != nil {
 		t.Fatalf("Approve: %v", err)
 	}
-	token := strings.TrimPrefix(remoteURL, cfg.ExternalURL+"/r/")
+	_ = st.SetHostConnected(sess.ID, true)
 	time.Sleep(80 * time.Millisecond)
-	if _, err := st.ConsumeToken(token); !errors.Is(err, ErrTokenExpired) {
+	if _, err := st.ConsumeToken(token, testAgentPubkey); !errors.Is(err, ErrTokenExpired) {
 		t.Fatalf("ConsumeToken after expiry = %v, want ErrTokenExpired", err)
 	}
 }
@@ -121,147 +247,338 @@ func TestTokenExpiry(t *testing.T) {
 func TestUnknownTokenRejected(t *testing.T) {
 	st := NewStore(testConfig())
 	defer st.Stop()
-	if _, err := st.ConsumeToken("never-issued"); !errors.Is(err, ErrTokenInvalid) {
+	if _, err := st.ConsumeToken("never-issued", testAgentPubkey); !errors.Is(err, ErrTokenInvalid) {
 		t.Fatalf("ConsumeToken(unknown) = %v, want ErrTokenInvalid", err)
 	}
 }
 
-func TestSessionTTLClosesSession(t *testing.T) {
+func TestIssueNewLinkRevokesOldToken(t *testing.T) {
+	st := NewStore(testConfig())
+	defer st.Stop()
+	sess := mustRegister(t, st, (&infoBuilder{}).next())
+	oldToken, err := st.Approve(sess.ID, sess.Code)
+	if err != nil {
+		t.Fatalf("Approve: %v", err)
+	}
+	_ = st.SetHostConnected(sess.ID, true)
+
+	if _, err := st.IssueNewLink(sess.ID); err != nil {
+		t.Fatalf("IssueNewLink: %v", err)
+	}
+	if _, err := st.ConsumeToken(oldToken, testAgentPubkey); !errors.Is(err, ErrTokenInvalid) {
+		t.Fatalf("ConsumeToken(old) = %v, want ErrTokenInvalid after reissue", err)
+	}
+	newToken, err := st.IssueNewLink(sess.ID)
+	if err != nil {
+		t.Fatalf("second IssueNewLink: %v", err)
+	}
+	if _, err := st.ConsumeToken(newToken, testAgentPubkey); err != nil {
+		t.Fatalf("ConsumeToken(new): %v", err)
+	}
+}
+
+func TestIssueNewLinkRequiresLiveHost(t *testing.T) {
+	st := NewStore(testConfig())
+	defer st.Stop()
+	sess := mustRegister(t, st, (&infoBuilder{}).next())
+	if _, err := st.Approve(sess.ID, sess.Code); err != nil {
+		t.Fatalf("Approve: %v", err)
+	}
+	if _, err := st.IssueNewLink(sess.ID); !errors.Is(err, ErrInvalidState) {
+		t.Fatalf("IssueNewLink(host offline) = %v, want ErrInvalidState", err)
+	}
+}
+
+func TestApprovalTTLClosesSession(t *testing.T) {
 	cfg := testConfig()
-	cfg.SessionTTL = 40 * time.Millisecond
+	cfg.SessionTTL = 80 * time.Millisecond
 	st := NewStore(cfg)
 	defer st.Stop()
+	sess := mustRegister(t, st, (&infoBuilder{}).next())
 
-	s := st.Register(HostInfo{Hostname: "PC-01"})
+	// Pending sessions do not run on the session TTL.
+	time.Sleep(120 * time.Millisecond)
+	if got, _ := st.Get(sess.ID); got.State != StatePending {
+		t.Fatalf("pending session closed before approval: %q", got.State)
+	}
+
+	token, err := st.Approve(sess.ID, sess.Code)
+	if err != nil {
+		t.Fatalf("Approve: %v", err)
+	}
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
-		got, ok := st.Get(s.ID)
-		if !ok {
-			t.Fatal("session disappeared from store")
-		}
+		got, _ := st.Get(sess.ID)
 		if got.State == StateClosed {
-			if got.CloseReason == "" {
-				t.Fatal("closed session has empty close reason")
+			if got.CloseReason != "ttl" {
+				t.Fatalf("close reason = %q, want ttl", got.CloseReason)
+			}
+			if _, err := st.ConsumeToken(token, testAgentPubkey); !errors.Is(err, ErrTokenInvalid) {
+				t.Fatalf("ConsumeToken after ttl close = %v, want ErrTokenInvalid", err)
 			}
 			return
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
-	t.Fatal("session did not close after SessionTTL")
+	t.Fatal("session did not close after approval TTL")
 }
 
-func TestCloseSession(t *testing.T) {
+func TestCloseRevokesToken(t *testing.T) {
 	st := NewStore(testConfig())
 	defer st.Stop()
-	s := st.Register(HostInfo{Hostname: "PC-01"})
-	if err := st.Close(s.ID, "user-request"); err != nil {
+	sess := mustRegister(t, st, (&infoBuilder{}).next())
+	token, err := st.Approve(sess.ID, sess.Code)
+	if err != nil {
+		t.Fatalf("Approve: %v", err)
+	}
+	if err := st.Close(sess.ID, "agent-lost"); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
-	got, _ := st.Get(s.ID)
-	if got.State != StateClosed || got.CloseReason != "user-request" {
+	got, _ := st.Get(sess.ID)
+	if got.State != StateClosed || got.CloseReason != "agent-lost" {
 		t.Fatalf("closed session = %+v", got)
 	}
-	if _, err := st.Approve(s.ID); !errors.Is(err, ErrSessionClosed) {
-		t.Fatalf("Approve(closed) = %v, want ErrSessionClosed", err)
+	if _, err := st.ConsumeToken(token, testAgentPubkey); !errors.Is(err, ErrTokenInvalid) {
+		t.Fatalf("ConsumeToken after close = %v, want ErrTokenInvalid", err)
 	}
-	if len(st.Pending()) != 0 || len(st.Active()) != 0 {
-		t.Fatal("closed session still listed as pending/active")
+	if _, err := st.Approve(sess.ID, sess.Code); !errors.Is(err, ErrInvalidState) {
+		t.Fatalf("Approve(closed) = %v, want ErrInvalidState", err)
 	}
-}
-
-func TestAttachAgentMarksActive(t *testing.T) {
-	st := NewStore(testConfig())
-	defer st.Stop()
-	s := st.Register(HostInfo{Hostname: "PC-01"})
-	if _, err := st.Approve(s.ID); err != nil {
-		t.Fatalf("Approve: %v", err)
-	}
-	if err := st.AttachAgent(s.ID, "ssh-ed25519 AAAA test"); err != nil {
-		t.Fatalf("AttachAgent: %v", err)
-	}
-	got, _ := st.Get(s.ID)
-	if got.State != StateActive || got.AgentPubkey != "ssh-ed25519 AAAA test" {
-		t.Fatalf("session after attach = %+v", got)
-	}
-	active := st.Active()
-	if len(active) != 1 || active[0].ID != s.ID {
-		t.Fatalf("Active() = %+v", active)
+	if len(st.Pending())+len(st.Approved())+len(st.Active()) != 0 {
+		t.Fatal("closed session still listed as pending/approved/active")
 	}
 }
 
-func TestIssueReconnect(t *testing.T) {
+func TestConcurrentRegisterApproveConsume(t *testing.T) {
 	cfg := testConfig()
+	cfg.MaxPending = 200
 	st := NewStore(cfg)
-	defer st.Stop()
-	s := st.Register(HostInfo{Hostname: "PC-01"})
-	firstURL, err := st.Approve(s.ID)
-	if err != nil {
-		t.Fatalf("Approve: %v", err)
-	}
-	firstToken := strings.TrimPrefix(firstURL, cfg.ExternalURL+"/r/")
-	if _, err := st.ConsumeToken(firstToken); err != nil {
-		t.Fatalf("first ConsumeToken: %v", err)
-	}
-
-	secondToken, err := st.IssueReconnect(s.ID)
-	if err != nil {
-		t.Fatalf("IssueReconnect: %v", err)
-	}
-	if secondToken == firstToken {
-		t.Fatal("reconnect token reused the consumed token")
-	}
-	got, err := st.ConsumeToken(secondToken)
-	if err != nil {
-		t.Fatalf("ConsumeToken(reconnect): %v", err)
-	}
-	if got.ID != s.ID {
-		t.Fatalf("reconnect token resolved to %q, want %q", got.ID, s.ID)
-	}
-
-	if err := st.Close(s.ID, "done"); err != nil {
-		t.Fatalf("Close: %v", err)
-	}
-	if _, err := st.IssueReconnect(s.ID); !errors.Is(err, ErrSessionClosed) {
-		t.Fatalf("IssueReconnect(closed) = %v, want ErrSessionClosed", err)
-	}
-}
-
-func TestConcurrentRegister(t *testing.T) {
-	st := NewStore(testConfig())
 	defer st.Stop()
 
 	const n = 100
+	b := &infoBuilder{}
+	sessions := make([]*Session, n)
+	for i := range sessions {
+		sessions[i] = mustRegister(t, st, b.next())
+	}
+
 	var wg sync.WaitGroup
-	ids := make(chan string, n)
-	codes := make(chan string, n)
-	for i := 0; i < n; i++ {
+	errs := make(chan error, n)
+	for _, sess := range sessions {
+		sess := sess
 		wg.Add(1)
-		go func(i int) {
+		go func() {
 			defer wg.Done()
-			s := st.Register(HostInfo{Hostname: fmt.Sprintf("PC-%03d", i)})
-			ids <- s.ID
-			codes <- s.Code
-		}(i)
+			token, err := st.Approve(sess.ID, sess.Code)
+			if err != nil {
+				errs <- err
+				return
+			}
+			if err := st.SetHostConnected(sess.ID, true); err != nil {
+				errs <- err
+				return
+			}
+			if _, err := st.ConsumeToken(token, testAgentPubkey); err != nil {
+				errs <- err
+			}
+		}()
 	}
 	wg.Wait()
-	close(ids)
-	close(codes)
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent flow: %v", err)
+	}
+	if len(st.Active()) != n {
+		t.Fatalf("active sessions = %d, want %d", len(st.Active()), n)
+	}
+}
 
-	seenIDs := map[string]bool{}
-	for id := range ids {
-		if seenIDs[id] {
-			t.Fatalf("duplicate session ID %q", id)
-		}
-		seenIDs[id] = true
+func TestConsumeVersusCloseRace(t *testing.T) {
+	st := NewStore(testConfig())
+	defer st.Stop()
+	sess := mustRegister(t, st, (&infoBuilder{}).next())
+	token, err := st.Approve(sess.ID, sess.Code)
+	if err != nil {
+		t.Fatalf("Approve: %v", err)
 	}
-	seenCodes := map[string]bool{}
-	for code := range codes {
-		if seenCodes[code] {
-			t.Fatalf("duplicate pairing code %q", code)
+	_ = st.SetHostConnected(sess.ID, true)
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	var consumed atomic.Bool
+	go func() {
+		defer wg.Done()
+		if _, err := st.ConsumeToken(token, testAgentPubkey); err == nil {
+			consumed.Store(true)
 		}
-		seenCodes[code] = true
+	}()
+	go func() {
+		defer wg.Done()
+		_ = st.Close(sess.ID, "host-lost")
+	}()
+	wg.Wait()
+
+	got, _ := st.Get(sess.ID)
+	if got.State != StateClosed {
+		t.Fatalf("final state = %q, want closed", got.State)
 	}
-	if len(st.Pending()) != n {
-		t.Fatalf("Pending() = %d sessions, want %d", len(st.Pending()), n)
+	if consumed.Load() {
+		t.Log("consume won the race before close; session still closed afterwards")
+	}
+	if _, err := st.ConsumeToken(token, testAgentPubkey); err == nil {
+		t.Fatal("token still redeemable after close")
+	}
+}
+
+func TestCloseSubscribersNotified(t *testing.T) {
+	st := NewStore(testConfig())
+	defer st.Stop()
+	sess := mustRegister(t, st, (&infoBuilder{}).next())
+	got := make(chan string, 1)
+	st.SubscribeClose(func(id, reason string) { got <- reason })
+	if err := st.Close(sess.ID, "agent-lost"); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	select {
+	case reason := <-got:
+		if reason != "agent-lost" {
+			t.Fatalf("callback reason = %q", reason)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("close subscriber was not called")
+	}
+}
+
+func TestCodeExpiryClosesPendingAndRejectsApprove(t *testing.T) {
+	clock := newFakeClock()
+	cfg := testConfig()
+	cfg.Now = clock.Now
+	cfg.CodeTTL = time.Minute
+	st := NewStore(cfg)
+	defer st.Stop()
+
+	sess := mustRegister(t, st, (&infoBuilder{}).next())
+	if got, _ := st.Get(sess.ID); !got.CodeExpiresAt.Equal(clock.Now().Add(time.Minute)) {
+		t.Fatalf("CodeExpiresAt = %v, want %v", got.CodeExpiresAt, clock.Now().Add(time.Minute))
+	}
+
+	clock.Advance(2 * time.Minute)
+	if _, err := st.Approve(sess.ID, sess.Code); !errors.Is(err, ErrCodeExpired) {
+		t.Fatalf("Approve after code expiry = %v, want ErrCodeExpired", err)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		got, _ := st.Get(sess.ID)
+		if got.State == StateClosed {
+			if got.CloseReason != "code-expired" {
+				t.Fatalf("close reason = %q, want code-expired", got.CloseReason)
+			}
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatal("pending session was not reaped after its code expired")
+}
+
+func TestApprovalClockDeadlineClosesWithoutAgent(t *testing.T) {
+	clock := newFakeClock()
+	cfg := testConfig()
+	cfg.Now = clock.Now
+	cfg.SessionTTL = time.Minute
+	st := NewStore(cfg)
+	defer st.Stop()
+
+	sess := mustRegister(t, st, (&infoBuilder{}).next())
+	if _, err := st.Approve(sess.ID, sess.Code); err != nil {
+		t.Fatalf("Approve: %v", err)
+	}
+	got, _ := st.Get(sess.ID)
+	if diff := got.Deadline.Sub(got.ApprovedAt); diff != time.Minute {
+		t.Fatalf("deadline offset = %v, want 1m", diff)
+	}
+	if got.State != StateApproved {
+		t.Fatalf("state = %q", got.State)
+	}
+
+	clock.Advance(61 * time.Second)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		got, _ = st.Get(sess.ID)
+		if got.State == StateClosed && got.CloseReason == "ttl" {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("approved session without an agent was not closed by the clock: %+v", got)
+}
+
+func TestTokenNeverOutlivesSessionDeadline(t *testing.T) {
+	clock := newFakeClock()
+	cfg := testConfig()
+	cfg.Now = clock.Now
+	cfg.TokenTTL = time.Hour
+	cfg.SessionTTL = time.Minute
+	st := NewStore(cfg)
+	defer st.Stop()
+
+	sess := mustRegister(t, st, (&infoBuilder{}).next())
+	token, err := st.Approve(sess.ID, sess.Code)
+	if err != nil {
+		t.Fatalf("Approve: %v", err)
+	}
+	_ = st.SetHostConnected(sess.ID, true)
+	clock.Advance(2 * time.Minute) // past the session deadline, inside the token TTL
+	if _, err := st.ConsumeToken(token, testAgentPubkey); !errors.Is(err, ErrTokenExpired) {
+		t.Fatalf("ConsumeToken past the session deadline = %v, want ErrTokenExpired", err)
+	}
+}
+
+func TestIssueNewLinkDoesNotExtendDeadline(t *testing.T) {
+	clock := newFakeClock()
+	cfg := testConfig()
+	cfg.Now = clock.Now
+	cfg.TokenTTL = time.Minute
+	cfg.SessionTTL = 10 * time.Minute
+	st := NewStore(cfg)
+	defer st.Stop()
+
+	sess := mustRegister(t, st, (&infoBuilder{}).next())
+	if _, err := st.Approve(sess.ID, sess.Code); err != nil {
+		t.Fatalf("Approve: %v", err)
+	}
+	_ = st.SetHostConnected(sess.ID, true)
+	before, _ := st.Get(sess.ID)
+
+	clock.Advance(30 * time.Second)
+	token, err := st.IssueNewLink(sess.ID)
+	if err != nil {
+		t.Fatalf("IssueNewLink: %v", err)
+	}
+	after, _ := st.Get(sess.ID)
+	if !after.Deadline.Equal(before.Deadline) {
+		t.Fatalf("reissue moved the deadline from %v to %v", before.Deadline, after.Deadline)
+	}
+	if _, err := st.ConsumeToken(token, testAgentPubkey); err != nil {
+		t.Fatalf("ConsumeToken after reissue: %v", err)
+	}
+}
+
+func TestIssueNewLinkRejectsExpiredApprovedSession(t *testing.T) {
+	clock := newFakeClock()
+	cfg := testConfig()
+	cfg.Now = clock.Now
+	cfg.SessionTTL = time.Minute
+	st := NewStore(cfg)
+	defer st.Stop()
+
+	sess := mustRegister(t, st, (&infoBuilder{}).next())
+	if _, err := st.Approve(sess.ID, sess.Code); err != nil {
+		t.Fatalf("Approve: %v", err)
+	}
+	_ = st.SetHostConnected(sess.ID, true)
+	clock.Advance(2 * time.Minute)
+	if _, err := st.IssueNewLink(sess.ID); !errors.Is(err, ErrInvalidState) {
+		t.Fatalf("IssueNewLink on an expired session = %v, want ErrInvalidState", err)
 	}
 }
