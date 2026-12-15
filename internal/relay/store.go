@@ -99,17 +99,18 @@ type tokenEntry struct {
 // Store keeps sessions and one-time tokens in memory. All exported methods
 // are safe for concurrent use.
 type Store struct {
-	mu        sync.Mutex
-	cfg       Config
-	sessions  map[string]*Session
-	codes     map[string]string
-	tokens    map[string]*tokenEntry
-	sessToken map[string]string
-	stop      chan struct{}
-	hostLive  map[string]bool
-	now       func() time.Time
-	limiter   *Limiter
-	closeSub  []func(id, reason string)
+	mu         sync.Mutex
+	cfg        Config
+	sessions   map[string]*Session
+	codes      map[string]string
+	tokens     map[string]*tokenEntry
+	sessToken  map[string]string
+	stop       chan struct{}
+	hostLive   map[string]bool
+	now        func() time.Time
+	limiter    *Limiter
+	closeSub   []func(id, reason string)
+	janitorFns []func(time.Time)
 }
 
 // NewStore creates a store and starts per-session TTL timers when a session
@@ -190,6 +191,7 @@ func (s *Store) janitor(interval time.Duration) {
 		s.reapClosedLocked(now)
 		s.mu.Unlock()
 		s.limiter.Prune(DefaultLimiterIdle)
+		s.runJanitors(now)
 		s.mu.Lock()
 		for id, sess := range s.sessions {
 			switch sess.State {
@@ -256,9 +258,31 @@ func (s *Store) reapNow() {
 	}
 	s.mu.Unlock()
 	s.limiter.Prune(DefaultLimiterIdle)
+	s.runJanitors(now)
 	s.notifyClosed(closed)
 	for _, id := range due {
 		_ = s.Close(id, "ttl")
+	}
+}
+
+// AddJanitor registers a callback run on every janitor tick with the store's
+// injected clock. The handler uses it to reclaim per-source auth state even
+// when no requests are arriving.
+func (s *Store) AddJanitor(fn func(now time.Time)) {
+	if fn == nil {
+		return
+	}
+	s.mu.Lock()
+	s.janitorFns = append(s.janitorFns, fn)
+	s.mu.Unlock()
+}
+
+func (s *Store) runJanitors(now time.Time) {
+	s.mu.Lock()
+	fns := append([]func(time.Time){}, s.janitorFns...)
+	s.mu.Unlock()
+	for _, fn := range fns {
+		fn(now)
 	}
 }
 
@@ -486,13 +510,6 @@ func (s *Store) SetHostConnected(id string, connected bool) error {
 	}
 	s.hostLive[id] = connected
 	return nil
-}
-
-// HostConnected reports whether the host WebSocket is currently attached.
-func (s *Store) HostConnected(id string) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.hostLive[id]
 }
 
 // Close terminates a session, revokes its link token, stops the TTL timer and

@@ -821,3 +821,51 @@ func TestAuthFailureSourcesAreReclaimedAndBounded(t *testing.T) {
 		t.Fatalf("failure sources = %d, want <= %d", got, maxAuthSources)
 	}
 }
+
+func TestJanitorReclaimsAuthSourcesWithoutRequests(t *testing.T) {
+	clock := newFakeClock()
+	st := NewStore(Config{
+		SessionTTL:      time.Minute,
+		TokenTTL:        time.Minute,
+		ExternalURL:     "https://relay.example.test",
+		Now:             clock.Now,
+		JanitorInterval: 10 * time.Millisecond,
+	})
+	defer st.Stop()
+	h, _ := newHandler(st, HandlerConfig{Now: clock.Now, AuthFailureWindow: time.Minute, MaxAuthFailures: 3})
+	for i := 0; i < 100; i++ {
+		h.recordAuthFailure(fmt.Sprintf("idle-src-%d", i))
+	}
+	if got := h.failureSources(); got != 100 {
+		t.Fatalf("failure sources = %d, want 100", got)
+	}
+	clock.Advance(2 * time.Minute)
+	// No authentication request is made: only the background janitor runs.
+	deadline := time.Now().Add(2 * time.Second)
+	for h.failureSources() != 0 {
+		if time.Now().After(deadline) {
+			t.Fatalf("janitor left %d expired sources without requests", h.failureSources())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func TestJanitorSweepReclaimsAuthSourcesImmediately(t *testing.T) {
+	clock := newFakeClock()
+	st := NewStore(Config{
+		SessionTTL:      time.Minute,
+		TokenTTL:        time.Minute,
+		ExternalURL:     "https://relay.example.test",
+		Now:             clock.Now,
+		JanitorInterval: time.Hour,
+	})
+	defer st.Stop()
+	h, _ := newHandler(st, HandlerConfig{Now: clock.Now, AuthFailureWindow: time.Minute, MaxAuthFailures: 3})
+	h.recordAuthFailure("idle-a")
+	h.recordAuthFailure("idle-b")
+	clock.Advance(2 * time.Minute)
+	st.reapNow()
+	if got := h.failureSources(); got != 0 {
+		t.Fatalf("reapNow left %d expired auth sources", got)
+	}
+}

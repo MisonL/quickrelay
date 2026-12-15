@@ -7,12 +7,12 @@ import (
 	"log"
 	"net"
 	"net/http"
-	"strings"
 	"sync"
 	"time"
 
 	"github.com/coder/websocket"
 
+	"github.com/MisonL/quickrelay/internal/clientip"
 	"github.com/MisonL/quickrelay/internal/proto"
 )
 
@@ -54,6 +54,11 @@ func NewHandler(st *Store, audit AuditWriter) *http.ServeMux {
 // subscribes to session close notifications so a close tears down both
 // WebSocket peers.
 func NewHandlerConfig(st *Store, cfg HandlerConfig) *http.ServeMux {
+	_, mux := newHandler(st, cfg)
+	return mux
+}
+
+func newHandler(st *Store, cfg HandlerConfig) (*Handler, *http.ServeMux) {
 	if cfg.HandshakeTimeout <= 0 {
 		cfg.HandshakeTimeout = DefaultHandshakeTimeout
 	}
@@ -84,10 +89,11 @@ func NewHandlerConfig(st *Store, cfg HandlerConfig) *http.ServeMux {
 	}
 	h.lastFailurePrune = cfg.Now()
 	st.SubscribeClose(h.teardown)
+	st.AddJanitor(h.pruneFailures)
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /ws/host", h.handleHost)
 	mux.HandleFunc("GET /ws/agent", h.handleAgent)
-	return mux
+	return h, mux
 }
 
 // Handler owns the live peer maps for the matchmaking routes.
@@ -183,7 +189,7 @@ func defaultUpgrader(w http.ResponseWriter, r *http.Request) (*websocket.Conn, e
 }
 
 func (h *Handler) handleHost(w http.ResponseWriter, r *http.Request) {
-	ip := clientIP(r, h.cfg.TrustedProxyHeader)
+	ip := clientip.ClientIP(r, h.cfg.TrustedProxyHeader)
 	if !h.acquireHandshake(ip) {
 		http.Error(w, "too many pending handshakes", http.StatusTooManyRequests)
 		return
@@ -269,7 +275,7 @@ func (h *Handler) handleHost(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleAgent(w http.ResponseWriter, r *http.Request) {
-	ip := clientIP(r, h.cfg.TrustedProxyHeader)
+	ip := clientip.ClientIP(r, h.cfg.TrustedProxyHeader)
 	if h.authFailureExceeded(ip) {
 		http.Error(w, "too many failed authentications", http.StatusTooManyRequests)
 		return
@@ -583,6 +589,14 @@ func (h *Handler) recordAuthFailure(ip string) {
 	}
 }
 
+// pruneFailures runs on the store janitor tick so expired sources are
+// reclaimed even while no authentication requests arrive.
+func (h *Handler) pruneFailures(now time.Time) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.pruneFailuresLocked(now, true)
+}
+
 // pruneFailuresLocked drops expired timestamps and empty source keys on a
 // lazy interval, so a stream of one-off sources cannot grow the table.
 func (h *Handler) pruneFailuresLocked(now time.Time, force bool) {
@@ -640,27 +654,4 @@ func pruneTimes(list []time.Time, cutoff time.Time) []time.Time {
 		}
 	}
 	return out
-}
-
-// clientIP resolves the source address for limits. Forwarded headers are
-// only consulted when a trusted proxy header is explicitly configured.
-func clientIP(r *http.Request, trustedHeader string) string {
-	if trustedHeader != "" {
-		if v := r.Header.Get(trustedHeader); v != "" {
-			// The single trusted edge may overwrite or append. In both cases
-			// the value it added is the rightmost one; a client-supplied
-			// leading value must never become the rate-limit key.
-			if idx := strings.LastIndexByte(v, ','); idx >= 0 {
-				v = v[idx+1:]
-			}
-			if v = strings.TrimSpace(v); v != "" {
-				return v
-			}
-		}
-	}
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		return r.RemoteAddr
-	}
-	return host
 }
