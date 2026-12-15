@@ -109,7 +109,7 @@
 **Interfaces:**
 - Consumes: Task 2 `Store`（Pending/Active/Approved 列表、Approve、`IssueNewLink(id)` 重签）；`AuditReader` 接口（Task 10 落地，本任务内存实现占位）。
 - Produces: `NewMux(st *Store, audit AuditReader, auth AuthConfig) *http.ServeMux`。
-  - `GET/POST /login`：口令 argon2id 校验（env `ADMIN_PASSWORD` 或 flag）；**进入 Argon2id 前先原子预占在途并发许可（复用全局预算），校验完成释放**——在途数量有界，防止一批请求同时进入昂贵哈希；**全局+按来源失败预算与指数退避**（注入时钟；可信代理 IP 经 `--trusted-proxy-header` 显式开启才信任转发头，默认忽略）；成功签发 cookie `Secure+HttpOnly+SameSite=Strict`，HMAC 签名内嵌到期（默认 12h），退出/到期失效。
+  - `GET/POST /login`：口令 argon2id 校验（env `ADMIN_PASSWORD` 或 flag）；**进入 Argon2id 前先原子预占在途并发许可（复用全局预算），校验完成释放**——在途数量有界，防止一批请求同时进入昂贵哈希；**全局+按来源失败预算与指数退避**（注入时钟；可信代理 IP 经 `--trusted-proxy-header` 显式开启才信任转发头，默认忽略）；成功签发 cookie `HttpOnly+SameSite=Strict`（外部地址为 `https://` 时另加 `Secure`，内网 `http://` 形态不设，见备案 4），HMAC 签名内嵌到期（默认 12h），退出/到期失效。
   - `GET /console`：pending + approved + active 三段列表（approved 段含链接有效期显示）。
   - `POST /console/approve`：form {session_id, **code**}——调 `Store.Approve(id, code)`，错码/过期码在页面报错；成功展示远程链接（`https://<external>/#token=...` 形式的**展示用链接**，agent 本地解析，不作为服务端路由）；响应头 `Cache-Control: no-store`、`Referrer-Policy: no-referrer`。
   - `POST /console/reissue`：approved 会话重签链接（`Store.IssueNewLink`），**原子撤销旧令牌、不延长会话期限**。
@@ -260,5 +260,7 @@
 1. **POSIX shell 不加 `-i`**（计划 Task 7 原文 `$SHELL -i`/`sh -i`）：实测 `/bin/bash -i` 在管道下向 stderr 输出 job-control 诊断、提示符与命令回显（262 字节），会污染 JSON 行协议与操作员输出；非交互长驻 shell（`$SHELL`/`sh`）stderr 为 0 字节且状态保持、多行脚本测试通过。副作用：`.bashrc` 不加载，部署文档注明。
 2. **console `NewMux` 返回 `*Mux` 而非 `*http.ServeMux`**（计划 Task 4 原文）：裸 ServeMux（Go 1.27）对 `/dl/../x` 返回 307 重定向而非计划要求的 404，需要在 ServeMux 清理路径之前拦截原始路径，故用满足 http.Handler 的自定义封装。随 R7 修复，原始路径校验前移到 server root 层。
 
-本备案为冻结计划的正式组成部分，实现以备案后语义为准。
 3. **clientIP 取最右一跳**（R3 修复实现取舍，协调者 2026-12-15 裁决采纳）：修复清单原文写「保持取首项」，但追加式反代语义下首项可被客户端伪造，无法满足「伪造首项不影响预算」的反例测试；取最右一跳（可信反代写入/追加的最后一项）在覆盖式与追加式两种代理行为下均不可伪造（单层可信入口假设）。随附 nginx/Caddy 模板已同步改为覆盖式写入。
+4. **cookie `Secure` 随外部地址 scheme 条件化**（2026-12-15 局域网 HTTP 部署实测阻塞，Task 4 措辞同步修正）：计划原文固定 `Secure`，明文 HTTP（局域网、无 TLS 边缘）下浏览器与 curl 都不回传 cookie，登录后 `/console` 反复 302 回 `/login`，控制台不可用。改为仅 `external-url` 为 `https://` 时设置 `Secure`，`http://` 不设；`HttpOnly` 与 `SameSite=Strict` 与 scheme 无关。登出清除 cookie 按同一分支设置 `Secure`，否则 HTTP 下清不掉旧 cookie。`cmd/server` 启动时校验 `--external-url` 的 scheme 仅接受 `http`/`https`（且必须有 host），异常值直接启动失败，不静默降级。
+
+本备案为冻结计划的正式组成部分，实现以备案后语义为准。

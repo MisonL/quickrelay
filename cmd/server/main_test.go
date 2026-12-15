@@ -34,6 +34,35 @@ func TestRootRejectsRawDownloadTraversal(t *testing.T) {
 	}
 }
 
+// TestValidateExternalURL pins the startup check that turns a scheme typo from
+// a silent cookie downgrade (or broken links) into a fatal configuration error.
+func TestValidateExternalURL(t *testing.T) {
+	valid := []string{
+		"https://relay.example.com",
+		"HTTPS://relay.example.com",
+		"http://192.0.2.10:8080",
+	}
+	for _, raw := range valid {
+		if err := validateExternalURL(raw); err != nil {
+			t.Fatalf("validateExternalURL(%q) = %v, want nil", raw, err)
+		}
+	}
+	invalid := []string{
+		"",
+		"relay.example.com",
+		"ftp://relay.example.com",
+		"wss://relay.example.com",
+		"https:/relay.example.com",
+		"https://",
+		"://relay.example.com",
+	}
+	for _, raw := range invalid {
+		if err := validateExternalURL(raw); err == nil {
+			t.Fatalf("validateExternalURL(%q) accepted an unusable base URL", raw)
+		}
+	}
+}
+
 func TestRootRoutesValidPaths(t *testing.T) {
 	consoleHit := false
 	wsHit := false

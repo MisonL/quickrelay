@@ -51,7 +51,7 @@ flowchart LR
 | flag | 环境变量 | 默认 | 说明 |
 | --- | --- | --- | --- |
 | `--port` | `PORT` | 8080 | 明文 HTTP/WS 监听端口 |
-| `--external-url` | `QUICKRELAY_EXTERNAL_URL` | 必填 | 对外 HTTPS 基地址，用于生成远程链接 |
+| `--external-url` | `QUICKRELAY_EXTERNAL_URL` | 必填 | 对外基地址，用于生成远程链接；`https://` 时控制台 cookie 带 Secure，`http://` 仅建议内网使用 |
 | `--admin-password` | `ADMIN_PASSWORD` | 必填 | 控制台管理员口令（argon2id 校验） |
 | `--downloads-dir` | `QUICKRELAY_DOWNLOADS_DIR` | 空 | 客户端二进制目录，提供下载页与 SHA-256 |
 | `--data-dir` | `QUICKRELAY_DATA_DIR` | `data` | 审计 JSON Lines 落盘目录 |
@@ -83,6 +83,8 @@ Agent（`cmd/agent`）：`agent connect <远程链接> [--fresh]`，链接只在
 - 域名与证书：`docs/deploy-domain.md`（Cloudflare、阿里云 DNS、DNSPod，任意可解析域名均可）
 - 威胁模型：`docs/threat-model.md`
 - 设计与实施记录：`docs/2026-12-15-remote-ops-tunnel-design.md`、`docs/2026-12-15-remote-ops-tunnel-plan.md`
+
+局域网部署可以省略 TLS 边缘，直接用 `--external-url http://<内网地址>:8080` 对接明文 HTTP；此时控制台 cookie 不设 Secure（仅 `https://` 外部地址才设），登录后能正常进入控制台。**HTTP（无 TLS）形态仅建议内网使用，控制台口令与数据明文过网。**
 
 ## 构建与测试
 

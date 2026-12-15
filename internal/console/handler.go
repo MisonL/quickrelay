@@ -74,10 +74,14 @@ type Mux struct {
 // route requires an authenticated console cookie; every POST also requires a
 // same-origin Origin header.
 func NewMux(st *relay.Store, audit AuditReader, cfg AuthConfig) *Mux {
+	auth := newAuthState(cfg)
+	// The external URL's scheme is the single source of truth for whether the
+	// console runs behind TLS; the cookie's Secure attribute follows it.
+	auth.secureCookie = secureCookieFor(st.ExternalURL())
 	m := &Mux{
 		store:         st,
 		audit:         audit,
-		auth:          newAuthState(cfg),
+		auth:          auth,
 		tmpl:          template.Must(template.ParseFS(templateFS, "templates/*.tmpl")),
 		mux:           http.NewServeMux(),
 		log:           log.New(io.Discard, "", 0),
@@ -232,7 +236,8 @@ func (m *Mux) handleConsole(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleLogout clears the console cookie so the browser session ends before
-// its signed expiry.
+// its signed expiry. The clearing cookie mirrors the login cookie's flags,
+// Secure included: a mismatch would let the browser keep the old cookie.
 func (m *Mux) handleLogout(w http.ResponseWriter, r *http.Request) {
 	http.SetCookie(w, &http.Cookie{
 		Name:     sessionCookieName,
@@ -240,7 +245,7 @@ func (m *Mux) handleLogout(w http.ResponseWriter, r *http.Request) {
 		Path:     "/",
 		MaxAge:   -1,
 		HttpOnly: true,
-		Secure:   true,
+		Secure:   m.auth.secureCookie,
 		SameSite: http.SameSiteStrictMode,
 	})
 	m.log.Printf("console: logout")

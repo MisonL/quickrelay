@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -52,6 +53,11 @@ type authState struct {
 	guard    *loginGuard
 	verify   func(string) bool
 	inflight chan struct{}
+	// secureCookie follows the scheme of the external URL: browsers never
+	// send a Secure cookie back over http://, so a plain-HTTP LAN deployment
+	// must leave the attribute off or every post-login request bounces to
+	// /login.
+	secureCookie bool
 }
 
 type sessionPayload struct {
@@ -249,8 +255,23 @@ func (a *authState) sign(payload string) string {
 	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
 }
 
-// issueCookie signs an expiry-bearing payload and sets it as a
-// Secure+HttpOnly+SameSite=Strict cookie.
+// secureCookieFor reports whether console cookies carry the Secure attribute
+// for the given external URL. Only an explicit http scheme disables it (LAN
+// deployments without a TLS edge); everything else, including unparsable
+// input, stays secure so a misconfiguration cannot silently weaken the
+// cookie. cmd/server rejects non-http(s) schemes at startup, so at runtime
+// only the two branches are reachable.
+func secureCookieFor(externalURL string) bool {
+	u, err := url.Parse(strings.TrimSpace(externalURL))
+	if err != nil {
+		return true
+	}
+	return !strings.EqualFold(u.Scheme, "http")
+}
+
+// issueCookie signs an expiry-bearing payload and sets it as an
+// HttpOnly+SameSite=Strict cookie. Secure is set only when the external URL
+// is HTTPS; the other attributes do not depend on the scheme.
 func (a *authState) issueCookie(w http.ResponseWriter, r *http.Request) {
 	raw, _ := json.Marshal(sessionPayload{ExpiresAt: a.now().Add(a.ttl).Unix()})
 	payload := base64.RawURLEncoding.EncodeToString(raw)
@@ -259,7 +280,7 @@ func (a *authState) issueCookie(w http.ResponseWriter, r *http.Request) {
 		Value:    payload + "." + a.sign(payload),
 		Path:     "/",
 		HttpOnly: true,
-		Secure:   true,
+		Secure:   a.secureCookie,
 		SameSite: http.SameSiteStrictMode,
 		MaxAge:   int(a.ttl / time.Second),
 	})
