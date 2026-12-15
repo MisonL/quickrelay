@@ -78,12 +78,13 @@ type sshService struct {
 	audit *auditGate
 
 	procMu sync.Mutex
-	active *exec.Cmd
+	procs  map[*exec.Cmd]struct{}
 	dead   bool
 
-	reqMu    sync.Mutex
-	requests map[uint64]*requestRecord
-	reqOrder []uint64
+	reqMu       sync.Mutex
+	highWater   uint64
+	results     map[uint64]*requestRecord
+	resultOrder []uint64
 }
 
 // Serve waits for the approved agent key, then runs an SSH server over the
@@ -126,6 +127,12 @@ func Serve(ctx context.Context, conn *Conn, opts Options) error {
 	serverConfig.AddHostKey(conn.HostKey())
 
 	audit := newAuditGate(conn, opts.AuditTimeout)
+	audit.onPause = func(reason string) {
+		logger.Printf("host: %s", reason)
+		if conn.ui != nil {
+			conn.ui.ShowStatus(reason)
+		}
+	}
 
 	sshConn, chans, reqs, err := ssh.NewServerConn(conn.Stream(), serverConfig)
 	if err != nil {
@@ -148,12 +155,13 @@ func Serve(ctx context.Context, conn *Conn, opts Options) error {
 	}()
 
 	svc := &sshService{
-		ctx:      runCtx,
-		uuid:     randomUUID(),
-		opts:     opts,
-		log:      logger,
-		audit:    audit,
-		requests: make(map[uint64]*requestRecord),
+		ctx:     runCtx,
+		uuid:    randomUUID(),
+		opts:    opts,
+		log:     logger,
+		audit:   audit,
+		procs:   make(map[*exec.Cmd]struct{}),
+		results: make(map[uint64]*requestRecord),
 	}
 	// A dead SSH connection or an expired/session-wide context kills the
 	// currently running process tree before the channel handlers can hang
@@ -193,6 +201,10 @@ func randomUUID() string {
 }
 
 func (s *sshService) handleChannel(newCh ssh.NewChannel) {
+	if s.isDead() {
+		_ = newCh.Reject(ssh.ConnectionFailed, "session closed")
+		return
+	}
 	if newCh.ChannelType() != "session" {
 		_ = newCh.Reject(ssh.UnknownChannelType, "only session channels are supported")
 		return
@@ -238,50 +250,45 @@ func (s *sshService) handleChannel(newCh ssh.NewChannel) {
 // runShell reads JSON-line requests from the SSH shell channel and replies
 // with JSON-line responses. Every command passes the two-phase audit gate
 // before it is allowed to execute.
-// trackActive records the process whose tree must be killed if the session
-// ends. For a persistent shell this stays set while a command runs inside it.
+// trackActive records one process group owned by this session. Every shell
+// channel (and each fresh exec) is tracked, so teardown kills all of them,
+// not just the most recent one.
 func (s *sshService) trackActive(cmd *exec.Cmd) {
+	if cmd == nil {
+		return
+	}
 	s.procMu.Lock()
-	if !s.dead {
-		s.active = cmd
-	}
-	dead := s.dead
-	s.procMu.Unlock()
-	if dead {
+	if s.dead {
+		s.procMu.Unlock()
 		killProcessTree(cmd)
+		return
 	}
+	s.procs[cmd] = struct{}{}
+	s.procMu.Unlock()
 }
 
 func (s *sshService) clearActive(cmd *exec.Cmd) {
-	s.procMu.Lock()
-	if s.active == cmd {
-		s.active = nil
+	if cmd == nil {
+		return
 	}
+	s.procMu.Lock()
+	delete(s.procs, cmd)
 	s.procMu.Unlock()
 }
 
-// swapActive replaces the tracked process for a fresh exec and returns the
-// previous one so the caller can restore it.
-func (s *sshService) swapActive(cmd *exec.Cmd) *exec.Cmd {
-	s.procMu.Lock()
-	prev := s.active
-	s.active = cmd
-	dead := s.dead
-	s.procMu.Unlock()
-	if dead {
-		killProcessTree(cmd)
-	}
-	return prev
-}
-
-// killActive terminates the currently tracked process group. It is safe to
-// call more than once and never waits for the process.
+// killActive atomically forbids new tracked processes and kills every process
+// group recorded for this session. It never waits for the processes; the
+// channel handlers reap them through Wait.
 func (s *sshService) killActive() {
 	s.procMu.Lock()
 	s.dead = true
-	cmd := s.active
+	procs := make([]*exec.Cmd, 0, len(s.procs))
+	for cmd := range s.procs {
+		procs = append(procs, cmd)
+	}
+	s.procs = make(map[*exec.Cmd]struct{})
 	s.procMu.Unlock()
-	if cmd != nil {
+	for _, cmd := range procs {
 		killProcessTree(cmd)
 	}
 }
@@ -326,6 +333,7 @@ func (s *sshService) runShell(ch ssh.Channel) {
 	defer func() {
 		if sh != nil {
 			killProcessTree(sh.cmd)
+			s.clearActive(sh.cmd)
 			sh.stdin.Close()
 		}
 	}()
@@ -368,45 +376,64 @@ func commandFingerprint(req shellRequest) [32]byte {
 	return sum
 }
 
-// beginRequest returns the existing record for a retried id, or registers a
-// new one. existing means the caller must replay; conflict means the id was
-// already bound to a different command.
-func (s *sshService) beginRequest(req shellRequest) (rec *requestRecord, existing, conflict bool) {
+// requestAdmission is the result of checking one command id against the
+// session's used-id watermark and its bounded result window.
+type requestAdmission int
+
+const (
+	admitNew requestAdmission = iota
+	admitReplay
+	admitConflict
+	admitStale
+)
+
+// beginRequest admits a command id. The watermark is monotonic: an id at or
+// below the highest id ever accepted is never executed again. Inside the
+// bounded result window an identical retry replays the recorded outcome; a
+// different fingerprint is a conflict; an id older than the window is stale
+// and rejected.
+func (s *sshService) beginRequest(req shellRequest) (*requestRecord, requestAdmission) {
 	fp := commandFingerprint(req)
 	s.reqMu.Lock()
 	defer s.reqMu.Unlock()
-	if rec, ok := s.requests[req.ID]; ok {
-		if rec.fingerprint != fp {
-			return nil, false, true
+	if req.ID <= s.highWater {
+		rec, ok := s.results[req.ID]
+		if !ok {
+			return nil, admitStale
 		}
-		return rec, true, false
+		if rec.fingerprint != fp {
+			return nil, admitConflict
+		}
+		return rec, admitReplay
 	}
-	rec = &requestRecord{fingerprint: fp, done: make(chan struct{})}
-	s.requests[req.ID] = rec
-	s.reqOrder = append(s.reqOrder, req.ID)
+	s.highWater = req.ID
+	rec := &requestRecord{fingerprint: fp, done: make(chan struct{})}
+	s.results[req.ID] = rec
+	s.resultOrder = append(s.resultOrder, req.ID)
 	s.evictLocked()
-	return rec, false, false
+	return rec, admitNew
 }
 
-// evictLocked keeps the idempotency cache bounded. Only completed records
-// are evicted; a command that is still running keeps its slot.
+// evictLocked keeps the replay window bounded. Only completed records are
+// evicted; the high-water mark still refuses evicted ids, so eviction can
+// never make an old command executable again.
 func (s *sshService) evictLocked() {
 	const maxRequests = 256
-	if len(s.reqOrder) <= maxRequests {
+	if len(s.resultOrder) <= maxRequests {
 		return
 	}
-	order := s.reqOrder[:0]
+	order := s.resultOrder[:0]
 	dropped := 0
-	for _, id := range s.reqOrder {
-		rec := s.requests[id]
-		if dropped < len(s.reqOrder)-maxRequests && rec != nil && rec.completed {
-			delete(s.requests, id)
+	for _, id := range s.resultOrder {
+		rec := s.results[id]
+		if dropped < len(s.resultOrder)-maxRequests && rec != nil && rec.completed {
+			delete(s.results, id)
 			dropped++
 			continue
 		}
 		order = append(order, id)
 	}
-	s.reqOrder = order
+	s.resultOrder = order
 }
 
 func (s *sshService) completeRequest(rec *requestRecord, exit int, errText string) {
@@ -422,12 +449,16 @@ func (s *sshService) handleShellRequest(enc *jsonLineWriter, req shellRequest, s
 	if s.ctx.Err() != nil || s.isDead() {
 		return
 	}
-	rec, existing, conflict := s.beginRequest(req)
-	if conflict {
+	rec, admission := s.beginRequest(req)
+	switch admission {
+	case admitConflict:
 		_ = enc.encode(shellResponse{ID: req.ID, Done: true, Exit: -1, Error: "命令 ID 已绑定不同内容，拒绝重放"})
 		return
+	case admitStale:
+		_ = enc.encode(shellResponse{ID: req.ID, Done: true, Exit: -1, Error: "旧命令 ID 的结果已不在回放窗口内，拒绝执行"})
+		return
 	}
-	if existing {
+	if admission == admitReplay {
 		// Retry of an id we have seen: replay without executing.
 		select {
 		case <-rec.done:
@@ -513,14 +544,8 @@ func (s *sshService) runFresh(req shellRequest, enc *jsonLineWriter) int {
 		_ = enc.encode(shellResponse{ID: req.ID, Done: true, Exit: 127, Error: err.Error()})
 		return 127
 	}
-	prev := s.swapActive(cmd)
-	defer func() {
-		s.procMu.Lock()
-		if s.active == cmd {
-			s.active = prev
-		}
-		s.procMu.Unlock()
-	}()
+	s.trackActive(cmd)
+	defer s.clearActive(cmd)
 	var wg sync.WaitGroup
 	copyLines := func(r *bufio.Reader, stderr bool) {
 		defer wg.Done()

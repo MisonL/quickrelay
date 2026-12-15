@@ -184,7 +184,7 @@ type shellClient struct {
 	seq    uint64
 }
 
-func dialShell(t *testing.T, rig *secureRig) *shellClient {
+func dialSSHClient(t *testing.T, rig *secureRig) *ssh.Client {
 	t.Helper()
 	cfg := &ssh.ClientConfig{
 		User:            "operator",
@@ -198,7 +198,11 @@ func dialShell(t *testing.T, rig *secureRig) *shellClient {
 	}
 	client := ssh.NewClient(sshConn, chans, reqs)
 	t.Cleanup(func() { client.Close() })
+	return client
+}
 
+func openShellOn(t *testing.T, client *ssh.Client) *shellClient {
+	t.Helper()
 	sess, err := client.NewSession()
 	if err != nil {
 		t.Fatalf("new session: %v", err)
@@ -216,6 +220,11 @@ func dialShell(t *testing.T, rig *secureRig) *shellClient {
 		t.Fatalf("request shell: %v", err)
 	}
 	return &shellClient{client: client, sess: sess, in: in, reader: bufio.NewReader(stdout)}
+}
+
+func dialShell(t *testing.T, rig *secureRig) *shellClient {
+	t.Helper()
+	return openShellOn(t, dialSSHClient(t, rig))
 }
 
 type shellReply struct {
@@ -522,5 +531,106 @@ func TestSessionTTLUsesApprovalDeadline(t *testing.T) {
 	waitServe(t, rig)
 	if elapsed := time.Since(start); elapsed > 5*time.Second {
 		t.Fatalf("Serve ran %v, want the approval deadline (800ms) rather than Options.SessionTTL", elapsed)
+	}
+}
+
+func TestDisconnectKillsEveryAcceptedShell(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX process-group assertions")
+	}
+	rig := newSecureRig(t)
+	client := dialSSHClient(t, rig)
+	first := openShellOn(t, client)
+	second := openShellOn(t, client)
+
+	dir := t.TempDir()
+	pidFiles := []string{filepath.Join(dir, "one.pid"), filepath.Join(dir, "two.pid")}
+	first.send(t, 1, "echo $$ > "+pidFiles[0]+"; sleep 30", false)
+	second.send(t, 2, "echo $$ > "+pidFiles[1]+"; sleep 30", false)
+
+	var pids []int
+	deadline := time.Now().Add(3 * time.Second)
+	for len(pids) < 2 {
+		pids = pids[:0]
+		for _, path := range pidFiles {
+			raw, err := os.ReadFile(path)
+			if err != nil {
+				break
+			}
+			pid, _ := strconv.Atoi(strings.TrimSpace(string(raw)))
+			if pid <= 0 {
+				break
+			}
+			pids = append(pids, pid)
+		}
+		if len(pids) == 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("only %d of 2 shell commands started", len(pids))
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	_ = rig.agentWS.Close(websocket.StatusNormalClosure, "probe")
+	waitServe(t, rig)
+
+	for _, pid := range pids {
+		deadline = time.Now().Add(3 * time.Second)
+		for !processGone(pid) {
+			if time.Now().After(deadline) {
+				t.Fatalf("process %d from an accepted shell stayed alive", pid)
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
+	waitAudit(t, rig.audit, 2, 0, 2)
+}
+
+func TestEvictedCommandIDIsRejected(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell assertions")
+	}
+	rig := newSecureRig(t)
+	shell := dialShell(t, rig)
+	marker := filepath.Join(t.TempDir(), "runs")
+	command := "echo run >> " + marker
+
+	shell.send(t, 1, command, false)
+	if r := shell.reply(t); r.Exit != 0 {
+		t.Fatalf("first command exit = %d", r.Exit)
+	}
+	// Fill the 256-entry replay window so id 1 is evicted.
+	for id := uint64(2); id <= 257; id++ {
+		shell.send(t, id, "true", false)
+		if r := shell.reply(t); r.Error != "" {
+			t.Fatalf("command %d: %s", id, r.Error)
+		}
+	}
+	shell.send(t, 1, command, false)
+	stale := shell.reply(t)
+	if stale.Error == "" {
+		t.Fatalf("evicted command id was accepted: %+v", stale)
+	}
+	data, err := os.ReadFile(marker)
+	if err != nil {
+		t.Fatalf("read marker: %v", err)
+	}
+	if lines := strings.Count(string(data), "run"); lines != 1 {
+		t.Fatalf("evicted id re-executed the command: %d runs", lines)
+	}
+}
+
+func TestCommandIDWatermarkIsPerSession(t *testing.T) {
+	newService := func() *sshService {
+		return &sshService{results: make(map[uint64]*requestRecord)}
+	}
+	a := newService()
+	b := newService()
+	if _, admission := a.beginRequest(shellRequest{ID: 5, Cmd: "x"}); admission != admitNew {
+		t.Fatalf("first session admission = %v, want new", admission)
+	}
+	if _, admission := b.beginRequest(shellRequest{ID: 5, Cmd: "x"}); admission != admitNew {
+		t.Fatalf("second session admission = %v, want new", admission)
 	}
 }

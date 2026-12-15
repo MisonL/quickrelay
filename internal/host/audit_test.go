@@ -311,3 +311,40 @@ func TestAuditResultWriteFailurePauses(t *testing.T) {
 		t.Fatal("paused gate admitted a command")
 	}
 }
+
+func TestAuditGateSurfacesTimeouts(t *testing.T) {
+	conn, _ := newAuditTestConn()
+	gate := newAuditGate(conn, 20*time.Millisecond)
+	var mu sync.Mutex
+	var notices []string
+	gate.onPause = func(reason string) {
+		mu.Lock()
+		notices = append(notices, reason)
+		mu.Unlock()
+	}
+	if gate.begin(context.Background(), 1, "echo timeout") {
+		t.Fatal("begin succeeded without a relay ack")
+	}
+	mu.Lock()
+	got := len(notices)
+	mu.Unlock()
+	if got == 0 {
+		t.Fatal("start ack timeout produced no local notice")
+	}
+
+	gate2 := newAuditGate(conn, 20*time.Millisecond)
+	gate2.onPause = func(reason string) {
+		mu.Lock()
+		notices = append(notices, reason)
+		mu.Unlock()
+	}
+	if gate2.result(2, 0) {
+		t.Fatal("result succeeded without a relay ack")
+	}
+	mu.Lock()
+	got = len(notices)
+	mu.Unlock()
+	if got < 2 {
+		t.Fatal("result ack timeout produced no hard-pause notice")
+	}
+}

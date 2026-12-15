@@ -32,6 +32,8 @@ type auditGate struct {
 	pendingResults map[uint64]chan struct{}
 	paused         bool
 	hardPaused     bool
+	// onPause surfaces audit timeouts and hard pauses to the local UI/log.
+	onPause func(reason string)
 }
 
 func newAuditGate(conn *Conn, timeout time.Duration) *auditGate {
@@ -100,8 +102,12 @@ func (g *auditGate) begin(ctx context.Context, id uint64, command string) bool {
 func (g *auditGate) abort(id uint64) {
 	g.mu.Lock()
 	delete(g.pendingStarts, id)
+	wasPaused := g.paused
 	g.paused = true
 	g.mu.Unlock()
+	if !wasPaused {
+		g.notifyPause("审计确认失败，已暂停接受新命令")
+	}
 }
 
 // hardPause stops all further commands for the rest of the session.
@@ -109,9 +115,19 @@ func (g *auditGate) hardPause(id uint64) {
 	g.mu.Lock()
 	delete(g.pendingStarts, id)
 	delete(g.pendingResults, id)
+	already := g.hardPaused
 	g.paused = true
 	g.hardPaused = true
 	g.mu.Unlock()
+	if !already {
+		g.notifyPause("审计通道不可用，已暂停所有命令")
+	}
+}
+
+func (g *auditGate) notifyPause(reason string) {
+	if g.onPause != nil {
+		g.onPause(reason)
+	}
 }
 
 // Ack records a relay acknowledgement. A late start ack after a timeout
