@@ -16,13 +16,18 @@ import (
 	"github.com/MisonL/quickrelay/internal/proto"
 )
 
-// AuditWriter receives two-phase command audit reports from hosts. Start
+// AuditWriter receives two-phase audit reports from hosts. Start
 // must return nil only after the record is durable; the relay then acks the
 // host. A start that cannot be persisted produces a cmd-error control frame.
+// Command and file transfer records share the protocol but keep separate
+// (kind, id) identity spaces.
 type AuditWriter interface {
 	RecordCommandStart(sessionID string, payload json.RawMessage) error
 	RecordCommandResult(sessionID string, payload json.RawMessage) error
 	RecordCommandUnknown(sessionID string, commandID uint64) error
+	RecordFileStart(sessionID string, payload json.RawMessage) error
+	RecordFileResult(sessionID string, payload json.RawMessage) error
+	RecordFileUnknown(sessionID string, fileID uint64) error
 }
 
 // HandlerConfig tunes handshake timeouts, audit delivery and auth failure
@@ -82,7 +87,7 @@ func newHandler(st *Store, cfg HandlerConfig) (*Handler, *http.ServeMux) {
 		cfg:         cfg,
 		hosts:       make(map[string]*peer),
 		agents:      make(map[string]*peer),
-		pending:     make(map[string]map[uint64]struct{}),
+		pending:     make(map[string]map[pendingKey]struct{}),
 		failures:    make(map[string][]time.Time),
 		handshakeIP: make(map[string]int),
 		logger:      log.Default(),
@@ -104,7 +109,7 @@ type Handler struct {
 	mu               sync.Mutex
 	hosts            map[string]*peer
 	agents           map[string]*peer
-	pending          map[string]map[uint64]struct{}
+	pending          map[string]map[pendingKey]struct{}
 	failures         map[string][]time.Time
 	handshakes       int
 	handshakeIP      map[string]int
@@ -166,15 +171,39 @@ type pubkeyPayload struct {
 }
 
 type ackPayload struct {
+	Kind  string `json:"kind,omitempty"`
 	ID    uint64 `json:"id"`
 	Phase string `json:"phase,omitempty"`
 }
 
-type cmdAuditPayload struct {
-	Phase string `json:"phase"`
-	ID    uint64 `json:"id"`
-	Text  string `json:"text,omitempty"`
-	Exit  int    `json:"exit,omitempty"`
+// auditKinds are the two record families carried by frame type FrameCmd.
+const (
+	auditKindCommand = "command"
+	auditKindFile    = "file"
+)
+
+// auditPayload is one host audit report. Command frames carry text/exit;
+// file frames carry dir/path/bytes/sha256/status. A frame without a kind is a
+// command for backward compatibility.
+type auditPayload struct {
+	Kind          string `json:"kind,omitempty"`
+	Phase         string `json:"phase"`
+	ID            uint64 `json:"id"`
+	Dir           string `json:"dir,omitempty"`
+	Path          string `json:"path,omitempty"`
+	Text          string `json:"text,omitempty"`
+	TextSHA256    string `json:"text_sha256,omitempty"`
+	Exit          int    `json:"exit,omitempty"`
+	Bytes         int64  `json:"bytes,omitempty"`
+	SHA256        string `json:"sha256,omitempty"`
+	SHA256Skipped string `json:"sha256_skipped,omitempty"`
+	Status        string `json:"status,omitempty"`
+}
+
+// pendingKey identifies an in-flight audit record within a session.
+type pendingKey struct {
+	kind string
+	id   uint64
 }
 
 type closeInfo struct {
@@ -369,7 +398,13 @@ func (h *Handler) handleAgent(w http.ResponseWriter, r *http.Request) {
 			h.agentGone(sess.ID, p)
 			return
 		}
-		if f.Type == proto.FrameClose {
+		switch f.Type {
+		case proto.FrameBye:
+			// An orderly agent shutdown names the close reason; teardown still
+			// removes both peers immediately.
+			_ = h.st.Close(sess.ID, "agent-quit")
+			return
+		case proto.FrameClose:
 			h.agentGone(sess.ID, p)
 			return
 		}
@@ -377,61 +412,121 @@ func (h *Handler) handleAgent(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleAuditFrame implements the relay side of the two-phase audit: a start
-// record is written durably before the host receives its ack.
+// record is written durably before the host receives its ack. Command frames
+// and file transfer frames share the path but keep separate id spaces.
 func (h *Handler) handleAuditFrame(sessionID string, p *peer, ctx context.Context, raw json.RawMessage) {
-	var cmd cmdAuditPayload
-	if err := json.Unmarshal(raw, &cmd); err != nil {
+	var rec auditPayload
+	if err := json.Unmarshal(raw, &rec); err != nil {
 		return
 	}
-	switch cmd.Phase {
+	kind := rec.Kind
+	if kind == "" {
+		kind = auditKindCommand
+	}
+	switch kind {
+	case auditKindCommand:
+		h.handleCommandAudit(sessionID, p, ctx, raw, rec)
+	case auditKindFile:
+		h.handleFileAudit(sessionID, p, ctx, raw, rec)
+	}
+}
+
+func (h *Handler) handleCommandAudit(sessionID string, p *peer, ctx context.Context, raw json.RawMessage, rec auditPayload) {
+	switch rec.Phase {
 	case "start":
 		if h.cfg.Audit != nil {
 			if err := h.cfg.Audit.RecordCommandStart(sessionID, raw); err != nil {
 				h.logger.Printf("relay: audit start failed for session %s: %v", Fingerprint(sessionID), err)
-				reason, _ := json.Marshal(map[string]string{"reason": "audit-unavailable"})
-				_ = writePeer(ctx, p, proto.Frame{Type: proto.FrameCmdError, JSON: reason})
+				h.refuseAudit(p, ctx)
 				return
 			}
 		}
-		h.mu.Lock()
-		if h.pending[sessionID] == nil {
-			h.pending[sessionID] = make(map[uint64]struct{})
-		}
-		h.pending[sessionID][cmd.ID] = struct{}{}
-		h.mu.Unlock()
-		ackRaw, _ := json.Marshal(ackPayload{ID: cmd.ID, Phase: "start"})
-		_ = writePeer(ctx, p, proto.Frame{Type: proto.FrameAck, JSON: ackRaw})
+		h.trackPending(sessionID, auditKindCommand, rec.ID, true)
+		h.ackAudit(p, ctx, auditKindCommand, rec.ID, "start")
 	case "result":
 		if h.cfg.Audit != nil {
 			if err := h.cfg.Audit.RecordCommandResult(sessionID, raw); err != nil {
 				h.logger.Printf("relay: audit result failed for session %s: %v", Fingerprint(sessionID), err)
-				reason, _ := json.Marshal(map[string]string{"reason": "audit-unavailable"})
-				_ = writePeer(ctx, p, proto.Frame{Type: proto.FrameCmdError, JSON: reason})
+				h.refuseAudit(p, ctx)
 				return
 			}
 		}
-		h.mu.Lock()
-		if m := h.pending[sessionID]; m != nil {
-			delete(m, cmd.ID)
-		}
-		h.mu.Unlock()
-		ackRaw, _ := json.Marshal(ackPayload{ID: cmd.ID, Phase: "result"})
-		_ = writePeer(ctx, p, proto.Frame{Type: proto.FrameAck, JSON: ackRaw})
+		h.trackPending(sessionID, auditKindCommand, rec.ID, false)
+		h.ackAudit(p, ctx, auditKindCommand, rec.ID, "result")
 	}
 }
 
-// finishSession records interrupted commands as unknown and drops pending
-// bookkeeping. Safe to call more than once.
+func (h *Handler) handleFileAudit(sessionID string, p *peer, ctx context.Context, raw json.RawMessage, rec auditPayload) {
+	switch rec.Phase {
+	case "start":
+		if h.cfg.Audit != nil {
+			if err := h.cfg.Audit.RecordFileStart(sessionID, raw); err != nil {
+				h.logger.Printf("relay: file audit start failed for session %s: %v", Fingerprint(sessionID), err)
+				h.refuseAudit(p, ctx)
+				return
+			}
+		}
+		h.trackPending(sessionID, auditKindFile, rec.ID, true)
+		h.ackAudit(p, ctx, auditKindFile, rec.ID, "start")
+	case "result":
+		if h.cfg.Audit != nil {
+			if err := h.cfg.Audit.RecordFileResult(sessionID, raw); err != nil {
+				h.logger.Printf("relay: file audit result failed for session %s: %v", Fingerprint(sessionID), err)
+				h.refuseAudit(p, ctx)
+				return
+			}
+		}
+		h.trackPending(sessionID, auditKindFile, rec.ID, false)
+		h.ackAudit(p, ctx, auditKindFile, rec.ID, "result")
+	}
+}
+
+func (h *Handler) trackPending(sessionID, kind string, id uint64, add bool) {
+	key := pendingKey{kind, id}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if add {
+		if h.pending[sessionID] == nil {
+			h.pending[sessionID] = make(map[pendingKey]struct{})
+		}
+		h.pending[sessionID][key] = struct{}{}
+		return
+	}
+	if m := h.pending[sessionID]; m != nil {
+		delete(m, key)
+	}
+}
+
+func (h *Handler) ackAudit(p *peer, ctx context.Context, kind string, id uint64, phase string) {
+	ackRaw, _ := json.Marshal(ackPayload{Kind: kind, ID: id, Phase: phase})
+	_ = writePeer(ctx, p, proto.Frame{Type: proto.FrameAck, JSON: ackRaw})
+}
+
+func (h *Handler) refuseAudit(p *peer, ctx context.Context) {
+	reason, _ := json.Marshal(map[string]string{"reason": "audit-unavailable"})
+	_ = writePeer(ctx, p, proto.Frame{Type: proto.FrameCmdError, JSON: reason})
+}
+
+// finishSession records interrupted commands and file transfers as unknown
+// and drops pending bookkeeping. Safe to call more than once.
 func (h *Handler) finishSession(sessionID string) {
 	h.mu.Lock()
-	ids := h.pending[sessionID]
+	keys := h.pending[sessionID]
 	delete(h.pending, sessionID)
 	h.mu.Unlock()
-	if h.cfg.Audit != nil {
-		for id := range ids {
-			if err := h.cfg.Audit.RecordCommandUnknown(sessionID, id); err != nil {
-				h.logger.Printf("relay: audit unknown record failed for session %s: %v", Fingerprint(sessionID), err)
-			}
+	if h.cfg.Audit == nil {
+		return
+	}
+	for key := range keys {
+		var err error
+		switch key.kind {
+		case auditKindFile:
+			err = h.cfg.Audit.RecordFileUnknown(sessionID, key.id)
+		default:
+			err = h.cfg.Audit.RecordCommandUnknown(sessionID, key.id)
+		}
+		if err != nil {
+			h.logger.Printf("relay: audit unknown record failed for session %s: %v", Fingerprint(sessionID), err)
 		}
 	}
 }

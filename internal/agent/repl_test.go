@@ -29,6 +29,9 @@ type ackAudit struct{}
 func (ackAudit) RecordCommandStart(string, json.RawMessage) error  { return nil }
 func (ackAudit) RecordCommandResult(string, json.RawMessage) error { return nil }
 func (ackAudit) RecordCommandUnknown(string, uint64) error         { return nil }
+func (ackAudit) RecordFileStart(string, json.RawMessage) error     { return nil }
+func (ackAudit) RecordFileResult(string, json.RawMessage) error    { return nil }
+func (ackAudit) RecordFileUnknown(string, uint64) error            { return nil }
 
 type chain struct {
 	store  *relay.Store

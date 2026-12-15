@@ -47,8 +47,9 @@ func (s *Session) Run(in io.Reader, out io.Writer) error {
 			continue
 		}
 		if quit {
-			// A transport failure earlier in the session must survive an
-			// explicit quit, exactly like EOF.
+			// Name the close reason for the relay; a transport failure
+			// earlier in the session must survive an explicit quit.
+			s.sendBye()
 			return s.takeSessionErr()
 		}
 		s.dispatch(req, out)

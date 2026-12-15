@@ -9,6 +9,7 @@ body{font-family:system-ui,-apple-system,sans-serif;background:#faf8f4;color:#1d
 main{max-width:60rem;margin:0 auto;padding:2rem 1.5rem}
 h1{font-family:Georgia,serif;font-size:1.4rem;margin:0 0 1rem}
 h2{font-size:1rem;margin:1.5rem 0 .5rem}
+h3{font-size:.95rem;margin:1.25rem 0 .5rem;color:#6b655c}
 nav{display:flex;gap:1rem;font-size:.9rem;margin-bottom:1rem}
 nav a{color:#c96f4a;text-decoration:none}
 nav .logout{background:none;border:0;color:#c96f4a;cursor:pointer;font-size:.9rem;padding:0}
@@ -41,6 +42,20 @@ pre{margin:0;white-space:pre-wrap;word-break:break-word;font-family:ui-monospace
 </table>
 {{else}}
 <p class="muted">暂无命令记录。</p>
+{{end}}
+{{$files := index $.Files .SessionID}}
+<h3>文件传输</h3>
+{{if $files}}
+<table>
+<thead><tr><th>时间</th><th>方向</th><th>远端路径</th><th>字节</th><th>sha256</th><th>状态</th></tr></thead>
+<tbody>
+{{range $files}}
+<tr><td>{{.At}}</td><td>{{.DirLabel}}</td><td><pre>{{.Path}}</pre></td><td>{{.Bytes}}</td><td><pre>{{.SHA256Short}}</pre></td><td>{{.StatusLabel}}</td></tr>
+{{end}}
+</tbody>
+</table>
+{{else}}
+<p class="muted">暂无文件传输记录。</p>
 {{end}}
 </section>
 {{end}}

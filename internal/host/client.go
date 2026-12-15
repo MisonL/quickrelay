@@ -79,9 +79,10 @@ type Conn struct {
 	auditFail bool
 }
 
-// Ack is one relay acknowledgement: ID identifies the command, Phase is
-// "start" or "result".
+// Ack is one relay acknowledgement: Kind is "command" or "file", ID
+// identifies the record within that kind, Phase is "start" or "result".
 type Ack struct {
+	Kind  string
 	ID    uint64
 	Phase string
 }
@@ -100,6 +101,7 @@ type registeredPayload struct {
 }
 
 type ackPayload struct {
+	Kind  string `json:"kind,omitempty"`
 	ID    uint64 `json:"id"`
 	Phase string `json:"phase,omitempty"`
 }
@@ -329,7 +331,7 @@ func (c *Conn) readLoop() {
 			var ack ackPayload
 			if err := json.Unmarshal(f.JSON, &ack); err == nil {
 				select {
-				case c.acks <- Ack{ID: ack.ID, Phase: ack.Phase}:
+				case c.acks <- Ack{Kind: ack.Kind, ID: ack.ID, Phase: ack.Phase}:
 				default:
 				}
 			}

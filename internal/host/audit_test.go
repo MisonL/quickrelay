@@ -348,3 +348,122 @@ func TestAuditGateSurfacesTimeouts(t *testing.T) {
 		t.Fatal("result ack timeout produced no hard-pause notice")
 	}
 }
+
+type fileBegin struct {
+	id uint64
+	ok bool
+}
+
+func TestAuditFileGateWaitsForAck(t *testing.T) {
+	conn, fc := newAuditTestConn()
+	gate := newAuditGate(conn, time.Second)
+
+	begun := make(chan fileBegin, 1)
+	go func() {
+		id, ok := gate.BeginFile(context.Background(), "push", "/srv/data.bin")
+		begun <- fileBegin{id: id, ok: ok}
+	}()
+	deadline := time.Now().Add(time.Second)
+	for len(fc.snapshot()) == 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	frames := fc.snapshot()
+	if len(frames) != 1 || frames[0].Type != proto.FrameCmd {
+		t.Fatalf("file start frame not sent: %+v", frames)
+	}
+	start := decodeAudit(t, frames[0])
+	if start.Kind != auditKindFile || start.Phase != "start" || start.ID == 0 || start.Dir != "push" || start.Path != "/srv/data.bin" {
+		t.Fatalf("file start frame = %+v", start)
+	}
+	if start.Text != "" || start.Bytes != 0 {
+		t.Fatalf("file start frame carries command fields: %+v", start)
+	}
+	select {
+	case res := <-begun:
+		t.Fatalf("BeginFile returned %+v before the relay ack", res)
+	case <-time.After(30 * time.Millisecond):
+	}
+	gate.ack(auditKindFile, start.ID, "start")
+	res := <-begun
+	if !res.ok || res.id != start.ID {
+		t.Fatalf("BeginFile = %+v after ack, want id %d ok", res, start.ID)
+	}
+
+	finished := make(chan bool, 1)
+	go func() {
+		finished <- gate.FinishFile(context.Background(), res.id, "push", "/srv/data.bin", 42, "abc123", "", "completed")
+	}()
+	deadline = time.Now().Add(time.Second)
+	for len(fc.snapshot()) < 2 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	frames = fc.snapshot()
+	if len(frames) != 2 {
+		t.Fatalf("frames after file result = %d, want 2", len(frames))
+	}
+	result := decodeAudit(t, frames[1])
+	if result.Kind != auditKindFile || result.Phase != "result" || result.ID != res.id ||
+		result.Bytes != 42 || result.SHA256 != "abc123" || result.Status != "completed" || result.Dir != "push" || result.Path != "/srv/data.bin" {
+		t.Fatalf("file result frame = %+v", result)
+	}
+	select {
+	case ok := <-finished:
+		t.Fatalf("FinishFile returned %v before the relay acked the result", ok)
+	default:
+	}
+	gate.ack(auditKindFile, res.id, "result")
+	if ok := <-finished; !ok {
+		t.Fatal("FinishFile reported failure after its ack")
+	}
+}
+
+func TestAuditFileGateNoAckPausesTransfersAndCommands(t *testing.T) {
+	conn, _ := newAuditTestConn()
+	gate := newAuditGate(conn, 30*time.Millisecond)
+	if id, ok := gate.BeginFile(context.Background(), "pull", "/srv/blocked"); ok || id != 0 {
+		t.Fatalf("BeginFile = %d,%v without an ack, want refusal", id, ok)
+	}
+	if !gate.paused {
+		t.Fatal("gate should pause after a file start ack timeout")
+	}
+	if _, ok := gate.BeginFile(context.Background(), "pull", "/srv/again"); ok {
+		t.Fatal("paused gate admitted another file transfer")
+	}
+	if gate.begin(context.Background(), 1, "echo blocked") {
+		t.Fatal("paused gate admitted a command")
+	}
+	if gate.FinishFile(context.Background(), 1, "pull", "/srv/blocked", 0, "", "", "completed") {
+		t.Fatal("FinishFile succeeded without an ack")
+	}
+	if !gate.hardPaused {
+		t.Fatal("failed file result should hard-pause the gate")
+	}
+}
+
+func TestAuditFileAckIsNotReleasedByCommandAck(t *testing.T) {
+	conn, fc := newAuditTestConn()
+	gate := newAuditGate(conn, time.Second)
+
+	finished := make(chan bool, 1)
+	go func() {
+		finished <- gate.FinishFile(context.Background(), 1, "push", "/srv/x", 3, "", "", "completed")
+	}()
+	deadline := time.Now().Add(time.Second)
+	for len(fc.snapshot()) == 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if len(fc.snapshot()) == 0 {
+		t.Fatal("file result frame was never sent")
+	}
+	// A command ack with the same numeric id must not release the file wait.
+	gate.Ack(1, "result")
+	select {
+	case ok := <-finished:
+		t.Fatalf("command ack released a file result wait: %v", ok)
+	case <-time.After(30 * time.Millisecond):
+	}
+	gate.ack(auditKindFile, 1, "result")
+	if ok := <-finished; !ok {
+		t.Fatal("file result was not acknowledged by its own ack")
+	}
+}

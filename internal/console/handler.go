@@ -41,10 +41,64 @@ type CmdRecord struct {
 	At        string
 }
 
+// FileRecord is one audited file transfer as exposed to the audit view. Dir
+// is "push" (upload) or "pull" (download); Status is "completed", "failed"
+// or "unknown" when the session ended before the result was reported.
+type FileRecord struct {
+	SessionID     string
+	ID            uint64
+	Dir           string
+	Path          string
+	Bytes         int64
+	SHA256        string
+	SHA256Skipped string
+	Status        string
+	At            string
+}
+
+// DirLabel renders the transfer direction for the console.
+func (f FileRecord) DirLabel() string {
+	switch f.Dir {
+	case "push":
+		return "上传"
+	case "pull":
+		return "下载"
+	default:
+		return f.Dir
+	}
+}
+
+// SHA256Short renders the first 16 hex characters, or the skip reason when
+// no checksum was computed.
+func (f FileRecord) SHA256Short() string {
+	if f.SHA256Skipped != "" {
+		return "未计算（" + f.SHA256Skipped + "）"
+	}
+	if len(f.SHA256) > 16 {
+		return f.SHA256[:16]
+	}
+	return f.SHA256
+}
+
+// StatusLabel translates the transfer outcome for the console.
+func (f FileRecord) StatusLabel() string {
+	switch f.Status {
+	case "completed":
+		return "完成"
+	case "failed":
+		return "失败"
+	case "unknown":
+		return "结果未知"
+	default:
+		return f.Status
+	}
+}
+
 // AuditReader supplies persisted audit data to the console.
 type AuditReader interface {
 	Sessions() []AuditRecord
 	Commands(sessionID string) []CmdRecord
+	Files(sessionID string) []FileRecord
 }
 
 // EventSink receives redacted console operations for the audit log.
@@ -188,6 +242,7 @@ type loginPage struct {
 type auditPage struct {
 	Records          []AuditRecord
 	Commands         map[string][]CmdRecord
+	Files            map[string][]FileRecord
 	Unavailable      bool
 	DownloadsEnabled bool
 }
@@ -341,7 +396,11 @@ func (m *Mux) renderLink(w http.ResponseWriter, page consolePage) {
 }
 
 func (m *Mux) handleAudit(w http.ResponseWriter, r *http.Request) {
-	data := auditPage{Commands: make(map[string][]CmdRecord), DownloadsEnabled: m.DownloadsEnabled()}
+	data := auditPage{
+		Commands:         make(map[string][]CmdRecord),
+		Files:            make(map[string][]FileRecord),
+		DownloadsEnabled: m.DownloadsEnabled(),
+	}
 	if m.audit != nil {
 		if checker, ok := m.audit.(interface{ AuditUnavailable() bool }); ok {
 			data.Unavailable = checker.AuditUnavailable()
@@ -349,6 +408,7 @@ func (m *Mux) handleAudit(w http.ResponseWriter, r *http.Request) {
 		data.Records = m.audit.Sessions()
 		for _, rec := range data.Records {
 			data.Commands[rec.SessionID] = m.audit.Commands(rec.SessionID)
+			data.Files[rec.SessionID] = m.audit.Files(rec.SessionID)
 		}
 	}
 	m.render(w, "audit.tmpl", data)

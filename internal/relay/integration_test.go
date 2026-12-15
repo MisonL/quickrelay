@@ -3,6 +3,9 @@ package relay_test
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -297,4 +300,117 @@ func TestRedactedBodyHidesCredentials(t *testing.T) {
 	if strings.Contains(out, "ABCD-12") || strings.Contains(out, "SYNTHETICTOKENVALUE") {
 		t.Fatalf("redacted body leaks credential-shaped values: %s", out)
 	}
+}
+
+// auditFileLine is the subset of an audit JSONL record this package asserts.
+type auditFileLine struct {
+	Kind      string `json:"kind"`
+	SessionID string `json:"session_id"`
+	ID        uint64 `json:"id"`
+	Dir       string `json:"dir"`
+	Path      string `json:"path"`
+	Bytes     int64  `json:"bytes"`
+	SHA256    string `json:"sha256"`
+	Status    string `json:"status"`
+}
+
+func (c *fullChain) fileAuditLines(t *testing.T) []auditFileLine {
+	t.Helper()
+	var out []auditFileLine
+	for _, line := range strings.Split(c.auditText(t), "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		var rec auditFileLine
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			continue
+		}
+		if rec.Kind == "file-start" || rec.Kind == "file-result" {
+			out = append(out, rec)
+		}
+	}
+	return out
+}
+
+func TestEndToEndFileTransferIsAudited(t *testing.T) {
+	rig := startFullChain(t, chainOptions{})
+	link := rig.approve(t)
+	sess := rig.connectAgent(t, link)
+
+	dir := t.TempDir()
+	local := filepath.Join(dir, "upload.txt")
+	content := []byte("chain file audit\n第二行\n")
+	if err := os.WriteFile(local, content, 0o644); err != nil {
+		t.Fatalf("write local: %v", err)
+	}
+	remote := filepath.Join(dir, "remote", "uploaded.txt")
+	if err := sess.Push(local, remote, false); err != nil {
+		t.Fatalf("Push: %v", err)
+	}
+	pulled := filepath.Join(dir, "downloaded.txt")
+	if err := sess.Pull(remote, pulled, false); err != nil {
+		t.Fatalf("Pull: %v", err)
+	}
+
+	sum := sha256.Sum256(content)
+	wantSHA := hex.EncodeToString(sum[:])
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		lines := rig.fileAuditLines(t)
+		starts, results := 0, 0
+		seenDir := map[string]bool{}
+		for _, rec := range lines {
+			switch rec.Kind {
+			case "file-start":
+				starts++
+				seenDir[rec.Dir] = true
+				if rec.Path != remote {
+					t.Fatalf("file-start path = %q, want %q", rec.Path, remote)
+				}
+			case "file-result":
+				results++
+				if rec.Path != remote || rec.Bytes != int64(len(content)) || rec.SHA256 != wantSHA || rec.Status != "completed" {
+					t.Fatalf("file-result = %+v", rec)
+				}
+			}
+		}
+		if starts == 2 && results == 2 && seenDir["push"] && seenDir["pull"] {
+			session, _ := rig.store.Get(rig.host.SessionID())
+			for i, secret := range []string{session.Code, strings.TrimPrefix(link, rig.srv.URL+"/#token=")} {
+				if secret != "" && strings.Contains(rig.auditText(t), secret) {
+					t.Fatalf("audit log leaks a credential (field=%d)", i)
+				}
+			}
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("audit log lacks reconciled file-start/file-result pairs: %+v", rig.fileAuditLines(t))
+}
+
+func TestEndToEndQuitRecordsAgentQuit(t *testing.T) {
+	rig := startFullChain(t, chainOptions{})
+	link := rig.approve(t)
+	sess := rig.connectAgent(t, link)
+
+	var out bytes.Buffer
+	if err := sess.Run(strings.NewReader("quit\n"), &out); err != nil {
+		t.Fatalf("Run quit: %v", err)
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		got, ok := rig.store.Get(rig.host.SessionID())
+		if ok && got.State == relay.StateClosed {
+			if got.CloseReason != "agent-quit" {
+				t.Fatalf("close reason = %q, want agent-quit", got.CloseReason)
+			}
+			if !strings.Contains(rig.auditText(t), `"reason":"agent-quit"`) {
+				t.Fatalf("audit log lacks the agent-quit close record")
+			}
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("session was not closed with agent-quit after the REPL quit")
 }

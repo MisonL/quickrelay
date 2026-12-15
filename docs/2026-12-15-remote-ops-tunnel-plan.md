@@ -263,4 +263,12 @@
 3. **clientIP 取最右一跳**（R3 修复实现取舍，协调者 2026-12-15 裁决采纳）：修复清单原文写「保持取首项」，但追加式反代语义下首项可被客户端伪造，无法满足「伪造首项不影响预算」的反例测试；取最右一跳（可信反代写入/追加的最后一项）在覆盖式与追加式两种代理行为下均不可伪造（单层可信入口假设）。随附 nginx/Caddy 模板已同步改为覆盖式写入。
 4. **cookie `Secure` 随外部地址 scheme 条件化**（2026-12-15 局域网 HTTP 部署实测阻塞，Task 4 措辞同步修正）：计划原文固定 `Secure`，明文 HTTP（局域网、无 TLS 边缘）下浏览器与 curl 都不回传 cookie，登录后 `/console` 反复 302 回 `/login`，控制台不可用。改为仅 `external-url` 为 `https://` 时设置 `Secure`，`http://` 不设；`HttpOnly` 与 `SameSite=Strict` 与 scheme 无关。登出清除 cookie 按同一分支设置 `Secure`，否则 HTTP 下清不掉旧 cookie。`cmd/server` 启动时校验 `--external-url` 的 scheme 仅接受 `http`/`https`（且必须有 host），异常值直接启动失败，不静默降级。
 
+5. **文件传输审计的实现补充**（2026-12-16，81.4 局域网实测发现 push/pull 无审计记录后补齐；Task 8/10 相关契约同步扩展）：
+   - 冻结计划的审计契约只覆盖 shell 命令，实际 SFTP 子系统此前用 `sftp.NewServer` 裸跑，push/pull 完全无记录。现改用 `sftp.NewRequestServer` + `Handlers`，`FileGet`（pull）/`FilePut`（push）以与命令相同的两阶段语义审计：start（方向、远端路径）落盘确认后才返回文件句柄（传输数据前背压），result 携带字节数、sha256 与状态；start/result 任一步落盘失败均拒绝本次传输并进入既有「审计不可用暂停」，断线中断不伪造结果、由 relay 在会话关闭时补记 `unknown`。
+   - **`sftp.NewLocalFileSystem` 在 pkg/sftp v1.13.6 不存在**（计划草稿的实现提示有误）：本地文件系统的四个 handler 在 `internal/host/sftp.go` 按库内置 server 的语义自行实现（打开标志、Setstat/Rename/Mkdir/Symlink、List/Stat/Lstat/Readlink/RealPath），不新增依赖。
+   - 文件帧与控制帧共用 `FrameCmd`，用 `kind:"command"` / `kind:"file"` 区分；ack 带同一 `kind`，两族各自使用独立的 id 空间（文件 id 由 host 会话内自增，避免与 agent REPL 的命令 id 混淆）。审计 JSONL 新增 `file-start` / `file-result` 两类记录，控制台审计页按会话展示文件传输表格（时间、方向、远端路径、字节、sha256 前 16 位、状态）。
+   - 已知边界：SFTP 的 `FileCmd`（mkdir/rename/setstat/remove 等）与 `FileList`（list/stat/readlink）不审计，只审计会搬运文件内容的 put/get。传播路径只记远端路径，不记文件内容与 agent 本地路径。
+   - 结束时的内容 sha256 在句柄关闭时流式计算；超过 256 MiB 记 `sha256_skipped` 与原因，避免审计收尾阻塞在大文件重读上。
+   - agent REPL `quit`/`exit` 在退出前发送 `bye` 控制帧，relay 据此把关闭原因记为 `agent-quit`；没有 `bye` 的异常断线仍记 `agent-lost`。
+
 本备案为冻结计划的正式组成部分，实现以备案后语义为准。

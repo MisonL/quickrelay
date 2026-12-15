@@ -6,34 +6,75 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/MisonL/quickrelay/internal/proto"
 )
 
-// auditFrame is the control-frame payload for the two-phase command audit.
+// Audit record kinds. Command frames use "command"; file transfer frames use
+// "file". A frame without a kind is a command (backward compatible).
+const (
+	auditKindCommand = "command"
+	auditKindFile    = "file"
+)
+
+// auditFrame is the control-frame payload for the two-phase audit. Commands
+// carry text/exit fields; file transfers carry direction, remote path, byte
+// count and checksum. Neither carries file content or an agent-local path.
 type auditFrame struct {
-	Phase      string `json:"phase"`
-	ID         uint64 `json:"id"`
-	Text       string `json:"text,omitempty"`
-	TextSHA256 string `json:"text_sha256,omitempty"`
-	Exit       int    `json:"exit,omitempty"`
+	Kind          string `json:"kind,omitempty"`
+	Phase         string `json:"phase"`
+	ID            uint64 `json:"id"`
+	Dir           string `json:"dir,omitempty"`
+	Path          string `json:"path,omitempty"`
+	Text          string `json:"text,omitempty"`
+	TextSHA256    string `json:"text_sha256,omitempty"`
+	Exit          int    `json:"exit,omitempty"`
+	Bytes         int64  `json:"bytes,omitempty"`
+	SHA256        string `json:"sha256,omitempty"`
+	SHA256Skipped string `json:"sha256_skipped,omitempty"`
+	Status        string `json:"status,omitempty"`
 }
 
-// auditGate blocks command execution until the relay acknowledges that the
-// start record is durable. After an ack timeout it pauses accepting new
-// commands until a late ack proves the channel recovered.
+// FileAuditor records the two-phase audit of SFTP transfers. BeginFile
+// returns only after the start record is durable; FinishFile reports whether
+// the result record was acknowledged. A false return must stop the transfer
+// (or surface it as failed) and pauses the session audit gate.
+type FileAuditor interface {
+	BeginFile(ctx context.Context, dir, path string) (uint64, bool)
+	FinishFile(ctx context.Context, id uint64, dir, path string, bytes int64, sha256sum, shaSkipped, status string) bool
+}
+
+// ackKey identifies one in-flight audit record by kind and id.
+type ackKey struct {
+	kind string
+	id   uint64
+}
+
+func normalizeKind(kind string) string {
+	if kind == "" {
+		return auditKindCommand
+	}
+	return kind
+}
+
+// auditGate blocks command execution and file transfers until the relay
+// acknowledges that the start record is durable. After an ack timeout it
+// pauses accepting new work until a late ack proves the channel recovered.
 type auditGate struct {
 	conn    *Conn
 	timeout time.Duration
 
 	mu             sync.Mutex
-	pendingStarts  map[uint64]chan struct{}
-	pendingResults map[uint64]chan struct{}
+	pendingStarts  map[ackKey]chan struct{}
+	pendingResults map[ackKey]chan struct{}
 	paused         bool
 	hardPaused     bool
 	// onPause surfaces audit timeouts and hard pauses to the local UI/log.
 	onPause func(reason string)
+
+	fileSeq atomic.Uint64
 }
 
 func newAuditGate(conn *Conn, timeout time.Duration) *auditGate {
@@ -43,38 +84,46 @@ func newAuditGate(conn *Conn, timeout time.Duration) *auditGate {
 	return &auditGate{
 		conn:           conn,
 		timeout:        timeout,
-		pendingStarts:  make(map[uint64]chan struct{}),
-		pendingResults: make(map[uint64]chan struct{}),
+		pendingStarts:  make(map[ackKey]chan struct{}),
+		pendingResults: make(map[ackKey]chan struct{}),
 	}
 }
 
-// begin sends the start record and waits for the relay ack. It reports
-// whether the command may execute.
+// begin sends the command start record and waits for the relay ack. It
+// reports whether the command may execute.
 func (g *auditGate) begin(ctx context.Context, id uint64, command string) bool {
+	sum := sha256.Sum256([]byte(command))
+	payload, _ := json.Marshal(auditFrame{
+		Kind:       auditKindCommand,
+		Phase:      "start",
+		ID:         id,
+		Text:       command,
+		TextSHA256: hex.EncodeToString(sum[:]),
+	})
+	return g.beginKind(ctx, auditKindCommand, id, payload)
+}
+
+// beginKind is the shared start-gate path: it registers the pending record,
+// sends the frame and waits for the acknowledgement.
+func (g *auditGate) beginKind(ctx context.Context, kind string, id uint64, payload []byte) bool {
 	if g.conn.AuditFailed() {
 		return false
 	}
+	key := ackKey{kind, id}
 	g.mu.Lock()
 	if g.paused || len(g.pendingResults) > 0 {
 		g.mu.Unlock()
 		return false
 	}
 	ch := make(chan struct{}, 1)
-	g.pendingStarts[id] = ch
+	g.pendingStarts[key] = ch
 	g.mu.Unlock()
 
-	sum := sha256.Sum256([]byte(command))
-	payload, _ := json.Marshal(auditFrame{
-		Phase:      "start",
-		ID:         id,
-		Text:       command,
-		TextSHA256: hex.EncodeToString(sum[:]),
-	})
 	sendCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	err := g.conn.SendControl(sendCtx, proto.Frame{Type: proto.FrameCmd, JSON: payload})
 	cancel()
 	if err != nil {
-		g.abort(id)
+		g.abort(kind, id)
 		return false
 	}
 
@@ -85,42 +134,43 @@ func (g *auditGate) begin(ctx context.Context, id uint64, command string) bool {
 		return true
 	case <-g.conn.AuditSeen():
 		g.mu.Lock()
-		delete(g.pendingStarts, id)
+		delete(g.pendingStarts, key)
 		g.paused = true
 		g.hardPaused = true
 		g.mu.Unlock()
 		return false
 	case <-ctx.Done():
-		g.abort(id)
+		g.abort(kind, id)
 		return false
 	case <-timer.C:
-		g.abort(id)
+		g.abort(kind, id)
 		return false
 	}
 }
 
-func (g *auditGate) abort(id uint64) {
+func (g *auditGate) abort(kind string, id uint64) {
 	g.mu.Lock()
-	delete(g.pendingStarts, id)
+	delete(g.pendingStarts, ackKey{kind, id})
 	wasPaused := g.paused
 	g.paused = true
 	g.mu.Unlock()
 	if !wasPaused {
-		g.notifyPause("审计确认失败，已暂停接受新命令")
+		g.notifyPause("审计确认失败，已暂停接受新命令与文件传输")
 	}
 }
 
-// hardPause stops all further commands for the rest of the session.
-func (g *auditGate) hardPause(id uint64) {
+// hardPause stops all further commands and file transfers for the rest of
+// the session.
+func (g *auditGate) hardPause(kind string, id uint64) {
 	g.mu.Lock()
-	delete(g.pendingStarts, id)
-	delete(g.pendingResults, id)
+	delete(g.pendingStarts, ackKey{kind, id})
+	delete(g.pendingResults, ackKey{kind, id})
 	already := g.hardPaused
 	g.paused = true
 	g.hardPaused = true
 	g.mu.Unlock()
 	if !already {
-		g.notifyPause("审计通道不可用，已暂停所有命令")
+		g.notifyPause("审计通道不可用，已暂停所有命令与文件传输")
 	}
 }
 
@@ -130,20 +180,27 @@ func (g *auditGate) notifyPause(reason string) {
 	}
 }
 
-// Ack records a relay acknowledgement. A late start ack after a timeout
-// clears the soft pause so the next command can proceed.
+// Ack records a relay acknowledgement for a command. A late start ack after
+// a timeout clears the soft pause so the next unit of work can proceed.
 func (g *auditGate) Ack(id uint64, phase string) {
+	g.ack(auditKindCommand, id, phase)
+}
+
+// ack records a relay acknowledgement for one kind.
+func (g *auditGate) ack(kind string, id uint64, phase string) {
+	kind = normalizeKind(kind)
+	key := ackKey{kind, id}
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if phase == "result" {
-		if ch, ok := g.pendingResults[id]; ok {
-			delete(g.pendingResults, id)
+		if ch, ok := g.pendingResults[key]; ok {
+			delete(g.pendingResults, key)
 			close(ch)
 		}
 		return
 	}
-	if ch, ok := g.pendingStarts[id]; ok {
-		delete(g.pendingStarts, id)
+	if ch, ok := g.pendingStarts[key]; ok {
+		delete(g.pendingStarts, key)
 		close(ch)
 	}
 	if !g.hardPaused {
@@ -158,21 +215,26 @@ func (g *auditGate) RunAcks(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case ack := <-g.conn.Acks():
-			g.Ack(ack.ID, ack.Phase)
+			g.ack(ack.Kind, ack.ID, ack.Phase)
 		}
 	}
 }
 
-// result sends the final record and waits for the relay to confirm it is
-// durable. The next command is not accepted until that ack arrives; a write
-// failure or a missing ack pauses the gate.
+// result sends the command result record and waits for the relay to confirm
+// it is durable. The next command is not accepted until that ack arrives; a
+// write failure or a missing ack pauses the gate.
 func (g *auditGate) result(id uint64, exit int) bool {
+	payload, _ := json.Marshal(auditFrame{Kind: auditKindCommand, Phase: "result", ID: id, Exit: exit})
+	return g.resultKind(auditKindCommand, id, payload)
+}
+
+func (g *auditGate) resultKind(kind string, id uint64, payload []byte) bool {
+	key := ackKey{kind, id}
 	g.mu.Lock()
 	ch := make(chan struct{}, 1)
-	g.pendingResults[id] = ch
+	g.pendingResults[key] = ch
 	g.mu.Unlock()
 
-	payload, _ := json.Marshal(auditFrame{Phase: "result", ID: id, Exit: exit})
 	written := false
 	for attempt := 0; attempt < 2; attempt++ {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -184,7 +246,7 @@ func (g *auditGate) result(id uint64, exit int) bool {
 		}
 	}
 	if !written {
-		g.hardPause(id)
+		g.hardPause(kind, id)
 		return false
 	}
 
@@ -194,10 +256,48 @@ func (g *auditGate) result(id uint64, exit int) bool {
 	case <-ch:
 		return true
 	case <-g.conn.AuditSeen():
-		g.hardPause(id)
+		g.hardPause(kind, id)
 		return false
 	case <-timer.C:
-		g.hardPause(id)
+		g.hardPause(kind, id)
 		return false
 	}
 }
+
+// BeginFile records a file transfer start and returns its per-session id once
+// the record is durable. The transfer must not touch file data before this
+// returns true.
+func (g *auditGate) BeginFile(ctx context.Context, dir, path string) (uint64, bool) {
+	id := g.fileSeq.Add(1)
+	payload, _ := json.Marshal(auditFrame{
+		Kind:  auditKindFile,
+		Phase: "start",
+		ID:    id,
+		Dir:   dir,
+		Path:  path,
+	})
+	if !g.beginKind(ctx, auditKindFile, id, payload) {
+		return 0, false
+	}
+	return id, true
+}
+
+// FinishFile records a file transfer result and waits for the relay ack. A
+// false return means the result is not durable: the transfer must report an
+// error and the gate stays paused.
+func (g *auditGate) FinishFile(_ context.Context, id uint64, dir, path string, bytes int64, sha256sum, shaSkipped, status string) bool {
+	payload, _ := json.Marshal(auditFrame{
+		Kind:          auditKindFile,
+		Phase:         "result",
+		ID:            id,
+		Dir:           dir,
+		Path:          path,
+		Bytes:         bytes,
+		SHA256:        sha256sum,
+		SHA256Skipped: shaSkipped,
+		Status:        status,
+	})
+	return g.resultKind(auditKindFile, id, payload)
+}
+
+var _ FileAuditor = (*auditGate)(nil)

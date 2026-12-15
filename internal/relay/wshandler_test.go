@@ -110,12 +110,16 @@ type testRig struct {
 }
 
 type fakeAudit struct {
-	mu         sync.Mutex
-	starts     []cmdAuditPayload
-	results    []cmdAuditPayload
-	unknown    []uint64
-	failStart  bool
-	failResult bool
+	mu          sync.Mutex
+	starts      []auditPayload
+	results     []auditPayload
+	unknown     []uint64
+	fileStarts  []auditPayload
+	fileResults []auditPayload
+	fileUnknown []uint64
+	failStart   bool
+	failResult  bool
+	failFile    bool
 }
 
 func (a *fakeAudit) counts() (int, int) {
@@ -148,7 +152,7 @@ func (a *fakeAudit) RecordCommandStart(sessionID string, payload json.RawMessage
 	if a.failStart {
 		return fmt.Errorf("audit unavailable")
 	}
-	var cmd cmdAuditPayload
+	var cmd auditPayload
 	_ = json.Unmarshal(payload, &cmd)
 	a.starts = append(a.starts, cmd)
 	return nil
@@ -160,7 +164,7 @@ func (a *fakeAudit) RecordCommandResult(sessionID string, payload json.RawMessag
 	if a.failResult {
 		return fmt.Errorf("audit result unavailable")
 	}
-	var cmd cmdAuditPayload
+	var cmd auditPayload
 	_ = json.Unmarshal(payload, &cmd)
 	a.results = append(a.results, cmd)
 	return nil
@@ -171,6 +175,55 @@ func (a *fakeAudit) RecordCommandUnknown(sessionID string, commandID uint64) err
 	defer a.mu.Unlock()
 	a.unknown = append(a.unknown, commandID)
 	return nil
+}
+
+func (a *fakeAudit) RecordFileStart(sessionID string, payload json.RawMessage) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.failFile {
+		return fmt.Errorf("file audit unavailable")
+	}
+	var f auditPayload
+	_ = json.Unmarshal(payload, &f)
+	a.fileStarts = append(a.fileStarts, f)
+	return nil
+}
+
+func (a *fakeAudit) RecordFileResult(sessionID string, payload json.RawMessage) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.failFile {
+		return fmt.Errorf("file audit result unavailable")
+	}
+	var f auditPayload
+	_ = json.Unmarshal(payload, &f)
+	a.fileResults = append(a.fileResults, f)
+	return nil
+}
+
+func (a *fakeAudit) RecordFileUnknown(sessionID string, fileID uint64) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.fileUnknown = append(a.fileUnknown, fileID)
+	return nil
+}
+
+func (a *fakeAudit) fileCounts() (int, int) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return len(a.fileStarts), len(a.fileResults)
+}
+
+func (a *fakeAudit) fileUnknownIDs() []uint64 {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return append([]uint64(nil), a.fileUnknown...)
+}
+
+func (a *fakeAudit) setFailFile(fail bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.failFile = fail
 }
 
 func newTestRig(t *testing.T) *testRig {
@@ -395,7 +448,7 @@ func TestAuditTwoPhaseAck(t *testing.T) {
 	defer agent.close()
 	_ = readFrame(t, host)
 
-	writeJSON(t, host.fc, proto.FrameCmd, cmdAuditPayload{Phase: "start", ID: 7, Text: "echo hi"})
+	writeJSON(t, host.fc, proto.FrameCmd, auditPayload{Phase: "start", ID: 7, Text: "echo hi"})
 	f := readFrame(t, host)
 	if f.Type != proto.FrameAck {
 		t.Fatalf("host got %q, want ack", f.Type)
@@ -405,7 +458,7 @@ func TestAuditTwoPhaseAck(t *testing.T) {
 		t.Fatalf("ack = %+v, err %v", ack, err)
 	}
 
-	writeJSON(t, host.fc, proto.FrameCmd, cmdAuditPayload{Phase: "result", ID: 7, Exit: 0})
+	writeJSON(t, host.fc, proto.FrameCmd, auditPayload{Phase: "result", ID: 7, Exit: 0})
 	f = readFrame(t, host)
 	if f.Type != proto.FrameAck {
 		t.Fatalf("host got %q after result, want ack", f.Type)
@@ -430,7 +483,7 @@ func TestAuditWriteFailureWithholdsAck(t *testing.T) {
 	defer agent.close()
 	_ = readFrame(t, host)
 
-	writeJSON(t, host.fc, proto.FrameCmd, cmdAuditPayload{Phase: "start", ID: 3, Text: "echo hi"})
+	writeJSON(t, host.fc, proto.FrameCmd, auditPayload{Phase: "start", ID: 3, Text: "echo hi"})
 	f := readFrame(t, host)
 	if f.Type != proto.FrameCmdError {
 		t.Fatalf("host got %q after audit failure, want cmd-error", f.Type)
@@ -451,11 +504,11 @@ func TestAuditResultFailureWithholdsAck(t *testing.T) {
 	defer agent.close()
 	_ = readFrame(t, host)
 
-	writeJSON(t, host.fc, proto.FrameCmd, cmdAuditPayload{Phase: "start", ID: 4, Text: "echo hi"})
+	writeJSON(t, host.fc, proto.FrameCmd, auditPayload{Phase: "start", ID: 4, Text: "echo hi"})
 	if f := readFrame(t, host); f.Type != proto.FrameAck {
 		t.Fatalf("start got %q, want ack", f.Type)
 	}
-	writeJSON(t, host.fc, proto.FrameCmd, cmdAuditPayload{Phase: "result", ID: 4, Exit: 0})
+	writeJSON(t, host.fc, proto.FrameCmd, auditPayload{Phase: "result", ID: 4, Exit: 0})
 	f := readFrame(t, host)
 	if f.Type != proto.FrameCmdError {
 		t.Fatalf("host got %q after a failed result write, want cmd-error", f.Type)
@@ -470,7 +523,7 @@ func TestAuditUnknownOnDisconnect(t *testing.T) {
 	defer agent.close()
 	_ = readFrame(t, host)
 
-	writeJSON(t, host.fc, proto.FrameCmd, cmdAuditPayload{Phase: "start", ID: 11, Text: "sleep 60"})
+	writeJSON(t, host.fc, proto.FrameCmd, auditPayload{Phase: "start", ID: 11, Text: "sleep 60"})
 	_ = readFrame(t, host) // ack
 	host.close()
 
@@ -902,4 +955,148 @@ func TestJanitorSweepReclaimsAuthSourcesImmediately(t *testing.T) {
 	if got := h.failureSources(); got != 0 {
 		t.Fatalf("reapNow left %d expired auth sources", got)
 	}
+}
+
+func readAck(t *testing.T, p wsPair) ackPayload {
+	t.Helper()
+	f := readFrame(t, p)
+	if f.Type != proto.FrameAck {
+		t.Fatalf("got %q, want ack (frame=%s)", f.Type, f.JSON)
+	}
+	var ack ackPayload
+	if err := json.Unmarshal(f.JSON, &ack); err != nil {
+		t.Fatalf("decode ack: %v", err)
+	}
+	return ack
+}
+
+func TestFileAuditKeepsSeparateIDSpace(t *testing.T) {
+	rig := newTestRig(t)
+	host, reg := rig.registerHost(t, wsHostPubkey)
+	defer host.close()
+	token := rig.approve(t, reg)
+	agent, _ := rig.connectAgent(t, token)
+	defer agent.close()
+	_ = readFrame(t, host)
+
+	// A command and a file transfer share numeric id 3; each keeps its own
+	// record and acknowledgement kind.
+	writeJSON(t, host.fc, proto.FrameCmd, auditPayload{Phase: "start", ID: 3, Text: "echo hi"})
+	if ack := readAck(t, host); ack.Kind != auditKindCommand || ack.ID != 3 || ack.Phase != "start" {
+		t.Fatalf("command start ack = %+v", ack)
+	}
+	writeJSON(t, host.fc, proto.FrameCmd, auditPayload{Kind: auditKindFile, Phase: "start", ID: 3, Dir: "push", Path: "/srv/data.bin"})
+	if ack := readAck(t, host); ack.Kind != auditKindFile || ack.ID != 3 || ack.Phase != "start" {
+		t.Fatalf("file start ack = %+v", ack)
+	}
+	writeJSON(t, host.fc, proto.FrameCmd, auditPayload{Phase: "result", ID: 3, Exit: 0})
+	if ack := readAck(t, host); ack.Kind != auditKindCommand || ack.ID != 3 || ack.Phase != "result" {
+		t.Fatalf("command result ack = %+v", ack)
+	}
+	writeJSON(t, host.fc, proto.FrameCmd, auditPayload{
+		Kind: auditKindFile, Phase: "result", ID: 3, Dir: "push", Path: "/srv/data.bin",
+		Bytes: 9, SHA256: "deadbeef", Status: "completed",
+	})
+	if ack := readAck(t, host); ack.Kind != auditKindFile || ack.ID != 3 || ack.Phase != "result" {
+		t.Fatalf("file result ack = %+v", ack)
+	}
+
+	if starts, results := rig.audit.counts(); starts != 1 || results != 1 {
+		t.Fatalf("command audit counts = %d/%d, want 1/1", starts, results)
+	}
+	if starts, results := rig.audit.fileCounts(); starts != 1 || results != 1 {
+		t.Fatalf("file audit counts = %d/%d, want 1/1", starts, results)
+	}
+	rig.audit.mu.Lock()
+	fileResult := rig.audit.fileResults[0]
+	rig.audit.mu.Unlock()
+	if fileResult.Dir != "push" || fileResult.Path != "/srv/data.bin" || fileResult.Bytes != 9 || fileResult.Status != "completed" {
+		t.Fatalf("file result payload = %+v", fileResult)
+	}
+}
+
+func TestFileAuditUnknownOnDisconnectKeepsKind(t *testing.T) {
+	rig := newTestRig(t)
+	host, reg := rig.registerHost(t, wsHostPubkey)
+	token := rig.approve(t, reg)
+	agent, _ := rig.connectAgent(t, token)
+	defer agent.close()
+	_ = readFrame(t, host)
+
+	writeJSON(t, host.fc, proto.FrameCmd, auditPayload{Phase: "start", ID: 5, Text: "sleep 60"})
+	_ = readAck(t, host)
+	writeJSON(t, host.fc, proto.FrameCmd, auditPayload{Kind: auditKindFile, Phase: "start", ID: 5, Dir: "pull", Path: "/srv/secret.bin"})
+	_ = readAck(t, host)
+	host.close()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		cmdIDs := rig.audit.unknownIDs()
+		fileIDs := rig.audit.fileUnknownIDs()
+		if len(cmdIDs) == 1 && len(fileIDs) == 1 && cmdIDs[0] == 5 && fileIDs[0] == 5 {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("unknown command ids = %v, unknown file ids = %v, want [5] each", rig.audit.unknownIDs(), rig.audit.fileUnknownIDs())
+}
+
+func TestFileAuditWriteFailureWithholdsAck(t *testing.T) {
+	rig := newTestRig(t)
+	rig.audit.setFailFile(true)
+	host, reg := rig.registerHost(t, wsHostPubkey)
+	defer host.close()
+	token := rig.approve(t, reg)
+	agent, _ := rig.connectAgent(t, token)
+	defer agent.close()
+	_ = readFrame(t, host)
+
+	writeJSON(t, host.fc, proto.FrameCmd, auditPayload{Kind: auditKindFile, Phase: "start", ID: 4, Dir: "push", Path: "/srv/x"})
+	f := readFrame(t, host)
+	if f.Type != proto.FrameCmdError {
+		t.Fatalf("host got %q after a failed file start, want cmd-error", f.Type)
+	}
+
+	// A failed file result also withholds its ack.
+	rig.audit.setFailFile(false)
+	writeJSON(t, host.fc, proto.FrameCmd, auditPayload{Kind: auditKindFile, Phase: "start", ID: 6, Dir: "push", Path: "/srv/y"})
+	_ = readAck(t, host)
+	rig.audit.setFailFile(true)
+	writeJSON(t, host.fc, proto.FrameCmd, auditPayload{Kind: auditKindFile, Phase: "result", ID: 6, Dir: "push", Path: "/srv/y", Status: "completed"})
+	f = readFrame(t, host)
+	if f.Type != proto.FrameCmdError {
+		t.Fatalf("host got %q after a failed file result, want cmd-error", f.Type)
+	}
+}
+
+func TestAgentByeClosesWithAgentQuit(t *testing.T) {
+	rig := newTestRig(t)
+	host, reg := rig.registerHost(t, wsHostPubkey)
+	defer host.close()
+	token := rig.approve(t, reg)
+	agent, _ := rig.connectAgent(t, token)
+	_ = readFrame(t, host)
+
+	writeFrame(t, agent.fc, proto.Frame{Type: proto.FrameBye})
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		got, ok := rig.store.Get(reg.SessionID)
+		if ok && got.State == StateClosed {
+			if got.CloseReason != "agent-quit" {
+				t.Fatalf("close reason = %q, want agent-quit", got.CloseReason)
+			}
+			f := readFrame(t, host)
+			if f.Type != proto.FrameClose {
+				t.Fatalf("host got %q after agent bye, want close", f.Type)
+			}
+			var cp closePayload
+			if err := json.Unmarshal(f.JSON, &cp); err != nil || cp.Reason != "agent-quit" {
+				t.Fatalf("host close = %+v, err %v", cp, err)
+			}
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatal("session was not closed after the agent bye frame")
 }
