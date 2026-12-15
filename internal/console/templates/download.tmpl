@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>QuickRelay 客户端下载</title>
+<style>
+body{font-family:system-ui,-apple-system,sans-serif;background:#faf8f4;color:#1d1b18;margin:0}
+main{max-width:60rem;margin:0 auto;padding:2rem 1.5rem}
+h1{font-family:Georgia,serif;font-size:1.4rem;margin:0 0 .5rem}
+nav{display:flex;gap:1rem;font-size:.9rem;margin-bottom:1rem}
+nav a{color:#c96f4a;text-decoration:none}
+table{width:100%;border-collapse:collapse;font-size:.9rem}
+th,td{text-align:left;padding:.5rem .6rem;border-bottom:1px solid #e6e1d8;vertical-align:top}
+th{font-weight:600;color:#6b655c}
+code{font-family:ui-monospace,Menlo,monospace;font-size:.8rem;word-break:break-all}
+.muted{color:#6b655c;font-size:.85rem}
+a{color:#c96f4a}
+</style>
+</head>
+<body>
+<main>
+<h1>客户端下载</h1>
+<nav><a href="/console">会话</a><a href="/console/download">下载客户端</a><a href="/console/audit">审计</a></nav>
+<p class="muted">host 为用户机免安装客户端；agent 为运维侧 CLI。发布前请核对 SHA-256。</p>
+{{if .Files}}
+<table>
+<thead><tr><th>平台</th><th>文件</th><th>大小</th><th>SHA-256</th></tr></thead>
+<tbody>
+{{range .Files}}
+<tr>
+<td>{{.Platform}}</td>
+<td><a href="/dl/{{.Name}}">{{.Name}}</a></td>
+<td>{{.Size}}</td>
+<td><code>{{.SHA256}}</code></td>
+</tr>
+{{end}}
+</tbody>
+</table>
+{{else}}
+<p class="muted">下载目录为空或未配置。</p>
+{{end}}
+</main>
+</body>
+</html>

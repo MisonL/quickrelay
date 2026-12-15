@@ -11,6 +11,7 @@ import (
 	"log"
 	"net/http"
 	"strings"
+	"sync"
 
 	"github.com/MisonL/quickrelay/internal/relay"
 )
@@ -51,6 +52,11 @@ type Mux struct {
 	tmpl  *template.Template
 	mux   *http.ServeMux
 	log   *log.Logger
+
+	downloadsMu  sync.RWMutex
+	downloads    map[string]downloadEntry
+	downloadDir  string
+	downloadOnce sync.Once
 }
 
 // NewMux builds the console routes. Every state-changing or session-listing
@@ -79,9 +85,29 @@ func (m *Mux) SetLogger(l *log.Logger) {
 	}
 }
 
-// ServeHTTP implements http.Handler.
+// ServeHTTP implements http.Handler. Download paths are checked for
+// traversal before ServeMux can redirect them to a cleaned path, so a
+// traversal attempt always answers 404.
 func (m *Mux) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if strings.HasPrefix(r.URL.Path, "/dl/") && !cleanDownloadPath(r.URL.Path) {
+		http.NotFound(w, r)
+		return
+	}
 	m.mux.ServeHTTP(w, r)
+}
+
+// cleanDownloadPath rejects dot segments and empty segments under /dl/.
+func cleanDownloadPath(path string) bool {
+	rest := strings.TrimPrefix(path, "/dl/")
+	if rest == "" {
+		return false
+	}
+	for _, segment := range strings.Split(rest, "/") {
+		if segment == "" || segment == "." || segment == ".." {
+			return false
+		}
+	}
+	return true
 }
 
 // requireAuth redirects browser GETs to the login page and answers
