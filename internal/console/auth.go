@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -255,10 +256,17 @@ func (a *authState) sign(payload string) string {
 }
 
 // secureCookieFor reports whether console cookies carry the Secure attribute
-// for the given external URL. Only HTTPS deployments set it; over plain HTTP
-// (LAN or another no-TLS edge) a Secure cookie is dropped by the browser.
+// for the given external URL. Only an explicit http scheme disables it (LAN
+// deployments without a TLS edge); everything else, including unparsable
+// input, stays secure so a misconfiguration cannot silently weaken the
+// cookie. cmd/server rejects non-http(s) schemes at startup, so at runtime
+// only the two branches are reachable.
 func secureCookieFor(externalURL string) bool {
-	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(externalURL)), "https://")
+	u, err := url.Parse(strings.TrimSpace(externalURL))
+	if err != nil {
+		return true
+	}
+	return !strings.EqualFold(u.Scheme, "http")
 }
 
 // issueCookie signs an expiry-bearing payload and sets it as an

@@ -30,6 +30,6 @@ QuickRelay 的信任域是**运营方自己掌控的边缘 + relay + 控制台**
 
 1. 边缘（nginx/Caddy/CF/PaaS）由同一运营方管控，或明确接受平台可见控制面。
 2. 审计目录挂持久卷；没有持久卷时接受审计只保留到实例结束。
-3. `QUICKRELAY_EXTERNAL_URL` 是真实 HTTPS 域名；发布构建用 `--server-url` 烧录。
+3. `QUICKRELAY_EXTERNAL_URL` 默认是真实 HTTPS 域名；内网无 TLS 部署属受支持例外，限制见 README；发布构建用 `--server-url` 烧录。
 4. 控制台口令足够强，且 `ADMIN_PASSWORD` 只通过平台 secret 注入。
 5. 单副本部署；不要开启自动横向扩容或 scale-to-zero。

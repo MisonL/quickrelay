@@ -10,6 +10,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -43,6 +44,9 @@ func main() {
 
 	if *externalURL == "" {
 		fatal("server: --external-url or QUICKRELAY_EXTERNAL_URL is required")
+	}
+	if err := validateExternalURL(*externalURL); err != nil {
+		fatal("server: invalid --external-url: " + err.Error())
 	}
 	if *adminPassword == "" {
 		fatal("server: --admin-password or ADMIN_PASSWORD is required")
@@ -112,6 +116,27 @@ func envOr(key, fallback string) string {
 		return v
 	}
 	return fallback
+}
+
+// validateExternalURL rejects a base URL the server cannot use: the scheme
+// must be http or https because it decides the console cookie's Secure
+// attribute, and a host is required because every remote link is built from
+// this base. Failing at startup beats silently weakening cookies or handing
+// out links that cannot work.
+func validateExternalURL(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return fmt.Errorf("malformed URL: %w", err)
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http", "https":
+	default:
+		return fmt.Errorf("scheme %q must be http or https", u.Scheme)
+	}
+	if u.Host == "" {
+		return fmt.Errorf("missing host")
+	}
+	return nil
 }
 
 func fatal(msg string) {

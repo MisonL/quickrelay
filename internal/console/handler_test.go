@@ -312,6 +312,53 @@ func TestLoginCookieOmitsSecureOnHTTPExternalURL(t *testing.T) {
 	}
 }
 
+// TestLogoutClearsCookieOverPlainHTTP pins the logout clearing cookie to the
+// login cookie's scheme-dependent flags. A browser rejects a Secure cookie
+// from an insecure origin, so a hardcoded Secure would leave the session
+// alive over plain HTTP even though the handler redirects to /login.
+func TestLogoutClearsCookieOverPlainHTTP(t *testing.T) {
+	const externalURL = "http://console.corp.test"
+	rig := newConsoleRigServer(t, newFakeClock(), AuthConfig{Password: testConsolePassword}, externalURL, true)
+	client := plainHostClient(t, rig.srv)
+
+	loginResp := postForm(t, client, externalURL, "/login", url.Values{"password": {testConsolePassword}}, externalURL)
+	body(t, loginResp)
+	if loginResp.StatusCode != http.StatusFound {
+		t.Fatalf("login status = %d, want 302", loginResp.StatusCode)
+	}
+
+	resp := postForm(t, client, externalURL, "/console/logout", nil, externalURL)
+	body(t, resp)
+	if resp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("logout status = %d, want 303", resp.StatusCode)
+	}
+	cleared := findCookie(t, resp, sessionCookieName)
+	if cleared.Secure {
+		t.Fatal("plain-HTTP logout: clearing cookie carries Secure, so the browser keeps the session")
+	}
+	if !cleared.HttpOnly {
+		t.Fatal("logout clearing cookie is missing HttpOnly")
+	}
+	if cleared.SameSite != http.SameSiteStrictMode {
+		t.Fatalf("logout clearing cookie SameSite = %v, want Strict", cleared.SameSite)
+	}
+	if cleared.MaxAge >= 0 {
+		t.Fatalf("logout clearing cookie MaxAge = %d, want negative", cleared.MaxAge)
+	}
+	if cleared.Value != "" {
+		t.Fatalf("logout clearing cookie Value = %q, want empty", cleared.Value)
+	}
+
+	page, err := client.Get(externalURL + "/console")
+	if err != nil {
+		t.Fatalf("GET /console after logout: %v", err)
+	}
+	body(t, page)
+	if page.StatusCode != http.StatusFound || page.Header.Get("Location") != "/login" {
+		t.Fatalf("GET /console after logout = %d location=%q, want 302 /login", page.StatusCode, page.Header.Get("Location"))
+	}
+}
+
 func TestApproveFlowWithPairingCode(t *testing.T) {
 	rig := newConsoleRig(t)
 	sess, err := rig.store.Register(relay.HostInfo{Hostname: "PC-CONSOLE", OS: "windows", Arch: "amd64", HostPubkey: "ssh-ed25519 AAAA host", RemoteIP: "127.0.0.1"})
