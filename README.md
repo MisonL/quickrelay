@@ -83,6 +83,8 @@ flowchart LR
 | `--register-refill` | `QUICKRELAY_REGISTER_REFILL` | 10s | 每来源补回一个注册令牌的时间 |
 | `--max-pending` | `QUICKRELAY_MAX_PENDING` | 100 | 待批准会话全局上限 |
 | `--max-auth-failures` | `QUICKRELAY_MAX_AUTH_FAILURES` | 10 | 每来源每分钟允许的 agent 认证失败次数，超过后该来源的升级请求直接 429 |
+| `--heartbeat-interval` | `QUICKRELAY_HEARTBEAT_INTERVAL` | 30s | 对已建立会话的 host/agent 发送心跳 ping 的间隔 |
+| `--heartbeat-timeout` | `QUICKRELAY_HEARTBEAT_TIMEOUT` | 10s | 单次心跳的 ping 写与等待 pong 各自的上限；写失败或等不到 pong 时以 `heartbeat-timeout` 关闭该对端，写入会话关闭原因并通知另一侧。只对 hello 里声明 `capabilities:["pong"]` 的新对端等待 pong；未声明的旧 host/agent 保持「ping 写成功即存活」的旧语义。ping/pong 与 32 KiB 流帧共用单写队列，极慢链路（约 <3–5 KB/s 或严重拥塞）可能 10s 内发不出或回不来而误关活跃会话，需按链路调大这两个值 |
 | `--trusted-proxy-header` | `QUICKRELAY_TRUSTED_PROXY_HEADER` | 空 | 仅单层可信反代可开启；只取该头最右一跳（反代写入值），默认忽略。`deploy/docker-compose.yml` 默认设为 `X-Forwarded-For`，用单横线插值 `${QUICKRELAY_TRUSTED_PROXY_HEADER-X-Forwarded-For}`：变量未设置才取默认，显式设为空串即关闭信任（直连、或边缘不改写 XFF 的部署必须这样关）。随附 nginx/Caddy 模板均覆盖该头。为空时启动打单 key 限速 warning；非空时打一条 info，要求边缘覆盖该头、不可多级透传 |
 
 配置优先级：显式给出的 flag 优先，且不再解析对应环境变量（环境变量写错也不影响显式 flag）；未给 flag 时读同名 `QUICKRELAY_*` 环境变量；都没给用默认值。实际生效的值非法（如 `--max-pending 0`、时长缺单位、环境变量不是整数）会直接启动失败，不会静默退回默认值。
@@ -101,6 +103,7 @@ Agent（`cmd/agent`）：`agent connect <远程链接> [--fresh]`，链接只在
 - 配对码与远程链接均一次性；重放、过期、伪造都会被拒绝。控制台待接入列表不显示配对码，运维必须向用户索取其窗口上的码后再批准。未登录无法批准会话或查看下载清单；`/dl` 分享链接按设计公开，只提供清单内的文件名（隐藏文件不列出），并做白名单与穿越防护。
 - 退出登录只清当前浏览器的控制台 cookie；服务端不维护撤销列表，已泄露的签名 cookie 在 12 小时到期或 relay 重启前仍有效。共享浏览器用完后应关闭，发现泄露时重启 relay 使其全部失效。
 - host 只接受控制台批准的 Agent 公钥，SSH host key 是启动时生成的临时密钥；agent 只认 relay 在 `ready` 帧转发的 host 公钥。
+- 持久 shell（POSIX）执行命令时命令的 stdin 重定向到 `/dev/null`（exec 协议本身不带 stdin），wrapper 的哨兵行走独立 fd 9 且解析校验会话 marker：命令读不到 marker，也无法伪造哨兵行提前结束命令或伪造退出码。marker 不是针对已授权运维的安全边界——运维本来就能执行任意命令；它只保证命令本身不能伪造自己的退出码。
 - 控制面（配对码、机器名、审计文本、公钥）对边缘/服务端可见，数据面加密只在正常转发时成立；完整边界见 [`docs/threat-model.md`](docs/threat-model.md)。
 - 发布二进制不做代码签名，release 工作流预留可选签名步骤槽位；无签名前提下的误报对策见 `docs/2026-12-15-remote-ops-tunnel-design.md`。
 - 秘密扫描告警的复核记录见 [`docs/secret-scan.md`](docs/secret-scan.md)。
@@ -115,7 +118,7 @@ Agent（`cmd/agent`）：`agent connect <远程链接> [--fresh]`，链接只在
 - 域名与证书：`docs/deploy-domain.md`（Cloudflare、阿里云 DNS、DNSPod，任意可解析域名均可）
 - 威胁模型：`docs/threat-model.md`
 - 设计与实施记录：`docs/2026-12-15-remote-ops-tunnel-design.md`、`docs/2026-12-15-remote-ops-tunnel-plan.md`
-- 升级顺序：先升 relay，再升 host。旧 relay 会把新 host 的文件审计帧当命令记录（且 ack 不带 kind，文件传输会被暂停），两者不要混跑；当前协议不做能力协商。
+- 升级顺序：先升 relay，再升 host/agent。心跳已做能力协商：新 host/agent 在 hello 里声明 `capabilities:["pong"]`，新 relay 只对声明方等待 pong 并按超时关闭；未声明的旧 host/agent 退回旧语义（ping 写成功即存活，写失败仍关闭），所以先升 relay 不会把未升级客户端的会话在心跳后掐断。先升 host/agent 时，旧 relay 只检查 ping 写成功、不等待 pong，会忽略对端回的 pong，心跳同样兼容；但旧 relay 会把新 host 的文件审计帧当命令记录（且 ack 不带 kind，文件传输会被暂停），涉及文件审计的版本仍应先升 relay，两个版本不要混跑。
 
 局域网部署可以省略 TLS 边缘，直接用 `--external-url http://<内网地址>:8080` 对接明文 HTTP；此时控制台 cookie 不设 Secure（仅 `https://` 外部地址才设），登录后能正常进入控制台。**HTTP（无 TLS）形态仅建议内网使用，控制台口令与数据明文过网。**
 

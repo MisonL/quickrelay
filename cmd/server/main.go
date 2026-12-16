@@ -42,6 +42,8 @@ type serverOptions struct {
 	registerRefill         time.Duration
 	maxPending             int
 	maxAuthFailures        int
+	heartbeatInterval      time.Duration
+	heartbeatTimeout       time.Duration
 }
 
 // newServerFlagSet registers the server flags in a fresh set so tests can
@@ -75,6 +77,8 @@ func newServerFlagSet() (*flag.FlagSet, *serverOptions) {
 	fs.DurationVar(&opts.registerRefill, "register-refill", relay.DefaultRegisterRefill, "time to regain one registration token (QUICKRELAY_REGISTER_REFILL)")
 	fs.IntVar(&opts.maxPending, "max-pending", relay.DefaultMaxPendingSessions, "cap on sessions waiting for approval (QUICKRELAY_MAX_PENDING)")
 	fs.IntVar(&opts.maxAuthFailures, "max-auth-failures", relay.DefaultAuthBurst, "per-source agent authentication failures allowed per minute (QUICKRELAY_MAX_AUTH_FAILURES)")
+	fs.DurationVar(&opts.heartbeatInterval, "heartbeat-interval", relay.DefaultHeartbeatInterval, "heartbeat ping interval for live host/agent peers (QUICKRELAY_HEARTBEAT_INTERVAL)")
+	fs.DurationVar(&opts.heartbeatTimeout, "heartbeat-timeout", relay.DefaultHeartbeatTimeout, "how long a heartbeat ping write or pong wait may take before the peer closes as heartbeat-timeout (QUICKRELAY_HEARTBEAT_TIMEOUT)")
 	return fs, opts
 }
 
@@ -96,6 +100,8 @@ func main() {
 		registerRefill:         opts.registerRefill,
 		maxPending:             opts.maxPending,
 		maxAuthFailures:        opts.maxAuthFailures,
+		heartbeatInterval:      opts.heartbeatInterval,
+		heartbeatTimeout:       opts.heartbeatTimeout,
 	}, explicit, os.Getenv)
 	if err != nil {
 		fatal("server: " + err.Error())
@@ -245,6 +251,8 @@ type serverLimits struct {
 	registerRefill         time.Duration
 	maxPending             int
 	maxAuthFailures        int
+	heartbeatInterval      time.Duration
+	heartbeatTimeout       time.Duration
 }
 
 // defaultLimits reads the documented environment overrides on top of the
@@ -259,6 +267,8 @@ func defaultLimits(getenv func(string) string) (serverLimits, error) {
 		registerRefill:         relay.DefaultRegisterRefill,
 		maxPending:             relay.DefaultMaxPendingSessions,
 		maxAuthFailures:        relay.DefaultAuthBurst,
+		heartbeatInterval:      relay.DefaultHeartbeatInterval,
+		heartbeatTimeout:       relay.DefaultHeartbeatTimeout,
 	}, nil, getenv)
 }
 
@@ -305,6 +315,16 @@ func resolveLimits(flagValues serverLimits, explicit map[string]bool, getenv fun
 			return out, err
 		}
 	}
+	if !explicit["heartbeat-interval"] {
+		if out.heartbeatInterval, err = envDuration(getenv, "QUICKRELAY_HEARTBEAT_INTERVAL", out.heartbeatInterval); err != nil {
+			return out, err
+		}
+	}
+	if !explicit["heartbeat-timeout"] {
+		if out.heartbeatTimeout, err = envDuration(getenv, "QUICKRELAY_HEARTBEAT_TIMEOUT", out.heartbeatTimeout); err != nil {
+			return out, err
+		}
+	}
 	return out, nil
 }
 
@@ -332,6 +352,8 @@ func handlerConfig(audit relay.AuditWriter, trustedHeader string, limits serverL
 		MaxInflightHandshakes:  limits.maxInflightHandshakes,
 		MaxHandshakesPerSource: limits.maxHandshakesPerSource,
 		MaxAuthFailures:        limits.maxAuthFailures,
+		HeartbeatInterval:      limits.heartbeatInterval,
+		HeartbeatTimeout:       limits.heartbeatTimeout,
 	}
 }
 
@@ -349,6 +371,8 @@ func (l serverLimits) validate() error {
 		{l.registerRefill > 0, "--register-refill must be positive"},
 		{l.maxPending > 0, "--max-pending must be positive"},
 		{l.maxAuthFailures > 0, "--max-auth-failures must be positive"},
+		{l.heartbeatInterval > 0, "--heartbeat-interval must be positive"},
+		{l.heartbeatTimeout > 0, "--heartbeat-timeout must be positive"},
 	}
 	for _, c := range checks {
 		if !c.ok {

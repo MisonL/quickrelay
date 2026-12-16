@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/coder/websocket"
@@ -48,8 +49,12 @@ type HandlerConfig struct {
 	MaxInflightHandshakes  int
 	MaxHandshakesPerSource int
 	// HeartbeatInterval is how often each live peer is pinged and
-	// HeartbeatTimeout bounds the wait for the pong. Zero values select the
-	// documented defaults (30s and 10s).
+	// HeartbeatTimeout bounds the ping write and the wait for a pong for
+	// peers that declared proto.CapabilityPong (legacy peers only need the
+	// write to succeed). Zero values select the documented defaults (30s and
+	// 10s). Ping, pong and 32 KiB stream frames share one writer, so a very
+	// slow link (roughly below 3-5 KB/s or badly congested) can need a
+	// larger timeout to avoid closing a live session.
 	HeartbeatInterval time.Duration
 	HeartbeatTimeout  time.Duration
 }
@@ -261,6 +266,18 @@ type peer struct {
 	// calls notePong when a FramePong arrives; the channel is buffered so a
 	// late pong from an earlier round can never block the reader.
 	pong chan struct{}
+	// requiresPong is set when the peer's hello declared proto.CapabilityPong.
+	// Peers that predate the capability keep the old write-success liveness
+	// rule, so a new relay does not drop their sessions after one heartbeat.
+	requiresPong bool
+	// heartbeatFailed marks a peer the heartbeat loop is closing after a
+	// failed ping write or a missing pong, so the session records
+	// heartbeat-timeout instead of host-lost/agent-lost.
+	heartbeatFailed atomic.Bool
+	// sendingPing is true while a heartbeat ping write is in flight. If the
+	// connection dies during that write, peerCloseReason still attributes the
+	// close to the heartbeat instead of the generic write-failed fallback.
+	sendingPing atomic.Bool
 }
 
 func newPeer(id string, role peerRole, fc proto.FrameConn, dispatch *proto.Dispatch) *peer {
@@ -294,11 +311,12 @@ func (p *peer) close(reason string) {
 }
 
 type hostHello struct {
-	Hostname   string `json:"hostname"`
-	OS         string `json:"os"`
-	Arch       string `json:"arch"`
-	Version    string `json:"version"`
-	HostPubkey string `json:"host_pubkey"`
+	Hostname     string   `json:"hostname"`
+	OS           string   `json:"os"`
+	Arch         string   `json:"arch"`
+	Version      string   `json:"version"`
+	HostPubkey   string   `json:"host_pubkey"`
+	Capabilities []string `json:"capabilities,omitempty"`
 }
 
 // Display strings from hello are bounded before they reach the store or the
@@ -327,8 +345,9 @@ func hostHelloProblem(h hostHello) string {
 }
 
 type agentHello struct {
-	Token  string `json:"token"`
-	Pubkey string `json:"pubkey"`
+	Token        string   `json:"token"`
+	Pubkey       string   `json:"pubkey"`
+	Capabilities []string `json:"capabilities,omitempty"`
 }
 
 type registeredPayload struct {
@@ -443,6 +462,7 @@ func (h *Handler) handleHost(w http.ResponseWriter, r *http.Request) {
 		p.close(problem)
 		return
 	}
+	p.requiresPong = proto.HasCapability(hello.Capabilities, proto.CapabilityPong)
 	sess, err := h.st.Register(HostInfo{
 		Hostname:   hello.Hostname,
 		OS:         hello.OS,
@@ -546,6 +566,7 @@ func (h *Handler) handleAgent(w http.ResponseWriter, r *http.Request) {
 		p.close("auth-required")
 		return
 	}
+	p.requiresPong = proto.HasCapability(hello.Capabilities, proto.CapabilityPong)
 	sess, err := h.st.ConsumeToken(hello.Token, hello.Pubkey)
 	if err != nil {
 		release()
@@ -909,18 +930,32 @@ func (h *Handler) overflowReason(sessionID string) string {
 }
 
 // peerCloseReason maps a peer's recorded close reason to the session reason.
-// Only overflows the relay produced itself replace the caller's transport
-// fallback; a genuine socket drop keeps naming the peer that disappeared.
+// A heartbeat close wins so a half-dead connection is recorded as
+// heartbeat-timeout (and sent to the other side) instead of host-lost or
+// agent-lost. Overflows the relay produced itself also replace the caller's
+// transport fallback; a genuine socket drop keeps naming the peer that
+// disappeared.
 func peerCloseReason(p *peer, fallback string) string {
-	if p == nil || p.dispatch == nil {
+	if p == nil {
+		return fallback
+	}
+	if p.heartbeatFailed.Load() {
+		return "heartbeat-timeout"
+	}
+	if p.dispatch == nil {
 		return fallback
 	}
 	switch p.dispatch.Reason() {
 	case proto.CloseReasonStreamBackpressure, proto.CloseReasonControlOverflow, proto.CloseReasonControlSendOverflow:
 		return p.dispatch.Reason()
-	default:
-		return fallback
+	case "write-failed":
+		// The heartbeat's own ping write failed and Dispatch closed the
+		// connection before the heartbeat loop could mark the peer.
+		if p.sendingPing.Load() {
+			return "heartbeat-timeout"
+		}
 	}
+	return fallback
 }
 
 // addPeer records a live connection for the session and reports whether the
@@ -1060,12 +1095,14 @@ const (
 	DefaultHeartbeatTimeout  = 10 * time.Second
 )
 
-// heartbeat pings the peer every interval and waits up to timeout for its
-// pong. A ping that cannot be written or a pong that does not arrive in time
-// closes the peer as heartbeat-timeout, so a half-dead connection (NAT drop,
-// pulled cable) is detected on the next tick instead of waiting for a TCP
-// timeout or the session TTL. The peer answers pings in its protocol layer
-// (Dispatch), so host and agent both reply without their own control loop.
+// heartbeat pings the peer every interval. A peer that declared the pong
+// capability must answer within timeout; a peer that predates the capability
+// keeps the old rule where a successful ping write is the liveness proof. A
+// ping that cannot be written, or a pong that does not arrive in time, closes
+// the peer as heartbeat-timeout, so a half-dead connection (NAT drop, pulled
+// cable) is detected on the next tick instead of waiting for a TCP timeout or
+// the session TTL. The peer answers pings in its protocol layer (Dispatch), so
+// host and agent both reply without their own control loop.
 func heartbeat(ctx context.Context, p *peer, interval, timeout time.Duration) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
@@ -1080,6 +1117,7 @@ func heartbeat(ctx context.Context, p *peer, interval, timeout time.Duration) {
 					// recorded close reason with a heartbeat timeout.
 					return
 				}
+				p.heartbeatFailed.Store(true)
 				p.close("heartbeat-timeout")
 				return
 			}
@@ -1087,19 +1125,31 @@ func heartbeat(ctx context.Context, p *peer, interval, timeout time.Duration) {
 	}
 }
 
-// pingPeer sends one ping and waits up to timeout for the peer's pong. It
-// reports an error on a failed write or when the pong does not arrive in time.
+// pingPeer sends one ping and checks liveness. A peer that declared the pong
+// capability waits up to timeout for its pong; a legacy peer without the
+// capability treats a successful ping write as proof of life, matching the
+// pre-negotiation relay behaviour. Both forms bound the write itself so a
+// stuck connection is still closed as heartbeat-timeout.
 func pingPeer(ctx context.Context, p *peer, timeout time.Duration) error {
 	// Drop a stale pong from an earlier round so it cannot satisfy this one.
 	select {
 	case <-p.pong:
 	default:
 	}
+	p.sendingPing.Store(true)
 	writeCtx, cancelWrite := context.WithTimeout(ctx, timeout)
 	err := p.dispatch.SendControlSync(writeCtx, proto.Frame{Type: proto.FramePing})
 	cancelWrite()
 	if err != nil {
+		if ctx.Err() == nil {
+			p.heartbeatFailed.Store(true)
+		}
+		p.sendingPing.Store(false)
 		return err
+	}
+	p.sendingPing.Store(false)
+	if !p.requiresPong {
+		return nil
 	}
 	pongCtx, cancelPong := context.WithTimeout(ctx, timeout)
 	defer cancelPong()

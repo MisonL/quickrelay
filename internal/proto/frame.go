@@ -32,6 +32,23 @@ const (
 	FrameBye = "bye"
 )
 
+// CapabilityPong is the hello capability declaring that a peer answers
+// FramePing with FramePong. The relay only waits for pongs from peers that
+// declare it; peers that predate the capability keep the older write-success
+// liveness rule, so a new relay does not drop old host/agent sessions after
+// one heartbeat interval.
+const CapabilityPong = "pong"
+
+// HasCapability reports whether caps contains name.
+func HasCapability(caps []string, name string) bool {
+	for _, c := range caps {
+		if c == name {
+			return true
+		}
+	}
+	return false
+}
+
 // FrameData is the implicit type reported for binary (byte stream) frames.
 const FrameData = "data"
 

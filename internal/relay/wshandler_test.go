@@ -284,11 +284,12 @@ func newTestRig(t *testing.T) *testRig {
 }
 
 type helloPayload struct {
-	Hostname   string `json:"hostname"`
-	OS         string `json:"os"`
-	Arch       string `json:"arch"`
-	Version    string `json:"version"`
-	HostPubkey string `json:"host_pubkey"`
+	Hostname     string   `json:"hostname"`
+	OS           string   `json:"os"`
+	Arch         string   `json:"arch"`
+	Version      string   `json:"version"`
+	HostPubkey   string   `json:"host_pubkey"`
+	Capabilities []string `json:"capabilities,omitempty"`
 }
 
 type closePayload struct {
@@ -302,6 +303,7 @@ func (r *testRig) registerHost(t *testing.T, pubkey string) (wsPair, registeredP
 	host := dialWS(t, wsURL(r.srv, "/ws/host"))
 	writeJSON(t, host.fc, proto.FrameHello, helloPayload{
 		Hostname: "PC-TEST", OS: "windows", Arch: "amd64", Version: "test", HostPubkey: pubkey,
+		Capabilities: []string{proto.CapabilityPong},
 	})
 	f := readFrame(t, host)
 	if f.Type != proto.FrameRegistered {
@@ -318,7 +320,11 @@ func (r *testRig) registerHost(t *testing.T, pubkey string) (wsPair, registeredP
 func (r *testRig) connectAgent(t *testing.T, token string) (wsPair, readyPayload) {
 	t.Helper()
 	agent := dialWS(t, wsURL(r.srv, "/ws/agent"))
-	writeJSON(t, agent.fc, proto.FrameAgentHello, map[string]string{"token": token, "pubkey": wsAgentPubkey})
+	writeJSON(t, agent.fc, proto.FrameAgentHello, struct {
+		Token        string   `json:"token"`
+		Pubkey       string   `json:"pubkey"`
+		Capabilities []string `json:"capabilities,omitempty"`
+	}{Token: token, Pubkey: wsAgentPubkey, Capabilities: []string{proto.CapabilityPong}})
 	f := readFrame(t, agent)
 	if f.Type != proto.FrameReady {
 		t.Fatalf("agent got %q, want ready (frame_len=%d)", f.Type, len(f.JSON))

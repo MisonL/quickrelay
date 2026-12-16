@@ -986,6 +986,15 @@ func TestLazyExpiryAfterDrainSealRunsInline(t *testing.T) {
 	if !ran.Load() {
 		t.Fatal("sealed drain did not run the lazy-expiry teardown inline before Pending returned")
 	}
+	// The sealed path still reserves and releases a drain slot per
+	// notification: an implementation that skips reserveCloseLocked would
+	// leave the counter negative here even though the inline run looks right.
+	st.closeDrain.mu.Lock()
+	active := st.closeDrain.active
+	st.closeDrain.mu.Unlock()
+	if active != 0 {
+		t.Fatalf("drain active slots after inline expiry = %d, want 0", active)
+	}
 }
 
 // TestLazyExpirySessionEventIsDrained pins that the durable session-close

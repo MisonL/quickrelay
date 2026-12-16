@@ -1201,3 +1201,39 @@ func TestStderrPumpSwallowsHostSentinel(t *testing.T) {
 		t.Fatalf("pumpStderr swallowed a marker-shaped line from command output: %q", got)
 	}
 }
+
+// TestPersistentShellStdinIsDevNull covers P2-2: the wrapper line carrying the
+// sentinel marker and sequence number follows the command on the shell's
+// stdin, so the command must not be able to read it. With the command's stdin
+// redirected to /dev/null, read gets EOF, the wrapper line never appears in
+// output, and a command cannot forge an early sentinel or exit code.
+func TestPersistentShellStdinIsDevNull(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell assertions")
+	}
+	rig := newSecureRig(t)
+	shell := dialShell(t, rig)
+
+	reply, ok := shell.runWithin(t, 5*time.Second, "read line", false)
+	if !ok {
+		t.Fatal("read command did not complete")
+	}
+	if reply.exit != 1 {
+		t.Fatalf("read from command stdin exit = %d, want 1 (EOF)", reply.exit)
+	}
+
+	reply, ok = shell.runWithin(t, 5*time.Second, `read line; printf 'LINE=[%s]\n' "$line"; echo real-output`, false)
+	if !ok {
+		t.Fatal("stdin probe command did not complete")
+	}
+	if reply.exit != 0 {
+		t.Fatalf("stdin probe exit = %d, want 0", reply.exit)
+	}
+	combined := reply.stdout + reply.stderr
+	if !strings.Contains(combined, "LINE=[]") || !strings.Contains(combined, "real-output") {
+		t.Fatalf("command read wrapper data from stdin: %q", combined)
+	}
+	if strings.Contains(combined, "__QR_") || strings.Contains(combined, "printf") {
+		t.Fatalf("wrapper line leaked through command stdin: %q", combined)
+	}
+}

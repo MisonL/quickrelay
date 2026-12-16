@@ -236,7 +236,11 @@ func Connect(ctx context.Context, remoteURL string) (*Session, error) {
 
 	hsCtx, cancelHS := context.WithTimeout(ctx, 10*time.Second)
 	defer cancelHS()
-	hello, _ := json.Marshal(map[string]string{"token": token, "pubkey": authKey})
+	hello, _ := json.Marshal(struct {
+		Token        string   `json:"token"`
+		Pubkey       string   `json:"pubkey"`
+		Capabilities []string `json:"capabilities,omitempty"`
+	}{Token: token, Pubkey: authKey, Capabilities: []string{proto.CapabilityPong}})
 	if err := dispatch.SendControl(hsCtx, proto.Frame{Type: proto.FrameAgentHello, JSON: hello}); err != nil {
 		return nil, fmt.Errorf("agent: send agent-hello: %w", err)
 	}

@@ -618,6 +618,8 @@ func TestDefaultLimitsReadsEnv(t *testing.T) {
 		"QUICKRELAY_REGISTER_REFILL":           "2s",
 		"QUICKRELAY_MAX_PENDING":               "300",
 		"QUICKRELAY_MAX_AUTH_FAILURES":         "50",
+		"QUICKRELAY_HEARTBEAT_INTERVAL":        "45s",
+		"QUICKRELAY_HEARTBEAT_TIMEOUT":         "15s",
 	}
 	got, err := defaultLimits(func(key string) string { return env[key] })
 	if err != nil {
@@ -631,6 +633,8 @@ func TestDefaultLimitsReadsEnv(t *testing.T) {
 		registerRefill:         2 * time.Second,
 		maxPending:             300,
 		maxAuthFailures:        50,
+		heartbeatInterval:      45 * time.Second,
+		heartbeatTimeout:       15 * time.Second,
 	}
 	if got != want {
 		t.Fatalf("limits from env = %+v, want %+v", got, want)
@@ -649,6 +653,8 @@ func TestDefaultLimitsReadsEnv(t *testing.T) {
 		registerRefill:         relay.DefaultRegisterRefill,
 		maxPending:             relay.DefaultMaxPendingSessions,
 		maxAuthFailures:        relay.DefaultAuthBurst,
+		heartbeatInterval:      relay.DefaultHeartbeatInterval,
+		heartbeatTimeout:       relay.DefaultHeartbeatTimeout,
 	}
 	if base != wantBase {
 		t.Fatalf("limits with empty env = %+v, want the defaults %+v", base, wantBase)
@@ -666,6 +672,8 @@ func TestDefaultLimitsRejectsMalformedValues(t *testing.T) {
 		"QUICKRELAY_REGISTER_REFILL":           "10",
 		"QUICKRELAY_MAX_PENDING":               "1.5",
 		"QUICKRELAY_MAX_AUTH_FAILURES":         "ten",
+		"QUICKRELAY_HEARTBEAT_INTERVAL":        "fast",
+		"QUICKRELAY_HEARTBEAT_TIMEOUT":         "10",
 	} {
 		if _, err := defaultLimits(func(k string) string {
 			if k == key {
@@ -704,6 +712,8 @@ func TestServerLimitsValidate(t *testing.T) {
 		registerRefill:         time.Second,
 		maxPending:             1,
 		maxAuthFailures:        1,
+		heartbeatInterval:      time.Second,
+		heartbeatTimeout:       time.Second,
 	}
 	if err := base.validate(); err != nil {
 		t.Fatalf("positive limits rejected: %v", err)
@@ -716,6 +726,8 @@ func TestServerLimitsValidate(t *testing.T) {
 		func(l *serverLimits) { l.registerRefill = 0 },
 		func(l *serverLimits) { l.maxPending = 0 },
 		func(l *serverLimits) { l.maxAuthFailures = 0 },
+		func(l *serverLimits) { l.heartbeatInterval = 0 },
+		func(l *serverLimits) { l.heartbeatTimeout = -1 },
 	} {
 		l := base
 		zero(&l)
@@ -738,6 +750,8 @@ func TestResolveLimitsExplicitFlagBeatsMalformedEnv(t *testing.T) {
 		registerRefill:         time.Minute,
 		maxPending:             11,
 		maxAuthFailures:        12,
+		heartbeatInterval:      time.Minute,
+		heartbeatTimeout:       20 * time.Second,
 	}
 	env := func(key string) string {
 		switch key {
@@ -809,6 +823,8 @@ func TestLimitsWiring(t *testing.T) {
 		"QUICKRELAY_REGISTER_REFILL":           "7s",
 		"QUICKRELAY_MAX_PENDING":               "31",
 		"QUICKRELAY_MAX_AUTH_FAILURES":         "5",
+		"QUICKRELAY_HEARTBEAT_INTERVAL":        "45s",
+		"QUICKRELAY_HEARTBEAT_TIMEOUT":         "12s",
 	}
 	limits, err := defaultLimits(func(key string) string { return env[key] })
 	if err != nil {
@@ -828,6 +844,9 @@ func TestLimitsWiring(t *testing.T) {
 	if ws.HandshakeTimeout != 45*time.Second || ws.MaxInflightHandshakes != 21 ||
 		ws.MaxHandshakesPerSource != 4 || ws.MaxAuthFailures != 5 {
 		t.Fatalf("handler limits not wired through: %+v", ws)
+	}
+	if ws.HeartbeatInterval != 45*time.Second || ws.HeartbeatTimeout != 12*time.Second {
+		t.Fatalf("handler heartbeat limits not wired through: %+v", ws)
 	}
 }
 
@@ -1104,5 +1123,23 @@ func TestShutdownAbortsIdleHandshake(t *testing.T) {
 		if json.Unmarshal(data, &wf) == nil && wf.Type == proto.FrameClose {
 			break
 		}
+	}
+}
+
+// TestHeartbeatFlagsRegistered pins the server-side heartbeat configuration:
+// both flags exist, parse their durations, and default to the documented
+// values the relay package exposes.
+func TestHeartbeatFlagsRegistered(t *testing.T) {
+	fs, opts := newServerFlagSet()
+	if err := fs.Parse([]string{"--heartbeat-interval", "45s", "--heartbeat-timeout", "15s"}); err != nil {
+		t.Fatalf("parse heartbeat flags: %v", err)
+	}
+	if opts.heartbeatInterval != 45*time.Second || opts.heartbeatTimeout != 15*time.Second {
+		t.Fatalf("heartbeat flags parsed to %v/%v, want 45s/15s", opts.heartbeatInterval, opts.heartbeatTimeout)
+	}
+	_, defaults := newServerFlagSet()
+	if defaults.heartbeatInterval != relay.DefaultHeartbeatInterval || defaults.heartbeatTimeout != relay.DefaultHeartbeatTimeout {
+		t.Fatalf("heartbeat defaults = %v/%v, want %v/%v", defaults.heartbeatInterval, defaults.heartbeatTimeout,
+			relay.DefaultHeartbeatInterval, relay.DefaultHeartbeatTimeout)
 	}
 }

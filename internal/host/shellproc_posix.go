@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"strconv"
+	"strings"
 	"syscall"
 )
 
@@ -62,14 +63,27 @@ func freshExecCmd(command string) *exec.Cmd {
 	return cmd
 }
 
-// wrapShellCommand appends the host-owned sentinel line carrying the exit
-// status. The sentinel goes to fd 9, the duplicate of the original stdout that
-// startPersistentShell took before any command ran, so redirecting fd 1 cannot
-// leak it to stderr or hide it from the host.
+// wrapShellCommand runs the command with stdin redirected to /dev/null and
+// appends the host-owned sentinel line carrying the exit status.
+//
+// The command is executed through eval with its stdin redirected so a command
+// that reads stdin cannot consume the wrapper line that follows (which carries
+// the session marker and sequence number) and forge an early sentinel. The
+// exec protocol has no stdin, so /dev/null loses nothing; eval keeps shell
+// state (cd, variables, functions) across commands. The sentinel goes to fd 9,
+// the duplicate of the original stdout that startPersistentShell took before
+// any command ran, so redirecting fd 1 cannot leak it to stderr or hide it
+// from the host.
 func wrapShellCommand(command, uuid string, seq uint64) string {
-	return command +
-		"\nprintf '\\n" + sentinelPrefix + "%s_%d__%s\\n' '" + uuid + "' '" +
+	return "eval " + shellSingleQuote(command) + " </dev/null\n" +
+		"printf '\\n" + sentinelPrefix + "%s_%d__%s\\n' '" + uuid + "' '" +
 		strconv.FormatUint(seq, 10) + "' \"$?\" >&9\n"
+}
+
+// shellSingleQuote quotes s as one POSIX shell word, closing the quote,
+// escaping an embedded single quote with a backslash, and reopening it.
+func shellSingleQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", "'\\''") + "'"
 }
 
 // killProcessTree kills the shell and every child in its process group.

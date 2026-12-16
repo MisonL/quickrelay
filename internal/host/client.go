@@ -208,11 +208,12 @@ type Ack struct {
 }
 
 type helloPayload struct {
-	Hostname   string `json:"hostname"`
-	OS         string `json:"os"`
-	Arch       string `json:"arch"`
-	Version    string `json:"version"`
-	HostPubkey string `json:"host_pubkey"`
+	Hostname     string   `json:"hostname"`
+	OS           string   `json:"os"`
+	Arch         string   `json:"arch"`
+	Version      string   `json:"version"`
+	HostPubkey   string   `json:"host_pubkey"`
+	Capabilities []string `json:"capabilities,omitempty"`
 }
 
 type registeredPayload struct {
@@ -338,6 +339,7 @@ func connectOnce(parent context.Context, endpoint string, ui UI, signer ssh.Sign
 	hello, _ := json.Marshal(helloPayload{
 		Hostname: hostname, OS: runtime.GOOS, Arch: runtime.GOARCH,
 		Version: Version, HostPubkey: hostPubkey,
+		Capabilities: []string{proto.CapabilityPong},
 	})
 	hsCtx, cancelHS := context.WithTimeout(parent, 10*time.Second)
 	defer cancelHS()

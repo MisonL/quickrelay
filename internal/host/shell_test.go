@@ -130,13 +130,24 @@ func TestPersistentShell(t *testing.T) {
 		t.Fatalf("output without trailing newline lost: %q", res.output)
 	}
 
+	// The command's stdin is /dev/null, so read gets EOF instead of the
+	// wrapper line that carries the sentinel marker and sequence number.
+	res = runShellCommand(t, sh, "testuuid", 9, "read line")
+	if res.exit != 1 {
+		t.Fatalf("read from command stdin exit = %d, want 1 (EOF); output %q", res.exit, res.output)
+	}
+	res = runShellCommand(t, sh, "testuuid", 10, "read line; printf 'LINE=[%s]\\n' \"$line\"")
+	if res.exit != 0 || !strings.Contains(res.output, "LINE=[]") || strings.Contains(res.output, "__QR_") {
+		t.Fatalf("command read the wrapper line: exit=%d output=%q", res.exit, res.output)
+	}
+
 	// Redirecting fd 1 must not move the sentinel off the host's stdout
 	// reader: the command and the next one still complete.
-	res = runShellCommand(t, sh, "testuuid", 9, "exec 1>&2; true")
+	res = runShellCommand(t, sh, "testuuid", 11, "exec 1>&2; true")
 	if res.exit != 0 {
 		t.Fatalf("exec 1>&2; true exit = %d, want 0", res.exit)
 	}
-	res = runShellCommand(t, sh, "testuuid", 10, "echo after-redirect >&2")
+	res = runShellCommand(t, sh, "testuuid", 12, "echo after-redirect >&2")
 	if res.exit != 0 {
 		t.Fatalf("command after stdout redirect exit = %d, want 0", res.exit)
 	}
