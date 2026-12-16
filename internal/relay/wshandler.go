@@ -349,7 +349,7 @@ func (h *Handler) handleHost(w http.ResponseWriter, r *http.Request) {
 	err = dispatch.SendControl(writeCtx, proto.Frame{Type: proto.FrameRegistered, JSON: regRaw})
 	cancelWrite()
 	if err != nil {
-		h.hostGone(sess.ID)
+		h.hostGoneWith(sess.ID, peerCloseReason(p, ""))
 		return
 	}
 
@@ -358,7 +358,7 @@ func (h *Handler) handleHost(w http.ResponseWriter, r *http.Request) {
 	for {
 		f, err := dispatch.ReadControl(runCtx)
 		if err != nil {
-			h.hostGone(sess.ID)
+			h.hostGoneWith(sess.ID, peerCloseReason(p, ""))
 			return
 		}
 		switch f.Type {
@@ -439,7 +439,7 @@ func (h *Handler) handleAgent(w http.ResponseWriter, r *http.Request) {
 	err = dispatch.SendControl(writeCtx, proto.Frame{Type: proto.FrameReady, JSON: readyRaw})
 	cancelWrite()
 	if err != nil {
-		h.agentGone(sess.ID)
+		h.agentGoneWith(sess.ID, peerCloseReason(p, ""))
 		return
 	}
 
@@ -450,7 +450,7 @@ func (h *Handler) handleAgent(w http.ResponseWriter, r *http.Request) {
 	})
 	if host != nil {
 		if err := writePeer(runCtx, host, proto.Frame{Type: proto.FrameAgentPubkey, JSON: pubRaw}); err != nil {
-			h.hostGone(sess.ID)
+			h.hostGoneWith(sess.ID, peerCloseReason(host, ""))
 			return
 		}
 	}
@@ -465,7 +465,7 @@ func (h *Handler) handleAgent(w http.ResponseWriter, r *http.Request) {
 	for {
 		f, err := dispatch.ReadControl(runCtx)
 		if err != nil {
-			h.agentGone(sess.ID)
+			h.agentGoneWith(sess.ID, peerCloseReason(p, ""))
 			return
 		}
 		switch f.Type {
@@ -679,6 +679,14 @@ func (h *Handler) finishSession(sessionID string) {
 }
 
 func (h *Handler) hostGone(sessionID string) {
+	h.hostGoneWith(sessionID, "")
+}
+
+// hostGoneWith closes the session because the host side ended. reason may be
+// empty for an ordinary disconnect; an overflow recorded on the peer's
+// dispatch is passed through instead so the audit record and console show the
+// real cause.
+func (h *Handler) hostGoneWith(sessionID, reason string) {
 	h.mu.Lock()
 	if sp := h.peers[sessionID]; sp != nil {
 		sp.hostGone = true
@@ -686,12 +694,66 @@ func (h *Handler) hostGone(sessionID string) {
 	h.mu.Unlock()
 	_ = h.st.SetHostConnected(sessionID, false)
 	h.finishSession(sessionID)
-	_ = h.st.Close(sessionID, "host-lost")
+	if reason == "" {
+		reason = h.overflowReason(sessionID)
+	}
+	if reason == "" {
+		reason = "host-lost"
+	}
+	_ = h.st.Close(sessionID, reason)
 }
 
 func (h *Handler) agentGone(sessionID string) {
+	h.agentGoneWith(sessionID, "")
+}
+
+func (h *Handler) agentGoneWith(sessionID, reason string) {
 	h.finishSession(sessionID)
-	_ = h.st.Close(sessionID, "agent-lost")
+	if reason == "" {
+		reason = h.overflowReason(sessionID)
+	}
+	if reason == "" {
+		reason = "agent-lost"
+	}
+	_ = h.st.Close(sessionID, reason)
+}
+
+// overflowReason reports a stream/control overflow recorded on either live
+// peer, so the bridge's two copies cannot race an overflow into a misleading
+// "lost" close: the side that reports first still names the real cause.
+func (h *Handler) overflowReason(sessionID string) string {
+	h.mu.Lock()
+	sp := h.peers[sessionID]
+	var peers []*peer
+	if sp != nil {
+		peers = []*peer{sp.host, sp.agent}
+	}
+	h.mu.Unlock()
+	for _, p := range peers {
+		if p == nil || p.dispatch == nil {
+			continue
+		}
+		switch p.dispatch.Reason() {
+		case proto.CloseReasonStreamBackpressure, proto.CloseReasonControlOverflow, proto.CloseReasonControlSendOverflow:
+			return p.dispatch.Reason()
+		}
+	}
+	return ""
+}
+
+// peerCloseReason maps a peer's recorded close reason to the session reason.
+// Only overflows the relay produced itself replace the caller's transport
+// fallback; a genuine socket drop keeps naming the peer that disappeared.
+func peerCloseReason(p *peer, fallback string) string {
+	if p == nil || p.dispatch == nil {
+		return fallback
+	}
+	switch p.dispatch.Reason() {
+	case proto.CloseReasonStreamBackpressure, proto.CloseReasonControlOverflow, proto.CloseReasonControlSendOverflow:
+		return p.dispatch.Reason()
+	default:
+		return fallback
+	}
 }
 
 // addPeer records a live connection for the session and reports whether the

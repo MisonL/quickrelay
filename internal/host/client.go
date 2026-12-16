@@ -75,6 +75,13 @@ var closeNotices = map[string]string{
 	// ErrSessionExpired first, but whichever side fires first must read the
 	// same to the user.
 	"ttl": "会话已到时限，已自动结束。如需继续，请重新运行本程序获取新配对码。",
+	// Output floods used to look like a peer disconnect; the relay now names
+	// the backpressure guard. The hint tells the operator how to continue.
+	"stream-backpressure": "输出量超过安全上限，会话已结束。请缩小输出范围（例如分页查看、用 grep 过滤或重定向到文件）后重新运行本程序。",
+	// Control-queue overflows are relay-side resource protection, not an
+	// action the host can retry in place; a fresh session is the next step.
+	"control-overflow":      "控制通道过载，会话已结束。请重新运行本程序获取新配对码后重试。",
+	"control-send-overflow": "控制通道过载，会话已结束。请重新运行本程序获取新配对码后重试。",
 }
 
 // CloseNotice renders the end of a session for the person running host:

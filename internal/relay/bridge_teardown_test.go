@@ -7,6 +7,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/coder/websocket"
+
 	"github.com/MisonL/quickrelay/internal/proto"
 )
 
@@ -104,9 +106,9 @@ func bridgeRoundTrip(t *testing.T, host, agent wsPair) {
 }
 
 // burst writes frames as fast as the connection accepts them and returns. It
-// keeps the bridge mid-copy at the drop without approaching the relay's stream
-// queue bound (proto.DefaultStreamQueue), so the relay's own backpressure
-// guard cannot close the surviving peer before the drop does.
+// keeps the bridge mid-copy at the drop without approaching the relay's
+// stream byte budget, so the relay's own backpressure guard cannot close the
+// surviving peer before the drop does.
 func burst(t *testing.T, p wsPair, frames int) {
 	t.Helper()
 	payload := make([]byte, 16*1024)
@@ -161,7 +163,7 @@ func TestAgentDropMidBridgeClosesHost(t *testing.T) {
 		// Frames after the drop are what make the bridge hit the dead
 		// destination: with only pre-drop bytes the copy drains before the
 		// drop lands and both copies simply end on the dead reader. The total
-		// stays far below the stream queue bound so the relay's backpressure
+		// stays far below the stream byte budget so the relay's backpressure
 		// guard cannot take over the close.
 		burst(t, host, 4)
 
@@ -270,5 +272,59 @@ func TestAgentDropDuringHandshakeClosesHost(t *testing.T) {
 		if sess := waitSessionClosed(t, rig.store, reg.SessionID, round); sess.CloseReason != "agent-lost" {
 			t.Fatalf("round %d: session state=%q reason=%q, want closed/agent-lost", round, sess.State, sess.CloseReason)
 		}
+	}
+}
+
+// stalledAgent authenticates, reads the ready frame and then stops reading.
+// A real agent's SSH layer drains the relay until its channel window fills;
+// this transport-level stall removes even that absorption so the relay's own
+// stream queue is the only place the burst can wait.
+func stalledAgent(t *testing.T, rig *testRig, token string) *websocket.Conn {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	ws, _, err := websocket.Dial(ctx, wsURL(rig.srv, "/ws/agent"), nil)
+	if err != nil {
+		t.Fatalf("dial agent: %v", err)
+	}
+	fc := proto.NewFrameConn(ws)
+	raw, _ := json.Marshal(map[string]string{"token": token, "pubkey": wsAgentPubkey})
+	if err := fc.WriteFrame(ctx, proto.Frame{Type: proto.FrameAgentHello, JSON: raw}); err != nil {
+		t.Fatalf("send agent-hello: %v", err)
+	}
+	if _, _, err := ws.Read(ctx); err != nil {
+		t.Fatalf("read ready: %v", err)
+	}
+	return ws
+}
+
+// TestBridgeAbsorbsBurstWhenAgentStopsReading pins the relay stream queue
+// through the real bridge: the host pushes batches while the agent's
+// transport stops draining. A frame-counted queue (the old 32) closes the
+// session here even though the byte budget is far from full; the byte-bounded
+// queue absorbs the whole burst.
+func TestBridgeAbsorbsBurstWhenAgentStopsReading(t *testing.T) {
+	rig := newTestRig(t)
+	host, reg := rig.registerHost(t, wsHostPubkey)
+	t.Cleanup(func() { _ = host.ws.CloseNow() })
+	token := rig.approve(t, reg)
+	agent := stalledAgent(t, rig, token)
+	t.Cleanup(func() { _ = agent.CloseNow() })
+	if f := readFrame(t, host); f.Type != proto.FrameAgentPubkey {
+		t.Fatalf("host got %q, want agent-pubkey", f.Type)
+	}
+
+	payload := make([]byte, 32<<10)
+	for i := 0; i < 120; i++ { // ~3.9 MiB, just under the 4 MiB budget
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		err := host.fc.WriteFrame(ctx, proto.Frame{Type: proto.FrameData, Binary: payload})
+		cancel()
+		if err != nil {
+			break
+		}
+	}
+	time.Sleep(500 * time.Millisecond)
+	if sess, ok := rig.store.Get(reg.SessionID); !ok || sess.State == StateClosed {
+		t.Fatalf("session closed although the burst fits the byte budget (state=%q reason=%q)", sess.State, sess.CloseReason)
 	}
 }

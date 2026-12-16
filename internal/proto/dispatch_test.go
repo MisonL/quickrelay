@@ -318,6 +318,71 @@ func TestDispatchStreamByteBudget(t *testing.T) {
 	}
 }
 
+// TestDispatchSmallFrameBurstWithinBudget reproduces the 81.4 field failure:
+// a command that emits thousands of short lines produces one small binary
+// frame per line, and a frame-counted stream queue tears the session down
+// while the documented 4 MiB byte budget is nowhere near full. The consumer
+// starts after the burst has queued so the test does not depend on bridge
+// scheduling luck.
+func TestDispatchSmallFrameBurstWithinBudget(t *testing.T) {
+	const (
+		frames  = 5000
+		chunk   = 64
+		readLag = 20 * time.Millisecond
+	)
+	fc := newChannelFC()
+	d := newDispatchLimitsWait(context.Background(), fc, 4, DefaultStreamQueue, DefaultStreamBudget, 200*time.Millisecond)
+	defer d.Close()
+
+	writeDone := make(chan struct{})
+	go func() {
+		defer close(writeDone)
+		payload := make([]byte, chunk)
+		for i := 0; i < frames; i++ {
+			select {
+			case fc.in <- Frame{Type: FrameData, Binary: payload}:
+			case <-d.Done():
+				return
+			}
+		}
+	}()
+
+	// Let the producer fill the frame queue first: a frame-counted bound of a
+	// few dozen frames overflows before this consumer reads a byte.
+	time.Sleep(readLag)
+	buf := make([]byte, 256)
+	got := 0
+	for got < frames*chunk {
+		n, err := d.Stream().Read(buf)
+		got += n
+		if err != nil {
+			t.Fatalf("read after %d of %d bytes: %v", got, frames*chunk, err)
+		}
+	}
+	<-writeDone
+	if err := d.Err(); err != nil {
+		t.Fatalf("dispatch err = %v, want nil after a burst within the byte budget", err)
+	}
+	if d.Reason() != "" {
+		t.Fatalf("dispatch reason = %q, want empty for a live session", d.Reason())
+	}
+}
+
+// TestDispatchStreamOverflowReportsReason pins the close reason the relay
+// propagates to the audit record and the console; it must name the real
+// overflow instead of looking like a peer disconnect.
+func TestDispatchStreamOverflowReportsReason(t *testing.T) {
+	fc := newChannelFC()
+	d := newDispatchLimits(context.Background(), fc, 4, 1, 10)
+	defer d.Close()
+	fc.in <- Frame{Type: FrameData, Binary: []byte("123456")}
+	fc.in <- Frame{Type: FrameData, Binary: []byte("abcdef")}
+	<-d.Done()
+	if got := d.Reason(); got != CloseReasonStreamBackpressure {
+		t.Fatalf("dispatch reason = %q, want %q", got, CloseReasonStreamBackpressure)
+	}
+}
+
 // serialFC detects interleaved writes and can hold the first binary write
 // open to observe control-frame serialization.
 type serialFC struct {

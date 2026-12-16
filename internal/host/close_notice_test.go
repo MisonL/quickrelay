@@ -45,6 +45,18 @@ func TestCloseNoticeMapsKnownReasons(t *testing.T) {
 			want: "会话已到时限，已自动结束。如需继续，请重新运行本程序获取新配对码。",
 		},
 		{
+			// An output flood is not a peer disconnect; the operator needs a
+			// next step, not an English internal reason.
+			name: "stream backpressure",
+			err:  &RelayCloseError{Reason: "stream-backpressure"},
+			want: "输出量超过安全上限，会话已结束。请缩小输出范围（例如分页查看、用 grep 过滤或重定向到文件）后重新运行本程序。",
+		},
+		{
+			name: "control overflow",
+			err:  &RelayCloseError{Reason: "control-overflow"},
+			want: "控制通道过载，会话已结束。请重新运行本程序获取新配对码后重试。",
+		},
+		{
 			name: "local expiry",
 			err:  ErrSessionExpired,
 			want: "会话已到时限，已自动结束。如需继续，请重新运行本程序获取新配对码。",
