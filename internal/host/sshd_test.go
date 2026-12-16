@@ -909,38 +909,21 @@ func TestDisconnectKillsEveryAcceptedShell(t *testing.T) {
 
 	dir := t.TempDir()
 	pidFiles := []string{filepath.Join(dir, "one.pid"), filepath.Join(dir, "two.pid")}
+	// Command ids are monotonic per SSH session: the host's replay watermark
+	// rejects an id at or below one it has already accepted from another
+	// channel. Send the first shell's command and wait until it is admitted
+	// and running (its pid file exists) before sending the second, so the two
+	// concurrent shell channels cannot overtake each other's id.
 	first.send(t, 1, "echo $$ > "+pidFiles[0]+"; sleep 30", false)
+	pids := []int{waitShellPID(t, first, pidFiles[0])}
 	second.send(t, 2, "echo $$ > "+pidFiles[1]+"; sleep 30", false)
-
-	var pids []int
-	deadline := time.Now().Add(3 * time.Second)
-	for len(pids) < 2 {
-		pids = pids[:0]
-		for _, path := range pidFiles {
-			raw, err := os.ReadFile(path)
-			if err != nil {
-				break
-			}
-			pid, _ := strconv.Atoi(strings.TrimSpace(string(raw)))
-			if pid <= 0 {
-				break
-			}
-			pids = append(pids, pid)
-		}
-		if len(pids) == 2 {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("only %d of 2 shell commands started", len(pids))
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	pids = append(pids, waitShellPID(t, second, pidFiles[1]))
 
 	_ = rig.agentWS.Close(websocket.StatusNormalClosure, "probe")
 	waitServe(t, rig)
 
 	for _, pid := range pids {
-		deadline = time.Now().Add(3 * time.Second)
+		deadline := time.Now().Add(3 * time.Second)
 		for !processGone(pid) {
 			if time.Now().After(deadline) {
 				t.Fatalf("process %d from an accepted shell stayed alive", pid)
@@ -949,6 +932,57 @@ func TestDisconnectKillsEveryAcceptedShell(t *testing.T) {
 		}
 	}
 	waitAudit(t, rig.audit, 2, 0, 2)
+}
+
+// waitShellPID waits for a shell command's pid file to appear. The command
+// writes the file after the host admitted and started it, so the file is the
+// condition; the timeout only bounds a hang. A response from the host (for
+// example a stale-id refusal) is reported as the failure reason instead of
+// hiding behind the timeout.
+func waitShellPID(t *testing.T, shell *shellClient, path string) int {
+	t.Helper()
+	responses := make(chan string, 1)
+	go func() {
+		line, err := shell.reader.ReadString('\n')
+		if err != nil && strings.TrimSpace(line) == "" {
+			responses <- fmt.Sprintf("<read error: %v>", err)
+			return
+		}
+		responses <- strings.TrimSpace(line)
+	}()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if raw, err := os.ReadFile(path); err == nil {
+			if pid, _ := strconv.Atoi(strings.TrimSpace(string(raw))); pid > 0 {
+				return pid
+			}
+		}
+		select {
+		case line := <-responses:
+			failShellResponse(t, path, line)
+		default:
+		}
+		if time.Now().After(deadline) {
+			select {
+			case line := <-responses:
+				failShellResponse(t, path, line)
+			default:
+			}
+			t.Fatalf("shell command never wrote pid file %s and the host sent no response (still running or silent)", filepath.Base(path))
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// failShellResponse turns a host reply received before the pid file into a
+// failure carrying the host's own error text when present.
+func failShellResponse(t *testing.T, path, line string) {
+	t.Helper()
+	var resp shellResponse
+	if err := json.Unmarshal([]byte(line), &resp); err == nil && resp.Error != "" {
+		t.Fatalf("shell command rejected before writing pid file %s: %s (exit %d)", filepath.Base(path), resp.Error, resp.Exit)
+	}
+	t.Fatalf("shell response before pid file %s: %s", filepath.Base(path), line)
 }
 
 func TestEvictedCommandIDIsRejected(t *testing.T) {
