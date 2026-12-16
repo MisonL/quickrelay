@@ -328,6 +328,45 @@ func TestAuditOpenSettlesRunningRecords(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reopen: %v", err)
 	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read audit: %v", err)
+	}
+	if n := strings.Count(string(raw), `"status":"unknown"`); n != 2 {
+		t.Fatalf("unknown result lines = %d, want 2", n)
+	}
+	if n := strings.Count(string(raw), `"reason":"relay-restart"`); n != 3 {
+		t.Fatalf("relay-restart lines = %d, want 3 (two unknowns and one session close)", n)
+	}
+	// The settlement line itself must carry the rename target: asserting only
+	// the in-memory record stays green if settleRunning forgets to copy Target
+	// onto the result it appends, and the raw JSONL is what later readers and
+	// log shipping see.
+	var settled map[string]any
+	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+		if line == "" {
+			continue
+		}
+		var rec map[string]any
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			t.Fatalf("unmarshal audit line %q: %v", line, err)
+		}
+		if rec["kind"] == "file-result" && rec["id"] == float64(2) && rec["status"] == "unknown" {
+			settled = rec
+		}
+	}
+	if settled == nil {
+		t.Fatalf("no file-result unknown line for id 2 in %s", raw)
+	}
+	for field, want := range map[string]string{"dir": "rename", "path": "/srv/data.bin", "target": "/srv/data-moved.bin"} {
+		if got, _ := settled[field].(string); got != want {
+			t.Fatalf("settled unknown %s = %q, want %q (line %v)", field, got, want, settled)
+		}
+	}
+	if got, _ := settled["session_id"].(string); got != "s1" {
+		t.Fatalf("settled unknown session_id = %q, want s1", got)
+	}
+
 	cmds := reopened.Commands("s1")
 	if len(cmds) != 1 || cmds[0].Status != "unknown" {
 		t.Fatalf("command after restart = %+v, want one unknown record", cmds)
@@ -345,17 +384,6 @@ func TestAuditOpenSettlesRunningRecords(t *testing.T) {
 	}
 	if !found || closed.State != relay.StateClosed || closed.CloseReason != "relay-restart" {
 		t.Fatalf("session after restart = %+v, want closed/relay-restart", closed)
-	}
-
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatalf("read audit: %v", err)
-	}
-	if n := strings.Count(string(raw), `"status":"unknown"`); n != 2 {
-		t.Fatalf("unknown result lines = %d, want 2", n)
-	}
-	if n := strings.Count(string(raw), `"reason":"relay-restart"`); n != 3 {
-		t.Fatalf("relay-restart lines = %d, want 3 (two unknowns and one session close)", n)
 	}
 
 	// A second open must not append duplicate settlements.
