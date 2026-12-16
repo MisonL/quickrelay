@@ -4,9 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/coder/websocket"
+
+	"github.com/MisonL/quickrelay/internal/relay"
 )
 
 func TestCloseNoticeMapsKnownReasons(t *testing.T) {
@@ -25,6 +30,16 @@ func TestCloseNoticeMapsKnownReasons(t *testing.T) {
 			name: "agent lost",
 			err:  &RelayCloseError{Reason: "agent-lost"},
 			want: "运维端已断开，会话结束。",
+		},
+		{
+			name: "relay ttl",
+			err:  &RelayCloseError{Reason: "ttl"},
+			want: "会话已到时限，已自动结束。如需继续，请重新运行本程序获取新配对码。",
+		},
+		{
+			name: "local expiry",
+			err:  ErrSessionExpired,
+			want: "会话已到时限，已自动结束。如需继续，请重新运行本程序获取新配对码。",
 		},
 	}
 	for _, tc := range cases {
@@ -48,8 +63,8 @@ func TestCloseNoticeKeepsOtherReasons(t *testing.T) {
 	}{
 		{
 			name: "unknown relay reason keeps the wire text",
-			err:  &RelayCloseError{Reason: "ttl"},
-			want: "host: relay closed the session: ttl",
+			err:  &RelayCloseError{Reason: "host-lost"},
+			want: "host: relay closed the session: host-lost",
 		},
 		{
 			name: "wrapped known reason is still mapped",
@@ -153,5 +168,67 @@ func TestErrAfterTimesOutWhileAlive(t *testing.T) {
 	}
 	if elapsed := time.Since(start); elapsed < 40*time.Millisecond {
 		t.Fatalf("ErrAfter returned after %v, want the timeout to elapse", elapsed)
+	}
+}
+
+// TestSessionDeadlineReturnsExpiredSentinel drives Serve to the session's own
+// deadline and asserts the end is reported as ErrSessionExpired rather than a
+// nil return that later reads as a lost connection.
+func TestSessionDeadlineReturnsExpiredSentinel(t *testing.T) {
+	rig := newSecureRigWith(t, 2*time.Second, Options{SFTP: SFTPSubsystem, AuditTimeout: 2 * time.Second})
+	dialSSHClient(t, rig)
+
+	var err error
+	select {
+	case err = <-rig.serveErr:
+	case <-time.After(10 * time.Second):
+		t.Fatal("Serve did not return at the session deadline")
+	}
+	if !errors.Is(err, ErrSessionExpired) {
+		t.Fatalf("Serve at the deadline = %v, want ErrSessionExpired", err)
+	}
+	text, known := CloseNotice(err)
+	if !known || text != "会话已到时限，已自动结束。如需继续，请重新运行本程序获取新配对码。" {
+		t.Fatalf("CloseNotice(session expiry) = %q (known %v)", text, known)
+	}
+}
+
+// TestCallerCancelIsNotSessionExpiry keeps Ctrl-C distinct: cancelling the
+// caller's context ends Serve without the expiry sentinel.
+func TestCallerCancelIsNotSessionExpiry(t *testing.T) {
+	st := relay.NewStore(relay.Config{SessionTTL: time.Minute, TokenTTL: time.Minute, ExternalURL: "https://relay.example.test"})
+	srv := httptest.NewServer(relay.NewHandler(st, nil))
+	t.Cleanup(func() { srv.Close(); st.Stop() })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	conn, err := Connect(ctx, Config{ServerURL: srv.URL})
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	t.Cleanup(conn.Close)
+	sess, ok := st.Get(conn.SessionID())
+	if !ok {
+		t.Fatal("session missing")
+	}
+	token, err := st.Approve(conn.SessionID(), sess.Code)
+	if err != nil {
+		t.Fatalf("Approve: %v", err)
+	}
+	_, pubkey := newAgentKey(t)
+	ws, _, _ := connectAgent(t, srv, token, pubkey)
+	t.Cleanup(func() { _ = ws.Close(websocket.StatusNormalClosure, "") })
+
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- Serve(ctx, conn, Options{SFTP: SFTPSubsystem, AuditTimeout: time.Second}) }()
+	// Let the SSH server start, then simulate Ctrl-C.
+	time.Sleep(50 * time.Millisecond)
+	cancel()
+	select {
+	case err := <-serveErr:
+		if errors.Is(err, ErrSessionExpired) {
+			t.Fatalf("caller cancel reported as session expiry: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Serve did not return after the caller cancelled")
 	}
 }

@@ -106,14 +106,19 @@ func Serve(ctx context.Context, conn *Conn, opts Options) error {
 		return fmt.Errorf("host: parse agent public key: %w", err)
 	}
 
+	// parent keeps the caller's context so a Ctrl-C stays distinguishable
+	// from the session's own deadline. A deadline already in the past fires
+	// immediately.
+	parent := ctx
+	var deadline time.Time
 	if !approval.Deadline.IsZero() {
-		// A deadline already in the past fires immediately.
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, time.Until(approval.Deadline))
-		defer cancel()
+		deadline = approval.Deadline
 	} else if opts.SessionTTL > 0 {
+		deadline = time.Now().Add(opts.SessionTTL)
+	}
+	if !deadline.IsZero() {
 		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, opts.SessionTTL)
+		ctx, cancel = context.WithDeadline(ctx, deadline)
 		defer cancel()
 	}
 
@@ -186,6 +191,9 @@ func Serve(ctx context.Context, conn *Conn, opts Options) error {
 		}(newCh)
 	}
 	wg.Wait()
+	if !deadline.IsZero() && errors.Is(ctx.Err(), context.DeadlineExceeded) && parent.Err() == nil {
+		return ErrSessionExpired
+	}
 	return nil
 }
 

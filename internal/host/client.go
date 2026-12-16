@@ -46,6 +46,12 @@ type Config struct {
 // ErrConnClosed reports that the relay connection ended before approval.
 var ErrConnClosed = errors.New("host: connection to relay closed")
 
+// ErrSessionExpired reports that the session hit its deadline locally. The
+// relay tears the session down as well, but the host usually notices its own
+// deadline first, so this sentinel is what tells the end apart from a lost
+// connection.
+var ErrSessionExpired = errors.New("host: session expired")
+
 // RelayCloseError reports that the relay closed the session and carries the
 // relay's wire-level close reason (for example "code-expired").
 type RelayCloseError struct {
@@ -61,12 +67,19 @@ func (e *RelayCloseError) Error() string {
 var closeNotices = map[string]string{
 	"code-expired": "配对码已过期，请重新运行本程序获取新配对码。",
 	"agent-lost":   "运维端已断开，会话结束。",
+	// "ttl" is the relay's own deadline teardown; the host normally returns
+	// ErrSessionExpired first, but whichever side fires first must read the
+	// same to the user.
+	"ttl": "会话已到时限，已自动结束。如需继续，请重新运行本程序获取新配对码。",
 }
 
 // CloseNotice renders the end of a session for the person running host:
 // recognized reasons get a Chinese next-step hint and known=true; any other
 // error (or nil) keeps its own text and reports known=false.
 func CloseNotice(err error) (text string, known bool) {
+	if errors.Is(err, ErrSessionExpired) {
+		return "会话已到时限，已自动结束。如需继续，请重新运行本程序获取新配对码。", true
+	}
 	var closed *RelayCloseError
 	if errors.As(err, &closed) {
 		if text, ok := closeNotices[closed.Reason]; ok {
