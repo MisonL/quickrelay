@@ -121,8 +121,9 @@ type Handler struct {
 }
 
 // sessionPeers holds the live connections of one session. Entries survive a
-// peer's own disconnect so teardown can still close the other side; only
-// teardown removes them.
+// peer's own disconnect so teardown can still close the other side; teardown
+// is the only close point, and an entry that both sides left (dropPeer) is
+// removed once it holds no connection.
 type sessionPeers struct {
 	host     *peer
 	agent    *peer
