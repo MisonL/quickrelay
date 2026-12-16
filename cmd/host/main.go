@@ -121,7 +121,7 @@ type serveEnd struct {
 // still alive does it wait (bounded) for the read loop to settle, because
 // Serve can return before the relay's close reason lands.
 func classifyServeEnd(ctxErr, serveErr error, settled func(time.Duration) error) serveEnd {
-	if ctxErr == nil && host.IsSessionExpired(serveErr) {
+	if ctxErr == nil && host.IsSessionEnd(serveErr) {
 		return serveEnd{line: endLine(serveErr)}
 	}
 	if ctxErr == nil && serveErr != nil {

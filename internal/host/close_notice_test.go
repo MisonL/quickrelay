@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -253,6 +254,127 @@ func TestIsSessionExpired(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := IsSessionExpired(tc.err); got != tc.want {
 				t.Fatalf("IsSessionExpired(%v) = %v, want %v", tc.err, got, tc.want)
+			}
+		})
+	}
+}
+
+func waitServeErr(t *testing.T, rig *secureRig) error {
+	t.Helper()
+	select {
+	case err := <-rig.serveErr:
+		return err
+	case <-time.After(10 * time.Second):
+		t.Fatal("Serve did not return")
+		return nil
+	}
+}
+
+// TestHandshakeAbortedByAgentLoss covers the window between the agent using
+// its token and the SSH handshake: the relay closes the session with
+// "agent-lost" and the host must report a normal end, not a handshake
+// failure. Closing the relay session directly is the controllable stub for
+// "the agent went away"; it produces the same close frame the relay sends.
+func TestHandshakeAbortedByAgentLoss(t *testing.T) {
+	rig := newSecureRig(t)
+	if err := rig.store.Close(rig.conn.SessionID(), "agent-lost"); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	err := waitServeErr(t, rig)
+	if !errors.Is(err, ErrHandshakeEnded) {
+		t.Fatalf("Serve = %v, want ErrHandshakeEnded", err)
+	}
+	if IsSessionExpired(err) {
+		t.Fatalf("agent loss reported as expiry: %v", err)
+	}
+	if !IsSessionEnd(err) {
+		t.Fatalf("agent loss not reported as a session end: %v", err)
+	}
+	text, known := CloseNotice(err)
+	if !known || text != "运维端已断开，会话结束。" {
+		t.Fatalf("CloseNotice = %q (known %v)", text, known)
+	}
+}
+
+// TestHandshakeAbortedByDeadline covers the relay's deadline teardown while
+// the host is still waiting for the operator's SSH client.
+func TestHandshakeAbortedByDeadline(t *testing.T) {
+	rig := newSecureRigWith(t, 800*time.Millisecond, Options{SessionTTL: 10 * time.Second})
+
+	err := waitServeErr(t, rig)
+	if !errors.Is(err, ErrHandshakeEnded) {
+		t.Fatalf("Serve = %v, want ErrHandshakeEnded", err)
+	}
+	if !IsSessionExpired(err) || !IsSessionEnd(err) {
+		t.Fatalf("deadline in handshake not reported as expiry: %v", err)
+	}
+	text, known := CloseNotice(err)
+	if !known || text != "会话已到时限，已自动结束。如需继续，请重新运行本程序获取新配对码。" {
+		t.Fatalf("CloseNotice = %q (known %v)", text, known)
+	}
+}
+
+// TestHandshakeProtocolErrorStaysFailure makes sure the end detection does
+// not swallow a real handshake failure: a peer that never sends an SSH
+// version line keeps the diagnostic while its stream stays open.
+func TestHandshakeProtocolErrorStaysFailure(t *testing.T) {
+	rig := newSecureRig(t)
+	// The server reads the client's version line first; more than the RFC's
+	// 255-byte budget without a valid line fails the handshake without
+	// ending the session.
+	if _, err := rig.agentD.Stream().Write([]byte(strings.Repeat("A", 256))); err != nil {
+		t.Fatalf("write banner: %v", err)
+	}
+
+	err := waitServeErr(t, rig)
+	if errors.Is(err, ErrHandshakeEnded) || IsSessionEnd(err) || IsSessionExpired(err) {
+		t.Fatalf("protocol error classified as a normal end: %v", err)
+	}
+	if !strings.HasPrefix(err.Error(), "host: ssh handshake:") {
+		t.Fatalf("Serve = %v, want the handshake failure", err)
+	}
+}
+
+// TestHandshakeFailureClassification pins the helper without a live socket:
+// a session that already ended is normal, a protocol error is not.
+func TestHandshakeFailureClassification(t *testing.T) {
+	deadline := time.Now().Add(time.Minute)
+	conn := &Conn{}
+	protocolErr := errors.New("ssh: handshake failed: no supported methods remain")
+	if err := handshakeFailure(conn, context.Background(), context.Background(), deadline, protocolErr); !strings.HasPrefix(err.Error(), "host: ssh handshake:") {
+		t.Fatalf("protocol failure = %v", err)
+	}
+
+	expiredCtx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+	err := handshakeFailure(conn, expiredCtx, context.Background(), deadline, io.EOF)
+	if !errors.Is(err, ErrHandshakeEnded) || !IsSessionExpired(err) {
+		t.Fatalf("deadline during handshake = %v, want ErrHandshakeEnded wrapping expiry", err)
+	}
+}
+
+// TestIsSessionEnd covers the handshake-abort route next to the expiry one.
+func TestIsSessionEnd(t *testing.T) {
+	aborted := fmt.Errorf("%w: %w", ErrHandshakeEnded, &RelayCloseError{Reason: "agent-lost"})
+	abortedExpired := fmt.Errorf("%w: %w", ErrHandshakeEnded, ErrSessionExpired)
+	cases := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"handshake aborted by agent loss", aborted, true},
+		{"handshake aborted by expiry", abortedExpired, true},
+		{"relay ttl", &RelayCloseError{Reason: "ttl"}, true},
+		{"local expiry", ErrSessionExpired, true},
+		{"handshake protocol error", errors.New("host: ssh handshake: no supported methods"), false},
+		{"relay code expired", &RelayCloseError{Reason: "code-expired"}, false},
+		{"nil", nil, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := IsSessionEnd(tc.err); got != tc.want {
+				t.Fatalf("IsSessionEnd(%v) = %v, want %v", tc.err, got, tc.want)
 			}
 		})
 	}

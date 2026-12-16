@@ -92,6 +92,11 @@ func CloseNotice(err error) (text string, known bool) {
 	return err.Error(), false
 }
 
+// ErrHandshakeEnded marks an SSH handshake that stopped because the session
+// itself ended (the relay closed it, or its deadline passed) rather than a
+// protocol or key failure. The wrapped cause carries the close reason.
+var ErrHandshakeEnded = errors.New("host: ssh handshake ended with the session")
+
 // IsSessionExpired reports whether err means the session ran out of time,
 // whether the host noticed its own deadline or the relay reported "ttl".
 func IsSessionExpired(err error) bool {
@@ -100,6 +105,13 @@ func IsSessionExpired(err error) bool {
 	}
 	var closed *RelayCloseError
 	return errors.As(err, &closed) && closed.Reason == "ttl"
+}
+
+// IsSessionEnd reports whether err is a normal end of the session rather than
+// a failure: a deadline, or a handshake that stopped because the session
+// ended. Protocol and key errors stay failures.
+func IsSessionEnd(err error) bool {
+	return errors.Is(err, ErrHandshakeEnded) || IsSessionExpired(err)
 }
 
 // Diagnose renders an end or error for the diagnostic stderr line. A

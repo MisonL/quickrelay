@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -156,5 +157,28 @@ func TestClassifyServeEndAddsPrefixToForeignErrors(t *testing.T) {
 	}
 	if !end.stderr || end.code != 1 {
 		t.Fatalf("failure reported as stderr=%v code=%d, want stderr/1", end.stderr, end.code)
+	}
+}
+
+// TestClassifyServeEndHandshakeAborted covers the agent closing between token
+// use and the SSH handshake: Serve now reports the session end, so main must
+// print the Chinese line on stdout and exit 0 instead of a handshake failure.
+func TestClassifyServeEndHandshakeAborted(t *testing.T) {
+	aborted := fmt.Errorf("%w: %w", host.ErrHandshakeEnded, &host.RelayCloseError{Reason: "agent-lost"})
+	end := classifyServeEnd(nil, aborted, noWait(t))
+	if end.line != "运维端已断开，会话结束。" {
+		t.Fatalf("line = %q", end.line)
+	}
+	if end.stderr || end.code != 0 {
+		t.Fatalf("aborted handshake reported as stderr=%v code=%d, want stdout/0", end.stderr, end.code)
+	}
+}
+
+// TestClassifyServeEndHandshakeFailureStaysFailure keeps the hard path: a
+// protocol or key failure during the handshake remains stderr/exit 1.
+func TestClassifyServeEndHandshakeFailureStaysFailure(t *testing.T) {
+	end := classifyServeEnd(nil, errors.New("host: ssh handshake: ssh: overflow reading version string"), noWait(t))
+	if !end.stderr || end.code != 1 {
+		t.Fatalf("handshake failure reported as stderr=%v code=%d, want stderr/1", end.stderr, end.code)
 	}
 }
