@@ -601,7 +601,7 @@ func TestSSHFreshExec(t *testing.T) {
 // TestSequentialOpsWaitForResultAck reproduces the 81.4 field report: an agent
 // issues exec, push and pull back to back. The command's result ack is still in
 // flight when the next transfer begins, and the transfer must wait for it
-// instead of being refused with "上一条审计结果尚未落盘确认".
+// instead of being refused with "上一条审计结果在 … 内未落盘确认".
 func TestSequentialOpsWaitForResultAck(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX path assertions; Windows covered on a real machine")

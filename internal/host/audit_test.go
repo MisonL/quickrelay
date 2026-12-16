@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -553,6 +554,9 @@ func TestAuditBeginBackpressureTimeoutRejects(t *testing.T) {
 	if !errors.Is(err, errAuditBackpressure) {
 		t.Fatalf("start error = %v, want errAuditBackpressure", err)
 	}
+	if want := "上一条审计结果在 60ms 内未落盘确认"; err.Error() != want {
+		t.Fatalf("start error text = %q, want %q", err.Error(), want)
+	}
 	if elapsed < gate.timeout {
 		t.Fatalf("start refused after %v, want a wait of at least %v", elapsed, gate.timeout)
 	}
@@ -586,6 +590,164 @@ func TestAuditBeginWaitCancelsWithSession(t *testing.T) {
 	}
 	if frames := fc.snapshot(); len(frames) != 0 {
 		t.Fatalf("start frame sent after the session ended: %+v", frames)
+	}
+}
+
+// TestAuditWaitWakesAllWaiters checks that one result ack wakes every start
+// waiting on it, not just one: with a Signal instead of a Broadcast the second
+// waiter is starved until its own backpressure timeout.
+func TestAuditWaitWakesAllWaiters(t *testing.T) {
+	conn, fc := newAuditTestConn()
+	gate := newAuditGate(conn, 2*time.Second)
+	pendingResultFor(gate, auditKindCommand, 1)
+
+	first := make(chan error, 1)
+	second := make(chan error, 1)
+	go func() { first <- gate.startCommand(context.Background(), 2, "echo first") }()
+	go func() { second <- gate.startCommand(context.Background(), 3, "echo second") }()
+
+	// Both starts must be parked behind the unconfirmed result.
+	time.Sleep(50 * time.Millisecond)
+	if frames := fc.snapshot(); len(frames) != 0 {
+		t.Fatalf("start frames sent before the result ack: %+v", frames)
+	}
+
+	gate.ack(auditKindCommand, 1, "result")
+	deadline := time.Now().Add(time.Second)
+	for len(fc.snapshot()) < 2 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	frames := fc.snapshot()
+	if len(frames) != 2 {
+		t.Fatalf("start frames after the result ack = %d, want 2", len(frames))
+	}
+	sent := map[uint64]bool{}
+	for _, fr := range frames {
+		start := decodeAudit(t, fr)
+		if start.Phase != "start" {
+			t.Fatalf("frame %+v is not a start", start)
+		}
+		sent[start.ID] = true
+		gate.Ack(start.ID, "start")
+	}
+	if !sent[2] || !sent[3] {
+		t.Fatalf("start ids = %v, want 2 and 3", sent)
+	}
+	for i, ch := range []chan error{first, second} {
+		select {
+		case err := <-ch:
+			if err != nil {
+				t.Fatalf("waiter %d returned %v after the result ack", i+1, err)
+			}
+		case <-time.After(time.Second):
+			t.Fatalf("waiter %d did not resume after the result ack", i+1)
+		}
+	}
+}
+
+// TestAuditWaitWakesOnHardPause checks that a hard pause wakes a waiting start
+// immediately with the outage error instead of letting it sit out the full
+// backpressure timeout.
+func TestAuditWaitWakesOnHardPause(t *testing.T) {
+	conn, _ := newAuditTestConn()
+	gate := newAuditGate(conn, 30*time.Second)
+	pendingResultFor(gate, auditKindCommand, 1)
+
+	begun := make(chan error, 1)
+	go func() { begun <- gate.startCommand(context.Background(), 2, "echo blocked") }()
+	time.Sleep(20 * time.Millisecond)
+
+	gate.hardPause(auditKindCommand, 1)
+	select {
+	case err := <-begun:
+		if !errors.Is(err, errAuditUnavailable) {
+			t.Fatalf("start error = %v, want errAuditUnavailable after the hard pause", err)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("start wait did not wake on the hard pause")
+	}
+}
+
+// TestAuditWaitWakesOnAbortResult checks that ending the in-flight result's
+// context wakes a waiting start right away with the outage error.
+func TestAuditWaitWakesOnAbortResult(t *testing.T) {
+	conn, fc := newAuditTestConn()
+	gate := newAuditGate(conn, 30*time.Second)
+	ctx, cancel := context.WithCancel(context.Background())
+
+	resultDone := make(chan bool, 1)
+	go func() { resultDone <- gate.result(ctx, 1, 0) }()
+	deadline := time.Now().Add(time.Second)
+	for len(fc.snapshot()) == 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if len(fc.snapshot()) == 0 {
+		t.Fatal("result frame was never sent")
+	}
+
+	begun := make(chan error, 1)
+	go func() { begun <- gate.startCommand(context.Background(), 2, "echo next") }()
+	time.Sleep(20 * time.Millisecond)
+
+	cancel()
+	select {
+	case err := <-begun:
+		if !errors.Is(err, errAuditUnavailable) {
+			t.Fatalf("start error = %v, want errAuditUnavailable after the result wait ended", err)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("start wait did not wake when the result wait ended")
+	}
+	if ok := <-resultDone; ok {
+		t.Fatal("result reported success after its context ended")
+	}
+}
+
+// TestAuditWaitWakesOnStartAbort checks the soft-pause wake path: an aborted
+// start pauses the gate, and a start waiting on a pending result must report
+// the outage instead of waiting out the backpressure timeout.
+func TestAuditWaitWakesOnStartAbort(t *testing.T) {
+	conn, _ := newAuditTestConn()
+	gate := newAuditGate(conn, 30*time.Second)
+	pendingResultFor(gate, auditKindCommand, 1)
+
+	begun := make(chan error, 1)
+	go func() { begun <- gate.startCommand(context.Background(), 2, "echo blocked") }()
+	time.Sleep(20 * time.Millisecond)
+
+	gate.abort(auditKindCommand, 99)
+	select {
+	case err := <-begun:
+		if !errors.Is(err, errAuditUnavailable) {
+			t.Fatalf("start error = %v, want errAuditUnavailable after the start abort", err)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("start wait did not wake on the start abort")
+	}
+}
+
+// TestAuditWaitTimeoutsLeaveNoGoroutines checks that the watcher goroutine and
+// timer of a waited-out start are cleaned up: 100 consecutive timeouts must not
+// grow the goroutine count.
+func TestAuditWaitTimeoutsLeaveNoGoroutines(t *testing.T) {
+	conn, _ := newAuditTestConn()
+	gate := newAuditGate(conn, 5*time.Millisecond)
+	pendingResultFor(gate, auditKindCommand, 1)
+
+	time.Sleep(20 * time.Millisecond)
+	baseline := runtime.NumGoroutine()
+	for i := 0; i < 100; i++ {
+		err := gate.startCommand(context.Background(), uint64(i+2), "echo blocked")
+		if !errors.Is(err, errAuditBackpressure) {
+			t.Fatalf("iteration %d error = %v, want errAuditBackpressure", i, err)
+		}
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for runtime.NumGoroutine() > baseline && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := runtime.NumGoroutine(); got > baseline {
+		t.Fatalf("goroutines grew from %d to %d after 100 wait timeouts", baseline, got)
 	}
 }
 

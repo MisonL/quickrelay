@@ -63,10 +63,30 @@ var (
 	// errAuditUnavailable means the audit channel cannot confirm records
 	// (a failed write, a timeout, or a hard pause).
 	errAuditUnavailable = errors.New("审计通道不可用")
-	// errAuditBackpressure means the previous result was still unconfirmed
-	// after the bounded wait; this is a wait timeout, not an outage.
-	errAuditBackpressure = errors.New("上一条审计结果尚未落盘确认")
+	// errAuditBackpressure marks a start refused because the previous result
+	// was still unconfirmed after the bounded wait. The concrete refusal is a
+	// backpressureError that names the wait bound; callers keep matching the
+	// sentinel with errors.Is.
+	errAuditBackpressure = errors.New("上一条审计结果在等待期内未落盘确认")
 )
+
+// backpressureError is the refusal for a start whose previous result did not
+// land within the wait. The message carries the bound so an operator can tell a
+// slow acknowledgement (wait timed out, the session stays usable) from an audit
+// outage.
+type backpressureError struct {
+	timeout time.Duration
+}
+
+func (e *backpressureError) Error() string {
+	return "上一条审计结果在 " + e.timeout.String() + " 内未落盘确认"
+}
+
+// Is matches the sentinel so errors.Is(err, errAuditBackpressure) keeps
+// working even though the message varies with the configured timeout.
+func (e *backpressureError) Is(target error) bool {
+	return target == errAuditBackpressure
+}
 
 // ackKey identifies one in-flight audit record by kind and id.
 type ackKey struct {
@@ -167,6 +187,8 @@ func (g *auditGate) beginKind(ctx context.Context, kind string, id uint64, paylo
 		delete(g.pendingStarts, key)
 		g.paused = true
 		g.hardPaused = true
+		// Same wake as hardPause: waiting starts report the outage at once.
+		g.resultCleared.Broadcast()
 		g.mu.Unlock()
 		return errAuditUnavailable
 	case <-ctx.Done():
@@ -186,11 +208,18 @@ func (g *auditGate) beginKind(ctx context.Context, kind string, id uint64, paylo
 // the audit timeout and ends early when the session context ends.
 //
 // The lock is not held while waiting because RunAcks needs it to drain the
-// result count. Admission happens under the same lock as the wait, so no other
-// start can slip in while a result is still unconfirmed.
+// result count. The wait predicate and admission share one critical section,
+// so no new start is admitted while a result is still unconfirmed; the order
+// of the frames sent after admission is the caller's (and the relay's
+// per-session frame order), not something admission can promise.
 func (g *auditGate) admitStart(ctx context.Context, key ackKey) (chan struct{}, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	// A paused gate is an outage, not backpressure: report it before waiting
+	// and before starting the watcher goroutine below.
+	if g.paused {
+		return nil, errAuditUnavailable
+	}
 	if len(g.pendingResults) == 0 {
 		return g.admitLocked(key)
 	}
@@ -217,14 +246,19 @@ func (g *auditGate) admitStart(ctx context.Context, key ackKey) (chan struct{}, 
 	}()
 
 	for len(g.pendingResults) > 0 {
+		// A paused gate reports the outage, not the wait: a soft pause (an ack
+		// timeout) or a hard pause that lands while a result is pending makes
+		// errAuditUnavailable the accurate refusal.
 		if g.paused {
 			return nil, errAuditUnavailable
 		}
-		if expired.Load() {
-			return nil, errAuditBackpressure
-		}
+		// An ending session outranks the timeout: the watcher's own select
+		// cannot tell when both are ready, so the loop decides the precedence.
 		if ctx.Err() != nil {
 			return nil, errAuditUnavailable
+		}
+		if expired.Load() {
+			return nil, &backpressureError{timeout: g.timeout}
 		}
 		g.resultCleared.Wait()
 	}
@@ -254,6 +288,9 @@ func (g *auditGate) abort(kind string, id uint64) {
 	delete(g.pendingStarts, ackKey{kind, id})
 	wasPaused := g.paused
 	g.paused = true
+	// Wake result waiters so a paused gate reports the outage instead of
+	// sitting out the full backpressure timeout.
+	g.resultCleared.Broadcast()
 	g.mu.Unlock()
 	if !wasPaused {
 		g.notifyPause("审计确认失败，已暂停接受新命令与文件传输")
