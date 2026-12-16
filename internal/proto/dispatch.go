@@ -452,7 +452,10 @@ type BinaryStream struct {
 var _ net.Conn = (*BinaryStream)(nil)
 
 // Read returns bytes from the current frame, waking early when the read
-// deadline is set or cleared while blocked.
+// deadline is set or cleared while blocked. Frames already queued when the
+// dispatch ends are delivered first: the terminal error is reported only
+// after the closed queue has been drained, so a peer that closes right after
+// its last write cannot truncate the stream.
 func (s *BinaryStream) Read(p []byte) (int, error) {
 	for {
 		s.mu.Lock()
@@ -484,9 +487,6 @@ func (s *BinaryStream) Read(p []byte) (int, error) {
 			stopTimer(timer)
 		case <-timeout:
 			return 0, deadlineError("read")
-		case <-s.dispatch.ctx.Done():
-			stopTimer(timer)
-			return 0, streamErr(s.dispatch)
 		}
 	}
 }
