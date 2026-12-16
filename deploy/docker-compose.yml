@@ -11,6 +11,7 @@ services:
       QUICKRELAY_EXTERNAL_URL: ${QUICKRELAY_EXTERNAL_URL:?set QUICKRELAY_EXTERNAL_URL, e.g. https://relay.example.com}
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:?set ADMIN_PASSWORD for the console}
       QUICKRELAY_DATA_DIR: /data
+      # Path inside the container; the host directory is selected separately.
       QUICKRELAY_DOWNLOADS_DIR: /srv/downloads
       # The bundled nginx/Caddy templates overwrite X-Forwarded-For with the
       # real client address, so per-source limits key on the actual client
@@ -27,7 +28,9 @@ services:
       - "127.0.0.1:8080:8080"
     volumes:
       - quickrelay-data:/data
-      - ${QUICKRELAY_DOWNLOADS_DIR:-../dist}:/srv/downloads:ro
+      # Host source for /srv/downloads. Keep this distinct from the
+      # in-container QUICKRELAY_DOWNLOADS_DIR above.
+      - ${QUICKRELAY_HOST_DOWNLOADS_DIR:-../dist}:/srv/downloads:ro
 
 volumes:
   quickrelay-data:

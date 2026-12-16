@@ -55,6 +55,17 @@ func TestAuditLiveSessionsUseUTC(t *testing.T) {
 	if got := records[0].CreatedAt; got != "2026-12-16T10:19:21Z" {
 		t.Fatalf("live CreatedAt = %q, want UTC RFC3339", got)
 	}
+	now = now.Add(time.Hour)
+	if err := st.Close(records[0].SessionID, "ttl"); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	records = audit.Sessions()
+	if len(records) != 1 {
+		t.Fatalf("sessions after close = %+v, want one live record", records)
+	}
+	if got := records[0].ClosedAt; got != "2026-12-16T11:19:21Z" {
+		t.Fatalf("live ClosedAt = %q, want UTC RFC3339", got)
+	}
 }
 
 func TestAuditCommandResultExitZeroIsExplicit(t *testing.T) {

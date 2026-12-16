@@ -30,7 +30,7 @@ go build -o agent ./cmd/agent && ./agent connect 'http://localhost:8080/#token=<
 
 批准后 Agent 进入 REPL：`exec <命令>`、`push <本地> <远程>`、`pull <远程> <本地>`、`quit`。一次性进程用连接级 `agent connect ... --fresh`，或在 JSON 请求里写 `{"op":"exec","fresh":true,"cmd":"..."}`；裸行糖不支持 `--fresh`。远程链接一次性有效，会话默认 30 分钟后自动拆除；任一端断线立即拆除，没有重连窗口。
 
-Docker 自托管要提供下载页时，把 `build.sh` 生成的 `dist/` 挂到容器的 `/srv/downloads` 并设置 `QUICKRELAY_DOWNLOADS_DIR=/srv/downloads`；`deploy/docker-compose.yml` 默认使用仓库根目录的 `../dist`。
+Docker 自托管要提供下载页时，把 `build.sh` 生成的 `dist/` 挂到容器的 `/srv/downloads`：容器内 `QUICKRELAY_DOWNLOADS_DIR` 固定为 `/srv/downloads`，宿主机目录由 `QUICKRELAY_HOST_DOWNLOADS_DIR` 指定，`deploy/docker-compose.yml` 默认取仓库根目录的 `../dist`。
 
 局域网内想跳过 Docker 直接试跑，按 [`docs/deploy-lan.md`](docs/deploy-lan.md) 用 `build.sh` 构建、systemd 常驻，并把内网地址烧进 host；同一套步骤包含端口冲突处理与端到端验收清单。
 

@@ -123,6 +123,8 @@ func TestHumanBytes(t *testing.T) {
 		{1023, "1023 B"},
 		{1024, "1.0 KiB"},
 		{1536, "1.5 KiB"},
+		{1048575, "1.0 MiB"},
+		{1048576, "1.0 MiB"},
 		{5 << 20, "5.0 MiB"},
 	} {
 		if got := humanBytes(tc.in); got != tc.want {

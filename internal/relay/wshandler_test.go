@@ -361,11 +361,43 @@ func TestOversizedHelloRejected(t *testing.T) {
 	if err := json.Unmarshal(f.JSON, &cp); err != nil {
 		t.Fatalf("decode close: %v", err)
 	}
-	if cp.Reason != "protocol-error" {
-		t.Fatalf("close reason = %q, want protocol-error", cp.Reason)
+	if cp.Reason != "protocol-error: hostname too long" {
+		t.Fatalf("close reason = %q, want protocol-error: hostname too long", cp.Reason)
 	}
 	if got := len(rig.store.Pending()); got != 0 {
 		t.Fatalf("oversized hello registered %d pending sessions, want 0", got)
+	}
+}
+
+func TestHelloAtFieldLimitAccepted(t *testing.T) {
+	rig := newTestRig(t)
+	host := dialWS(t, wsURL(rig.srv, "/ws/host"))
+	defer host.close()
+	hostname := strings.Repeat("中", 42) + "ab"
+	if len(hostname) != maxHostnameLen {
+		t.Fatalf("fixture hostname length = %d, want %d bytes", len(hostname), maxHostnameLen)
+	}
+	writeJSON(t, host.fc, proto.FrameHello, helloPayload{
+		Hostname:   hostname,
+		OS:         "windows",
+		Arch:       "amd64",
+		Version:    "test",
+		HostPubkey: wsHostPubkey,
+	})
+	f := readFrame(t, host)
+	if f.Type != proto.FrameRegistered {
+		t.Fatalf("at-limit hello got %q, want registered", f.Type)
+	}
+	var reg registeredPayload
+	if err := json.Unmarshal(f.JSON, &reg); err != nil {
+		t.Fatalf("decode registered: %v", err)
+	}
+	sess, ok := rig.store.Get(reg.SessionID)
+	if !ok {
+		t.Fatal("at-limit hello did not register a session")
+	}
+	if sess.Hostname != hostname {
+		t.Fatalf("stored hostname = %q, want %q", sess.Hostname, hostname)
 	}
 }
 

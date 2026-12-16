@@ -191,12 +191,21 @@ const (
 	maxHelloField  = 64
 )
 
-func validHostHello(h hostHello) bool {
-	return h.HostPubkey != "" &&
-		len(h.Hostname) <= maxHostnameLen &&
-		len(h.OS) <= maxHelloField &&
-		len(h.Arch) <= maxHelloField &&
-		len(h.Version) <= maxHelloField
+func hostHelloProblem(h hostHello) string {
+	switch {
+	case h.HostPubkey == "":
+		return "protocol-error: host_pubkey missing"
+	case len(h.Hostname) > maxHostnameLen:
+		return "protocol-error: hostname too long"
+	case len(h.OS) > maxHelloField:
+		return "protocol-error: os too long"
+	case len(h.Arch) > maxHelloField:
+		return "protocol-error: arch too long"
+	case len(h.Version) > maxHelloField:
+		return "protocol-error: version too long"
+	default:
+		return ""
+	}
 }
 
 type agentHello struct {
@@ -302,8 +311,12 @@ func (h *Handler) handleHost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var hello hostHello
-	if err := json.Unmarshal(f.JSON, &hello); err != nil || !validHostHello(hello) {
-		p.close("protocol-error")
+	if err := json.Unmarshal(f.JSON, &hello); err != nil {
+		p.close("protocol-error: malformed hello")
+		return
+	}
+	if problem := hostHelloProblem(hello); problem != "" {
+		p.close(problem)
 		return
 	}
 	sess, err := h.st.Register(HostInfo{

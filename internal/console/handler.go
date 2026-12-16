@@ -167,6 +167,15 @@ func (c CmdRecord) StatusLabel() string {
 	}
 }
 
+// ExitLabel renders the exit code column; an unfinished command has no exit
+// code yet, so running and unknown both show "-".
+func (c CmdRecord) ExitLabel() string {
+	if c.Status == "running" || c.Status == "unknown" {
+		return "-"
+	}
+	return strconv.Itoa(c.Exit)
+}
+
 // auditRowLimit bounds one command or file table on the audit page. The JSONL
 // remains the complete record; the page keeps the newest rows of a long
 // session instead of growing without bound.
@@ -198,15 +207,15 @@ func utcTime(t time.Time) string {
 }
 
 // auditTime renders an RFC3339 string from the audit log in the same UTC
-// form. Unparsable legacy values stay visible with a UTC suffix so no row can
-// be mistaken for local time.
+// form. Unparsable legacy values stay as-is with a marker: appending "UTC"
+// would present an unknown timestamp as if its zone were known.
 func auditTime(raw string) string {
 	if raw == "" {
 		return "-"
 	}
 	t, err := time.Parse(time.RFC3339, raw)
 	if err != nil {
-		return raw + " UTC"
+		return raw + "（无法解析）"
 	}
 	return utcTime(t)
 }

@@ -742,6 +742,36 @@ func TestConsoleAndAuditPagesLabelTimesUTC(t *testing.T) {
 	}
 }
 
+func TestAuditTimeFallbackDoesNotClaimUTC(t *testing.T) {
+	if got := auditTime("2026-12-15T12:00:01Z"); got != "2026-12-15 12:00:01 UTC" {
+		t.Fatalf("valid auditTime = %q", got)
+	}
+	got := auditTime("legacy-timestamp")
+	if got != "legacy-timestamp（无法解析）" {
+		t.Fatalf("fallback auditTime = %q, want the raw value plus a marker", got)
+	}
+	if strings.Contains(got, " UTC") {
+		t.Fatalf("fallback auditTime claims UTC: %q", got)
+	}
+}
+
+func TestAuditPageRunningCommandShowsDashExit(t *testing.T) {
+	rig := newConsoleRig(t)
+	rig.audit.sessions = []AuditRecord{{SessionID: "s1", Hostname: "PC", State: relay.StateActive, CreatedAt: "2026-12-15T12:00:00Z"}}
+	rig.audit.commands = map[string][]CmdRecord{"s1": {{SessionID: "s1", ID: 1, Text: "echo running", Status: "running", At: "2026-12-15T12:00:01Z"}}}
+
+	client := rig.client(t)
+	login(t, rig, client)
+	resp, err := client.Get(rig.srv.URL + "/console/audit")
+	if err != nil {
+		t.Fatalf("GET audit: %v", err)
+	}
+	page := body(t, resp)
+	if !strings.Contains(page, "</pre></td><td>执行中</td><td>-</td></tr>") {
+		t.Fatal("running command row does not show a dash exit code")
+	}
+}
+
 func TestAuditPageCapsLongSessions(t *testing.T) {
 	rig := newConsoleRig(t)
 	rig.audit.sessions = []AuditRecord{{SessionID: "s1", Hostname: "PC", State: relay.StateClosed, CreatedAt: "2026-12-15T12:00:00Z"}}

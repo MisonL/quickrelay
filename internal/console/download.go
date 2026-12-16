@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -33,9 +34,11 @@ func humanBytes(n int64) string {
 	}
 	units := []string{"KiB", "MiB", "GiB", "TiB"}
 	value := float64(n)
-	for _, unit := range units {
+	for i, unit := range units {
 		value /= 1024
-		if value < 1024 || unit == units[len(units)-1] {
+		// Promote before %.1f can render a rounded 1024.0 in this unit.
+		rounded := math.Round(value*10) / 10
+		if i == len(units)-1 || rounded < 1024 {
 			return fmt.Sprintf("%.1f %s", value, unit)
 		}
 	}

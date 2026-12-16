@@ -37,7 +37,7 @@ pre{margin:0;white-space:pre-wrap;word-break:break-word;font-family:ui-monospace
 <thead><tr><th>时间（UTC）</th><th>命令</th><th>状态</th><th>退出码</th></tr></thead>
 <tbody>
 {{range $cmds}}
-<tr><td>{{auditTime .At}}</td><td><pre>{{.Text}}</pre></td><td>{{.StatusLabel}}</td><td>{{if eq .Status "unknown"}}-{{else}}{{.Exit}}{{end}}</td></tr>
+<tr><td>{{auditTime .At}}</td><td><pre>{{.Text}}</pre></td><td>{{.StatusLabel}}</td><td>{{.ExitLabel}}</td></tr>
 {{end}}
 </tbody>
 </table>
