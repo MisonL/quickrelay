@@ -245,6 +245,13 @@ func (g *auditGate) admitStart(ctx context.Context, key ackKey) (chan struct{}, 
 		g.mu.Unlock()
 	}()
 
+	// The wait watches only the result count, the pause state, this wait's own
+	// timer and the session context. It deliberately does not select on the
+	// connection's audit failure channels or share a deadline with the start
+	// ack below: when the relay control write stalls, the result's own ack
+	// timer has already started before this wait, so one begin is bounded by
+	// about 2×AuditTimeout (admission wait plus start ack). Folding both waits
+	// into one deadline is out of scope for this predicate.
 	for len(g.pendingResults) > 0 {
 		// A paused gate reports the outage, not the wait: a soft pause (an ack
 		// timeout) or a hard pause that lands while a result is pending makes

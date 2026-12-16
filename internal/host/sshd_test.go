@@ -606,7 +606,10 @@ func TestSequentialOpsWaitForResultAck(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX path assertions; Windows covered on a real machine")
 	}
-	rig := newSecureRig(t)
+	// This case alone uses a larger audit timeout: the test holds a result ack
+	// while the transfer waits, so slow scheduling must not turn the wait into
+	// a timeout. The other rigs keep the default 2s.
+	rig := newSecureRigWith(t, time.Minute, Options{SFTP: SFTPSubsystem, AuditTimeout: 5 * time.Second})
 	client := dialSSHClient(t, rig)
 	shell := openShellOn(t, client)
 	sftpClient, err := sftp.NewClient(client)
@@ -630,8 +633,9 @@ func TestSequentialOpsWaitForResultAck(t *testing.T) {
 		t.Fatalf("exec reply = %+v", reply)
 	}
 	// The result is durably recorded but its ack is held, so the host still
-	// counts it as in flight while the transfer below starts.
-	deadline := time.Now().Add(3 * time.Second)
+	// counts it as in flight while the transfer below starts. Wait for the
+	// record rather than for a fixed delay.
+	deadline := time.Now().Add(5 * time.Second)
 	for {
 		if _, results, _ := rig.audit.counts(); results >= 1 {
 			break
@@ -639,15 +643,27 @@ func TestSequentialOpsWaitForResultAck(t *testing.T) {
 		if time.Now().After(deadline) {
 			t.Fatal("exec result never reached the audit sink")
 		}
-		time.Sleep(time.Millisecond)
+		time.Sleep(2 * time.Millisecond)
 	}
 
 	pushed := make(chan error, 1)
 	go func() { pushed <- agent.Push(sftpClient, src, remote) }()
-	select {
-	case err := <-pushed:
-		t.Fatalf("push failed while the exec result ack was in flight: %v", err)
-	case <-time.After(150 * time.Millisecond):
+
+	// While the ack is held the push must neither fail nor begin transferring.
+	// Poll the push outcome and the file-start records for a generous window:
+	// the window only decides when to release, so a slow scheduler shortens it
+	// but can never fail the test; any early return is a real failure.
+	window := time.Now().Add(2 * time.Second)
+	for time.Now().Before(window) {
+		select {
+		case err := <-pushed:
+			t.Fatalf("push returned while the exec result ack was in flight: %v", err)
+		default:
+		}
+		if starts, _, _ := rig.audit.fileCounts(); starts != 0 {
+			t.Fatal("file start was recorded before the exec result was confirmed")
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 
 	release()
@@ -656,7 +672,7 @@ func TestSequentialOpsWaitForResultAck(t *testing.T) {
 		if err != nil {
 			t.Fatalf("push after the result ack: %v", err)
 		}
-	case <-time.After(3 * time.Second):
+	case <-time.After(5 * time.Second):
 		t.Fatal("push did not finish after the result ack arrived")
 	}
 	if got, err := os.ReadFile(remote); err != nil || string(got) != content {
