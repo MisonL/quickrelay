@@ -10,6 +10,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -63,14 +64,28 @@ func (f FileRecord) DirLabel() string {
 		return "上传"
 	case "pull":
 		return "下载"
+	case "rw":
+		return "读写"
 	default:
 		return f.Dir
 	}
 }
 
+// BytesLabel renders the transferred byte count; an interrupted transfer has
+// no known count, so it must not read as zero.
+func (f FileRecord) BytesLabel() string {
+	if f.Status == "unknown" {
+		return "-"
+	}
+	return strconv.FormatInt(f.Bytes, 10)
+}
+
 // SHA256Short renders the first 16 hex characters, or the skip reason when
-// no checksum was computed.
+// no checksum was computed. Unknown outcomes show "-".
 func (f FileRecord) SHA256Short() string {
+	if f.Status == "unknown" {
+		return "-"
+	}
 	if f.SHA256Skipped != "" {
 		return "未计算（" + f.SHA256Skipped + "）"
 	}

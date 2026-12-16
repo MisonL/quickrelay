@@ -265,10 +265,12 @@
 
 5. **文件传输审计的实现补充**（2026-12-16，81.4 局域网实测发现 push/pull 无审计记录后补齐；Task 8/10 相关契约同步扩展）：
    - 冻结计划的审计契约只覆盖 shell 命令，实际 SFTP 子系统此前用 `sftp.NewServer` 裸跑，push/pull 完全无记录。现改用 `sftp.NewRequestServer` + `Handlers`，`FileGet`（pull）/`FilePut`（push）以与命令相同的两阶段语义审计：start（方向、远端路径）落盘确认后才返回文件句柄（传输数据前背压），result 携带字节数、sha256 与状态；start/result 任一步落盘失败均拒绝本次传输并进入既有「审计不可用暂停」，断线中断不伪造结果、由 relay 在会话关闭时补记 `unknown`。
-   - **`sftp.NewLocalFileSystem` 在 pkg/sftp v1.13.6 不存在**（计划草稿的实现提示有误）：本地文件系统的四个 handler 在 `internal/host/sftp.go` 按库内置 server 的语义自行实现（打开标志、Setstat/Rename/Mkdir/Symlink、List/Stat/Lstat/Readlink/RealPath），不新增依赖。
+   - **`sftp.NewLocalFileSystem` 在 pkg/sftp v1.13.6 不存在**（计划草稿的实现提示有误）：本地文件系统的四个 handler 在 `internal/host/sftp.go` 按库内置 server 的语义自行实现（打开标志、Setstat/Rename/Mkdir/Symlink、List/Stat/Lstat/Readlink/RealPath），不新增依赖。Setstat 按内置 server 的顺序处理 size → permissions → acmodtime → uid/gid，首个失败即返回其错误；`Open` 的读写句柄通过 `OpenFileWriter` 保留原 server 能力。
    - 文件帧与控制帧共用 `FrameCmd`，用 `kind:"command"` / `kind:"file"` 区分；ack 带同一 `kind`，两族各自使用独立的 id 空间（文件 id 由 host 会话内自增，避免与 agent REPL 的命令 id 混淆）。审计 JSONL 新增 `file-start` / `file-result` 两类记录，控制台审计页按会话展示文件传输表格（时间、方向、远端路径、字节、sha256 前 16 位、状态）。
-   - 已知边界：SFTP 的 `FileCmd`（mkdir/rename/setstat/remove 等）与 `FileList`（list/stat/readlink）不审计，只审计会搬运文件内容的 put/get。传播路径只记远端路径，不记文件内容与 agent 本地路径。
-   - 结束时的内容 sha256 在句柄关闭时流式计算；超过 256 MiB 记 `sha256_skipped` 与原因，避免审计收尾阻塞在大文件重读上。
+   - 已知边界：SFTP 的 `FileCmd`（mkdir/rename/setstat/remove 等）与 `FileList`（list/stat/readlink）不审计，只审计会搬运文件内容的 put/get。传播路径只记远端路径，不记文件内容与 agent 本地路径；stat/sha256 使用映射后的本地路径，审计字段保持 SFTP 远端路径（Windows `/C:/...` 与 `C:\...` 都能正确收尾）。
+   - 结束时的内容 sha256 在句柄关闭时流式计算；超过 256 MiB 记 `sha256_skipped` 与原因，避免审计收尾阻塞在大文件重读上。pkg/sftp 客户端的 `Create()` 走读写句柄，按创建/截断标志记为 `push`；其他随机读写句柄记 `rw`，字节数为双向 I/O 量、不做文件大小对账。
    - agent REPL `quit`/`exit` 在退出前发送 `bye` 控制帧，relay 据此把关闭原因记为 `agent-quit`；没有 `bye` 的异常断线仍记 `agent-lost`。
+
+6. **`bye` 的线格式**（2026-12-16 评审 r1）：spec 写的是控制帧 `kind:"bye"`，实现使用独立的 `FrameBye` 帧类型（`internal/proto/frame.go`），relay 在 agent 控制帧循环中识别。语义相同（表明正常退出、会话仍立即拆除、关闭原因 `agent-quit`），区别只在帧类型而非 JSON `kind` 字段；无需协议兼容层。
 
 本备案为冻结计划的正式组成部分，实现以备案后语义为准。

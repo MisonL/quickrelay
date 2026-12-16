@@ -110,16 +110,47 @@ type testRig struct {
 }
 
 type fakeAudit struct {
-	mu          sync.Mutex
-	starts      []auditPayload
-	results     []auditPayload
-	unknown     []uint64
-	fileStarts  []auditPayload
-	fileResults []auditPayload
-	fileUnknown []uint64
-	failStart   bool
-	failResult  bool
-	failFile    bool
+	mu           sync.Mutex
+	starts       []auditPayload
+	results      []auditPayload
+	unknown      []uint64
+	fileStarts   []auditPayload
+	fileResults  []auditPayload
+	fileUnknown  []uint64
+	failStart    bool
+	failResult   bool
+	failFile     bool
+	startGate    chan struct{}
+	startEntered chan struct{}
+}
+
+// blockStart makes the next start record signal entry and then wait until
+// release is called, so a test can close the session while the write is in
+// flight.
+func (a *fakeAudit) blockStart() (entered <-chan struct{}, release func()) {
+	enteredCh := make(chan struct{}, 1)
+	gate := make(chan struct{})
+	a.mu.Lock()
+	a.startEntered, a.startGate = enteredCh, gate
+	a.mu.Unlock()
+	var once sync.Once
+	return enteredCh, func() { once.Do(func() { close(gate) }) }
+}
+
+func (a *fakeAudit) waitStartGate() {
+	a.mu.Lock()
+	entered := a.startEntered
+	gate := a.startGate
+	a.mu.Unlock()
+	if entered != nil {
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+	}
+	if gate != nil {
+		<-gate
+	}
 }
 
 func (a *fakeAudit) counts() (int, int) {
@@ -147,6 +178,7 @@ func (a *fakeAudit) setFailResult(fail bool) {
 }
 
 func (a *fakeAudit) RecordCommandStart(sessionID string, payload json.RawMessage) error {
+	a.waitStartGate()
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.failStart {
@@ -178,6 +210,7 @@ func (a *fakeAudit) RecordCommandUnknown(sessionID string, commandID uint64) err
 }
 
 func (a *fakeAudit) RecordFileStart(sessionID string, payload json.RawMessage) error {
+	a.waitStartGate()
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.failFile {
@@ -1099,4 +1132,123 @@ func TestAgentByeClosesWithAgentQuit(t *testing.T) {
 		time.Sleep(5 * time.Millisecond)
 	}
 	t.Fatal("session was not closed after the agent bye frame")
+}
+
+// TestAuditStartPersistedDuringCloseIsMarkedUnknown covers the race where a
+// start record is still being persisted when the session closes: the close
+// sweep must still leave a result line for it.
+func TestAuditStartPersistedDuringCloseIsMarkedUnknown(t *testing.T) {
+	for _, kind := range []string{auditKindCommand, auditKindFile} {
+		t.Run(kind, func(t *testing.T) {
+			rig := newTestRig(t)
+			host, reg := rig.registerHost(t, wsHostPubkey)
+			defer host.close()
+			token := rig.approve(t, reg)
+			agent, _ := rig.connectAgent(t, token)
+			_ = readFrame(t, host)
+
+			entered, release := rig.audit.blockStart()
+			payload := auditPayload{Kind: kind, Phase: "start", ID: 9}
+			if kind == auditKindFile {
+				payload.Dir, payload.Path = "push", "/srv/race.bin"
+			} else {
+				payload.Text = "echo race"
+			}
+			writeJSON(t, host.fc, proto.FrameCmd, payload)
+			<-entered
+
+			// Close the session while the start record is still blocked.
+			agent.close()
+			time.Sleep(20 * time.Millisecond)
+			release()
+
+			deadline := time.Now().Add(3 * time.Second)
+			for time.Now().Before(deadline) {
+				starts, results, unknowns := 0, 0, 0
+				if kind == auditKindFile {
+					starts, results = rig.audit.fileCounts()
+					unknowns = len(rig.audit.fileUnknownIDs())
+				} else {
+					starts, results = rig.audit.counts()
+					unknowns = len(rig.audit.unknownIDs())
+				}
+				if starts == 1 && results == 0 && unknowns == 1 {
+					return
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+			if kind == auditKindFile {
+				starts, results := rig.audit.fileCounts()
+				t.Fatalf("file audit = %d starts / %d results / %d unknown, want 1/0/1", starts, results, len(rig.audit.fileUnknownIDs()))
+			}
+			starts, results := rig.audit.counts()
+			t.Fatalf("command audit = %d starts / %d results / %d unknown, want 1/0/1", starts, results, len(rig.audit.unknownIDs()))
+		})
+	}
+}
+
+// TestAuditStartAfterSessionCloseIsUnknownWithoutAck pins the ordering that
+// the close race fix guarantees and the sweep alone cannot: a start record
+// that becomes durable after the session already closed is marked unknown in
+// the same step and is never acked, so a host cannot begin a transfer that no
+// later sweep will finish. The peer stays readable, so a start ack is directly
+// observable; there is no host connection to rescue the record either.
+func TestAuditStartAfterSessionCloseIsUnknownWithoutAck(t *testing.T) {
+	st := NewStore(Config{
+		SessionTTL:    time.Minute,
+		TokenTTL:      time.Minute,
+		ExternalURL:   "https://relay.example.test",
+		RegisterBurst: 100,
+	})
+	t.Cleanup(st.Stop)
+	audit := &fakeAudit{}
+	h, _ := newHandler(st, HandlerConfig{Audit: audit})
+
+	sess, err := st.Register(HostInfo{Hostname: "PC-TEST", OS: "windows", Arch: "amd64", Version: "test", HostPubkey: wsHostPubkey})
+	if err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	if err := st.Close(sess.ID, "test"); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	// Peer that stays readable so a start ack is observable.
+	relayCh := make(chan *websocket.Conn, 1)
+	peerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ws, err := defaultUpgrader(w, r)
+		if err != nil {
+			return
+		}
+		relayCh <- ws
+	}))
+	t.Cleanup(peerSrv.Close)
+	client := dialWS(t, wsURL(peerSrv, "/peer"))
+	t.Cleanup(client.close)
+	var relayWS *websocket.Conn
+	select {
+	case relayWS = <-relayCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("peer websocket was not upgraded")
+	}
+	fc := proto.NewFrameConn(relayWS)
+	t.Cleanup(func() { _ = fc.Close("test") })
+	p := newPeer("test-peer", fc, proto.NewDispatch(fc))
+
+	raw, err := json.Marshal(auditPayload{Kind: auditKindFile, Phase: "start", ID: 9, Dir: "push", Path: "/srv/closed.bin"})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	h.handleAuditFrame(sess.ID, p, context.Background(), raw)
+
+	if got := audit.fileUnknownIDs(); len(got) != 1 || got[0] != 9 {
+		t.Fatalf("file unknown ids = %v, want [9]", got)
+	}
+	if starts, results := audit.fileCounts(); starts != 1 || results != 0 {
+		t.Fatalf("file audit = %d starts / %d results, want 1/0", starts, results)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	if f, err := client.dispatch.ReadControl(ctx); err == nil {
+		t.Fatalf("closed session still acked the start: %+v", f)
+	}
 }

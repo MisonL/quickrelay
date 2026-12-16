@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -42,9 +43,19 @@ type auditFrame struct {
 // the result record was acknowledged. A false return must stop the transfer
 // (or surface it as failed) and pauses the session audit gate.
 type FileAuditor interface {
-	BeginFile(ctx context.Context, dir, path string) (uint64, bool)
+	BeginFile(ctx context.Context, dir, path string) (uint64, error)
 	FinishFile(ctx context.Context, id uint64, dir, path string, bytes int64, sha256sum, shaSkipped, status string) bool
 }
+
+// Sentinel errors for a refused audit gate.
+var (
+	// errAuditUnavailable means the audit channel cannot confirm records
+	// (a failed write, a timeout, or a hard pause).
+	errAuditUnavailable = errors.New("审计通道不可用")
+	// errAuditBackpressure means the previous result has not been confirmed
+	// durable yet; this is a wait state, not an outage.
+	errAuditBackpressure = errors.New("上一条审计结果尚未落盘确认")
+)
 
 // ackKey identifies one in-flight audit record by kind and id.
 type ackKey struct {
@@ -92,6 +103,12 @@ func newAuditGate(conn *Conn, timeout time.Duration) *auditGate {
 // begin sends the command start record and waits for the relay ack. It
 // reports whether the command may execute.
 func (g *auditGate) begin(ctx context.Context, id uint64, command string) bool {
+	return g.startCommand(ctx, id, command) == nil
+}
+
+// startCommand is begin with the refusal reason, so the shell channel can
+// distinguish an audit outage from result backpressure.
+func (g *auditGate) startCommand(ctx context.Context, id uint64, command string) error {
 	sum := sha256.Sum256([]byte(command))
 	payload, _ := json.Marshal(auditFrame{
 		Kind:       auditKindCommand,
@@ -105,15 +122,19 @@ func (g *auditGate) begin(ctx context.Context, id uint64, command string) bool {
 
 // beginKind is the shared start-gate path: it registers the pending record,
 // sends the frame and waits for the acknowledgement.
-func (g *auditGate) beginKind(ctx context.Context, kind string, id uint64, payload []byte) bool {
+func (g *auditGate) beginKind(ctx context.Context, kind string, id uint64, payload []byte) error {
 	if g.conn.AuditFailed() {
-		return false
+		return errAuditUnavailable
 	}
 	key := ackKey{kind, id}
 	g.mu.Lock()
-	if g.paused || len(g.pendingResults) > 0 {
+	if len(g.pendingResults) > 0 {
 		g.mu.Unlock()
-		return false
+		return errAuditBackpressure
+	}
+	if g.paused {
+		g.mu.Unlock()
+		return errAuditUnavailable
 	}
 	ch := make(chan struct{}, 1)
 	g.pendingStarts[key] = ch
@@ -124,27 +145,27 @@ func (g *auditGate) beginKind(ctx context.Context, kind string, id uint64, paylo
 	cancel()
 	if err != nil {
 		g.abort(kind, id)
-		return false
+		return errAuditUnavailable
 	}
 
 	timer := time.NewTimer(g.timeout)
 	defer timer.Stop()
 	select {
 	case <-ch:
-		return true
+		return nil
 	case <-g.conn.AuditSeen():
 		g.mu.Lock()
 		delete(g.pendingStarts, key)
 		g.paused = true
 		g.hardPaused = true
 		g.mu.Unlock()
-		return false
+		return errAuditUnavailable
 	case <-ctx.Done():
 		g.abort(kind, id)
-		return false
+		return errAuditUnavailable
 	case <-timer.C:
 		g.abort(kind, id)
-		return false
+		return errAuditUnavailable
 	}
 }
 
@@ -266,8 +287,8 @@ func (g *auditGate) resultKind(kind string, id uint64, payload []byte) bool {
 
 // BeginFile records a file transfer start and returns its per-session id once
 // the record is durable. The transfer must not touch file data before this
-// returns true.
-func (g *auditGate) BeginFile(ctx context.Context, dir, path string) (uint64, bool) {
+// returns nil.
+func (g *auditGate) BeginFile(ctx context.Context, dir, path string) (uint64, error) {
 	id := g.fileSeq.Add(1)
 	payload, _ := json.Marshal(auditFrame{
 		Kind:  auditKindFile,
@@ -276,10 +297,10 @@ func (g *auditGate) BeginFile(ctx context.Context, dir, path string) (uint64, bo
 		Dir:   dir,
 		Path:  path,
 	})
-	if !g.beginKind(ctx, auditKindFile, id, payload) {
-		return 0, false
+	if err := g.beginKind(ctx, auditKindFile, id, payload); err != nil {
+		return 0, err
 	}
-	return id, true
+	return id, nil
 }
 
 // FinishFile records a file transfer result and waits for the relay ack. A

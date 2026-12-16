@@ -30,7 +30,7 @@ type auditLine struct {
 	Text          string `json:"text,omitempty"`
 	TextSHA256    string `json:"text_sha256,omitempty"`
 	Exit          int    `json:"exit,omitempty"`
-	Bytes         int64  `json:"bytes,omitempty"`
+	Bytes         *int64 `json:"bytes,omitempty"`
 	SHA256        string `json:"sha256,omitempty"`
 	SHA256Skipped string `json:"sha256_skipped,omitempty"`
 	Status        string `json:"status,omitempty"`
@@ -177,7 +177,9 @@ func (a *AuditLog) apply(line auditLine) {
 			a.transfers[line.SessionID][line.ID] = rec
 			a.fileOrder[line.SessionID] = append(a.fileOrder[line.SessionID], line.ID)
 		}
-		rec.Bytes = line.Bytes
+		if line.Bytes != nil {
+			rec.Bytes = *line.Bytes
+		}
 		rec.SHA256 = line.SHA256
 		rec.SHA256Skipped = line.SHA256Skipped
 		rec.Status = line.Status
@@ -361,7 +363,7 @@ func (a *AuditLog) RecordFileResult(sessionID string, payload json.RawMessage) e
 		ID:            rec.ID,
 		Dir:           rec.Dir,
 		Path:          rec.Path,
-		Bytes:         rec.Bytes,
+		Bytes:         &rec.Bytes,
 		SHA256:        rec.SHA256,
 		SHA256Skipped: rec.SHA256Skipped,
 		Status:        rec.Status,
@@ -369,18 +371,26 @@ func (a *AuditLog) RecordFileResult(sessionID string, payload json.RawMessage) e
 }
 
 // RecordFileUnknown marks an interrupted file transfer's result as unknown.
+// The direction and remote path are copied from the start record so the
+// result line can be reconciled on its own.
 func (a *AuditLog) RecordFileUnknown(sessionID string, fileID uint64) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if existing := a.transfers[sessionID][fileID]; existing != nil && existing.Status != "running" {
+	existing := a.transfers[sessionID][fileID]
+	if existing != nil && existing.Status != "running" {
 		return nil
 	}
-	return a.appendLine(auditLine{
+	line := auditLine{
 		Kind:      "file-result",
 		SessionID: sessionID,
 		ID:        fileID,
 		Status:    "unknown",
-	}, true)
+	}
+	if existing != nil {
+		line.Dir = existing.Dir
+		line.Path = existing.Path
+	}
+	return a.appendLine(line, true)
 }
 
 // RecordConsoleEvent implements the console event sink (login, approve,

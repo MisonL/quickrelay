@@ -5,12 +5,14 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/pkg/sftp"
 	"golang.org/x/crypto/ssh"
@@ -18,15 +20,16 @@ import (
 
 // MaxHashedFileSize bounds the checksum work done when a transfer closes.
 // Larger transfers are audited without a checksum so audit finalisation never
-// stalls on a multi-gigabyte read.
-const MaxHashedFileSize = 256 << 20
+// stalls on a multi-gigabyte read. It is a variable so tests can exercise the
+// skip branch without creating such a file.
+var MaxHashedFileSize int64 = 256 << 20
+
+// errFileAuditResult reports that the result record was not acknowledged.
+var errFileAuditResult = errors.New("审计记录写入失败，文件传输结果未确认")
 
 // errFileAuditUnavailable refuses a transfer when the audit start record
 // cannot be made durable.
 var errFileAuditUnavailable = errors.New("审计通道不可用，文件传输未开始")
-
-// errFileAuditResult reports that the result record was not acknowledged.
-var errFileAuditResult = errors.New("审计记录写入失败，文件传输结果未确认")
 
 // SFTPSubsystem serves the sftp subsystem on one SSH channel. The agent's
 // push (put) and pull (get) commands talk to this server; each file transfer
@@ -35,9 +38,10 @@ var errFileAuditResult = errors.New("审计记录写入失败，文件传输结�
 // boundary.
 func SFTPSubsystem(ctx context.Context, ch ssh.Channel, audit FileAuditor) error {
 	fs := localFileSystem{}
+	base := &transferHandler{ctx: ctx, audit: audit, fs: fs}
 	server := sftp.NewRequestServer(ch, sftp.Handlers{
-		FileGet:  &fileGetHandler{ctx: ctx, audit: audit, fs: fs},
-		FilePut:  &filePutHandler{ctx: ctx, audit: audit, fs: fs},
+		FileGet:  &fileGetHandler{base},
+		FilePut:  &filePutHandler{base},
 		FileCmd:  fs,
 		FileList: fs,
 	})
@@ -48,49 +52,72 @@ func SFTPSubsystem(ctx context.Context, ch ssh.Channel, audit FileAuditor) error
 	return nil
 }
 
-type fileGetHandler struct {
+// transferHandler is the shared audit plumbing for FileGet/FilePut.
+type transferHandler struct {
 	ctx   context.Context
 	audit FileAuditor
 	fs    localFileSystem
 }
 
+type fileGetHandler struct{ *transferHandler }
+
 func (h *fileGetHandler) Fileread(r *sftp.Request) (io.ReaderAt, error) {
-	return beginTransfer(h.ctx, h.audit, "pull", r, func() (io.WriterAt, io.ReaderAt, error) {
+	return h.begin("pull", true, r, func() (io.WriterAt, io.ReaderAt, error) {
 		f, err := h.fs.Fileread(r)
 		return nil, f, err
 	})
 }
 
-type filePutHandler struct {
-	ctx   context.Context
-	audit FileAuditor
-	fs    localFileSystem
-}
+type filePutHandler struct{ *transferHandler }
 
 func (h *filePutHandler) Filewrite(r *sftp.Request) (io.WriterAt, error) {
-	return beginTransfer(h.ctx, h.audit, "push", r, func() (io.WriterAt, io.ReaderAt, error) {
+	return h.begin("push", true, r, func() (io.WriterAt, io.ReaderAt, error) {
 		f, err := h.fs.Filewrite(r)
 		return f, nil, err
 	})
 }
 
-// beginTransfer audits the start record before the local file is opened, so
-// no data moves until the record is durable. A failed open is still recorded
-// as a failed transfer.
-func beginTransfer(ctx context.Context, audit FileAuditor, dir string, r *sftp.Request, open func() (io.WriterAt, io.ReaderAt, error)) (*fileTransfer, error) {
-	if audit == nil {
+// OpenFile keeps the library's read-write handle support. pkg/sftp's client
+// Create() uses the read-write open path, so create/overwrite handles are
+// audited as "push"; other random-access handles are "rw". Because these
+// handles mix reads and writes, the byte total is I/O volume and no
+// file-size reconciliation is possible.
+func (h *filePutHandler) OpenFile(r *sftp.Request) (sftp.WriterAtReaderAt, error) {
+	dir := "rw"
+	if flags := r.Pflags(); flags.Trunc || flags.Creat {
+		dir = "push"
+	}
+	return h.begin(dir, false, r, func() (io.WriterAt, io.ReaderAt, error) {
+		f, err := h.fs.OpenFile(r)
+		if err != nil {
+			return nil, nil, err
+		}
+		return f, f, nil
+	})
+}
+
+// begin audits the start record before the transfer is opened, so no data
+// moves until the record is durable. A failed open is still recorded as a
+// failed transfer.
+func (h *transferHandler) begin(dir string, verifySize bool, r *sftp.Request, open func() (io.WriterAt, io.ReaderAt, error)) (*fileTransfer, error) {
+	if h.audit == nil {
 		return nil, errFileAuditUnavailable
 	}
-	id, ok := audit.BeginFile(ctx, dir, r.Filepath)
-	if !ok {
-		return nil, errFileAuditUnavailable
-	}
-	wr, rd, err := open()
+	id, err := h.audit.BeginFile(h.ctx, dir, r.Filepath)
 	if err != nil {
-		audit.FinishFile(ctx, id, dir, r.Filepath, 0, "", "", "failed")
-		return nil, err
+		if errors.Is(err, errAuditBackpressure) {
+			return nil, fmt.Errorf("%w，已暂停新的文件传输", errAuditBackpressure)
+		}
+		return nil, errFileAuditUnavailable
 	}
-	return newFileTransfer(ctx, audit, dir, r.Filepath, id, wr, rd), nil
+	wr, rd, openErr := open()
+	if openErr != nil {
+		if !h.audit.FinishFile(h.ctx, id, dir, r.Filepath, 0, "", "", "failed") {
+			return nil, fmt.Errorf("%w（%v）", errFileAuditResult, openErr)
+		}
+		return nil, openErr
+	}
+	return newFileTransfer(h.ctx, h.audit, dir, verifySize, r.Filepath, localPath(r.Filepath), id, wr, rd), nil
 }
 
 // fileTransfer counts transferred bytes and finalises the audit record when
@@ -100,8 +127,14 @@ type fileTransfer struct {
 	ctx   context.Context
 	audit FileAuditor
 	dir   string
-	path  string
-	id    uint64
+	// remote is the SFTP path recorded in the audit; local is the operating
+	// system path used for stat/hash (they differ on Windows).
+	remote string
+	local  string
+	id     uint64
+	// verifySize enables the short-transfer check; read-write handles mix
+	// reads and writes, so their byte total is not a completeness signal.
+	verifySize bool
 
 	wr io.WriterAt
 	rd io.ReaderAt
@@ -114,8 +147,8 @@ type fileTransfer struct {
 	closeErr  error
 }
 
-func newFileTransfer(ctx context.Context, audit FileAuditor, dir, path string, id uint64, wr io.WriterAt, rd io.ReaderAt) *fileTransfer {
-	return &fileTransfer{ctx: ctx, audit: audit, dir: dir, path: path, id: id, wr: wr, rd: rd}
+func newFileTransfer(ctx context.Context, audit FileAuditor, dir string, verifySize bool, remote, local string, id uint64, wr io.WriterAt, rd io.ReaderAt) *fileTransfer {
+	return &fileTransfer{ctx: ctx, audit: audit, dir: dir, verifySize: verifySize, remote: remote, local: local, id: id, wr: wr, rd: rd}
 }
 
 func (t *fileTransfer) ReadAt(p []byte, off int64) (int, error) {
@@ -154,15 +187,7 @@ func (t *fileTransfer) Close() error {
 }
 
 func (t *fileTransfer) finish() error {
-	var closeErr error
-	if c, ok := t.wr.(io.Closer); ok {
-		closeErr = c.Close()
-	}
-	if c, ok := t.rd.(io.Closer); ok {
-		if err := c.Close(); closeErr == nil {
-			closeErr = err
-		}
-	}
+	closeErr := closeTransferFiles(t.wr, t.rd)
 	if t.interrupted.Load() {
 		// The relay records the unfinished record as unknown when the
 		// session closes; never fabricate a result for a dropped transfer.
@@ -172,14 +197,15 @@ func (t *fileTransfer) finish() error {
 	bytes := t.bytes.Load()
 	status := "completed"
 	sha, skipped := "", ""
-	switch info, err := os.Stat(t.path); {
+	info, statErr := os.Stat(t.local)
+	switch {
 	case closeErr != nil || t.failed.Load():
 		status = "failed"
 		skipped = "传输未完成"
-	case err != nil:
+	case statErr != nil:
 		status = "failed"
 		skipped = "无法读取文件"
-	case info.Size() != bytes:
+	case t.verifySize && info.Size() != bytes:
 		// A short read/write (for example a local I/O error on the agent
 		// side that still closed the handle) must not look like success.
 		status = "failed"
@@ -187,12 +213,39 @@ func (t *fileTransfer) finish() error {
 	case info.Size() > MaxHashedFileSize:
 		skipped = "超过 256 MiB"
 	default:
-		sha, skipped = hashFileContent(t.path)
+		sha, skipped = hashFileContent(t.local)
 	}
-	if !t.audit.FinishFile(t.ctx, t.id, t.dir, t.path, bytes, sha, skipped, status) {
+	if !t.audit.FinishFile(t.ctx, t.id, t.dir, t.remote, bytes, sha, skipped, status) {
 		return errFileAuditResult
 	}
 	return nil
+}
+
+// closeTransferFiles closes the reader and writer, once each when a
+// read-write handle uses the same file for both.
+func closeTransferFiles(wr io.WriterAt, rd io.ReaderAt) error {
+	var closers []io.Closer
+	add := func(v any) {
+		c, ok := v.(io.Closer)
+		if !ok {
+			return
+		}
+		for _, existing := range closers {
+			if existing == c {
+				return
+			}
+		}
+		closers = append(closers, c)
+	}
+	add(wr)
+	add(rd)
+	var err error
+	for _, c := range closers {
+		if cerr := c.Close(); err == nil {
+			err = cerr
+		}
+	}
+	return err
 }
 
 // hashFileContent streams the file through sha256.
@@ -211,7 +264,8 @@ func hashFileContent(path string) (string, string) {
 
 // localFileSystem implements the request-server handlers on the real
 // filesystem. pkg/sftp v1.13.6 does not export one, so it lives here; the
-// semantics follow the library's built-in server.
+// semantics follow the library's built-in server (including the Setstat
+// attribute order).
 type localFileSystem struct{}
 
 func (localFileSystem) Fileread(r *sftp.Request) (io.ReaderAt, error) {
@@ -222,16 +276,31 @@ func (localFileSystem) Fileread(r *sftp.Request) (io.ReaderAt, error) {
 }
 
 func (localFileSystem) Filewrite(r *sftp.Request) (io.WriterAt, error) {
-	flags := r.Pflags()
-	if !flags.Write {
+	if !r.Pflags().Write {
 		return nil, os.ErrInvalid
 	}
+	return openLocalFile(r)
+}
+
+// OpenFile opens a handle that may be both read and written.
+func (localFileSystem) OpenFile(r *sftp.Request) (*os.File, error) {
+	flags := r.Pflags()
+	if !flags.Read && !flags.Write {
+		return nil, os.ErrInvalid
+	}
+	return openLocalFile(r)
+}
+
+func openLocalFile(r *sftp.Request) (*os.File, error) {
+	flags := r.Pflags()
 	var osFlags int
 	switch {
-	case flags.Read:
+	case flags.Read && flags.Write:
 		osFlags |= os.O_RDWR
-	default:
+	case flags.Write:
 		osFlags |= os.O_WRONLY
+	default:
+		osFlags |= os.O_RDONLY
 	}
 	// O_APPEND conflicts with WriteAt; the client sends explicit offsets.
 	if flags.Creat {
@@ -266,19 +335,35 @@ func (localFileSystem) Filecmd(r *sftp.Request) error {
 	}
 }
 
+// setstat applies the requested attributes in the same order as the
+// library's built-in server: size, permissions, times, then uid/gid. The
+// first failure stops the request with its own error.
 func setstat(r *sftp.Request) error {
 	attrs := r.Attributes()
 	if attrs == nil {
-		return nil
+		return errors.New("sftp: malformed file attributes")
 	}
 	flags := r.AttrFlags()
-	if flags.Permissions {
-		if err := os.Chmod(localPath(r.Filepath), attrs.FileMode()); err != nil {
+	path := localPath(r.Filepath)
+	if flags.Size {
+		if err := os.Truncate(path, int64(attrs.Size)); err != nil {
 			return err
 		}
 	}
-	if flags.Size {
-		if err := os.Truncate(localPath(r.Filepath), int64(attrs.Size)); err != nil {
+	if flags.Permissions {
+		if err := os.Chmod(path, attrs.FileMode()); err != nil {
+			return err
+		}
+	}
+	if flags.Acmodtime {
+		atime := time.Unix(int64(attrs.Atime), 0)
+		mtime := time.Unix(int64(attrs.Mtime), 0)
+		if err := os.Chtimes(path, atime, mtime); err != nil {
+			return err
+		}
+	}
+	if flags.UidGid {
+		if err := os.Chown(path, int(attrs.UID), int(attrs.GID)); err != nil {
 			return err
 		}
 	}
@@ -367,6 +452,7 @@ func localPath(p string) string {
 var (
 	_ sftp.FileReader         = (*fileGetHandler)(nil)
 	_ sftp.FileWriter         = (*filePutHandler)(nil)
+	_ sftp.OpenFileWriter     = (*filePutHandler)(nil)
 	_ sftp.FileCmder          = localFileSystem{}
 	_ sftp.FileLister         = localFileSystem{}
 	_ sftp.LstatFileLister    = localFileSystem{}
@@ -374,6 +460,7 @@ var (
 	_ sftp.RealPathFileLister = localFileSystem{}
 	_ io.ReaderAt             = (*fileTransfer)(nil)
 	_ io.WriterAt             = (*fileTransfer)(nil)
+	_ sftp.WriterAtReaderAt   = (*fileTransfer)(nil)
 	_ io.Closer               = (*fileTransfer)(nil)
 	_ sftp.TransferError      = (*fileTransfer)(nil)
 )

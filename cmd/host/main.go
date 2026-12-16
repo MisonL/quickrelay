@@ -38,7 +38,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	server := fs.String("server", os.Getenv("QUICKRELAY_SERVER"), "debug-only relay override; release builds bake the URL with -ldflags")
 	printServer := fs.Bool("print-server", false, "print the resolved relay URL and exit")
 	sessionTTL := fs.Duration("session-ttl", 30*time.Minute, "fallback session lifetime when the relay supplies no deadline")
-	auditTimeout := fs.Duration("audit-timeout", 10*time.Second, "how long to wait for a relay audit ack before pausing commands")
+	auditTimeout := fs.Duration("audit-timeout", 10*time.Second, "how long to wait for a relay audit ack before pausing commands and file transfers")
 	wakeBudget := fs.Duration("wake-budget", 0, "how long to retry the initial registration while the relay wakes (0 uses the built-in default)")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {

@@ -27,7 +27,8 @@ type Options struct {
 	// passed in so push/pull transfers are audited with the same
 	// durable-before-transfer backpressure as commands.
 	SFTP func(ctx context.Context, ch ssh.Channel, audit FileAuditor) error
-	// AuditTimeout bounds the wait for a relay ack before pausing commands.
+	// AuditTimeout bounds the wait for a relay ack before pausing commands and
+	// file transfers.
 	AuditTimeout time.Duration
 	// Logger receives diagnostic output; defaults to io.Discard.
 	Logger *log.Logger
@@ -498,10 +499,10 @@ func (s *sshService) handleShellRequest(enc *jsonLineWriter, req shellRequest, s
 		return
 	}
 
-	auditOK := s.audit.begin(s.ctx, req.ID, req.Cmd)
-	if !auditOK {
-		_ = enc.encode(shellResponse{ID: req.ID, Done: true, Exit: -1, Error: "审计通道不可用，命令未执行"})
-		s.completeRequest(rec, -1, "审计通道不可用")
+	auditErr := s.audit.startCommand(s.ctx, req.ID, req.Cmd)
+	if auditErr != nil {
+		_ = enc.encode(shellResponse{ID: req.ID, Done: true, Exit: -1, Error: auditErr.Error() + "，命令未执行"})
+		s.completeRequest(rec, -1, auditErr.Error())
 		return
 	}
 	exit := -1

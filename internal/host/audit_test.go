@@ -350,8 +350,8 @@ func TestAuditGateSurfacesTimeouts(t *testing.T) {
 }
 
 type fileBegin struct {
-	id uint64
-	ok bool
+	id  uint64
+	err error
 }
 
 func TestAuditFileGateWaitsForAck(t *testing.T) {
@@ -360,8 +360,8 @@ func TestAuditFileGateWaitsForAck(t *testing.T) {
 
 	begun := make(chan fileBegin, 1)
 	go func() {
-		id, ok := gate.BeginFile(context.Background(), "push", "/srv/data.bin")
-		begun <- fileBegin{id: id, ok: ok}
+		id, err := gate.BeginFile(context.Background(), "push", "/srv/data.bin")
+		begun <- fileBegin{id: id, err: err}
 	}()
 	deadline := time.Now().Add(time.Second)
 	for len(fc.snapshot()) == 0 && time.Now().Before(deadline) {
@@ -385,8 +385,8 @@ func TestAuditFileGateWaitsForAck(t *testing.T) {
 	}
 	gate.ack(auditKindFile, start.ID, "start")
 	res := <-begun
-	if !res.ok || res.id != start.ID {
-		t.Fatalf("BeginFile = %+v after ack, want id %d ok", res, start.ID)
+	if res.err != nil || res.id != start.ID {
+		t.Fatalf("BeginFile = %+v after ack, want id %d and no error", res, start.ID)
 	}
 
 	finished := make(chan bool, 1)
@@ -420,13 +420,15 @@ func TestAuditFileGateWaitsForAck(t *testing.T) {
 func TestAuditFileGateNoAckPausesTransfersAndCommands(t *testing.T) {
 	conn, _ := newAuditTestConn()
 	gate := newAuditGate(conn, 30*time.Millisecond)
-	if id, ok := gate.BeginFile(context.Background(), "pull", "/srv/blocked"); ok || id != 0 {
-		t.Fatalf("BeginFile = %d,%v without an ack, want refusal", id, ok)
+	if id, err := gate.BeginFile(context.Background(), "pull", "/srv/blocked"); err == nil || id != 0 {
+		t.Fatalf("BeginFile = %d,%v without an ack, want refusal", id, err)
+	} else if !errors.Is(err, errAuditUnavailable) {
+		t.Fatalf("BeginFile error = %v, want errAuditUnavailable", err)
 	}
 	if !gate.paused {
 		t.Fatal("gate should pause after a file start ack timeout")
 	}
-	if _, ok := gate.BeginFile(context.Background(), "pull", "/srv/again"); ok {
+	if _, err := gate.BeginFile(context.Background(), "pull", "/srv/again"); err == nil {
 		t.Fatal("paused gate admitted another file transfer")
 	}
 	if gate.begin(context.Background(), 1, "echo blocked") {
@@ -437,6 +439,40 @@ func TestAuditFileGateNoAckPausesTransfersAndCommands(t *testing.T) {
 	}
 	if !gate.hardPaused {
 		t.Fatal("failed file result should hard-pause the gate")
+	}
+}
+
+func TestAuditGateDistinguishesBackpressureFromUnavailable(t *testing.T) {
+	conn, fc := newAuditTestConn()
+	gate := newAuditGate(conn, time.Second)
+
+	// Block a result to hold the gate in the "previous result unconfirmed"
+	// state, then both commands and transfers must name backpressure.
+	resultDone := make(chan bool, 1)
+	go func() { resultDone <- gate.result(1, 0) }()
+	deadline := time.Now().Add(time.Second)
+	for len(fc.snapshot()) == 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if _, err := gate.BeginFile(context.Background(), "push", "/srv/x"); !errors.Is(err, errAuditBackpressure) {
+		t.Fatalf("BeginFile error = %v, want errAuditBackpressure", err)
+	}
+	if err := gate.startCommand(context.Background(), 2, "echo hi"); !errors.Is(err, errAuditBackpressure) {
+		t.Fatalf("startCommand error = %v, want errAuditBackpressure", err)
+	}
+	gate.ack(auditKindCommand, 1, "result")
+	if ok := <-resultDone; !ok {
+		t.Fatal("result was not acknowledged")
+	}
+
+	// A hard pause or failed ack is an outage, not backpressure.
+	conn2, _ := newAuditTestConn()
+	conn2.mu.Lock()
+	conn2.auditFail = true
+	conn2.mu.Unlock()
+	gate2 := newAuditGate(conn2, time.Second)
+	if _, err := gate2.BeginFile(context.Background(), "push", "/srv/x"); !errors.Is(err, errAuditUnavailable) {
+		t.Fatalf("BeginFile after audit failure error = %v, want errAuditUnavailable", err)
 	}
 }
 

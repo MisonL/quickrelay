@@ -166,3 +166,108 @@ func TestAuditLogFileTransferLargeFileSkippedHash(t *testing.T) {
 		t.Fatalf("sha256 short for skipped hash = %q", got)
 	}
 }
+
+func TestAuditLogZeroByteResultAndUnknownLine(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.jsonl")
+	audit, err := OpenAuditLog(path, nil)
+	if err != nil {
+		t.Fatalf("OpenAuditLog: %v", err)
+	}
+	defer audit.Close()
+
+	// An empty file's successful result must still carry a bytes field.
+	if err := audit.RecordFileStart("s1", fileStartPayload(t, 1, "push", "/srv/empty.bin")); err != nil {
+		t.Fatalf("file start: %v", err)
+	}
+	if err := audit.RecordFileResult("s1", fileResultPayload(t, 1, "push", "/srv/empty.bin", 0, "", "completed")); err != nil {
+		t.Fatalf("file result: %v", err)
+	}
+	if err := audit.RecordFileStart("s1", fileStartPayload(t, 2, "pull", "/srv/interrupted.bin")); err != nil {
+		t.Fatalf("file start: %v", err)
+	}
+	if err := audit.RecordFileUnknown("s1", 2); err != nil {
+		t.Fatalf("file unknown: %v", err)
+	}
+
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read audit: %v", err)
+	}
+	var zeroLine, unknownLine map[string]any
+	for _, line := range strings.Split(string(raw), "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		var rec map[string]any
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			t.Fatalf("decode line: %v", err)
+		}
+		if rec["kind"] != "file-result" {
+			continue
+		}
+		switch rec["id"] {
+		case float64(1):
+			zeroLine = rec
+		case float64(2):
+			unknownLine = rec
+		}
+	}
+	if zeroLine == nil {
+		t.Fatal("zero-byte result line missing")
+	}
+	if bytes, ok := zeroLine["bytes"]; !ok || bytes != float64(0) {
+		t.Fatalf("zero-byte result bytes = %v (present %v), want an explicit 0", bytes, ok)
+	}
+	if zeroLine["status"] != "completed" {
+		t.Fatalf("zero-byte result status = %v", zeroLine["status"])
+	}
+	if unknownLine == nil {
+		t.Fatal("unknown result line missing")
+	}
+	if unknownLine["status"] != "unknown" || unknownLine["dir"] != "pull" || unknownLine["path"] != "/srv/interrupted.bin" {
+		t.Fatalf("unknown result line = %v, want dir/path copied from the start", unknownLine)
+	}
+}
+
+func TestAuditLogFileStartReplayWritesNoSecondLine(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.jsonl")
+	audit, err := OpenAuditLog(path, nil)
+	if err != nil {
+		t.Fatalf("OpenAuditLog: %v", err)
+	}
+	defer audit.Close()
+
+	if err := audit.RecordFileStart("s1", fileStartPayload(t, 1, "push", "/srv/x")); err != nil {
+		t.Fatalf("file start: %v", err)
+	}
+	if err := audit.RecordFileStart("s1", fileStartPayload(t, 1, "push", "/srv/x")); err == nil {
+		t.Fatal("duplicate file start was accepted")
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read audit: %v", err)
+	}
+	if n := strings.Count(string(raw), `"kind":"file-start"`); n != 1 {
+		t.Fatalf("file-start lines = %d, want 1", n)
+	}
+}
+
+func TestFileRecordLabels(t *testing.T) {
+	unknown := FileRecord{Dir: "pull", Status: "unknown"}
+	if got := unknown.BytesLabel(); got != "-" {
+		t.Fatalf("unknown bytes label = %q, want -", got)
+	}
+	if got := unknown.SHA256Short(); got != "-" {
+		t.Fatalf("unknown sha label = %q, want -", got)
+	}
+	if got := unknown.StatusLabel(); got != "结果未知" {
+		t.Fatalf("unknown status label = %q", got)
+	}
+	empty := FileRecord{Dir: "push", Status: "completed"}
+	if got := empty.BytesLabel(); got != "0" {
+		t.Fatalf("zero-byte label = %q, want 0", got)
+	}
+	if got := (FileRecord{Dir: "rw"}).DirLabel(); got != "读写" {
+		t.Fatalf("rw label = %q", got)
+	}
+}
