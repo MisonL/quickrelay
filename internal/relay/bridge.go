@@ -2,7 +2,6 @@ package relay
 
 import (
 	"context"
-	"io"
 	"time"
 
 	"github.com/MisonL/quickrelay/internal/proto"
@@ -14,16 +13,44 @@ import (
 func (h *Handler) bridge(sessionID string, host, agent *peer) {
 	done := make(chan struct{}, 2)
 	go func() {
-		_, _ = io.Copy(agent.stream(), host.stream())
-		h.hostGone(sessionID, host)
+		h.copyDirection(sessionID, host, agent)
 		done <- struct{}{}
 	}()
 	go func() {
-		_, _ = io.Copy(host.stream(), agent.stream())
-		h.agentGone(sessionID, agent)
+		h.copyDirection(sessionID, agent, host)
 		done <- struct{}{}
 	}()
 	<-done
+}
+
+// copyDirection forwards SSH bytes from one peer to the other and reports the
+// side that actually dropped: a failed read ends "from" and a failed write
+// ends "to", because a broken destination is exactly what a dead reader looks
+// like from here. The close reason must follow the real direction; stopping
+// either copy would otherwise be blamed on the wrong peer.
+func (h *Handler) copyDirection(sessionID string, from, to *peer) {
+	buf := make([]byte, 32*1024)
+	for {
+		n, readErr := from.stream().Read(buf)
+		if n > 0 {
+			if _, writeErr := to.stream().Write(buf[:n]); writeErr != nil {
+				h.peerGone(sessionID, to)
+				return
+			}
+		}
+		if readErr != nil {
+			h.peerGone(sessionID, from)
+			return
+		}
+	}
+}
+
+func (h *Handler) peerGone(sessionID string, p *peer) {
+	if p.role == peerHost {
+		h.hostGone(sessionID)
+		return
+	}
+	h.agentGone(sessionID)
 }
 
 func writePeer(ctx context.Context, p *peer, f proto.Frame) error {
