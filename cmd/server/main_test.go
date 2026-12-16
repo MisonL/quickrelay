@@ -1,14 +1,18 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
+	"flag"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -106,6 +110,256 @@ func TestRootRoutesValidPaths(t *testing.T) {
 	resp.Body.Close()
 	if !wsHit {
 		t.Fatal("ws route did not reach the websocket handler")
+	}
+}
+
+// TestNewHTTPServerTimeouts pins the timeouts the relay relies on. A
+// WriteTimeout would cut WebSocket streams, so its absence is part of the
+// contract.
+func TestNewHTTPServerTimeouts(t *testing.T) {
+	srv := newHTTPServer(":0", http.NotFoundHandler())
+	if srv.ReadHeaderTimeout != serverReadHeaderTimeout {
+		t.Fatalf("ReadHeaderTimeout = %v, want %v", srv.ReadHeaderTimeout, serverReadHeaderTimeout)
+	}
+	if srv.IdleTimeout != serverIdleTimeout {
+		t.Fatalf("IdleTimeout = %v, want %v", srv.IdleTimeout, serverIdleTimeout)
+	}
+	if srv.WriteTimeout != 0 {
+		t.Fatalf("WriteTimeout = %v, want 0 so long-lived WebSocket streams are not cut", srv.WriteTimeout)
+	}
+}
+
+// TestConsoleRequestTimeoutAndDownloadExemption checks the non-WebSocket
+// request deadline and the deliberate exemption for downloads, whose bodies
+// stream file contents instead of buffering them.
+func TestConsoleRequestTimeoutAndDownloadExemption(t *testing.T) {
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(150 * time.Millisecond)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("served"))
+	})
+	root := console.SecurityHeaders(newRootHandlerWithTimeout(http.NotFoundHandler(), handler, 30*time.Millisecond), true)
+	srv := httptest.NewServer(root)
+	defer srv.Close()
+
+	resp, err := srv.Client().Get(srv.URL + "/login")
+	if err != nil {
+		t.Fatalf("slow console request: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("slow console request status = %d, want 503", resp.StatusCode)
+	}
+	if got := resp.Header.Get("X-Content-Type-Options"); got != "nosniff" {
+		t.Fatalf("503 X-Content-Type-Options = %q, want nosniff", got)
+	}
+	if got := resp.Header.Get("Strict-Transport-Security"); got == "" {
+		t.Fatal("503 is missing Strict-Transport-Security over the HTTPS console")
+	}
+
+	resp, err = srv.Client().Get(srv.URL + "/dl/host.exe")
+	if err != nil {
+		t.Fatalf("slow download request: %v", err)
+	}
+	raw, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || string(raw) != "served" {
+		t.Fatalf("download response status = %d body = %q, want the streamed body", resp.StatusCode, string(raw))
+	}
+}
+
+// TestSlowRequestBodyBoundedByReadDeadline sends headers with a body length
+// but only one body byte. The socket read deadline must cut the blocked
+// ParseForm well before the request timeout, instead of leaving the connection
+// to be drained for the full timeout window.
+func TestSlowRequestBodyBoundedByReadDeadline(t *testing.T) {
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := r.ParseForm(); err != nil {
+			http.Error(w, "bad form", http.StatusBadRequest)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	})
+	root := newRootHandlerWithTimeouts(http.NotFoundHandler(), handler, 2*time.Second, 100*time.Millisecond)
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	srv := &http.Server{Handler: root}
+	go func() { _ = srv.Serve(ln) }()
+	defer srv.Close()
+
+	conn, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer conn.Close()
+	if _, err := io.WriteString(conn, "POST /login HTTP/1.1\r\nHost: test\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 64\r\nConnection: close\r\n\r\np"); err != nil {
+		t.Fatalf("write partial request: %v", err)
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	start := time.Now()
+	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	elapsed := time.Since(start)
+	if err == nil {
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusBadRequest && resp.StatusCode != http.StatusServiceUnavailable {
+			t.Fatalf("slow body status = %d, want 400 or 503", resp.StatusCode)
+		}
+	}
+	if elapsed > time.Second {
+		t.Fatalf("slow body was not cut by the read deadline: elapsed %v", elapsed)
+	}
+
+	// A normal request on the same wrapper still succeeds.
+	normal := httptest.NewServer(root)
+	defer normal.Close()
+	okResp, err := normal.Client().Get(normal.URL + "/login")
+	if err != nil {
+		t.Fatalf("normal request: %v", err)
+	}
+	okResp.Body.Close()
+	if okResp.StatusCode != http.StatusOK {
+		t.Fatalf("normal request status = %d, want 200", okResp.StatusCode)
+	}
+}
+
+// TestWebSocketUnaffectedByConsoleReadDeadline proves the read deadline is
+// confined to console requests: a WebSocket handler runs past the console
+// timeout and still reads a frame sent after it.
+func TestWebSocketUnaffectedByConsoleReadDeadline(t *testing.T) {
+	wsHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer c.Close(websocket.StatusNormalClosure, "")
+		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+		defer cancel()
+		typ, data, err := c.Read(ctx)
+		if err != nil {
+			return
+		}
+		_ = c.Write(ctx, typ, data)
+	})
+	root := newRootHandlerWithTimeouts(wsHandler, http.NotFoundHandler(), 200*time.Millisecond, 100*time.Millisecond)
+	srv := httptest.NewServer(root)
+	defer srv.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	conn, _, err := websocket.Dial(ctx, srv.URL+"/ws/test", nil)
+	if err != nil {
+		t.Fatalf("dial websocket: %v", err)
+	}
+	defer conn.Close(websocket.StatusNormalClosure, "")
+	time.Sleep(200 * time.Millisecond) // both console deadlines have passed
+	if err := conn.Write(ctx, websocket.MessageText, []byte("still-alive")); err != nil {
+		t.Fatalf("write after console deadlines: %v", err)
+	}
+	_, data, err := conn.Read(ctx)
+	if err != nil {
+		t.Fatalf("read after console deadlines: %v", err)
+	}
+	if string(data) != "still-alive" {
+		t.Fatalf("websocket echo = %q, want still-alive", data)
+	}
+}
+
+// TestServerFlagSetHasNoAdminPassword pins the env-only administrator
+// password: reintroducing a flag would put the secret in the process command
+// line and make this assertion fail.
+func TestServerFlagSetHasNoAdminPassword(t *testing.T) {
+	fs, _ := newServerFlagSet()
+	fs.VisitAll(func(f *flag.Flag) {
+		if f.Name == "admin-password" {
+			t.Fatal("server flag set exposes admin-password")
+		}
+	})
+}
+
+// TestPrepareDataDirTightensDirectoryOnly covers the startup permission
+// change: the audit directory itself becomes 0700 while existing contents
+// keep their modes.
+func TestPrepareDataDirTightensDirectoryOnly(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows file modes do not carry the Unix permission bits this test checks")
+	}
+	dir := filepath.Join(t.TempDir(), "data")
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatalf("mkdir data: %v", err)
+	}
+	if err := os.Chmod(dir, 0o755); err != nil {
+		t.Fatalf("chmod data: %v", err)
+	}
+	file := filepath.Join(dir, "audit.jsonl")
+	if err := os.WriteFile(file, []byte("{}\n"), 0o644); err != nil {
+		t.Fatalf("write audit: %v", err)
+	}
+	if err := os.Chmod(file, 0o644); err != nil {
+		t.Fatalf("chmod audit: %v", err)
+	}
+
+	if err := prepareDataDir(dir); err != nil {
+		t.Fatalf("prepareDataDir: %v", err)
+	}
+	info, err := os.Stat(dir)
+	if err != nil {
+		t.Fatalf("stat data dir: %v", err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o700 {
+		t.Fatalf("data dir mode = %04o, want 0700", perm)
+	}
+	fileInfo, err := os.Stat(file)
+	if err != nil {
+		t.Fatalf("stat audit file: %v", err)
+	}
+	if perm := fileInfo.Mode().Perm(); perm != 0o644 {
+		t.Fatalf("existing file mode = %04o, want it left at 0644", perm)
+	}
+
+	fresh := filepath.Join(t.TempDir(), "nested", "data")
+	if err := prepareDataDir(fresh); err != nil {
+		t.Fatalf("prepareDataDir on a missing directory: %v", err)
+	}
+	if info, err := os.Stat(fresh); err != nil {
+		t.Fatalf("stat fresh data dir: %v", err)
+	} else if perm := info.Mode().Perm(); perm != 0o700 {
+		t.Fatalf("fresh data dir mode = %04o, want 0700", perm)
+	}
+}
+
+// TestPrepareDataDirRejectsSymlink prevents os.Chmod from following a link
+// and tightening the permissions of an unrelated target directory.
+func TestPrepareDataDirRejectsSymlink(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink creation needs extra privileges on Windows")
+	}
+	target := filepath.Join(t.TempDir(), "target")
+	if err := os.Mkdir(target, 0o755); err != nil {
+		t.Fatalf("mkdir target: %v", err)
+	}
+	if err := os.Chmod(target, 0o755); err != nil {
+		t.Fatalf("chmod target: %v", err)
+	}
+	link := filepath.Join(t.TempDir(), "data-link")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+	err := prepareDataDir(link)
+	if err == nil {
+		t.Fatal("prepareDataDir accepted a symlinked data directory")
+	}
+	if !strings.Contains(err.Error(), "symbolic link") {
+		t.Fatalf("error = %q, want an explanation naming the symbolic link", err)
+	}
+	info, statErr := os.Stat(target)
+	if statErr != nil {
+		t.Fatalf("stat target: %v", statErr)
+	}
+	if perm := info.Mode().Perm(); perm != 0o755 {
+		t.Fatalf("symlink target mode = %04o, want 0755 unchanged", perm)
 	}
 }
 

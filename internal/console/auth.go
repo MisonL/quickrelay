@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -18,6 +19,22 @@ import (
 )
 
 const sessionCookieName = "qr_console_session"
+
+// Argon2id login parameters. Each verification has a 32 MiB work area and at
+// most two run in flight, so hash state is bounded at 64 MiB; that is not the
+// process peak. With 20 concurrent login attempts the server process peaks
+// around 150-190 MiB; the recommended minimum instance is therefore 256 MiB.
+// 192 MiB works but leaves very little margin and should be stress-tested by
+// the operator. A 128 MiB instance needs GOMEMLIMIT=64MiB (measured around
+// 85 MiB). t=2 meets the OWASP Argon2id baseline; memory stays at 32 MiB and
+// p=4 is kept to use the four hashing lanes the deployment already targets.
+const (
+	argon2MemoryKiB    = 32 * 1024
+	argon2Time         = 2
+	argon2Threads      = 4
+	argon2KeyLen       = 32
+	defaultMaxInflight = 2
+)
 
 // AuthConfig configures the administrator password, the console session
 // cookie and the login failure budget.
@@ -41,7 +58,7 @@ type AuthConfig struct {
 	// Verify overrides the Argon2id password check. Tests use it to hold a
 	// verification open and observe the in-flight budget.
 	Verify func(password string) bool
-	// MaxInflight bounds concurrent password verifications (default 4). A
+	// MaxInflight bounds concurrent password verifications (default 2). A
 	// request beyond the bound is rejected without entering Argon2id.
 	MaxInflight int
 }
@@ -194,7 +211,7 @@ func newAuthState(cfg AuthConfig) *authState {
 	}
 	maxInflight := cfg.MaxInflight
 	if maxInflight <= 0 {
-		maxInflight = 4
+		maxInflight = defaultMaxInflight
 	}
 	return &authState{
 		secret:   secret,
@@ -225,16 +242,23 @@ func hashPassword(password string) string {
 	if _, err := rand.Read(salt); err != nil {
 		panic(fmt.Sprintf("console: crypto/rand unavailable: %v", err))
 	}
-	key := argon2.IDKey([]byte(password), salt, 1, 64*1024, 4, 32)
-	return fmt.Sprintf("$argon2id$v=19$m=65536,t=1,p=4$%s$%s",
+	key := argon2.IDKey([]byte(password), salt, argon2Time, argon2MemoryKiB, argon2Threads, argon2KeyLen)
+	return fmt.Sprintf("$argon2id$v=19$m=%d,t=%d,p=%d$%s$%s",
+		argon2MemoryKiB, argon2Time, argon2Threads,
 		base64.RawStdEncoding.EncodeToString(salt),
 		base64.RawStdEncoding.EncodeToString(key))
 }
 
-// verifyPassword checks password against an encoded argon2id hash.
+// verifyPassword checks password against an encoded argon2id hash. The
+// encoded cost parameters must match the constants above: the server only
+// creates in-memory hashes with them, and accepting a different m/t/p would
+// silently reintroduce the memory or CPU cost this configuration bounds.
 func verifyPassword(password, encoded string) bool {
 	parts := strings.Split(encoded, "$")
 	if len(parts) != 6 || parts[1] != "argon2id" {
+		return false
+	}
+	if !argon2ParamsMatch(parts[3]) {
 		return false
 	}
 	salt, err := base64.RawStdEncoding.DecodeString(parts[4])
@@ -245,8 +269,36 @@ func verifyPassword(password, encoded string) bool {
 	if err != nil {
 		return false
 	}
-	got := argon2.IDKey([]byte(password), salt, 1, 64*1024, 4, uint32(len(want)))
+	got := argon2.IDKey([]byte(password), salt, argon2Time, argon2MemoryKiB, argon2Threads, uint32(len(want)))
 	return subtle.ConstantTimeCompare(got, want) == 1
+}
+
+// argon2ParamsMatch reports whether the encoded "m=...,t=...,p=..." field
+// carries exactly the parameters this process hashes with.
+func argon2ParamsMatch(field string) bool {
+	var memory, iterations uint64
+	var threads uint64
+	for _, part := range strings.Split(field, ",") {
+		key, value, ok := strings.Cut(part, "=")
+		if !ok {
+			return false
+		}
+		n, err := strconv.ParseUint(value, 10, 32)
+		if err != nil {
+			return false
+		}
+		switch key {
+		case "m":
+			memory = n
+		case "t":
+			iterations = n
+		case "p":
+			threads = n
+		default:
+			return false
+		}
+	}
+	return memory == argon2MemoryKiB && iterations == argon2Time && threads == argon2Threads
 }
 
 func (a *authState) sign(payload string) string {

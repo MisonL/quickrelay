@@ -21,6 +21,20 @@ import (
 //go:embed templates/*.tmpl
 var templateFS embed.FS
 
+// maxConsoleFormBytes bounds login and approval form bodies. The forms carry
+// only short credential fields; 64 KiB leaves room for padded input while
+// keeping an oversized body from being read into memory.
+const maxConsoleFormBytes = 64 << 10
+
+// consoleCSP locks the embedded pages down to their inline stylesheet: no
+// scripts, images or third-party frames, and forms may only post to this
+// origin.
+const consoleCSP = "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
+
+// consoleHSTS is sent only when the external URL is HTTPS; a browser that
+// reaches the console over plain HTTP must not pin itself to HSTS.
+const consoleHSTS = "max-age=31536000"
+
 // AuditRecord is one historical session as exposed to the audit view.
 type AuditRecord struct {
 	SessionID   string
@@ -206,14 +220,55 @@ func (m *Mux) SetEventSink(sink EventSink) {
 	m.eventSink = sink
 }
 
+// Secure reports whether console cookies and HSTS follow an HTTPS external
+// URL. The server root uses it to wrap the whole handler, so timed-out
+// responses carry the same headers as responses the console writes itself.
+func (m *Mux) Secure() bool {
+	return m.auth.secureCookie
+}
+
+// SecurityHeaders applies the headers that belong to every console response,
+// including redirects, 401/404/413 errors and the timeout handler's 503.
+// CSP and X-Frame-Options stay page-only (see writePage); this wrapper does
+// not know whether the body will be a page.
+func SecurityHeaders(next http.Handler, https bool) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		if https {
+			w.Header().Set("Strict-Transport-Security", consoleHSTS)
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
 // ServeHTTP implements http.Handler. Download paths are checked for
-// traversal before ServeMux can redirect them to a cleaned path.
+// traversal before ServeMux can redirect them to a cleaned path. POST bodies
+// are capped before any handler reads them, so an oversized form cannot make
+// the server buffer it.
 func (m *Mux) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	if m.auth.secureCookie {
+		w.Header().Set("Strict-Transport-Security", consoleHSTS)
+	}
 	if strings.HasPrefix(r.URL.Path, "/dl/") && !ValidDownloadPath(r.URL.Path) {
 		http.NotFound(w, r)
 		return
 	}
+	if r.Method == http.MethodPost && r.Body != nil {
+		r.Body = http.MaxBytesReader(w, r.Body, maxConsoleFormBytes)
+	}
 	m.mux.ServeHTTP(w, r)
+}
+
+// writeFormError maps a form parse failure to a client error. An oversized
+// body gets 413; malformed encoding stays 400.
+func writeFormError(w http.ResponseWriter, err error) {
+	var tooLarge *http.MaxBytesError
+	if errors.As(err, &tooLarge) {
+		http.Error(w, "请求体超过上限", http.StatusRequestEntityTooLarge)
+		return
+	}
+	http.Error(w, "请求格式错误", http.StatusBadRequest)
 }
 
 // ValidDownloadPath rejects dot segments and empty segments under /dl/. The
@@ -302,7 +357,7 @@ func (m *Mux) handleLoginPost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := r.ParseForm(); err != nil {
-		http.Error(w, "请求格式错误", http.StatusBadRequest)
+		writeFormError(w, err)
 		return
 	}
 	if !m.auth.acquire() {
@@ -351,7 +406,7 @@ func (m *Mux) handleLogout(w http.ResponseWriter, r *http.Request) {
 
 func (m *Mux) handleApprove(w http.ResponseWriter, r *http.Request) {
 	if err := r.ParseForm(); err != nil {
-		http.Error(w, "请求格式错误", http.StatusBadRequest)
+		writeFormError(w, err)
 		return
 	}
 	id := r.PostFormValue("session_id")
@@ -387,7 +442,7 @@ func (m *Mux) handleApprove(w http.ResponseWriter, r *http.Request) {
 
 func (m *Mux) handleReissue(w http.ResponseWriter, r *http.Request) {
 	if err := r.ParseForm(); err != nil {
-		http.Error(w, "请求格式错误", http.StatusBadRequest)
+		writeFormError(w, err)
 		return
 	}
 	id := r.PostFormValue("session_id")
@@ -441,6 +496,8 @@ func (m *Mux) writePage(w http.ResponseWriter, status int, name string, data any
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Referrer-Policy", "no-referrer")
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Content-Security-Policy", consoleCSP)
+	w.Header().Set("X-Frame-Options", "DENY")
 	w.WriteHeader(status)
 	if err := m.tmpl.ExecuteTemplate(w, name, data); err != nil {
 		m.log.Printf("console: render %s failed: %v", name, err)

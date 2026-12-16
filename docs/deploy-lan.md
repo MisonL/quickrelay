@@ -14,7 +14,7 @@ TLS 边缘。
 /opt/quickrelay/
 ├── server        # server_linux_amd64-<deploytag> 复制过来并改名
 ├── server.env    # 600 权限，只放 ADMIN_PASSWORD
-├── data/         # audit.jsonl 落盘目录，建议 700
+├── data/         # audit.jsonl 落盘目录，建议 700（服务启动时会收紧到 700）
 └── downloads/    # 下载页目录：11 个二进制 + SHA256SUMS
 ```
 
@@ -96,9 +96,18 @@ chmod 600 /opt/quickrelay/server.env
 ```
 
 - 环境文件一行一个 `KEY=VALUE`，不要 `export`、不要引号。
-- 口令不进 `ExecStart` 和任何命令行参数：命令行对同机所有用户可见（`ps`）。
+- 口令不进 `ExecStart` 和任何命令行参数：命令行对同机所有用户可见（`ps`）。服务端
+  只从 `ADMIN_PASSWORD` 环境变量读取口令，不提供 `--admin-password` flag；写进
+  `ExecStart` 会直接启动失败，不会静默接受。
 - `EnvironmentFile=` 只在 root 可读的 600 文件里，权限收紧；轮换口令就是改这个
   文件再 `systemctl restart quickrelay`。
+- `--data-dir` 指向的目录如果已经存在，服务启动时会把该目录本身的权限收紧到 700；
+  里面的文件不动，仍按你给它们的权限保留。
+
+实例内存最低建议 256 MiB：`data/` 的审计文件启动时全量加载；控制台登录的 argon2id
+单次工作区 32 MiB、在途上限 2（哈希状态上限 64 MiB，不是进程峰值），20 个并发错误
+口令下进程峰值实测约 150–190 MiB。192 MiB 实例可用但余量很小，需自行压测确认；
+128 MiB 实例必须在环境文件里设 `GOMEMLIMIT=64MiB`（实测峰值约 85 MiB）并复测。
 
 ## 4. systemd 单元（示例）
 
@@ -217,6 +226,10 @@ sudo ss -ltnp | grep ':8080'          # 看 8080 被谁占用
 这同时意味着控制台口令和页面数据明文过网：只在可信内网使用，别把 HTTP 形态暴露
 到公网。
 
+如果在内网形态前面再加一层 nginx/Caddy 反代，反代侧仍需配置并发连接数与请求超时；
+服务端自身只把控制台请求限时 30 秒、表单体限在 64 KiB，管不到边缘侧堆积的慢连接与
+连接数。
+
 ## 8. 端到端验收清单
 
 准备：一台用户机（Windows 示例）和一台运维机，控制台用浏览器打开
@@ -226,7 +239,8 @@ sudo ss -ltnp | grep ':8080'          # 看 8080 被谁占用
    agent；核对页面上的 SHA-256 与本地一致。
 2. 用户双击 host（Windows 会弹 UAC；Ubuntu 上 host 以 root 运行时不再提权），
    窗口显示 `配对码 XXXX-XX · 等待运维接入`。把配对码告诉运维人员。
-3. 运维在控制台 `/console` 输入配对码批准；页面展示一次性远程链接。
+3. 运维在控制台 `/console` 向用户索取配对码后输入批准（待接入列表只显示机器名、IP、
+   系统和时间，不显示配对码）；页面展示一次性远程链接。
 4. 运维机运行 `agent connect '<远程链接>'`。连接成功没有提示符，程序直接从标准输入
    逐行读命令；能执行第 5 步的命令即说明接入成功。
 5. `exec <命令>` 的输出是 host 原样透传的 JSON 行（含 `stdout_tail`、`stderr_tail`

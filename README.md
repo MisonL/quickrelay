@@ -23,7 +23,7 @@ docker build -t quickrelay-server . && docker run --rm -p 8080:8080 \
 # 2. 另开终端运行用户机客户端（需要管理员权限，会请求提权）
 go build -o host ./cmd/host && ./host --server http://localhost:8080
 
-# 3. 浏览器打开 http://localhost:8080/login 登录，输入用户窗口显示的配对码批准会话，
+# 3. 浏览器打开 http://localhost:8080/login 登录，向用户索取其窗口上的配对码并输入批准会话，
 #    把页面展示的远程链接（http://localhost:8080/#token=<令牌>）交给 Agent
 go build -o agent ./cmd/agent && ./agent connect 'http://localhost:8080/#token=<令牌>'
 ```
@@ -44,7 +44,7 @@ flowchart LR
 
 - relay 与 Web 控制台是同一个进程，只监听明文 HTTP/WS，TLS 交给边缘终结，因此 Docker 自托管和免费 PaaS 都能部署。
 - host 在用户机内嵌 SSH server，通道内是管理员 shell；SSH 载荷在正常转发时端到端加密，relay 只做字节桥接，不解析命令内容。host 与 agent 各生成临时 ed25519 密钥：host 公钥在注册时绑定会话，agent 通过 `ready` 帧拿到并严格执行 HostKeyCallback，不匹配就不打开命令通道。
-- 授权链路：控制台管理员口令 -> 输入配对码批准 -> 一次性远程链接（短期 token，走首帧提交）-> Agent 零密钥接入。
+- 授权链路：控制台管理员口令 -> 向用户索取其窗口上的配对码并输入批准（控制台列表不显示配对码）-> 一次性远程链接（短期 token，走首帧提交）-> Agent 零密钥接入。
 - 审计落在服务端 `data/audit.jsonl`（会话事件、控制台操作、命令 start/result、文件传输与破坏性文件操作的 start/result），写盘并 fsync 后才回 ack；未确认时 host 暂停执行命令与文件传输，断线中断的记录记为「结果未知」。relay 正常停机时按 `relay-shutdown` 关闭全部会话，重启时把上一进程遗留的 running 记录结算为 unknown、未关闭会话记 `relay-restart`。各类记录的字段、文件操作口径与已知边界见下文「审计记录」；用户机本地零残留。
 
 ## 审计记录
@@ -62,15 +62,15 @@ flowchart LR
 
 ## 配置
 
-服务端（`cmd/server`，flag 与环境变量等价）：
+服务端（`cmd/server`，配置走 flag 与环境变量；管理员口令只从环境变量读取）：
 
 | flag | 环境变量 | 默认 | 说明 |
 | --- | --- | --- | --- |
 | `--port` | `PORT` | 8080 | 明文 HTTP/WS 监听端口 |
 | `--external-url` | `QUICKRELAY_EXTERNAL_URL` | 必填 | 对外基地址，用于生成远程链接；`https://` 时控制台 cookie 带 Secure，`http://` 仅建议内网使用 |
-| `--admin-password` | `ADMIN_PASSWORD` | 必填 | 控制台管理员口令（argon2id 校验） |
+| — | `ADMIN_PASSWORD` | 必填 | 控制台管理员口令（argon2id 校验）。只从环境变量读取，没有同名 flag，避免口令出现在 `ps` 的命令行里 |
 | `--downloads-dir` | `QUICKRELAY_DOWNLOADS_DIR` | 空 | 客户端二进制目录，提供下载页与 SHA-256 |
-| `--data-dir` | `QUICKRELAY_DATA_DIR` | `data` | 审计 JSON Lines 落盘目录 |
+| `--data-dir` | `QUICKRELAY_DATA_DIR` | `data` | 审计 JSON Lines 落盘目录。不存在时以 0700 创建；已存在时启动收紧到 0700，只改目录本身，不递归改里面的文件 |
 | `--session-ttl` | | 30m | 会话寿命，从批准时刻起算，到期自动拆除 |
 | `--token-ttl` | | 5m | 一次性令牌有效期，且不超过会话剩余期限 |
 | `--code-ttl` | | 10m | 配对码有效期；过期后 pending 会话被回收 |
@@ -85,6 +85,8 @@ flowchart LR
 
 配置优先级：显式给出的 flag 优先，且不再解析对应环境变量（环境变量写错也不影响显式 flag）；未给 flag 时读同名 `QUICKRELAY_*` 环境变量；都没给用默认值。实际生效的值非法（如 `--max-pending 0`、时长缺单位、环境变量不是整数）会直接启动失败，不会静默退回默认值。
 
+实例内存最低建议 256 MiB：控制台登录的 argon2id 单次工作区 32 MiB、在途上限 2（哈希状态上限 64 MiB，不是进程峰值）；20 个并发错误口令下进程峰值实测约 150–190 MiB（linux/amd64 容器，192 MiB 限制下七次采样 151.7–186.1 MiB）。192 MiB 实例可用但余量很小，需自行压测确认；128 MiB 实例必须设 `GOMEMLIMIT=64MiB`（实测峰值约 85 MiB）并复测。控制台请求由服务端限时 30 秒、请求体读超时 25 秒、表单体上限 64 KiB；`/dl/` 下载流豁免请求限时；前置反代仍应配置自己的并发连接数与超时。
+
 用户机（`cmd/host`）：正式产物用构建期 `-ldflags` 烧录服务端地址；`--print-server` 打印烧录值，`--server` 或 `QUICKRELAY_SERVER` 只用于调试覆盖，两者都没有时退出码 2。`--session-ttl`（默认 30m）是 relay 未给 deadline 时的兜底。`--audit-timeout` 默认 10s：新命令/传输最多等这么久让前一条审计结果落盘确认（连续下发时 ack 可能仍在途中），等待超时只拒绝本次操作、不暂停会话；准入等待与 start ack 两段各约 `--audit-timeout`，控制帧写入本身另有 10s 上限，理论最坏约 2×`--audit-timeout` + 10s（默认约 30s）；只有 ack 超时或审计通道失败才暂停命令与文件传输。`--wake-budget` 控制初始注册退避重试的总预算（默认 0 表示使用内置 90s），PaaS 冷启动较慢时可显式调大，调小则更快失败退出。macOS/Linux 非 root 时通过 `sudo` 重启自身；Windows 发布产物内置 `requireAdministrator` manifest，双击即弹 UAC，没有运行时提权兜底。
 
 Agent（`cmd/agent`）：`agent connect <远程链接> [--fresh]`，链接只在本地解析，令牌不进 URI；解析失败、token 被拒或 host key 不匹配时在执行任何命令前终止，前两类以退出码 2 结束。
@@ -94,7 +96,7 @@ Agent（`cmd/agent`）：`agent connect <远程链接> [--fresh]`，链接只在
 - 反目标（本项目不做）：加壳、混淆、隐藏进程、注入、写注册表持久化、装系统服务、静默自启动。
 - 限速与握手预算按入口与来源分开计数：`/ws/host` 与 `/ws/agent` 的在途握手预算各自独立，一个入口被半开连接打满不会让另一个入口 429；来源地址默认取连接对端，只有显式开启 `--trusted-proxy-header` 才信任反代写入的转发头（默认部署方式见「配置」与 `docs/deploy-*.md`）。
 - 日志不得出现配对码、token 或远程链接明文，只记 SHA-256 指纹前 8 字节。
-- 配对码与远程链接均一次性；重放、过期、伪造都会被拒绝。未登录无法批准会话或查看下载清单；`/dl` 分享链接按设计公开，只提供清单内的文件名，并做白名单与穿越防护。
+- 配对码与远程链接均一次性；重放、过期、伪造都会被拒绝。控制台待接入列表不显示配对码，运维必须向用户索取其窗口上的码后再批准。未登录无法批准会话或查看下载清单；`/dl` 分享链接按设计公开，只提供清单内的文件名，并做白名单与穿越防护。
 - host 只接受控制台批准的 Agent 公钥，SSH host key 是启动时生成的临时密钥；agent 只认 relay 在 `ready` 帧转发的 host 公钥。
 - 控制面（配对码、机器名、审计文本、公钥）对边缘/服务端可见，数据面加密只在正常转发时成立；完整边界见 [`docs/threat-model.md`](docs/threat-model.md)。
 - 发布二进制不做代码签名，release 工作流预留可选签名步骤槽位；无签名前提下的误报对策见 `docs/2026-12-15-remote-ops-tunnel-design.md`。

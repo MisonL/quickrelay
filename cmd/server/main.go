@@ -25,48 +25,77 @@ import (
 	"github.com/MisonL/quickrelay/internal/relay"
 )
 
-func main() {
+type serverOptions struct {
+	port                   int
+	externalURL            string
+	adminPassword          string
+	downloadsDir           string
+	dataDir                string
+	sessionTTL             time.Duration
+	tokenTTL               time.Duration
+	codeTTL                time.Duration
+	trustedProxy           string
+	handshakeTimeout       time.Duration
+	maxInflightHandshakes  int
+	maxHandshakesPerSource int
+	registerBurst          int
+	registerRefill         time.Duration
+	maxPending             int
+	maxAuthFailures        int
+}
+
+// newServerFlagSet registers the server flags in a fresh set so tests can
+// assert the administrator password has no flag at all. The password itself
+// is env-only: a flag would put it in the process command line, where every
+// local user can read it with ps.
+func newServerFlagSet() (*flag.FlagSet, *serverOptions) {
+	opts := &serverOptions{adminPassword: os.Getenv("ADMIN_PASSWORD")}
 	defaultPort := 8080
 	if raw := os.Getenv("PORT"); raw != "" {
 		if p, err := strconv.Atoi(raw); err == nil {
 			defaultPort = p
 		}
 	}
-	port := flag.Int("port", defaultPort, "plain HTTP/WS listen port (TLS is terminated by the edge)")
-	externalURL := flag.String("external-url", os.Getenv("QUICKRELAY_EXTERNAL_URL"), "public base URL used in remote links, e.g. https://relay.example.com")
-	adminPassword := flag.String("admin-password", os.Getenv("ADMIN_PASSWORD"), "console administrator password (or ADMIN_PASSWORD)")
-	downloadsDir := flag.String("downloads-dir", os.Getenv("QUICKRELAY_DOWNLOADS_DIR"), "directory with host/agent binaries served by the download page")
-	dataDir := flag.String("data-dir", envOr("QUICKRELAY_DATA_DIR", "data"), "directory for the persisted audit log")
-	sessionTTL := flag.Duration("session-ttl", 30*time.Minute, "session lifetime before automatic teardown")
-	tokenTTL := flag.Duration("token-ttl", 5*time.Minute, "one-time remote link token lifetime")
-	codeTTL := flag.Duration("code-ttl", 10*time.Minute, "pairing-code validity before a pending session expires")
+	fs := flag.NewFlagSet("quickrelay-server", flag.ExitOnError)
+	fs.IntVar(&opts.port, "port", defaultPort, "plain HTTP/WS listen port (TLS is terminated by the edge)")
+	fs.StringVar(&opts.externalURL, "external-url", os.Getenv("QUICKRELAY_EXTERNAL_URL"), "public base URL used in remote links, e.g. https://relay.example.com")
+	fs.StringVar(&opts.downloadsDir, "downloads-dir", os.Getenv("QUICKRELAY_DOWNLOADS_DIR"), "directory with host/agent binaries served by the download page")
+	fs.StringVar(&opts.dataDir, "data-dir", envOr("QUICKRELAY_DATA_DIR", "data"), "directory for the persisted audit log")
+	fs.DurationVar(&opts.sessionTTL, "session-ttl", 30*time.Minute, "session lifetime before automatic teardown")
+	fs.DurationVar(&opts.tokenTTL, "token-ttl", 5*time.Minute, "one-time remote link token lifetime")
+	fs.DurationVar(&opts.codeTTL, "code-ttl", 10*time.Minute, "pairing-code validity before a pending session expires")
 	// The trusted header keeps its plain environment default: an empty value
 	// there means "do not trust any forwarded header", which must stay
 	// distinguishable from "unset".
-	trustedProxy := flag.String("trusted-proxy-header", os.Getenv("QUICKRELAY_TRUSTED_PROXY_HEADER"), "optional header carrying the real client IP behind a trusted proxy; empty ignores forwarded headers")
-	handshakeTimeout := flag.Duration("handshake-timeout", relay.DefaultHandshakeTimeout, "first-frame handshake timeout for host/agent registrations (QUICKRELAY_HANDSHAKE_TIMEOUT)")
-	maxInflightHandshakes := flag.Int("max-inflight-handshakes", relay.DefaultMaxInflightHandshakes, "global cap on upgrades awaiting their first frame, counted per endpoint (QUICKRELAY_MAX_INFLIGHT_HANDSHAKES)")
-	maxHandshakesPerSource := flag.Int("max-handshakes-per-source", relay.DefaultMaxHandshakesPerSource, "per-source cap on upgrades awaiting their first frame, counted per endpoint (QUICKRELAY_MAX_HANDSHAKES_PER_SOURCE)")
-	registerBurst := flag.Int("register-burst", relay.DefaultRegisterBurst, "per-source registration token bucket size (QUICKRELAY_REGISTER_BURST)")
-	registerRefill := flag.Duration("register-refill", relay.DefaultRegisterRefill, "time to regain one registration token (QUICKRELAY_REGISTER_REFILL)")
-	maxPending := flag.Int("max-pending", relay.DefaultMaxPendingSessions, "cap on sessions waiting for approval (QUICKRELAY_MAX_PENDING)")
-	maxAuthFailures := flag.Int("max-auth-failures", relay.DefaultAuthBurst, "per-source agent authentication failures allowed per minute (QUICKRELAY_MAX_AUTH_FAILURES)")
-	flag.Parse()
+	fs.StringVar(&opts.trustedProxy, "trusted-proxy-header", os.Getenv("QUICKRELAY_TRUSTED_PROXY_HEADER"), "optional header carrying the real client IP behind a trusted proxy; empty ignores forwarded headers")
+	fs.DurationVar(&opts.handshakeTimeout, "handshake-timeout", relay.DefaultHandshakeTimeout, "first-frame handshake timeout for host/agent registrations (QUICKRELAY_HANDSHAKE_TIMEOUT)")
+	fs.IntVar(&opts.maxInflightHandshakes, "max-inflight-handshakes", relay.DefaultMaxInflightHandshakes, "global cap on upgrades awaiting their first frame, counted per endpoint (QUICKRELAY_MAX_INFLIGHT_HANDSHAKES)")
+	fs.IntVar(&opts.maxHandshakesPerSource, "max-handshakes-per-source", relay.DefaultMaxHandshakesPerSource, "per-source cap on upgrades awaiting their first frame, counted per endpoint (QUICKRELAY_MAX_HANDSHAKES_PER_SOURCE)")
+	fs.IntVar(&opts.registerBurst, "register-burst", relay.DefaultRegisterBurst, "per-source registration token bucket size (QUICKRELAY_REGISTER_BURST)")
+	fs.DurationVar(&opts.registerRefill, "register-refill", relay.DefaultRegisterRefill, "time to regain one registration token (QUICKRELAY_REGISTER_REFILL)")
+	fs.IntVar(&opts.maxPending, "max-pending", relay.DefaultMaxPendingSessions, "cap on sessions waiting for approval (QUICKRELAY_MAX_PENDING)")
+	fs.IntVar(&opts.maxAuthFailures, "max-auth-failures", relay.DefaultAuthBurst, "per-source agent authentication failures allowed per minute (QUICKRELAY_MAX_AUTH_FAILURES)")
+	return fs, opts
+}
+
+func main() {
+	fs, opts := newServerFlagSet()
+	fs.Parse(os.Args[1:])
 
 	// An explicitly given flag wins outright: its environment variable is not
 	// even parsed, so a stale malformed variable cannot block a valid command
 	// line. Otherwise env applies, then the flag default (the documented
 	// value).
 	explicit := make(map[string]bool)
-	flag.Visit(func(f *flag.Flag) { explicit[f.Name] = true })
+	fs.Visit(func(f *flag.Flag) { explicit[f.Name] = true })
 	limits, err := resolveLimits(serverLimits{
-		handshakeTimeout:       *handshakeTimeout,
-		maxInflightHandshakes:  *maxInflightHandshakes,
-		maxHandshakesPerSource: *maxHandshakesPerSource,
-		registerBurst:          *registerBurst,
-		registerRefill:         *registerRefill,
-		maxPending:             *maxPending,
-		maxAuthFailures:        *maxAuthFailures,
+		handshakeTimeout:       opts.handshakeTimeout,
+		maxInflightHandshakes:  opts.maxInflightHandshakes,
+		maxHandshakesPerSource: opts.maxHandshakesPerSource,
+		registerBurst:          opts.registerBurst,
+		registerRefill:         opts.registerRefill,
+		maxPending:             opts.maxPending,
+		maxAuthFailures:        opts.maxAuthFailures,
 	}, explicit, os.Getenv)
 	if err != nil {
 		fatal("server: " + err.Error())
@@ -75,26 +104,26 @@ func main() {
 		fatal("server: " + err.Error())
 	}
 
-	if *externalURL == "" {
+	if opts.externalURL == "" {
 		fatal("server: --external-url or QUICKRELAY_EXTERNAL_URL is required")
 	}
-	if err := validateExternalURL(*externalURL); err != nil {
+	if err := validateExternalURL(opts.externalURL); err != nil {
 		fatal("server: invalid --external-url: " + err.Error())
 	}
-	if *adminPassword == "" {
-		fatal("server: --admin-password or ADMIN_PASSWORD is required")
+	if opts.adminPassword == "" {
+		fatal("server: ADMIN_PASSWORD is required")
 	}
-	if err := os.MkdirAll(*dataDir, 0o700); err != nil {
-		fatal("server: create data directory: " + err.Error())
+	if err := prepareDataDir(opts.dataDir); err != nil {
+		fatal("server: " + err.Error())
 	}
 
-	logger := startupLogger(*trustedProxy, os.Stdout)
-	audit, err := console.OpenAuditLog(filepath.Join(*dataDir, "audit.jsonl"), nil)
+	logger := startupLogger(opts.trustedProxy, os.Stdout)
+	audit, err := console.OpenAuditLog(filepath.Join(opts.dataDir, "audit.jsonl"), nil)
 	if err != nil {
 		fatal("server: " + err.Error())
 	}
-	st := relay.NewStore(newRelayConfig(*sessionTTL, *tokenTTL, *codeTTL,
-		strings.TrimRight(*externalURL, "/"), limits, audit.OnSessionEvent))
+	st := relay.NewStore(newRelayConfig(opts.sessionTTL, opts.tokenTTL, opts.codeTTL,
+		strings.TrimRight(opts.externalURL, "/"), limits, audit.OnSessionEvent))
 	audit.SetStore(st)
 	// The store's janitor also drives the audit retention sweep, so per-session
 	// command and transfer tables stop growing with closed sessions.
@@ -102,31 +131,27 @@ func main() {
 	defer st.Stop()
 	defer audit.Close()
 
-	wsHandler := relay.NewHandlerConfig(st, handlerConfig(audit, *trustedProxy, limits))
+	wsHandler := relay.NewHandlerConfig(st, handlerConfig(audit, opts.trustedProxy, limits))
 	webConsole := console.NewMux(st, audit, console.AuthConfig{
-		Password:           *adminPassword,
-		TrustedProxyHeader: *trustedProxy,
+		Password:           opts.adminPassword,
+		TrustedProxyHeader: opts.trustedProxy,
 	})
 	webConsole.SetEventSink(audit)
 	webConsole.SetLogger(logger)
-	if *downloadsDir != "" {
-		if err := webConsole.EnableDownloads(*downloadsDir); err != nil {
+	if opts.downloadsDir != "" {
+		if err := webConsole.EnableDownloads(opts.downloadsDir); err != nil {
 			fatal("server: scan downloads directory: " + err.Error())
 		}
 	}
 
-	root := newRootHandler(wsHandler, webConsole)
+	root := console.SecurityHeaders(newRootHandler(wsHandler, webConsole), webConsole.Secure())
 
-	server := &http.Server{
-		Addr:              net.JoinHostPort("", strconv.Itoa(*port)),
-		Handler:           root,
-		ReadHeaderTimeout: 10 * time.Second,
-	}
+	server := newHTTPServer(net.JoinHostPort("", strconv.Itoa(opts.port)), root)
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
 	go func() {
-		logger.Printf("listening on :%d external URL %s", *port, *externalURL)
+		logger.Printf("listening on :%d external URL %s", opts.port, opts.externalURL)
 		if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			logger.Printf("http server error: %v", err)
 			stop()
@@ -417,12 +442,94 @@ func fatal(msg string) {
 	os.Exit(1)
 }
 
+const (
+	// serverReadHeaderTimeout bounds the request-header read, which is the
+	// slow-header defense; WebSocket reads after the upgrade set their own
+	// deadlines.
+	serverReadHeaderTimeout = 10 * time.Second
+	// serverIdleTimeout closes idle keep-alive connections. It does not apply
+	// to upgraded WebSocket connections, so long-lived tunnels are unaffected.
+	serverIdleTimeout = 120 * time.Second
+	// consoleRequestTimeout bounds a non-WebSocket console request. Download
+	// responses stream file bodies and are exempt: buffering a binary behind
+	// TimeoutHandler would hold the whole file in memory.
+	consoleRequestTimeout = 30 * time.Second
+	// consoleReadTimeout bounds reading a console request body. It is shorter
+	// than the request timeout so a client that sends headers and stalls the
+	// body is cut by the socket read deadline before TimeoutHandler has to
+	// wait for the body to drain.
+	consoleReadTimeout = 25 * time.Second
+)
+
+// newHTTPServer builds the production HTTP server with the timeouts the relay
+// relies on. WriteTimeout is deliberately absent: it would cut long-lived
+// WebSocket streams instead of only holding a handler to a deadline.
+func newHTTPServer(addr string, handler http.Handler) *http.Server {
+	return &http.Server{
+		Addr:              addr,
+		Handler:           handler,
+		ReadHeaderTimeout: serverReadHeaderTimeout,
+		IdleTimeout:       serverIdleTimeout,
+	}
+}
+
+// prepareDataDir creates the audit directory with owner-only permissions and
+// tightens an existing one. It changes only the directory itself, never its
+// contents: the operator may have placed readable backups or files there.
+func prepareDataDir(dir string) error {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("create data directory: %w", err)
+	}
+	info, err := os.Lstat(dir)
+	if err != nil {
+		return fmt.Errorf("inspect data directory: %w", err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("data directory %q is a symbolic link; refusing to change the target's permissions", dir)
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("data directory %q is not a directory", dir)
+	}
+	if err := os.Chmod(dir, 0o700); err != nil {
+		return fmt.Errorf("tighten data directory permissions: %w", err)
+	}
+	return nil
+}
+
 // newRootHandler wraps the production router so a raw traversal path under
 // /dl/ gets a 404 before ServeMux can clean it into a 307 redirect.
 func newRootHandler(wsHandler, webConsole http.Handler) http.Handler {
+	return newRootHandlerWithTimeouts(wsHandler, webConsole, consoleRequestTimeout, consoleReadTimeout)
+}
+
+func newRootHandlerWithTimeout(wsHandler, webConsole http.Handler, timeout time.Duration) http.Handler {
+	return newRootHandlerWithTimeouts(wsHandler, webConsole, timeout, consoleReadTimeout)
+}
+
+func newRootHandlerWithTimeouts(wsHandler, webConsole http.Handler, requestTimeout, readTimeout time.Duration) http.Handler {
+	timedConsole := http.TimeoutHandler(webConsole, requestTimeout, "请求超时，请重试")
+	// The read deadline is set only on console requests (not /ws or /dl):
+	// it bounds a stalled request body, and a hijacked WebSocket connection
+	// never sees this wrapper. Clearing it on return keeps a keep-alive
+	// connection usable for the next request.
+	readLimited := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rc := http.NewResponseController(w)
+		if err := rc.SetReadDeadline(time.Now().Add(readTimeout)); err == nil {
+			defer func() {
+				_ = rc.SetReadDeadline(time.Time{})
+			}()
+		}
+		timedConsole.ServeHTTP(w, r)
+	})
 	mux := http.NewServeMux()
 	mux.Handle("/ws/", wsHandler)
-	mux.Handle("/", webConsole)
+	mux.Handle("/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/dl/") {
+			webConsole.ServeHTTP(w, r)
+			return
+		}
+		readLimited.ServeHTTP(w, r)
+	}))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.URL.Path, "/dl/") && !console.ValidDownloadPath(r.URL.Path) {
 			http.NotFound(w, r)
