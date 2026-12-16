@@ -250,3 +250,64 @@ func TestClassifyServeEndStreamBackpressureIsNormalEnd(t *testing.T) {
 		t.Fatalf("stream-backpressure line = %q", end.line)
 	}
 }
+
+// settledReason returns a settle callback that yields reason after the bounded
+// wait, matching the read loop storing the close reason just after Serve
+// returns nil.
+func settledReason(reason error) func(time.Duration) error {
+	return func(time.Duration) error { return reason }
+}
+
+// TestClassifyServeEndSettledReadFailedIsConnectionFailure pins the settled
+// path: the relay sends FrameClose{read-failed} and closes the stream, so
+// Serve returns nil and the reason arrives through settled(). It is a
+// connection failure, not a normal end.
+func TestClassifyServeEndSettledReadFailedIsConnectionFailure(t *testing.T) {
+	end := classifyServeEnd(nil, nil, settledReason(&host.RelayCloseError{Reason: "read-failed"}))
+	if !end.stderr || end.code != 1 {
+		t.Fatalf("settled read-failed reported as stderr=%v code=%d, want stderr/1", end.stderr, end.code)
+	}
+	if !strings.Contains(end.line, "检查网络") {
+		t.Fatalf("settled read-failed line lacks a next-step hint: %q", end.line)
+	}
+}
+
+// TestClassifyServeEndSettledHeartbeatTimeoutIsConnectionFailure is the same
+// contract for a heartbeat timeout arriving through settled().
+func TestClassifyServeEndSettledHeartbeatTimeoutIsConnectionFailure(t *testing.T) {
+	end := classifyServeEnd(nil, nil, settledReason(&host.RelayCloseError{Reason: "heartbeat-timeout"}))
+	if !end.stderr || end.code != 1 {
+		t.Fatalf("settled heartbeat-timeout reported as stderr=%v code=%d, want stderr/1", end.stderr, end.code)
+	}
+	if !strings.Contains(end.line, "心跳超时") {
+		t.Fatalf("settled heartbeat-timeout line lacks the reason: %q", end.line)
+	}
+}
+
+// TestClassifyServeEndSettledConnectionLostIsFailure covers a transport drop
+// with no close frame: the read loop stores "host: relay connection lost: …"
+// and Serve returns nil. It stays a failure with a single host prefix.
+func TestClassifyServeEndSettledConnectionLostIsFailure(t *testing.T) {
+	lost := errors.New("host: relay connection lost: websocket: close 1006 (abnormal closure)")
+	end := classifyServeEnd(nil, nil, settledReason(lost))
+	if !end.stderr || end.code != 1 {
+		t.Fatalf("settled connection loss reported as stderr=%v code=%d, want stderr/1", end.stderr, end.code)
+	}
+	if end.line != lost.Error() {
+		t.Fatalf("settled connection loss line = %q, want %q", end.line, lost.Error())
+	}
+}
+
+// TestClassifyServeEndSettledNormalReasonsStayStdout keeps the normal-end
+// reasons on stdout/0 through the same settled path.
+func TestClassifyServeEndSettledNormalReasonsStayStdout(t *testing.T) {
+	cases := []string{"agent-quit", "agent-lost", "host-lost", "ttl", "code-expired", "relay-shutdown", "stream-backpressure", "control-overflow", "control-send-overflow"}
+	for _, reason := range cases {
+		t.Run(reason, func(t *testing.T) {
+			end := classifyServeEnd(nil, nil, settledReason(&host.RelayCloseError{Reason: reason}))
+			if end.stderr || end.code != 0 {
+				t.Fatalf("settled %s reported as stderr=%v code=%d, want stdout/0", reason, end.stderr, end.code)
+			}
+		})
+	}
+}

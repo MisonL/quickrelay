@@ -171,7 +171,11 @@ type serveEnd struct {
 // on stderr with exit 1. A signal (Ctrl-C) keeps the generic line and skips
 // the wait, so the process never stalls on exit. Only when the context is
 // still alive does it wait (bounded) for the read loop to settle, because
-// Serve can return before the relay's close reason lands.
+// Serve can return before the relay's close reason lands. A settled reason
+// follows the same exit-code policy as a direct error: the relay sends
+// FrameClose before closing the stream, so a connection failure
+// (heartbeat-timeout, read-failed, a lost relay connection) usually arrives
+// here rather than as Serve's return value.
 func classifyServeEnd(ctxErr, serveErr error, settled func(time.Duration) error) serveEnd {
 	if ctxErr == nil && host.IsSessionEnd(serveErr) {
 		return serveEnd{line: endLine(serveErr)}
@@ -187,6 +191,9 @@ func classifyServeEnd(ctxErr, serveErr error, settled func(time.Duration) error)
 	// context.Canceled, which must not leak into the user-facing line.
 	if errors.Is(reason, context.Canceled) {
 		reason = nil
+	}
+	if reason != nil && !host.IsSessionEnd(reason) {
+		return serveEnd{line: diagnosticLine(reason), stderr: true, code: 1}
 	}
 	return serveEnd{line: endLine(reason)}
 }
