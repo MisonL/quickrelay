@@ -2,6 +2,7 @@ package host
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -16,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -598,6 +600,44 @@ func TestSSHFreshExec(t *testing.T) {
 	}
 }
 
+// TestShellCommandNamesBackpressureTimeout pins the client-visible command
+// error at the sshd refusal: a command that waits out the admission
+// backpressure must report the wait bound and that the command did not run.
+// A live in-flight result would hard-pause the gate first, so the backpressure
+// wording is reachable on this path only while the relay control write stalls;
+// this drives the same response composition the client receives.
+func TestShellCommandNamesBackpressureTimeout(t *testing.T) {
+	conn, fc := newAuditTestConn()
+	gate := newAuditGate(conn, 40*time.Millisecond)
+	pendingResultFor(gate, auditKindCommand, 1)
+
+	svc := &sshService{
+		ctx:     context.Background(),
+		audit:   gate,
+		results: make(map[uint64]*requestRecord),
+	}
+	var out bytes.Buffer
+	enc := &jsonLineWriter{w: &out}
+	var sh *persistentShell
+	svc.handleShellRequest(enc, shellRequest{ID: 2, Cmd: "echo must-not-run"}, &sh,
+		func() error {
+			t.Fatal("the shell started despite the audit refusal")
+			return nil
+		}, new(atomic.Uint64))
+
+	var reply shellResponse
+	if err := json.Unmarshal(out.Bytes(), &reply); err != nil {
+		t.Fatalf("decode reply %q: %v", out.String(), err)
+	}
+	const want = "上一条审计结果在 40ms 内未落盘确认，命令未执行"
+	if reply.Error != want {
+		t.Fatalf("command error = %q, want %q", reply.Error, want)
+	}
+	if frames := fc.snapshot(); len(frames) != 0 {
+		t.Fatalf("start frame sent without the previous result confirmed: %+v", frames)
+	}
+}
+
 // TestSequentialOpsWaitForResultAck reproduces the 81.4 field report: an agent
 // issues exec, push and pull back to back. The command's result ack is still in
 // flight when the next transfer begins, and the transfer must wait for it
@@ -608,7 +648,7 @@ func TestSequentialOpsWaitForResultAck(t *testing.T) {
 	}
 	// This case alone uses a larger audit timeout: the test holds a result ack
 	// while the transfer waits, so slow scheduling must not turn the wait into
-	// a timeout. The other rigs keep the default 2s.
+	// a timeout. The other rigs explicitly use 2s; the production default is 10s.
 	rig := newSecureRigWith(t, time.Minute, Options{SFTP: SFTPSubsystem, AuditTimeout: 5 * time.Second})
 	client := dialSSHClient(t, rig)
 	shell := openShellOn(t, client)
