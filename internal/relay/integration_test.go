@@ -501,6 +501,12 @@ func TestEndToEndLargeCommandOutputCompletes(t *testing.T) {
 	if !strings.HasSuffix(strings.TrimRight(stdout, "\n"), "5000") {
 		t.Fatalf("seq output does not end at 5000")
 	}
+	// One short line per SSH write without host-side batching is what filled
+	// the relay's stream queue in the field; the response count is the
+	// end-to-end signal that the output crossed the channel in batches.
+	if responses := bytes.Count(out.Bytes(), []byte("\n")); responses > 500 {
+		t.Fatalf("seq 1 5000 arrived in %d response lines; host output is not batched", responses)
+	}
 	if session, ok := rig.store.Get(rig.host.SessionID()); !ok || session.State == relay.StateClosed {
 		t.Fatalf("session closed during large output (state=%q reason=%q)", session.State, session.CloseReason)
 	}

@@ -71,6 +71,14 @@ type outputLine struct {
 // flush timer. Closing stop releases a pump blocked on a send when the shell
 // is torn down; the channel is always closed so an err-only stream ends the
 // consumer's range as well.
+//
+// The handoff is unbuffered on purpose. A buffered queue of whole lines
+// multiplies the memory a stalled consumer can pin: with a depth of N, one
+// huge line costs N times its size (64 MiB of buffered text for a 1 MiB line,
+// gigabytes for a pathologically long one). Handing over one line at a time
+// bounds the pump to the single line it is trying to deliver — the minimum
+// that preserves line semantics — and the stalled reader backpressures the
+// shell process instead of growing host memory.
 type linePump struct {
 	ch   chan outputLine
 	stop chan struct{}
@@ -78,7 +86,7 @@ type linePump struct {
 }
 
 func startLinePump(r *bufio.Reader) *linePump {
-	p := &linePump{ch: make(chan outputLine, 64), stop: make(chan struct{})}
+	p := &linePump{ch: make(chan outputLine), stop: make(chan struct{})}
 	go func() {
 		defer close(p.ch)
 		for {

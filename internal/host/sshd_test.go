@@ -582,6 +582,59 @@ func TestSSHAuthenticationAndShell(t *testing.T) {
 	t.Fatalf("audit sink saw %d starts / %d results, want at least 8 each", starts, results)
 }
 
+// TestLinePumpHoldsAtMostOneLine pins the memory bound: with the consumer
+// stalled, the pump must stop reading the pipe after one line instead of
+// queueing a buffer depth of them. A depth of N multiplied the cost of a
+// single huge line by N; the unbuffered handoff keeps it at one line.
+func TestLinePumpHoldsAtMostOneLine(t *testing.T) {
+	const lineSize = 1 << 20
+	pr, pw := io.Pipe()
+	defer pr.Close()
+	pump := startLinePump(bufio.NewReader(pr))
+	defer pump.close()
+
+	var written atomic.Int64
+	go func() {
+		line := append(bytes.Repeat([]byte("x"), lineSize), '\n')
+		for i := 0; i < 64; i++ {
+			n, err := pw.Write(line)
+			written.Add(int64(n))
+			if err != nil {
+				return
+			}
+		}
+	}()
+
+	// Wait for the pump to consume the first line, then give a buffered queue
+	// time to fill up before measuring.
+	deadline := time.Now().Add(5 * time.Second)
+	for written.Load() < lineSize && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	time.Sleep(200 * time.Millisecond)
+
+	got := written.Load()
+	if got < lineSize {
+		t.Fatalf("linePump consumed %d bytes, want at least one line", got)
+	}
+	if got > 2*lineSize {
+		t.Fatalf("linePump consumed %d bytes with a stalled consumer, want at most one line (%d)", got, lineSize)
+	}
+
+	// The held line must still be delivered intact.
+	select {
+	case line, ok := <-pump.ch:
+		if !ok {
+			t.Fatal("linePump channel closed while a line was pending")
+		}
+		if len(line.data) != lineSize+1 {
+			t.Fatalf("delivered line = %d bytes, want %d", len(line.data), lineSize+1)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("pending line was never delivered")
+	}
+}
+
 // collect sends one command and accumulates its streamed stdout, the number
 // of response lines the host emitted, and the exit code. Response count is
 // what shows whether output was batched into larger SSH writes.
