@@ -303,7 +303,8 @@ sudo ss -ltnp | grep ':18080'         # 换成实际 --port；示例用 18080
   员），匿名持续提交错误口令可以维持这个状态；管理员可等待窗口（最长 5 分钟）或重启
   服务（计数在内存里）。按来源的锁只影响该来源。取舍详见
   [`threat-model.md`](threat-model.md)「登录失败预算的取舍」。
-- 持久 shell 中以后台方式（`&`）启动的进程，其后续输出会归到之后执行的命令；
+- 持久 shell 中以后台方式（`&`）启动的进程，其 stdout 会归到之后执行的命令；
+  stderr 只在命令执行期间归当前命令，空闲期到达会被丢弃。
   后台任务建议用 `--fresh`（连接级 `agent connect --fresh` 或 JSON 请求
   `"fresh":true`）或把输出重定向到文件。
 - host 在 Ubuntu 上以 root 运行；没有 UAC，也没有二次提权提示。POSIX 上非 root 启动

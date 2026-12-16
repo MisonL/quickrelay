@@ -207,20 +207,20 @@ func utcTime(t time.Time) string {
 	return t.UTC().Format("2006-01-02 15:04:05 UTC")
 }
 
-// tokenTTLText renders the configured one-time link lifetime for the console
-// page. The page must not claim a fixed 5-minute default when the server is
-// configured differently.
+// tokenTTLText renders the effective one-time link lifetime for the console
+// page: the token TTL capped by the session TTL. It says "最长" because a
+// reissued link near the session deadline expires even sooner.
 func tokenTTLText(d time.Duration) string {
 	if d <= 0 {
 		return "有效期以服务端配置为准"
 	}
 	if d%time.Minute == 0 {
-		return fmt.Sprintf("有效期 %d 分钟", int(d/time.Minute))
+		return fmt.Sprintf("有效期最长 %d 分钟", int(d/time.Minute))
 	}
 	if d%time.Second == 0 {
-		return fmt.Sprintf("有效期 %d 秒", int(d/time.Second))
+		return fmt.Sprintf("有效期最长 %d 秒", int(d/time.Second))
 	}
-	return "有效期 " + d.String()
+	return "有效期最长 " + d.String()
 }
 
 // platformLabel renders a host's GOOS/GOARCH pair in a readable platform
@@ -686,7 +686,7 @@ func (m *Mux) page(errMsg string) consolePage {
 		Pending:          m.store.Pending(),
 		Approved:         m.store.Approved(),
 		Active:           m.store.Active(),
-		TokenTTL:         tokenTTLText(m.store.TokenTTL()),
+		TokenTTL:         tokenTTLText(m.store.LinkTTL()),
 		Error:            errMsg,
 		DownloadsEnabled: m.DownloadsEnabled(),
 	}

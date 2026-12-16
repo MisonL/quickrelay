@@ -176,6 +176,8 @@ func TestParseConnectArgs(t *testing.T) {
 		{name: "dash dash then fresh is positional", args: []string{"--", link, "--fresh"}, wantErr: errExtraArgs},
 		{name: "extra positional", args: []string{link, "extra"}, wantErr: errExtraArgs},
 		{name: "missing link", args: nil, wantErr: errMissingLink},
+		{name: "empty link argument", args: []string{""}, wantErr: errMissingLink},
+		{name: "whitespace link argument", args: []string{"   "}, wantErr: errMissingLink},
 		{name: "unknown flag", args: []string{"--bogus", link}, wantAnyErr: true},
 	}
 	for _, tc := range cases {
@@ -264,5 +266,59 @@ func TestConnectRejectsExtraArguments(t *testing.T) {
 	}
 	if strings.Contains(stderr.String(), "synthetic") {
 		t.Fatal("error echoed the link argument")
+	}
+}
+
+// TestConnectFlagParseErrorDoesNotEchoValue covers P3: a malformed flag such
+// as --fresh=<link> must not echo the argument value (which can carry the
+// one-time token) to stderr; only a generic parse error and usage are shown.
+func TestConnectFlagParseErrorDoesNotEchoValue(t *testing.T) {
+	const secret = "SYNTHETICTOKENVALUE"
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"connect", "--fresh=https://relay.example.test/#token=" + secret}, strings.NewReader(""), &stdout, &stderr)
+	if code != 2 {
+		t.Fatalf("exit code = %d, want 2", code)
+	}
+	if strings.Contains(stderr.String(), secret) {
+		t.Fatal("flag parse error echoed the argument value")
+	}
+	if !strings.Contains(stderr.String(), "参数解析失败") {
+		t.Fatalf("stderr lacks the generic parse diagnostic: %q", stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "用法: agent connect") {
+		t.Fatalf("stderr lacks usage after a parse error: %q", stderr.String())
+	}
+}
+
+// TestConnectHelpPrintsUsage pins that `connect -h` still prints the usage
+// text after the flag set output was silenced.
+func TestConnectHelpPrintsUsage(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"connect", "-h"}, strings.NewReader(""), &stdout, &stderr)
+	if code != 2 {
+		t.Fatalf("exit code = %d, want 2", code)
+	}
+	if !strings.Contains(stderr.String(), "用法: agent connect") {
+		t.Fatalf("connect -h did not print usage: %q", stderr.String())
+	}
+}
+
+// TestConnectEmptyLinkReportsMissing covers P3: an empty positional argument
+// is reported as a missing remote link with usage, not as an English invalid
+// link error.
+func TestConnectEmptyLinkReportsMissing(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"connect", ""}, strings.NewReader(""), &stdout, &stderr)
+	if code != 2 {
+		t.Fatalf("exit code = %d, want 2", code)
+	}
+	if !strings.Contains(stderr.String(), "agent: 缺少远程链接") {
+		t.Fatalf("stderr lacks the missing-link diagnostic: %q", stderr.String())
+	}
+	if strings.Contains(stderr.String(), "invalid remote link") {
+		t.Fatalf("empty link fell through to the invalid-link error: %q", stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "用法: agent connect") {
+		t.Fatalf("stderr lacks usage after a missing link: %q", stderr.String())
 	}
 }

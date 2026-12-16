@@ -1179,3 +1179,30 @@ func TestWaitCloseSubscribersWaitsForSessionEvents(t *testing.T) {
 		})
 	}
 }
+
+// TestLinkTTLCappedBySessionTTL pins the effective link lifetime: the token
+// TTL capped by the session TTL, matching Approve/IssueNewLink's
+// earliest(now+TokenTTL, deadline).
+func TestLinkTTLCappedBySessionTTL(t *testing.T) {
+	cases := []struct {
+		name       string
+		sessionTTL time.Duration
+		tokenTTL   time.Duration
+		want       time.Duration
+	}{
+		{"token shorter", 10 * time.Minute, 5 * time.Minute, 5 * time.Minute},
+		{"session shorter", 3 * time.Minute, 7 * time.Minute, 3 * time.Minute},
+		{"equal", 5 * time.Minute, 5 * time.Minute, 5 * time.Minute},
+		{"no token ttl", time.Minute, 0, 0},
+		{"no session ttl", 0, 5 * time.Minute, 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			st := NewStore(Config{SessionTTL: tc.sessionTTL, TokenTTL: tc.tokenTTL})
+			defer st.Stop()
+			if got := st.LinkTTL(); got != tc.want {
+				t.Fatalf("LinkTTL() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}

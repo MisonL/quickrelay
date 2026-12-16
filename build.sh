@@ -42,23 +42,38 @@ GOVERSIONINFO_VERSION=v1.4.0
 rm -rf "$OUT"
 mkdir -p "$OUT"
 
+# RAW_VERSION is the version without a leading "v" (git tags are vX.Y.Z). The
+# Windows version resource and the -ldflags host.Version both use it so the
+# exe metadata and the reported version agree. release.yml already strips the
+# tag prefix; this also normalizes a direct `--version v1.2.3`.
+RAW_VERSION="${VERSION#v}"
+
 SYSO="cmd/host/versioninfo_windows_amd64.syso"
-VERSIONINFO_TMP="$(mktemp "${TMPDIR:-/tmp}/quickrelay-versioninfo.XXXXXX.json")"
+# Keep the X's at the end: BSD/macOS mktemp does not randomize a template with
+# a suffix after XXXXXX, so a second run (or a concurrent one) would hit the
+# same literal path and fail with "File exists".
+VERSIONINFO_TMP="$(mktemp "${TMPDIR:-/tmp}/quickrelay-versioninfo.XXXXXX")"
 trap 'rm -f "$SYSO" "$VERSIONINFO_TMP"' EXIT
 
-# The Windows version resource is generated from VERSION (a git tag or
-# --version value) instead of the fixed numbers in build/versioninfo.json, so
-# the exe metadata matches the -ldflags Version. The checked-in file stays the
-# template; the generated copy is temporary and never committed.
-VERSIONINFO_CHECK=""
-if command -v goversioninfo >/dev/null 2>&1 || go install "github.com/josephspurrier/goversioninfo/cmd/goversioninfo@${GOVERSIONINFO_VERSION}"; then
-  VERSIONINFO_CHECK="$(python3 - "$VERSION" build/versioninfo.json "$VERSIONINFO_TMP" <<'PY'
+# The Windows manifest and version resource are required for the Windows host
+# artifact; goversioninfo cannot be skipped, so a missing or uninstallable
+# tool fails here with the real cause instead of a later manifest check.
+if ! command -v goversioninfo >/dev/null 2>&1; then
+  if ! go install "github.com/josephspurrier/goversioninfo/cmd/goversioninfo@${GOVERSIONINFO_VERSION}"; then
+    echo "build.sh: goversioninfo is required to generate the Windows manifest and version resource; install github.com/josephspurrier/goversioninfo/cmd/goversioninfo@${GOVERSIONINFO_VERSION} and retry" >&2
+    exit 1
+  fi
+fi
+
+# The version resource is generated from RAW_VERSION instead of the fixed
+# numbers in build/versioninfo.json. The checked-in file stays the template;
+# the generated copy is temporary and never committed.
+VERSIONINFO_CHECK="$(python3 - "$RAW_VERSION" build/versioninfo.json "$VERSIONINFO_TMP" <<'PY'
 import json, re, sys
-version, template, out = sys.argv[1], sys.argv[2], sys.argv[3]
-raw = version[1:] if version.startswith("v") else version
+raw, template, out = sys.argv[1], sys.argv[2], sys.argv[3]
 m = re.match(r"^(\d+)\.(\d+)\.(\d+)", raw)
 if not m:
-    raise SystemExit(f"version must start with MAJOR.MINOR.PATCH: {version!r}")
+    raise SystemExit(f"version must start with MAJOR.MINOR.PATCH (no leading v): {raw!r}")
 major, minor, patch = (int(part) for part in m.groups())
 fixed = {"Major": major, "Minor": minor, "Patch": patch, "Build": 0}
 with open(template, encoding="utf-8") as f:
@@ -73,13 +88,10 @@ with open(out, "w", encoding="utf-8") as f:
 print(raw)
 PY
 )"
-  echo "versioninfo: ${VERSIONINFO_CHECK}"
-  goversioninfo -64 -o "$SYSO" -manifest build/windows-manifest.xml "$VERSIONINFO_TMP"
-else
-  echo "warning: goversioninfo unavailable; skipping the Windows version resource" >&2
-fi
+echo "versioninfo: ${VERSIONINFO_CHECK}"
+goversioninfo -64 -o "$SYSO" -manifest build/windows-manifest.xml "$VERSIONINFO_TMP"
 
-LDFLAGS="-s -w -X github.com/MisonL/quickrelay/internal/host.Version=${VERSION}"
+LDFLAGS="-s -w -X github.com/MisonL/quickrelay/internal/host.Version=${RAW_VERSION}"
 if [ -n "$SERVER_URL" ]; then
   LDFLAGS="$LDFLAGS -X github.com/MisonL/quickrelay/internal/host.DefaultServerURL=${SERVER_URL}"
 fi
@@ -109,10 +121,10 @@ build linux   arm64 ./cmd/agent "agent_linux_arm64${suffix}"
 
 build linux amd64 ./cmd/server "server_linux_amd64${suffix}"
 
-# Verify the Windows UAC manifest with a UTF-16LE aware scan. Plain
-# "strings | grep" misses the resource because it is stored as UTF-16LE. When
-# the version resource was generated above, also verify the exe carries the
-# same VERSION string.
+# Verify the Windows UAC manifest and version resource with a UTF-16LE aware
+# scan. Plain "strings | grep" misses the resources because they are stored as
+# UTF-16LE. The version check requires the exact RAW_VERSION string in UTF-16LE
+# (an ASCII hit would only prove -ldflags, not the resource).
 WINDOWS_HOST="${OUT}/host_windows_amd64${suffix}.exe"
 if [ -f "$WINDOWS_HOST" ]; then
   python3 - "$WINDOWS_HOST" "$VERSIONINFO_CHECK" <<'PY'
@@ -123,13 +135,11 @@ for needle in needles:
     utf16 = needle.encode("utf-16le")
     if utf16 not in raw and needle.encode() not in raw:
         raise SystemExit(f"manifest check failed: {needle} not found in {sys.argv[1]}")
-if len(sys.argv) > 2 and sys.argv[2]:
-    version = sys.argv[2]
-    # The resource stores StringFileInfo as UTF-16LE. Do not accept an ASCII
-    # match: -ldflags already embeds the same version string in the Go binary,
-    # so an ASCII hit would pass even when the resource still has 0.0.1.
-    if version.encode("utf-16le") not in raw:
-        raise SystemExit(f"version check failed: {version} not found as UTF-16LE in {sys.argv[1]}")
+if len(sys.argv) < 3 or not sys.argv[2]:
+    raise SystemExit(f"version check failed: no expected version for {sys.argv[1]}")
+version = sys.argv[2]
+if version.encode("utf-16le") not in raw:
+    raise SystemExit(f"version check failed: {version} not found as UTF-16LE in {sys.argv[1]}")
 PY
 fi
 

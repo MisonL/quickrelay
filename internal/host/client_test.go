@@ -10,7 +10,6 @@ import (
 	"os"
 	"strings"
 	"sync"
-	"syscall"
 	"testing"
 	"time"
 
@@ -294,7 +293,7 @@ func TestConnectRefusedFailsFast(t *testing.T) {
 }
 
 func TestDialFailureClassification(t *testing.T) {
-	refused := &net.OpError{Op: "dial", Net: "tcp", Err: &os.SyscallError{Syscall: "connect", Err: syscall.ECONNREFUSED}}
+	refused := &net.OpError{Op: "dial", Net: "tcp", Err: &os.SyscallError{Syscall: "connect", Err: testConnRefusedErr()}}
 	var permanent *permanentConnectError
 	if err := dialFailure(refused, nil); !errors.As(err, &permanent) {
 		t.Fatalf("ECONNREFUSED classified as transient: %v", err)

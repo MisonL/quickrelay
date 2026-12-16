@@ -18,7 +18,6 @@ import (
 	"runtime"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/coder/websocket"
@@ -260,7 +259,7 @@ func (e *permanentConnectError) Unwrap() error { return e.err }
 // and other transient failures stay retryable so PaaS cold starts are covered
 // by the wake budget; permanent failures fail fast.
 func dialFailure(err error, resp *http.Response) error {
-	if errors.Is(err, syscall.ECONNREFUSED) {
+	if isConnRefused(err) {
 		return &permanentConnectError{
 			hint: "服务端拒绝连接（服务未启动或地址、端口不对），不再重试",
 			err:  err,

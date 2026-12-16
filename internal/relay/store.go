@@ -223,10 +223,23 @@ func (s *Store) ClosedRetention() time.Duration {
 	return s.cfg.ClosedRetention
 }
 
-// TokenTTL returns the configured one-time remote link lifetime so the console
-// can render the real validity instead of a hard-coded default.
-func (s *Store) TokenTTL() time.Duration {
-	return s.cfg.TokenTTL
+// LinkTTL returns the effective lifetime of a one-time remote link issued
+// now: the token TTL capped by the session TTL, because a token never outlives
+// its session (Approve and IssueNewLink use earliest(now+TokenTTL, deadline)).
+// The console renders this instead of the raw TokenTTL.
+func (s *Store) LinkTTL() time.Duration {
+	tokenTTL := s.cfg.TokenTTL
+	if tokenTTL <= 0 {
+		return tokenTTL
+	}
+	sessionTTL := s.cfg.SessionTTL
+	if sessionTTL <= 0 {
+		return 0
+	}
+	if sessionTTL < tokenTTL {
+		return sessionTTL
+	}
+	return tokenTTL
 }
 
 // Stop ends the expiry janitor. The store remains readable.

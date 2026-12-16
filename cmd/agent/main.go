@@ -68,6 +68,9 @@ func parseConnectArgs(fs *flag.FlagSet, args []string) (string, error) {
 	case 0:
 		return "", errMissingLink
 	case 1:
+		if strings.TrimSpace(fs.Arg(0)) == "" {
+			return "", errMissingLink
+		}
 		return fs.Arg(0), nil
 	default:
 		return "", errExtraArgs
@@ -109,12 +112,21 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	switch args[0] {
 	case "connect":
 		fs := flag.NewFlagSet("connect", flag.ContinueOnError)
-		fs.SetOutput(stderr)
+		// The flag package's own parse errors can echo the offending value
+		// (for example --fresh=<link> echoes the whole link, token included),
+		// so its output is discarded and only generic diagnostics are printed.
+		fs.SetOutput(io.Discard)
 		fresh := fs.Bool("fresh", false, "所有 exec 使用一次性进程，而不是持久 shell")
 		link, err := parseConnectArgs(fs, args[1:])
 		if err != nil {
-			if errors.Is(err, errMissingLink) || errors.Is(err, errExtraArgs) {
+			switch {
+			case errors.Is(err, flag.ErrHelp):
+				fmt.Fprint(stderr, usage)
+			case errors.Is(err, errMissingLink), errors.Is(err, errExtraArgs):
 				fmt.Fprintln(stderr, err)
+				fmt.Fprint(stderr, usage)
+			default:
+				fmt.Fprintln(stderr, "agent: 参数解析失败，请检查 --fresh 的写法")
 				fmt.Fprint(stderr, usage)
 			}
 			return 2

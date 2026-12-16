@@ -93,9 +93,15 @@ func newConsoleRigServer(t *testing.T, clock *fakeClock, auth AuthConfig, extern
 // lifetime so page rendering can be checked against the configured value.
 func newConsoleRigTokenTTL(t *testing.T, tokenTTL time.Duration) *consoleRig {
 	t.Helper()
+	return newConsoleRigTTLs(t, time.Hour, tokenTTL)
+}
+
+// newConsoleRigTTLs builds a console rig with explicit session and token TTLs.
+func newConsoleRigTTLs(t *testing.T, sessionTTL, tokenTTL time.Duration) *consoleRig {
+	t.Helper()
 	clock := newFakeClock()
 	st := relay.NewStore(relay.Config{
-		SessionTTL:    time.Hour,
+		SessionTTL:    sessionTTL,
 		TokenTTL:      tokenTTL,
 		ExternalURL:   consoleExternalURL,
 		RegisterBurst: 100,
@@ -1540,7 +1546,7 @@ func TestConsoleLinkValidityFollowsTokenTTL(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("approve status = %d, want 200", resp.StatusCode)
 	}
-	if !strings.Contains(page, "有效期 7 分钟") {
+	if !strings.Contains(page, "有效期最长 7 分钟") {
 		t.Fatalf("console page missing configured token TTL: %s", redactedPage(page))
 	}
 	if strings.Contains(page, "默认 5 分钟") {
@@ -1553,8 +1559,8 @@ func TestTokenTTLText(t *testing.T) {
 		in   time.Duration
 		want string
 	}{
-		{5 * time.Minute, "有效期 5 分钟"},
-		{90 * time.Second, "有效期 90 秒"},
+		{5 * time.Minute, "有效期最长 5 分钟"},
+		{90 * time.Second, "有效期最长 90 秒"},
 		{0, "有效期以服务端配置为准"},
 		{-time.Second, "有效期以服务端配置为准"},
 	}
@@ -1604,5 +1610,31 @@ func TestConsolePlatformColumnUsesReadableLabel(t *testing.T) {
 	}
 	if strings.Contains(page, "windows/amd64") {
 		t.Fatal("console page still shows raw GOOS/GOARCH")
+	}
+}
+
+// TestConsoleLinkValidityCappedBySessionTTL covers P3: a token never outlives
+// its session, so with session-ttl shorter than token-ttl the page must show
+// the session cap instead of the longer token TTL.
+func TestConsoleLinkValidityCappedBySessionTTL(t *testing.T) {
+	rig := newConsoleRigTTLs(t, 3*time.Minute, 7*time.Minute)
+	sess, err := rig.store.Register(relay.HostInfo{Hostname: "PC-CAP", OS: "linux", Arch: "amd64", HostPubkey: "ssh-ed25519 AAAA cap", RemoteIP: "127.0.0.1"})
+	if err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	_ = rig.store.SetHostConnected(sess.ID, true)
+	client := rig.client(t)
+	login(t, rig, client)
+
+	resp := postForm(t, client, rig.srv.URL, "/console/approve", url.Values{"session_id": {sess.ID}, "code": {sess.Code}}, rig.srv.URL)
+	page := body(t, resp)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("approve status = %d, want 200", resp.StatusCode)
+	}
+	if !strings.Contains(page, "有效期最长 3 分钟") {
+		t.Fatalf("console page missing session-capped validity: %s", redactedPage(page))
+	}
+	if strings.Contains(page, "7 分钟") {
+		t.Fatal("console page shows the longer token TTL instead of the session cap")
 	}
 }
