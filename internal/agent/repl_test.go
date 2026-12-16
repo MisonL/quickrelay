@@ -392,3 +392,42 @@ func TestREPLNormalQuitReturnsNil(t *testing.T) {
 		t.Fatalf("normal quit returned %v", err)
 	}
 }
+
+// TestREPLRejectsOverLongCommand covers P2-1: a command over the local cap is
+// refused with a Chinese hint and the session stays usable for the next
+// command, instead of sending an oversized audit frame that tears it down.
+// Removing the local check makes the host's audit write fail and the session
+// die; this test then sees the session-end error instead of the hint.
+func TestREPLRejectsOverLongCommand(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell assertions")
+	}
+	rig := startChain(t)
+	sess := connectChain(t, rig)
+
+	huge, _ := json.Marshal(Request{Op: "exec", ID: 1, Cmd: strings.Repeat("a", proto.MaxCommandBytes+1)})
+	in := bytes.NewReader([]byte(string(huge) + "\n" + `{"op":"exec","id":2,"cmd":"echo still-alive"}` + "\n" + `{"op":"quit"}` + "\n"))
+	var out bytes.Buffer
+	if err := sess.Run(in, &out); err != nil {
+		t.Fatalf("over-long command killed the session: %v", err)
+	}
+	got := out.String()
+	if !strings.Contains(got, "命令过长") || !strings.Contains(got, `"id":1`) {
+		t.Fatalf("over-long command did not get a Chinese refusal:\n%s", got)
+	}
+	if !strings.Contains(got, "still-alive") {
+		t.Fatalf("session was not usable after the refusal:\n%s", got)
+	}
+}
+
+// TestExecRejectsOverLongCommandAtAPI pins the programmatic path too: Exec
+// refuses the command before it reaches the wire.
+func TestExecRejectsOverLongCommandAtAPI(t *testing.T) {
+	rig := startChain(t)
+	sess := connectChain(t, rig)
+	var out bytes.Buffer
+	_, err := sess.Exec(strings.Repeat("a", proto.MaxCommandBytes+1), false, &out)
+	if !errors.Is(err, ErrCommandTooLong) {
+		t.Fatalf("Exec(over-long) = %v, want ErrCommandTooLong", err)
+	}
+}

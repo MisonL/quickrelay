@@ -39,6 +39,12 @@ const (
 	MaxBinaryFrame = 1 << 20
 )
 
+// MaxCommandBytes bounds one exec command string on the agent side. It stays
+// below MaxControlFrame so the audit start frame, which carries the command
+// text plus its full SHA-256, always fits a control frame. Longer commands are
+// refused locally with a readable hint instead of tearing the session down.
+const MaxCommandBytes = 60 << 10
+
 // Frame is one wire message. Control frames use Type/Seq/JSON; byte-stream
 // frames use Binary with Type reported as FrameData when read.
 type Frame struct {

@@ -32,6 +32,11 @@ var ErrTokenRejected = errors.New("agent: remote link rejected by relay")
 // relay forwarded. The handshake is aborted before any command runs.
 var ErrHostKeyMismatch = errors.New("agent: host key does not match the relay-forwarded key")
 
+// ErrCommandTooLong reports a command longer than proto.MaxCommandBytes. It is
+// refused locally so an over-long script reads as "command too long" instead of
+// tearing the whole session down through an oversized audit frame.
+var ErrCommandTooLong = fmt.Errorf("agent: 命令过长（上限 %d 字节）", proto.MaxCommandBytes)
+
 // Session is one connected operator session: an SSH client over the relay
 // bridge plus the persistent shell channel it drives.
 type Session struct {
@@ -281,6 +286,9 @@ func (s *Session) Exec(command string, fresh bool, out io.Writer) (int, error) {
 // execWithID is Exec with a caller-assigned request id, used by the REPL so
 // the echoed id matches the request the operator sent.
 func (s *Session) execWithID(id uint64, command string, fresh bool, out io.Writer) (int, error) {
+	if len(command) > proto.MaxCommandBytes {
+		return -1, ErrCommandTooLong
+	}
 	req := shellRequest{ID: id, Cmd: command, Fresh: fresh}
 	raw, err := json.Marshal(req)
 	if err != nil {

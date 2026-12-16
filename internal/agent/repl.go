@@ -95,6 +95,12 @@ func (s *Session) dispatch(req Request, out io.Writer) {
 				// The host's {id,error} line was already streamed.
 				return
 			}
+			if errors.Is(err, ErrCommandTooLong) {
+				// A local refusal, not a transport failure: name the limit and
+				// keep the session open.
+				writeResponse(out, response{ID: req.ID, Op: "exec", Done: true, Error: "命令过长，超过 60 KiB 上限，请拆分后再执行"})
+				return
+			}
 			writeResponse(out, response{ID: req.ID, Op: "exec", Done: true, Error: "传输错误: " + err.Error()})
 			s.setSessionErr(err)
 		}
