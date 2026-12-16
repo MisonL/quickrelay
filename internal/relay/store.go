@@ -111,6 +111,9 @@ type Store struct {
 	limiter    *Limiter
 	closeSub   []func(id, reason string)
 	janitorFns []func(time.Time)
+	// closeWG tracks asynchronous close subscribers so shutdown can wait for
+	// their audit settlement before the audit file closes.
+	closeWG sync.WaitGroup
 }
 
 // NewStore creates a store and starts per-session TTL timers when a session
@@ -553,9 +556,20 @@ func (s *Store) Close(id, reason string) error {
 		cb(*cp, "closed")
 	}
 	for _, fn := range subs {
-		go fn(id, reason)
+		s.closeWG.Add(1)
+		go func(fn func(string, string)) {
+			defer s.closeWG.Done()
+			fn(id, reason)
+		}(fn)
 	}
 	return nil
+}
+
+// WaitCloseSubscribers blocks until every close subscriber spawned by Close
+// has returned. The shutdown path uses it so a teardown's unknown records are
+// durable before the audit file is closed.
+func (s *Store) WaitCloseSubscribers() {
+	s.closeWG.Wait()
 }
 
 // Get returns a copy of the session with the given ID.

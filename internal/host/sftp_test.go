@@ -992,3 +992,117 @@ func TestSFTPDestructiveCommandResultFailurePauses(t *testing.T) {
 		t.Fatalf("audited starts = %d, want 1 (the refused second start must not reach the relay)", starts)
 	}
 }
+
+// TestFileCommandBlocksUntilStartAcked covers the FileCmd path directly: the
+// operation must not touch the filesystem until the start record is durable.
+func TestFileCommandBlocksUntilStartAcked(t *testing.T) {
+	conn, fc := newAuditTestConn()
+	gate := newAuditGate(conn, time.Second)
+	file := filepath.Join(t.TempDir(), "blocked.txt")
+	if err := os.WriteFile(file, []byte("keep"), 0o644); err != nil {
+		t.Fatalf("write file: %v", err)
+	}
+	cmder := &auditedFileCmder{ctx: context.Background(), audit: gate, fs: localFileSystem{}}
+
+	done := make(chan error, 1)
+	go func() { done <- cmder.Filecmd(sftp.NewRequest("Remove", file)) }()
+
+	before := len(fc.snapshot())
+	deadline := time.Now().Add(time.Second)
+	for len(fc.snapshot()) == before && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	frames := fc.snapshot()
+	if len(frames) == before {
+		t.Fatal("file command start frame was not sent")
+	}
+	start := decodeAudit(t, frames[len(frames)-1])
+	if start.Dir != "remove" || start.Path != file {
+		t.Fatalf("start frame = %+v, want dir remove path %q", start, file)
+	}
+
+	select {
+	case err := <-done:
+		t.Fatalf("Filecmd returned %v before its start was acknowledged", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	if _, err := os.Stat(file); err != nil {
+		t.Fatalf("file changed before the start ack: %v", err)
+	}
+
+	gate.ack(auditKindFile, start.ID, "start")
+	afterStart := len(frames)
+	deadline = time.Now().Add(time.Second)
+	for len(fc.snapshot()) <= afterStart && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	frames = fc.snapshot()
+	if len(frames) <= afterStart {
+		t.Fatal("file command result frame was not sent after the start ack")
+	}
+	result := decodeAudit(t, frames[len(frames)-1])
+	if result.Phase != "result" || result.Status != "completed" {
+		t.Fatalf("result frame = %+v", result)
+	}
+	gate.ack(auditKindFile, start.ID, "result")
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Filecmd: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Filecmd did not return after the result ack")
+	}
+	if _, err := os.Stat(file); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("file was not removed after the operation completed: %v", err)
+	}
+}
+
+// TestSFTPFileCommandFailureIsAudited covers a destructive command that fails:
+// it still produces a start/result pair and the result says failed.
+func TestSFTPFileCommandFailureIsAudited(t *testing.T) {
+	rig := newSecureRig(t)
+	client := dialSFTP(t, rig)
+	missing := filepath.Join(t.TempDir(), "missing.txt")
+
+	if err := client.Remove(missing); err == nil {
+		t.Fatal("Remove of a missing path succeeded")
+	}
+	waitFileAudit(t, rig.audit, 1, 1, 0)
+	starts, results := rig.audit.fileTransferRecords()
+	if len(starts) != 1 || starts[0].Dir != "remove" || starts[0].Path != missing {
+		t.Fatalf("starts = %+v, want one remove start for %q", starts, missing)
+	}
+	if len(results) != 1 || results[0].Dir != "remove" || results[0].Status != "failed" {
+		t.Fatalf("results = %+v, want one failed remove result", results)
+	}
+}
+
+// TestSFTPPosixRenameIsAudited covers PosixRename separately from Rename.
+func TestSFTPPosixRenameIsAudited(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX path assertions; Windows covered on a real machine")
+	}
+	rig := newSecureRig(t)
+	client := dialSFTP(t, rig)
+	root := t.TempDir()
+	src := filepath.Join(root, "posix-a.txt")
+	dst := filepath.Join(root, "posix-b.txt")
+	if err := os.WriteFile(src, []byte("data"), 0o644); err != nil {
+		t.Fatalf("write src: %v", err)
+	}
+	if err := client.PosixRename(src, dst); err != nil {
+		t.Fatalf("PosixRename: %v", err)
+	}
+	waitFileAudit(t, rig.audit, 1, 1, 0)
+	starts, results := rig.audit.fileTransferRecords()
+	if len(starts) != 1 || starts[0].Dir != "rename" || starts[0].Path != src || starts[0].Target != dst {
+		t.Fatalf("starts = %+v, want one rename start %q -> %q", starts, src, dst)
+	}
+	if len(results) != 1 || results[0].Status != "completed" {
+		t.Fatalf("results = %+v, want one completed result", results)
+	}
+	if _, err := os.Stat(dst); err != nil {
+		t.Fatalf("PosixRename target missing: %v", err)
+	}
+}

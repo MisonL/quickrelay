@@ -120,8 +120,13 @@ func main() {
 // Stop.
 func shutdown(ctx context.Context, server *http.Server, st *relay.Store, reason string) {
 	// Closing peers first lets Shutdown finish instead of waiting out its
-	// deadline on long-lived WebSocket handlers.
+	// deadline on long-lived WebSocket handlers. Each sweep waits for the
+	// store's asynchronous teardown subscribers, so their unknown records are
+	// durable before the audit file is closed by main.
 	closeSessions(st, reason)
+	// Stop the janitor before the final sweep: a lazily reaped session would
+	// otherwise spawn a close subscriber after the last wait.
+	st.Stop()
 	shutdownCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	_ = server.Shutdown(shutdownCtx)
@@ -130,8 +135,9 @@ func shutdown(ctx context.Context, server *http.Server, st *relay.Store, reason 
 	closeSessions(st, reason)
 }
 
-// closeSessions closes every session that is not already closed. Closing is
-// idempotent, so already-closed sessions are skipped but harmless.
+// closeSessions closes every session that is not already closed and waits for
+// each close's teardown to finish. Closing is idempotent, so already-closed
+// sessions are skipped but harmless.
 func closeSessions(st *relay.Store, reason string) {
 	for _, sess := range st.All() {
 		if sess.State == relay.StateClosed {
@@ -139,6 +145,7 @@ func closeSessions(st *relay.Store, reason string) {
 		}
 		_ = st.Close(sess.ID, reason)
 	}
+	st.WaitCloseSubscribers()
 }
 
 func envOr(key, fallback string) string {
