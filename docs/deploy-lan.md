@@ -228,9 +228,10 @@ sudo ss -ltnp | grep ':8080'          # 看 8080 被谁占用
    `command-result` 的 `exit` 与第 5 步最后一行 JSON 的 `"exit"` 一致。同一页的
    「文件传输」表格应出现第 5 步的 push/pull 记录：时间、操作/方向、远端路径、字节、
    sha256 前 16 位和状态，`audit.jsonl` 里对应 `file-start` 与 `file-result`；
-   传输超过 256 MiB、中途失败（传输未完成）或结束但文件读不出来时，JSON 里记
-   `sha256_skipped`（原因分别为 `超过 256 MiB` / `传输未完成` / `无法读取文件`），
-   页面 sha256 列显示「未计算（原因）」，状态列为失败。删除/改名等破坏性操作同样
+   传输超过 256 MiB 时照常记 `status: completed`，只在 JSON 里记
+   `sha256_skipped: "超过 256 MiB"`，页面 sha256 列显示「未计算（超过 256 MiB）」；
+   中途失败（`传输未完成`）或结束但文件读不出来（`无法读取文件`）的传输状态为
+   failed，sha256 列同样显示「未计算（原因）」。删除/改名等破坏性操作同样
    走这张表（`dir` 为 `remove`/`rmdir`/`rename` 等，改名与链接带 `target`），但
    没有 `bytes` / `sha256`，页面这两列显示「-」；当前 agent REPL 只有
    `exec`/`push`/`pull`，没有删除、改名命令，这一项由 `internal/host/sftp_test.go`
