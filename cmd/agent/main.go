@@ -12,6 +12,7 @@ import (
 	"os/signal"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/MisonL/quickrelay/internal/agent"
 )
@@ -36,7 +37,21 @@ var (
 	agentRunSession = func(sess *agent.Session, in io.Reader, out io.Writer) error {
 		return sess.Run(in, out)
 	}
+	// signalGrace bounds how long the SIGTERM path waits for the session loop to
+	// stop before forcing the process out.
+	signalGrace = 3 * time.Second
 )
+
+// agentError prefixes an error with "agent: " unless it already carries that
+// prefix (or a more specific one), so internal errors do not double up as
+// "agent: agent: …".
+func agentError(err error) string {
+	text := err.Error()
+	if strings.HasPrefix(text, "agent: ") {
+		return text
+	}
+	return "agent: " + text
+}
 
 // run is main without process exits so exit codes can be tested in-process.
 func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
@@ -63,7 +78,15 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 
 		sess, err := agentConnect(ctx, link)
 		if err != nil {
-			fmt.Fprintln(stderr, diagnosticError(err))
+			// A refused link carries a next-step hint; the connect-phase
+			// context cancel (Ctrl-C/SIGTERM before the session exists) is not a
+			// failure worth an error line beyond the message below.
+			var tokenErr *agent.TokenError
+			if errors.As(err, &tokenErr) {
+				fmt.Fprintln(stderr, agentError(errors.New(agent.TokenRejectedNotice(tokenErr.Reason))))
+			} else {
+				fmt.Fprintln(stderr, agentError(err))
+			}
 			if errors.Is(err, agent.ErrInvalidRemoteLink) || errors.Is(err, agent.ErrTokenRejected) {
 				return 2
 			}
@@ -71,8 +94,19 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		}
 		defer sess.Close()
 		sess.Fresh = *fresh
+
+		// After the session is up, Ctrl-C interrupts the current command and
+		// keeps the REPL open; SIGTERM sends a bye and ends the session
+		// normally. The connect-phase notifier is stopped so it cannot race
+		// these handlers.
+		stop()
+		handleSessionSignals(sess)
+
 		if err := agentRunSession(sess, stdin, stdout); err != nil {
-			fmt.Fprintln(stderr, diagnosticError(err))
+			if errors.Is(err, agent.ErrTerminated) {
+				return 0
+			}
+			fmt.Fprintln(stderr, agentError(err))
 			return 1
 		}
 		return 0
@@ -86,12 +120,37 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	}
 }
 
-// diagnosticError puts exactly one "agent: " prefix on a failure line;
-// errors from the agent package already carry it.
-func diagnosticError(err error) string {
-	text := err.Error()
-	if strings.HasPrefix(text, "agent: ") {
-		return text
-	}
-	return "agent: " + text
+// handleSessionSignals routes Ctrl-C to an interrupt of the current command and
+// SIGTERM to a normal session end. A SIGTERM that the loop does not honour
+// within signalGrace force-exits, so a wedged shell never traps the process.
+// The returned channel closes once the handlers are installed, so tests can
+// wait before sending a signal.
+func handleSessionSignals(sess *agent.Session) (ready <-chan struct{}) {
+	ch := make(chan os.Signal, 4)
+	signal.Notify(ch, os.Interrupt, syscall.SIGTERM)
+	r := make(chan struct{})
+	close(r)
+	go func() {
+		defer signal.Stop(ch)
+		for {
+			select {
+			case <-sess.Done():
+				return
+			case sig := <-ch:
+				if sig == syscall.SIGTERM {
+					go func() {
+						sess.Terminate()
+						select {
+						case <-sess.Done():
+						case <-time.After(signalGrace):
+							os.Exit(1)
+						}
+					}()
+					continue
+				}
+				sess.Interrupt()
+			}
+		}
+	}()
+	return r
 }

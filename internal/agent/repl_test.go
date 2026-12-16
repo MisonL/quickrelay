@@ -7,11 +7,13 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -391,4 +393,243 @@ func TestREPLNormalQuitReturnsNil(t *testing.T) {
 	if err := sess.Run(strings.NewReader("exec echo ok\nquit\n"), &out); err != nil {
 		t.Fatalf("normal quit returned %v", err)
 	}
+}
+
+// TestREPLRejectsOverLongCommand covers P2-1: a command over the local cap is
+// refused with a Chinese hint and the session stays usable for the next
+// command, instead of sending an oversized audit frame that tears it down.
+// Removing the local check lets the request reach the host, where the shell
+// rejects it ("command too long") and the dispatch guard refuses the oversized
+// audit frame; the session survives but the local Chinese hint is missing, so
+// this test fails on the hint assertion.
+func TestREPLRejectsOverLongCommand(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell assertions")
+	}
+	rig := startChain(t)
+	sess := connectChain(t, rig)
+
+	huge, _ := json.Marshal(Request{Op: "exec", ID: 1, Cmd: strings.Repeat("a", proto.MaxCommandBytes+1)})
+	in := bytes.NewReader([]byte(string(huge) + "\n" + `{"op":"exec","id":2,"cmd":"echo still-alive"}` + "\n" + `{"op":"quit"}` + "\n"))
+	var out bytes.Buffer
+	if err := sess.Run(in, &out); err != nil {
+		t.Fatalf("over-long command killed the session: %v", err)
+	}
+	got := out.String()
+	if !strings.Contains(got, "命令过长") || !strings.Contains(got, `"id":1`) {
+		t.Fatalf("over-long command did not get a Chinese refusal:\n%s", got)
+	}
+	if !strings.Contains(got, "still-alive") {
+		t.Fatalf("session was not usable after the refusal:\n%s", got)
+	}
+}
+
+// TestExecRejectsOverLongCommandAtAPI pins the programmatic path too: Exec
+// refuses the command before it reaches the wire.
+func TestExecRejectsOverLongCommandAtAPI(t *testing.T) {
+	rig := startChain(t)
+	sess := connectChain(t, rig)
+	var out bytes.Buffer
+	_, err := sess.Exec(strings.Repeat("a", proto.MaxCommandBytes+1), false, &out)
+	if !errors.Is(err, ErrCommandTooLong) {
+		t.Fatalf("Exec(over-long) = %v, want ErrCommandTooLong", err)
+	}
+}
+
+// TestSessionEndsWhenRelayClosesIdleREPL covers P2-8: with stdin blocked
+// (an idle REPL), a relay FrameClose must end Run with the relay's reason
+// instead of waiting for stdin or exiting clean on EOF.
+func TestSessionEndsWhenRelayClosesIdleREPL(t *testing.T) {
+	rig := startChain(t)
+	sess := connectChain(t, rig)
+
+	// Idle stdin: never yields a line and never reaches EOF, like a terminal.
+	pr, pw := io.Pipe()
+	t.Cleanup(func() { _ = pw.Close(); _ = pr.Close() })
+
+	runErr := make(chan error, 1)
+	var out bytes.Buffer
+	go func() { runErr <- sess.Run(pr, &out) }()
+
+	time.Sleep(100 * time.Millisecond)
+	if err := rig.store.Close(hostSessionID(t, rig), "relay-shutdown"); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	select {
+	case err := <-runErr:
+		var closed *SessionClosedError
+		if !errors.As(err, &closed) {
+			t.Fatalf("Run after relay close = %v, want SessionClosedError", err)
+		}
+		if closed.Reason != "relay-shutdown" {
+			t.Fatalf("close reason = %q, want relay-shutdown", closed.Reason)
+		}
+		if !strings.Contains(err.Error(), "重新获取链接") {
+			t.Fatalf("relay close error lacks a next-step hint: %q", err.Error())
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("an idle REPL did not notice the relay closed the session")
+	}
+}
+
+// hostSessionID finds the one session in the store (the chain has exactly one).
+func hostSessionID(t *testing.T, rig *chain) string {
+	t.Helper()
+	all := rig.store.All()
+	if len(all) == 0 {
+		t.Fatal("no session in store")
+	}
+	return all[0].ID
+}
+
+// TestIdleEOFAfterSessionEndIsNotCleanExit covers P2-8's EOF case: if the
+// session already ended, a stdin EOF must report the end rather than exit 0.
+func TestIdleEOFAfterSessionEndIsNotCleanExit(t *testing.T) {
+	rig := startChain(t)
+	sess := connectChain(t, rig)
+	// Let the control consumer observe the transport end.
+	sess.streams.Close()
+	select {
+	case <-sess.ended:
+	case <-time.After(3 * time.Second):
+		t.Fatal("session did not observe the transport end")
+	}
+
+	var out bytes.Buffer
+	err := sess.Run(strings.NewReader(""), &out)
+	if err == nil {
+		t.Fatal("EOF on an already-ended session returned nil (would exit 0)")
+	}
+}
+
+// pingFC is a FrameConn test double whose inbound channel feeds the Dispatch's
+// read loop, so a test can push relay-to-agent ping frames after Connect.
+type pingFC struct {
+	in     chan proto.Frame
+	closed chan struct{}
+	once   sync.Once
+}
+
+func newPingFC() *pingFC {
+	return &pingFC{in: make(chan proto.Frame, 256), closed: make(chan struct{})}
+}
+
+func (f *pingFC) ReadFrame(ctx context.Context) (proto.Frame, error) {
+	select {
+	case fr := <-f.in:
+		return fr, nil
+	case <-f.closed:
+		return proto.Frame{}, io.EOF
+	case <-ctx.Done():
+		return proto.Frame{}, ctx.Err()
+	}
+}
+
+func (f *pingFC) WriteFrame(ctx context.Context, fr proto.Frame) error { return nil }
+func (f *pingFC) Close(string) error                                   { f.once.Do(func() { close(f.closed) }); return nil }
+
+// TestSessionDrainsPingsWithoutOverflow covers P2-9: the relay heartbeat
+// pings must be consumed so a long session cannot overflow the bounded control
+// queue. Two control-queue capacities' worth of pings are pushed inbound; all
+// must be drained without a control-overflow.
+//
+// This test starts the consumer directly to isolate queue draining; the
+// Connect wiring that starts it (go s.consumeControl()) is covered by
+// TestSessionEndsWhenRelayClosesIdleREPL, which fails if that line is removed.
+func TestSessionDrainsPingsWithoutOverflow(t *testing.T) {
+	fc := newPingFC()
+	d := proto.NewDispatch(fc)
+	s := &Session{streams: d, ended: make(chan struct{})}
+	go s.consumeControl()
+	t.Cleanup(func() { _ = d.Close() })
+
+	// The relay pings once per heartbeat; a long session sends far more pings
+	// than the queue holds over its lifetime. Deliver them at a pace the
+	// consumer keeps up with (a burst all at once would legitimately overflow
+	// the non-blocking queue, which the overflow test covers separately).
+	for i := 0; i < proto.DefaultControlQueue*2; i++ {
+		fc.in <- proto.Frame{Type: proto.FramePing}
+		time.Sleep(time.Millisecond)
+	}
+	time.Sleep(50 * time.Millisecond)
+	if err := d.Err(); err != nil {
+		t.Fatalf("pings overflowed the control queue: %v", err)
+	}
+	select {
+	case <-s.ended:
+		t.Fatal("session ended because pings overflowed")
+	default:
+	}
+}
+
+// TestInterruptStopsCommandAndKeepsSession covers P2-2: Interrupt (what Ctrl-C
+// triggers) aborts the in-flight command, reports it as interrupted, and the
+// next command runs on a fresh channel.
+func TestInterruptStopsCommandAndKeepsSession(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell assertions")
+	}
+	rig := startChain(t)
+	sess := connectChain(t, rig)
+
+	// Run "sleep 30" and interrupt it after it starts.
+	pr, pw := io.Pipe()
+	var out bytes.Buffer
+	runErr := make(chan error, 1)
+	go func() { runErr <- sess.Run(pr, &out) }()
+
+	go func() { _, _ = io.WriteString(pw, "exec sleep 30\n") }()
+	time.Sleep(300 * time.Millisecond)
+	sess.Interrupt()
+	// Give the interrupted command a moment to report, then run another.
+	time.Sleep(300 * time.Millisecond)
+	go func() { _, _ = io.WriteString(pw, "exec echo after-interrupt\n") }()
+	time.Sleep(300 * time.Millisecond)
+	_, _ = io.WriteString(pw, "quit\n")
+	_ = pw.Close()
+
+	select {
+	case err := <-runErr:
+		if err != nil {
+			t.Fatalf("Run after interrupt = %v, want nil (clean quit)", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Run did not finish after quit")
+	}
+	got := out.String()
+	if !strings.Contains(got, "当前命令已中断") {
+		t.Fatalf("interrupt was not reported:\n%s", got)
+	}
+	if !strings.Contains(got, "after-interrupt") {
+		t.Fatalf("session was not usable after interrupt:\n%s", got)
+	}
+}
+
+// TestTerminateEndsSessionNormally covers P2-2's SIGTERM path: Terminate
+// interrupts a running command and Run reports ErrTerminated (main maps it to
+// exit 0 after the bye).
+func TestTerminateEndsSessionNormally(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell assertions")
+	}
+	rig := startChain(t)
+	sess := connectChain(t, rig)
+
+	pr, pw := io.Pipe()
+	var out bytes.Buffer
+	runErr := make(chan error, 1)
+	go func() { runErr <- sess.Run(pr, &out) }()
+	go func() { _, _ = io.WriteString(pw, "exec sleep 30\n") }()
+	time.Sleep(300 * time.Millisecond)
+	sess.Terminate()
+
+	select {
+	case err := <-runErr:
+		if !errors.Is(err, ErrTerminated) {
+			t.Fatalf("Run after Terminate = %v, want ErrTerminated", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Terminate did not end the session loop")
+	}
+	_ = pw.Close()
 }

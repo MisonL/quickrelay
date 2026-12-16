@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -20,7 +21,16 @@ import (
 )
 
 func main() {
-	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
+	code, ranSession := runWithSession(os.Args[1:], os.Stdout, os.Stderr)
+	// On Windows a console program's window closes the moment the process
+	// exits, so the final reason would vanish. pauseIfInteractive keeps an
+	// interactive window open after a real run; quick exits (help,
+	// --print-server, flag errors, the elevation launcher) do not pause, and
+	// scripts or redirected output are unaffected.
+	if ranSession {
+		pauseIfInteractive()
+	}
+	os.Exit(code)
 }
 
 // Seams for tests: the exit-code paths must be observable without sudo and
@@ -37,6 +47,15 @@ const closeNoticeWait = time.Second
 
 // run is main without process exits so the early exit codes can be tested.
 func run(args []string, stdout, stderr io.Writer) int {
+	code, _ := runWithSession(args, stdout, stderr)
+	return code
+}
+
+// runWithSession is run plus whether the exit follows a real run (a connect
+// attempt or a session) rather than a quick-exit path (help, --print-server,
+// flag errors, the elevation launcher). Only the former should hold an
+// interactive Windows console open.
+func runWithSession(args []string, stdout, stderr io.Writer) (int, bool) {
 	fs := flag.NewFlagSet("host", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	server := fs.String("server", os.Getenv("QUICKRELAY_SERVER"), "debug-only relay override; release builds bake the URL with -ldflags")
@@ -46,9 +65,9 @@ func run(args []string, stdout, stderr io.Writer) int {
 	wakeBudget := fs.Duration("wake-budget", 0, "how long to retry the initial registration while the relay wakes (0 uses the built-in default)")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
-			return 0
+			return 0, false
 		}
-		return 2
+		return 2, false
 	}
 
 	resolved := strings.TrimSpace(*server)
@@ -58,36 +77,55 @@ func run(args []string, stdout, stderr io.Writer) int {
 	if *printServer {
 		if resolved == "" {
 			fmt.Fprintln(stderr, "host: 本构建未烧录服务端地址")
-			return 2
+			return 2, false
 		}
 		fmt.Fprintln(stdout, resolved)
-		return 0
+		return 0, false
 	}
 	if resolved == "" {
 		fmt.Fprintln(stderr, "host: 本构建未烧录服务端地址；请使用 --server-url 重新构建，或调试时传 --server")
-		return 2
+		return 2, false
 	}
 
 	if !hostIsElevated() {
 		fmt.Fprintln(stderr, "host: 需要管理员权限，正在请求提权…")
 		handled, err := hostEnsureElevated(args)
 		if err != nil {
+			// A child that ran and exited non-zero already printed its own
+			// reason; propagate its code without a misleading second line.
+			var exitErr *host.ExitCodeError
+			if errors.As(err, &exitErr) {
+				return exitErr.Code, false
+			}
 			fmt.Fprintln(stderr, diagnosticLine(err))
-			return 1
+			return 1, false
 		}
 		if handled {
-			return 0
+			return 0, false
 		}
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	sigCh := make(chan os.Signal, 4)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
+	defer signal.Stop(sigCh)
+	var hungUp atomic.Bool
+	go func() {
+		for sig := range sigCh {
+			if sig == syscall.SIGHUP {
+				hungUp.Store(true)
+			}
+			cancel()
+			return
+		}
+	}()
 
 	ui := host.ConsoleUI{Out: stdout}
 	conn, err := hostConnect(ctx, host.Config{ServerURL: resolved, UI: ui, WakeBudget: *wakeBudget})
 	if err != nil {
 		fmt.Fprintln(stderr, diagnosticLine(err))
-		return 1
+		return 1, true
 	}
 	defer conn.Close()
 
@@ -97,14 +135,28 @@ func run(args []string, stdout, stderr io.Writer) int {
 		SFTP:         host.SFTPSubsystem,
 		Logger:       log.New(stderr, "host: ", log.LstdFlags),
 	})
-	end := classifyServeEnd(ctx.Err(), err, conn.ErrAfter)
+	end := serveEndFor(hungUp.Load(), ctx.Err(), err, conn.ErrAfter)
 	if end.stderr {
 		fmt.Fprintln(stderr, end.line)
 	} else {
 		fmt.Fprintln(stdout, end.line)
 	}
-	return end.code
+	return end.code, true
 }
+
+// serveEndFor renders the final report. A window close (SIGHUP) is its own
+// normal end: Serve has already killed the running command tree, and the user
+// may not see a normal end line, so it gets a dedicated hint.
+func serveEndFor(hungUp bool, ctxErr, serveErr error, settled func(time.Duration) error) serveEnd {
+	if hungUp {
+		return serveEnd{line: hangupLine}
+	}
+	return classifyServeEnd(ctxErr, serveErr, settled)
+}
+
+// hangupLine is the final line when the host's window/terminal closed (SIGHUP):
+// the session ends and any running command has been terminated.
+const hangupLine = "窗口已关闭，会话已结束，当前命令已终止。"
 
 // serveEnd is the final report after Serve returns.
 type serveEnd struct {
@@ -119,7 +171,11 @@ type serveEnd struct {
 // on stderr with exit 1. A signal (Ctrl-C) keeps the generic line and skips
 // the wait, so the process never stalls on exit. Only when the context is
 // still alive does it wait (bounded) for the read loop to settle, because
-// Serve can return before the relay's close reason lands.
+// Serve can return before the relay's close reason lands. A settled reason
+// follows the same exit-code policy as a direct error: the relay sends
+// FrameClose before closing the stream, so a connection failure
+// (heartbeat-timeout, read-failed, a lost relay connection) usually arrives
+// here rather than as Serve's return value.
 func classifyServeEnd(ctxErr, serveErr error, settled func(time.Duration) error) serveEnd {
 	if ctxErr == nil && host.IsSessionEnd(serveErr) {
 		return serveEnd{line: endLine(serveErr)}
@@ -135,6 +191,9 @@ func classifyServeEnd(ctxErr, serveErr error, settled func(time.Duration) error)
 	// context.Canceled, which must not leak into the user-facing line.
 	if errors.Is(reason, context.Canceled) {
 		reason = nil
+	}
+	if reason != nil && !host.IsSessionEnd(reason) {
+		return serveEnd{line: diagnosticLine(reason), stderr: true, code: 1}
 	}
 	return serveEnd{line: endLine(reason)}
 }

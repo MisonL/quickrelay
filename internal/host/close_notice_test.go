@@ -57,9 +57,25 @@ func TestCloseNoticeMapsKnownReasons(t *testing.T) {
 			want: "控制通道过载，会话已结束。请重新运行本程序获取新配对码后重试。",
 		},
 		{
+			// Both overflow reasons share the same operator-facing wording.
+			name: "control send overflow",
+			err:  &RelayCloseError{Reason: "control-send-overflow"},
+			want: "控制通道过载，会话已结束。请重新运行本程序获取新配对码后重试。",
+		},
+		{
 			name: "local expiry",
 			err:  ErrSessionExpired,
 			want: "会话已到时限，已自动结束。如需继续，请重新运行本程序获取新配对码。",
+		},
+		{
+			name: "relay shutdown",
+			err:  &RelayCloseError{Reason: "relay-shutdown"},
+			want: "服务端已关闭会话（重启或升级），请重新运行本程序获取新配对码。",
+		},
+		{
+			name: "heartbeat timeout",
+			err:  &RelayCloseError{Reason: "heartbeat-timeout"},
+			want: "与服务端的连接心跳超时，会话已结束；请检查网络后重新运行本程序。",
 		},
 	}
 	for _, tc := range cases {
@@ -254,7 +270,7 @@ func TestCallerCancelIsNotSessionExpiry(t *testing.T) {
 }
 
 // TestIsSessionExpired covers both routes that mean "ran out of time":
-// the local deadline sentinel and the relay's own "ttl" reason.
+// the local deadline sentinel and the relay's own deadline/code reasons.
 func TestIsSessionExpired(t *testing.T) {
 	cases := []struct {
 		name string
@@ -264,8 +280,11 @@ func TestIsSessionExpired(t *testing.T) {
 		{"local sentinel", ErrSessionExpired, true},
 		{"wrapped local sentinel", fmt.Errorf("host: serve: %w", ErrSessionExpired), true},
 		{"relay ttl", &RelayCloseError{Reason: "ttl"}, true},
-		{"relay code expired is a failure", &RelayCloseError{Reason: "code-expired"}, false},
+		// P2-4: an expired pairing code is the same "ran out of time" normal
+		// end as the session TTL, not a failure.
+		{"relay code expired is expiry", &RelayCloseError{Reason: "code-expired"}, true},
 		{"relay agent lost is not expiry", &RelayCloseError{Reason: "agent-lost"}, false},
+		{"relay shutdown is not expiry", &RelayCloseError{Reason: "relay-shutdown"}, false},
 		{"unknown error", ErrConnClosed, false},
 		{"nil", nil, false},
 	}
@@ -339,7 +358,9 @@ func TestHandshakeAbortedByAgentLoss(t *testing.T) {
 // relay's close frame reaches the host before agent-pubkey does. The host is
 // still inside WaitApproved, so Serve returns the relay's close error
 // directly instead of the ErrHandshakeEnded wrapper; the user-facing notice
-// is the same, and the two paths stay distinct.
+// is the same, and the two paths stay distinct. Per the exit-code policy
+// agent-lost is a normal end whichever path reports it, so the pre-approval
+// close is still IsSessionEnd (stdout, exit 0).
 func TestSessionClosedBeforeApproval(t *testing.T) {
 	st, srv := startRelay(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -374,8 +395,14 @@ func TestSessionClosedBeforeApproval(t *testing.T) {
 	if !errors.As(err, &closed) || closed.Reason != "agent-lost" {
 		t.Fatalf("Serve = %v, want RelayCloseError{agent-lost}", err)
 	}
-	if errors.Is(err, ErrHandshakeEnded) || IsSessionEnd(err) {
-		t.Fatalf("pre-approval close classified as a handshake abort: %v", err)
+	if errors.Is(err, ErrHandshakeEnded) {
+		t.Fatalf("pre-approval close wrapped as a handshake abort: %v", err)
+	}
+	// agent-lost is a normal end wherever it fires (exit-code policy), even
+	// when the close frame beats the agent's pubkey and Serve returns the
+	// relay's error directly.
+	if !IsSessionEnd(err) {
+		t.Fatalf("pre-approval agent loss not classified as a session end: %v", err)
 	}
 	if IsSessionExpired(err) {
 		t.Fatalf("agent loss reported as expiry: %v", err)
@@ -456,8 +483,17 @@ func TestIsSessionEnd(t *testing.T) {
 		{"handshake aborted by expiry", abortedExpired, true},
 		{"relay ttl", &RelayCloseError{Reason: "ttl"}, true},
 		{"local expiry", ErrSessionExpired, true},
+		// P2-6: relay-internal endings are a normal end, not a failure.
+		{"relay shutdown", &RelayCloseError{Reason: "relay-shutdown"}, true},
+		{"stream backpressure", &RelayCloseError{Reason: "stream-backpressure"}, true},
+		{"control overflow", &RelayCloseError{Reason: "control-overflow"}, true},
+		{"control send overflow", &RelayCloseError{Reason: "control-send-overflow"}, true},
+		// Connection failures are not a normal end: they print on stderr with
+		// exit 1 and a next-step hint.
+		{"read failed is a connection failure", &RelayCloseError{Reason: "read-failed"}, false},
+		{"heartbeat timeout is a connection failure", &RelayCloseError{Reason: "heartbeat-timeout"}, false},
 		{"handshake protocol error", errors.New("host: ssh handshake: no supported methods"), false},
-		{"relay code expired", &RelayCloseError{Reason: "code-expired"}, false},
+		{"relay code expired", &RelayCloseError{Reason: "code-expired"}, true},
 		{"nil", nil, false},
 	}
 	for _, tc := range cases {

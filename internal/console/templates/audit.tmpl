@@ -30,7 +30,7 @@ pre{margin:0;white-space:pre-wrap;word-break:break-word;font-family:ui-monospace
 {{range .Records}}
 <section>
 <h2>会话 {{.SessionID}} · {{.Hostname}}</h2>
-<p class="muted">状态 {{stateLabel .State}} · 创建 {{auditTime .CreatedAt}}{{if .ClosedAt}} · 关闭 {{auditTime .ClosedAt}}（{{.CloseReason}}）{{end}}</p>
+<p class="muted">状态 {{stateLabel .State}} · 创建 {{auditTime .CreatedAt}}{{if .ClosedAt}} · 关闭 {{auditTime .ClosedAt}}（{{closeReasonLabel .CloseReason}}）{{end}}</p>
 {{$cmds := index $.Commands .SessionID}}
 {{if $cmds}}
 <table>

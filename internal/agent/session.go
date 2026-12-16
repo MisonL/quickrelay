@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/coder/websocket"
@@ -32,6 +33,76 @@ var ErrTokenRejected = errors.New("agent: remote link rejected by relay")
 // relay forwarded. The handshake is aborted before any command runs.
 var ErrHostKeyMismatch = errors.New("agent: host key does not match the relay-forwarded key")
 
+// commandTooLongHint is the user-facing refusal for a command over the local
+// limit. The error and the REPL response share it so the wording has one
+// source.
+const commandTooLongHint = "命令过长，超过 60 KiB 上限，请拆分后再执行"
+
+// ErrCommandTooLong reports a command longer than proto.MaxCommandBytes. It is
+// refused locally so an over-long script reads as "command too long" instead of
+// tearing the whole session down through an oversized audit frame.
+var ErrCommandTooLong = errors.New("agent: " + commandTooLongHint)
+
+// ErrInterrupted reports that a command was aborted by SIGINT/Ctrl-C. The REPL
+// reports it as a refusal for that one command and stays open.
+var ErrInterrupted = errors.New("agent: 当前命令已中断")
+
+// ErrTerminated reports a session stopped by SIGTERM. It is a normal end: main
+// maps it to exit 0 after the best-effort bye.
+var ErrTerminated = errors.New("agent: 已终止")
+
+// TokenError reports a remote link the relay refused, carrying the relay's
+// wire reason (token-used, token-expired, token-invalid, ...). It matches
+// ErrTokenRejected so existing error handling keeps working.
+type TokenError struct{ Reason string }
+
+func (e *TokenError) Error() string { return "agent: remote link rejected by relay: " + e.Reason }
+
+// Is matches ErrTokenRejected so errors.Is(err, ErrTokenRejected) still holds.
+func (e *TokenError) Is(target error) bool { return target == ErrTokenRejected }
+
+// SessionClosedError reports that the relay ended the session and carries the
+// relay's close reason. Error renders a Chinese next-step hint for the reasons
+// an operator can act on and falls back to the raw reason otherwise.
+type SessionClosedError struct{ Reason string }
+
+func (e *SessionClosedError) Error() string {
+	if text, ok := agentCloseNotices[e.Reason]; ok {
+		return text
+	}
+	return "agent: 会话已结束：" + e.Reason
+}
+
+// agentCloseNotices renders the relay close reasons an operator can act on.
+// Anything not listed keeps the relay's own reason text.
+var agentCloseNotices = map[string]string{
+	"relay-shutdown":      "服务端关闭了本会话（重启或升级），请回控制台重新获取链接。",
+	"ttl":                 "会话已到时限，请回控制台重新获取链接。",
+	"host-lost":           "用户端已断开，会话结束。",
+	"heartbeat-timeout":   "与服务端的连接心跳超时，请检查网络后重新获取链接。",
+	"stream-backpressure": "输出量过大，服务端已结束本次会话。",
+	"control-overflow":    "控制消息积压，服务端已结束本次会话。",
+	"read-failed":         "与服务端的连接已断开，请检查网络后重新获取链接。",
+	"relay-closed":        "服务端已关闭连接。",
+}
+
+// TokenRejectedNotice renders a Chinese next-step hint for a refused link. An
+// unrecognized reason keeps the English wire text.
+func TokenRejectedNotice(reason string) string {
+	switch reason {
+	case "token-used":
+		return "链接已被使用，请回控制台重新签发。"
+	case "token-expired":
+		return "链接已过期，请回控制台重新签发。"
+	case "token-invalid":
+		return "链接无效，请回控制台重新获取。"
+	case "session-not-ready":
+		return "会话尚未就绪，请稍后重试或回控制台重新获取链接。"
+	default:
+		return "远程链接被拒绝（" + reason + "），请回控制台重新获取链接。"
+	}
+}
+
 // Session is one connected operator session: an SSH client over the relay
 // bridge plus the persistent shell channel it drives.
 type Session struct {
@@ -40,10 +111,6 @@ type Session struct {
 	stream  net.Conn
 	client  *ssh.Client
 	sftp    *sftp.Client
-	shell   *ssh.Session
-
-	in     io.WriteCloser
-	reader *bufio.Reader
 
 	// Fresh makes every exec use a one-shot process instead of the
 	// persistent shell.
@@ -54,6 +121,20 @@ type Session struct {
 	usedIDs map[uint64]struct{}
 	sessErr error
 	stop    sync.Once
+	ended   chan struct{}
+	endOnce sync.Once
+
+	// shellMu guards the current shell channel. Closing it is how an interrupt
+	// unblocks an in-flight command, and the next exec re-opens it.
+	shellMu     sync.Mutex
+	shell       *ssh.Session
+	in          io.WriteCloser
+	reader      *bufio.Reader
+	executing   bool
+	interrupted bool
+
+	terminated atomic.Bool
+	closing    atomic.Bool
 }
 
 type readyPayload struct {
@@ -166,7 +247,7 @@ func Connect(ctx context.Context, remoteURL string) (*Session, error) {
 	if f.Type == proto.FrameClose {
 		var cp closePayload
 		_ = json.Unmarshal(f.JSON, &cp)
-		return nil, fmt.Errorf("%w: %s", ErrTokenRejected, cp.Reason)
+		return nil, &TokenError{Reason: cp.Reason}
 	}
 	if f.Type != proto.FrameReady {
 		return nil, fmt.Errorf("agent: relay sent %q, want %q", f.Type, proto.FrameReady)
@@ -235,7 +316,7 @@ func Connect(ctx context.Context, remoteURL string) (*Session, error) {
 	}
 
 	owned = true
-	return &Session{
+	s := &Session{
 		fc:      fc,
 		streams: dispatch,
 		stream:  stream,
@@ -245,7 +326,73 @@ func Connect(ctx context.Context, remoteURL string) (*Session, error) {
 		in:      stdin,
 		reader:  bufio.NewReader(stdoutPipe),
 		usedIDs: make(map[uint64]struct{}),
-	}, nil
+		ended:   make(chan struct{}),
+	}
+	// The control consumer drains heartbeat pings (P2-9) and turns a relay
+	// FrameClose into a session end (P2-8), even while the REPL is blocked on
+	// stdin.
+	go s.consumeControl()
+	return s, nil
+}
+
+// consumeControl is the only reader of the Dispatch control queue once the
+// session is up. It drains pings so a long session cannot overflow the bounded
+// queue, and records the relay's reason and ends the REPL when the relay
+// closes the session.
+func (s *Session) consumeControl() {
+	for {
+		f, err := s.streams.ReadControl(context.Background())
+		if err != nil {
+			s.onControlClosed()
+			return
+		}
+		if s.recordControlClose(f) {
+			return
+		}
+		// Any other control frame (including FramePing) is drained: the relay's
+		// heartbeat needs no action, and a long session must not overflow the
+		// bounded queue.
+	}
+}
+
+// onControlClosed records the end of the control queue. An intentional Close
+// must not be reported as a session failure, so that path only wakes Run. A
+// relay-initiated end records a reason and interrupts any in-flight command.
+func (s *Session) onControlClosed() {
+	if !s.closing.Load() {
+		if derr := s.streams.Err(); derr != nil && !errors.Is(derr, io.EOF) {
+			s.setSessionErr(derr)
+		} else {
+			s.setSessionErr(&SessionClosedError{Reason: "relay-closed"})
+		}
+		s.interruptCurrent()
+	}
+	s.endSession()
+}
+
+// FrameClose queues through deliverControl before finish() closes the queue; a
+// consumer blocked in ReadControl gets the frame first and unblocks the read
+// loop, so the control consumer and the stream reader see the close in either
+// order (closing the control channel without draining can also surface io.EOF
+// before the frame). The close path is the only place the reason is recorded.
+func (s *Session) recordControlClose(f proto.Frame) bool {
+	if f.Type != proto.FrameClose {
+		return false
+	}
+	var cp closePayload
+	_ = json.Unmarshal(f.JSON, &cp)
+	if cp.Reason == "" {
+		cp.Reason = "relay-closed"
+	}
+	s.setSessionErr(&SessionClosedError{Reason: cp.Reason})
+	s.interruptCurrent()
+	s.endSession()
+	return true
+}
+
+// endSession closes the ended channel once, waking Run.
+func (s *Session) endSession() {
+	s.endOnce.Do(func() { close(s.ended) })
 }
 
 func equalPublicKeys(a, b ssh.PublicKey) bool {
@@ -281,16 +428,25 @@ func (s *Session) Exec(command string, fresh bool, out io.Writer) (int, error) {
 // execWithID is Exec with a caller-assigned request id, used by the REPL so
 // the echoed id matches the request the operator sent.
 func (s *Session) execWithID(id uint64, command string, fresh bool, out io.Writer) (int, error) {
+	if len(command) > proto.MaxCommandBytes {
+		return -1, ErrCommandTooLong
+	}
+	in, reader, err := s.beginExec()
+	if err != nil {
+		return -1, err
+	}
+	defer s.endExec()
+
 	req := shellRequest{ID: id, Cmd: command, Fresh: fresh}
 	raw, err := json.Marshal(req)
 	if err != nil {
 		return -1, err
 	}
-	if _, err := s.in.Write(append(raw, '\n')); err != nil {
+	if _, err := in.Write(append(raw, '\n')); err != nil {
 		return -1, fmt.Errorf("agent: write command: %w", err)
 	}
 	for {
-		line, err := s.reader.ReadBytes('\n')
+		line, err := reader.ReadBytes('\n')
 		if len(line) > 0 {
 			if _, werr := out.Write(line); werr != nil {
 				return -1, werr
@@ -306,9 +462,98 @@ func (s *Session) execWithID(id uint64, command string, fresh bool, out io.Write
 			}
 		}
 		if err != nil {
+			// A session that ended under the read outranks an interrupt: report
+			// the relay reason instead of "interrupted", and treat SIGTERM's
+			// interrupt as a termination rather than an interrupted command.
+			if s.terminated.Load() {
+				return -1, ErrTerminated
+			}
+			if sessErr := s.takeSessionErr(); sessErr != nil {
+				return -1, sessErr
+			}
+			if s.takeInterrupted() {
+				return -1, ErrInterrupted
+			}
 			return -1, fmt.Errorf("agent: read command output: %w", err)
 		}
 	}
+}
+
+// beginExec marks a command in flight and returns the current shell's stdin
+// and a fresh reader over its stdout. If the previous interrupt left no shell,
+// it opens a new channel so the session continues with the next command.
+func (s *Session) beginExec() (io.WriteCloser, *bufio.Reader, error) {
+	s.shellMu.Lock()
+	defer s.shellMu.Unlock()
+	if s.shell == nil {
+		if err := s.openShellLocked(); err != nil {
+			return nil, nil, err
+		}
+	}
+	s.executing = true
+	s.interrupted = false
+	return s.in, s.reader, nil
+}
+
+// endExec clears the in-flight flag.
+func (s *Session) endExec() {
+	s.shellMu.Lock()
+	s.executing = false
+	s.shellMu.Unlock()
+}
+
+// openShellLocked opens a fresh shell channel. The caller must hold shellMu.
+func (s *Session) openShellLocked() error {
+	shell, err := s.client.NewSession()
+	if err != nil {
+		return fmt.Errorf("agent: open shell session: %w", err)
+	}
+	stdin, err := shell.StdinPipe()
+	if err != nil {
+		shell.Close()
+		return fmt.Errorf("agent: shell stdin: %w", err)
+	}
+	stdoutPipe, err := shell.StdoutPipe()
+	if err != nil {
+		shell.Close()
+		return fmt.Errorf("agent: shell stdout: %w", err)
+	}
+	if err := shell.Shell(); err != nil {
+		shell.Close()
+		return fmt.Errorf("agent: request shell: %w", err)
+	}
+	s.shell, s.in, s.reader = shell, stdin, bufio.NewReader(stdoutPipe)
+	return nil
+}
+
+// Interrupt aborts the in-flight command, if any, and keeps the session open.
+// Ctrl-C in a terminal lands here. With no command running it does nothing, so
+// an idle session keeps its shell (and its current directory).
+func (s *Session) Interrupt() { s.interruptCurrent() }
+
+// interruptCurrent closes the current shell channel so a blocked read in
+// execWithID returns; the next command re-opens the channel. The host kills the
+// closed channel's process tree, so the running command stops.
+func (s *Session) interruptCurrent() {
+	s.shellMu.Lock()
+	if !s.executing || s.shell == nil {
+		s.shellMu.Unlock()
+		return
+	}
+	s.interrupted = true
+	shell := s.shell
+	s.shell, s.in, s.reader = nil, nil, nil
+	s.shellMu.Unlock()
+	_ = shell.Close()
+}
+
+// takeInterrupted consumes the interrupt flag left by Interrupt.
+func (s *Session) takeInterrupted() bool {
+	s.shellMu.Lock()
+	defer s.shellMu.Unlock()
+	was := s.interrupted
+	s.interrupted = false
+	return was
 }
 
 // Push uploads one file to the host.
@@ -347,11 +592,31 @@ func (s *Session) sendBye() {
 	_ = s.streams.SendControlSync(ctx, proto.Frame{Type: proto.FrameBye})
 }
 
+// Terminate ends the session on SIGTERM: it sends a best-effort bye (so the
+// relay records agent-quit rather than agent-lost), interrupts any in-flight
+// command and wakes Run, which returns ErrTerminated for a normal exit. It is
+// bounded so a dead transport cannot wedge the exit path.
+func (s *Session) Terminate() {
+	s.terminated.Store(true)
+	s.sendBye()
+	s.interruptCurrent()
+	s.endSession()
+}
+
+// Done is closed once the session loop has ended. main uses it to bound the
+// SIGTERM force-exit timer.
+func (s *Session) Done() <-chan struct{} { return s.ended }
+
 // Close tears down the SSH client, sftp client and relay connection.
 func (s *Session) Close() {
 	s.stop.Do(func() {
-		if s.shell != nil {
-			_ = s.shell.Close()
+		s.closing.Store(true)
+		s.shellMu.Lock()
+		shell := s.shell
+		s.shell = nil
+		s.shellMu.Unlock()
+		if shell != nil {
+			_ = shell.Close()
 		}
 		if s.sftp != nil {
 			_ = s.sftp.Close()
@@ -365,5 +630,6 @@ func (s *Session) Close() {
 		if s.fc != nil {
 			_ = s.fc.Close("agent-exit")
 		}
+		s.endSession()
 	})
 }

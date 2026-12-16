@@ -1,2 +1,5 @@
+/agent
+/host
+/server
 /dist/
 *.syso

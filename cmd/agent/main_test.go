@@ -120,3 +120,31 @@ func TestSessionErrorExitsOne(t *testing.T) {
 		t.Fatalf("session error path not reached (stderr_len=%d)", stderr.Len())
 	}
 }
+
+// TestConnectRejectedTokenShowsNextStep covers P2-3's agent side: a refused
+// link prints a Chinese next-step hint and no doubled "agent: agent:" prefix.
+func TestConnectRejectedTokenShowsNextStep(t *testing.T) {
+	srv, _ := startRelayStub(t)
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"connect", srv.URL + "/#token=unknown-token"}, strings.NewReader(""), &stdout, &stderr)
+	if code != 2 {
+		t.Fatalf("exit code = %d, want 2", code)
+	}
+	msg := stderr.String()
+	if strings.Contains(msg, "agent: agent:") {
+		t.Fatalf("doubled prefix in %q", msg)
+	}
+	if !strings.Contains(msg, "链接无效") {
+		t.Fatalf("refused link lacks a Chinese next-step hint: %q", msg)
+	}
+}
+
+// TestAgentErrorMessageAddsPrefixOnce pins the prefix helper.
+func TestAgentErrorMessageAddsPrefixOnce(t *testing.T) {
+	if got := agentError(errors.New("boom")); got != "agent: boom" {
+		t.Fatalf("agentError(boom) = %q", got)
+	}
+	if got := agentError(errors.New("agent: invalid remote link")); got != "agent: invalid remote link" {
+		t.Fatalf("agentError(prefixed) = %q", got)
+	}
+}

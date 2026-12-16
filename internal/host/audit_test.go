@@ -12,6 +12,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/MisonL/quickrelay/internal/proto"
 )
@@ -1079,4 +1080,63 @@ func TestInterruptedTransfersReleaseOpenSlots(t *testing.T) {
 	}
 	// A new transfer must fit again; with the leak it would exceed the limit.
 	_ = beginFileWithAck(t, gate, fc, "/srv/next.bin")
+}
+
+// TestAuditCommandTextTruncatesOverLongCommand covers P2-1: an over-long
+// command is recorded with a truncated text but the full SHA-256, and the
+// encoded start frame stays inside the control-frame limit so it can never
+// tear the session down.
+func TestAuditCommandTextTruncatesOverLongCommand(t *testing.T) {
+	// A command bigger than a control frame: the agent refuses commands over
+	// MaxCommandBytes, but a non-agent client could still send one, and the
+	// audit text must be cut while the hash covers the whole command.
+	command := strings.Repeat("a", proto.MaxControlFrame+1024)
+	text, sum := auditCommandText(command)
+	if len(text) > maxAuditCommandText+len(truncatedCommandMarker) {
+		t.Fatalf("truncated text = %d bytes, want <= %d", len(text), maxAuditCommandText)
+	}
+	if !strings.Contains(text, "已截断") {
+		t.Fatalf("truncated text does not name the cut: %q…", text[:min(64, len(text))])
+	}
+	wantSum := sha256.Sum256([]byte(command))
+	if sum != hex.EncodeToString(wantSum[:]) {
+		t.Fatalf("text_sha256 = %q, want the full-command hash", sum)
+	}
+	if !utf8.ValidString(text) {
+		t.Fatal("truncated text split a UTF-8 rune")
+	}
+}
+
+// TestAuditCommandTextKeepsShortCommand pins the common path: a command whose
+// JSON encoding fits the frame budget is recorded verbatim.
+func TestAuditCommandTextKeepsShortCommand(t *testing.T) {
+	command := "echo hello\nprintf '%s'\n"
+	text, sum := auditCommandText(command)
+	if text != command {
+		t.Fatalf("short command text = %q, want verbatim", text)
+	}
+	wantSum := sha256.Sum256([]byte(command))
+	if sum != hex.EncodeToString(wantSum[:]) {
+		t.Fatalf("text_sha256 = %q, want the command hash", sum)
+	}
+}
+
+// TestAuditCommandTextCapsEscapedCommand pins the other shape a frame can
+// outgrow: a short-looking command full of characters JSON escapes twice its
+// text length. The recorded text is cut even though len(command) is small.
+func TestAuditCommandTextCapsEscapedCommand(t *testing.T) {
+	// Each `"` becomes `\"`; 40 KiB of quotes encodes to ~80 KiB.
+	command := strings.Repeat(`"`, 40<<10)
+	text, sum := auditCommandText(command)
+	encoded := encodedJSONLen(text)
+	if encoded+len(text)+512 > proto.MaxControlFrame {
+		t.Fatalf("recorded text still encodes to %d escaped bytes", encoded)
+	}
+	if len(text) >= len(command) {
+		t.Fatalf("escaped command was not truncated: %d >= %d", len(text), len(command))
+	}
+	wantSum := sha256.Sum256([]byte(command))
+	if sum != hex.EncodeToString(wantSum[:]) {
+		t.Fatalf("text_sha256 = %q, want the full-command hash", sum)
+	}
 }

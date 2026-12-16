@@ -3,9 +3,11 @@ package proto
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -682,4 +684,37 @@ func TestSendControlSyncHonoursContext(t *testing.T) {
 	}
 	close(block)
 	<-streamDone
+}
+
+// TestSendControlRefusesOversizeFrame covers P2-1's transport guard: an
+// oversized control frame is a caller error. It must be reported to the
+// caller and leave the session alive, instead of surfacing as a write failure
+// that closes the whole connection.
+func TestSendControlRefusesOversizeFrame(t *testing.T) {
+	fc := newChannelFC()
+	d := newDispatchContext(context.Background(), fc, 4, 4)
+	defer d.Close()
+
+	big, _ := json.Marshal(map[string]string{"text": strings.Repeat("a", MaxControlFrame)})
+	err := d.SendControl(context.Background(), Frame{Type: FrameCmd, JSON: big})
+	if !errors.Is(err, ErrControlFrameTooLarge) {
+		t.Fatalf("oversize SendControl = %v, want ErrControlFrameTooLarge", err)
+	}
+	select {
+	case <-d.Done():
+		t.Fatal("an oversized frame closed the session")
+	default:
+	}
+	// A normal frame still goes through afterwards.
+	if err := d.SendControl(context.Background(), Frame{Type: FramePing}); err != nil {
+		t.Fatalf("normal SendControl after a refused frame: %v", err)
+	}
+	select {
+	case f := <-fc.writes:
+		if f.Type != FramePing {
+			t.Fatalf("written frame = %q, want ping", f.Type)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("normal frame never reached the FrameConn")
+	}
 }

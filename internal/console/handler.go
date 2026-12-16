@@ -220,6 +220,31 @@ func auditTime(raw string) string {
 	return utcTime(t)
 }
 
+// CloseReasonLabel renders a session close reason for the console in Chinese,
+// keeping the wire value in parentheses so operators can still match logs.
+func CloseReasonLabel(reason string) string {
+	if reason == "" {
+		return ""
+	}
+	labels := map[string]string{
+		"agent-quit":          "运维端正常结束",
+		"agent-lost":          "运维端断开",
+		"host-lost":           "用户端断开",
+		"ttl":                 "到时限",
+		"code-expired":        "配对码过期",
+		"relay-shutdown":      "服务端关闭",
+		"relay-restart":       "服务端重启结算",
+		"heartbeat-timeout":   "心跳超时",
+		"stream-backpressure": "输出限流",
+		"control-overflow":    "控制消息积压",
+		"read-failed":         "连接断开",
+	}
+	if label, ok := labels[reason]; ok {
+		return label + "（" + reason + "）"
+	}
+	return reason
+}
+
 // AuditReader supplies persisted audit data to the console.
 type AuditReader interface {
 	Sessions() []AuditRecord
@@ -230,6 +255,14 @@ type AuditReader interface {
 // EventSink receives redacted console operations for the audit log.
 type EventSink interface {
 	RecordConsoleEvent(event string) error
+}
+
+// templateFuncs maps the view helpers into the templates.
+var templateFuncs = template.FuncMap{
+	"utcTime":          utcTime,
+	"auditTime":        auditTime,
+	"stateLabel":       stateLabel,
+	"closeReasonLabel": CloseReasonLabel,
 }
 
 // Mux is the console's HTTP handler. Use SetLogger to route the redacted
@@ -262,7 +295,7 @@ func NewMux(st *relay.Store, audit AuditReader, cfg AuthConfig) *Mux {
 		store:         st,
 		audit:         audit,
 		auth:          auth,
-		tmpl:          template.Must(template.New("").Funcs(template.FuncMap{"utcTime": utcTime, "auditTime": auditTime, "stateLabel": stateLabel}).ParseFS(templateFS, "templates/*.tmpl")),
+		tmpl:          template.Must(template.New("").Funcs(templateFuncs).ParseFS(templateFS, "templates/*.tmpl")),
 		mux:           http.NewServeMux(),
 		log:           log.New(io.Discard, "", 0),
 		trustedHeader: cfg.TrustedProxyHeader,
@@ -272,6 +305,7 @@ func NewMux(st *relay.Store, audit AuditReader, cfg AuthConfig) *Mux {
 	m.mux.HandleFunc("GET /console", m.requireAuth(m.handleConsole))
 	m.mux.HandleFunc("POST /console/approve", m.requireAuth(m.requireOrigin(m.handleApprove)))
 	m.mux.HandleFunc("POST /console/reissue", m.requireAuth(m.requireOrigin(m.handleReissue)))
+	m.mux.HandleFunc("POST /console/reissue/confirm", m.requireAuth(m.requireOrigin(m.handleReissueConfirm)))
 	m.mux.HandleFunc("GET /console/audit", m.requireAuth(m.handleAudit))
 	m.mux.HandleFunc("GET /console/download", m.requireAuth(m.handleDownload))
 	m.mux.HandleFunc("POST /console/logout", m.requireAuth(m.requireOrigin(m.handleLogout)))
@@ -406,6 +440,15 @@ type loginPage struct {
 	Error string
 }
 
+// reissuePage is the no-script confirmation step for revoking the current
+// link. CSP forbids inline handlers, so the warning is a page of its own
+// instead of an onsubmit confirm.
+type reissuePage struct {
+	SessionID string
+	Hostname  string
+	Deadline  time.Time
+}
+
 type auditPage struct {
 	Records           []AuditRecord
 	Commands          map[string][]CmdRecord
@@ -483,7 +526,11 @@ func (m *Mux) handleApprove(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := r.PostFormValue("session_id")
-	code := strings.TrimSpace(r.PostFormValue("code"))
+	// Pairing codes are uppercase XXXX-XX; accept a lowercase entry or one with
+	// stray spaces (common when pasted) without weakening the constant-time
+	// comparison (the store still compares the string it is given). The dash
+	// separator is significant, so only whitespace is removed.
+	code := strings.ToUpper(strings.Join(strings.Fields(r.PostFormValue("code")), ""))
 	if id == "" || code == "" {
 		http.Error(w, "缺少 session_id 或配对码", http.StatusBadRequest)
 		return
@@ -500,7 +547,7 @@ func (m *Mux) handleApprove(w http.ResponseWriter, r *http.Request) {
 		case errors.Is(err, relay.ErrCodeExpired):
 			m.writePage(w, http.StatusBadRequest, "console.tmpl", m.page("配对码已过期，请让用户重新启动客户端获取新码"))
 		case errors.Is(err, relay.ErrInvalidState):
-			http.Error(w, "会话已批准或已关闭", http.StatusConflict)
+			m.writePage(w, http.StatusConflict, "console.tmpl", m.page("该会话已批准或已关闭，请刷新列表后重试；如需新建会话，请让用户重新运行 host。"))
 		default:
 			http.Error(w, "批准失败", http.StatusInternalServerError)
 		}
@@ -513,7 +560,40 @@ func (m *Mux) handleApprove(w http.ResponseWriter, r *http.Request) {
 	m.writePage(w, http.StatusOK, "console.tmpl", page)
 }
 
+// handleReissue is the first step of the two-step reissue: it validates that
+// the session can be reissued and renders the confirmation page without
+// touching the current link. The browser's CSP forbids inline scripts, so the
+// warning cannot be an onsubmit confirm; the second POST to
+// /console/reissue/confirm performs the change.
 func (m *Mux) handleReissue(w http.ResponseWriter, r *http.Request) {
+	if err := r.ParseForm(); err != nil {
+		writeFormError(w, err)
+		return
+	}
+	id := r.PostFormValue("session_id")
+	if id == "" {
+		http.Error(w, "缺少 session_id", http.StatusBadRequest)
+		return
+	}
+	if err := m.store.ReissueCheck(id); err != nil {
+		m.reissueFailure(w, id, err)
+		return
+	}
+	sess, ok := m.store.Get(id)
+	if !ok {
+		http.Error(w, "会话不存在", http.StatusNotFound)
+		return
+	}
+	m.writePage(w, http.StatusOK, "reissue.tmpl", reissuePage{
+		SessionID: sess.ID,
+		Hostname:  sess.Hostname,
+		Deadline:  sess.Deadline,
+	})
+}
+
+// handleReissueConfirm is the second step: it revokes the current link and
+// issues a new one.
+func (m *Mux) handleReissueConfirm(w http.ResponseWriter, r *http.Request) {
 	if err := r.ParseForm(); err != nil {
 		writeFormError(w, err)
 		return
@@ -525,16 +605,7 @@ func (m *Mux) handleReissue(w http.ResponseWriter, r *http.Request) {
 	}
 	token, err := m.store.IssueNewLink(id)
 	if err != nil {
-		m.log.Printf("console: reissue failed for session %s: %v", relay.Fingerprint(id), err)
-		m.emit("reissue-failed")
-		switch {
-		case errors.Is(err, relay.ErrSessionNotFound):
-			http.Error(w, "会话不存在", http.StatusNotFound)
-		case errors.Is(err, relay.ErrInvalidState):
-			http.Error(w, "只有待接入（已批准）会话可以重签链接", http.StatusConflict)
-		default:
-			http.Error(w, "重签失败", http.StatusInternalServerError)
-		}
+		m.reissueFailure(w, id, err)
 		return
 	}
 	m.log.Printf("console: reissued session %s token-fp %s", relay.Fingerprint(id), relay.Fingerprint(token))
@@ -542,6 +613,21 @@ func (m *Mux) handleReissue(w http.ResponseWriter, r *http.Request) {
 	page := m.page("")
 	page.RemoteURL = linkFor(m.store.ExternalURL(), token)
 	m.writePage(w, http.StatusOK, "console.tmpl", page)
+}
+
+// reissueFailure maps a failed reissue admission to the console response and
+// records the redacted audit event.
+func (m *Mux) reissueFailure(w http.ResponseWriter, id string, err error) {
+	m.log.Printf("console: reissue failed for session %s: %v", relay.Fingerprint(id), err)
+	m.emit("reissue-failed")
+	switch {
+	case errors.Is(err, relay.ErrSessionNotFound):
+		http.Error(w, "会话不存在", http.StatusNotFound)
+	case errors.Is(err, relay.ErrInvalidState):
+		m.writePage(w, http.StatusConflict, "console.tmpl", m.page("只有待接入（已批准、尚未接入）的会话可以重签链接；进行中或已结束的会话不能重签。"))
+	default:
+		http.Error(w, "重签失败", http.StatusInternalServerError)
+	}
 }
 
 func (m *Mux) page(errMsg string) consolePage {

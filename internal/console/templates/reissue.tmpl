@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>QuickRelay 控制台 · 确认重签</title>
+<style>
+body{font-family:system-ui,-apple-system,sans-serif;background:#faf8f4;color:#1d1b18;margin:0}
+main{max-width:60rem;margin:0 auto;padding:2rem 1.5rem}
+h1{font-family:Georgia,serif;font-size:1.4rem;margin:0 0 .5rem}
+nav{display:flex;gap:1rem;font-size:.9rem;margin-bottom:1rem}
+nav a{color:#c96f4a;text-decoration:none}
+button{padding:.35rem .9rem;border:0;border-radius:6px;background:#c96f4a;color:#fff;cursor:pointer;font-size:.85rem}
+button:hover{background:#b25f3d}
+.muted{color:#6b655c;font-size:.85rem}
+.confirm-box{background:#fff;border:1px solid #e6e1d8;border-radius:8px;padding:1rem;margin:1rem 0}
+</style>
+</head>
+<body>
+<main>
+<h1>确认重签链接</h1>
+<nav><a href="/console">会话</a></nav>
+<div class="confirm-box">
+<p>重签会使旧链接立即失效，确定继续？</p>
+<p class="muted">机器名 {{.Hostname}} · 截止时间（UTC）{{utcTime .Deadline}}</p>
+<form class="inline" method="post" action="/console/reissue/confirm">
+<input type="hidden" name="session_id" value="{{.SessionID}}">
+<button type="submit">确认重签</button>
+</form>
+<p class="muted"><a href="/console">取消，返回会话列表</a></p>
+</div>
+</main>
+</body>
+</html>

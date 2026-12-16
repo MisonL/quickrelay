@@ -56,6 +56,10 @@ var (
 	errControlOverflow     = fmt.Errorf("proto: control queue overflow")
 	errStreamOverflow      = fmt.Errorf("proto: stream backpressure overflow")
 	errControlSendOverflow = fmt.Errorf("proto: control send queue overflow")
+	// ErrControlFrameTooLarge reports a caller-supplied control frame larger
+	// than MaxControlFrame. It is a caller error, not a dead connection, so
+	// the frame is refused instead of the session being torn down.
+	ErrControlFrameTooLarge = fmt.Errorf("proto: control frame exceeds limit")
 )
 
 // Dispatch is the only reader of one FrameConn. It runs a single read loop
@@ -338,6 +342,9 @@ func (d *Dispatch) enqueueControl(ctx context.Context, f Frame, done chan error)
 		return d.Err()
 	default:
 	}
+	if err := checkControlFrameSize(f); err != nil {
+		return err
+	}
 	req := sendReq{frame: f, urgent: urgentControl(f), done: done}
 	if req.urgent {
 		select {
@@ -357,6 +364,23 @@ func (d *Dispatch) enqueueControl(ctx context.Context, f Frame, done chan error)
 		d.finish(errControlSendOverflow, CloseReasonControlSendOverflow)
 		return errControlSendOverflow
 	}
+}
+
+// checkControlFrameSize refuses a control frame the wire layer would reject.
+// Rejecting it before it reaches the writer keeps an oversized frame (for
+// example a command-record payload) from surfacing as a connection failure:
+// the caller gets a descriptive error and the session stays usable.
+func checkControlFrameSize(f Frame) error {
+	if f.Binary != nil {
+		return nil
+	}
+	// Marshaling the wireFrame twice would be wasteful; the JSON payload plus
+	// the type/seq envelope is close enough to the wire size for a guard, and
+	// the exact bound is still enforced by the FrameConn writer.
+	if len(f.JSON)+len(f.Type)+64 > MaxControlFrame {
+		return fmt.Errorf("%w: %d bytes > %d", ErrControlFrameTooLarge, len(f.JSON)+len(f.Type)+64, MaxControlFrame)
+	}
+	return nil
 }
 
 func urgentControl(f Frame) bool {

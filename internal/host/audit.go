@@ -9,6 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/MisonL/quickrelay/internal/proto"
 )
@@ -146,15 +147,64 @@ func (g *auditGate) begin(ctx context.Context, id uint64, command string) bool {
 // startCommand is begin with the refusal reason, so the shell channel can
 // distinguish an audit outage from result backpressure.
 func (g *auditGate) startCommand(ctx context.Context, id uint64, command string) error {
-	sum := sha256.Sum256([]byte(command))
+	text, sum := auditCommandText(command)
 	payload, _ := json.Marshal(auditFrame{
 		Kind:       auditKindCommand,
 		Phase:      "start",
 		ID:         id,
-		Text:       command,
-		TextSHA256: hex.EncodeToString(sum[:]),
+		Text:       text,
+		TextSHA256: sum,
 	})
 	return g.beginKind(ctx, auditKindCommand, id, payload)
+}
+
+// maxAuditCommandText bounds how much of an over-long command the audit start
+// frame carries. A full command whose JSON encoding fits the control-frame
+// budget is recorded verbatim; a longer one is cut at a rune boundary, and the
+// full SHA-256 below still makes the record verifiable.
+const maxAuditCommandText = 8 << 10
+
+// truncatedCommandMarker ends a recorded command cut short by
+// maxAuditCommandText, so an audit reader knows the text is incomplete.
+const truncatedCommandMarker = "\n…（命令过长，已截断；完整内容见 text_sha256）"
+
+// auditCommandText returns the text and SHA-256 to record for one command. The
+// hash always covers the complete command. The text is shortened for a command
+// whose JSON encoding would push the start frame past the control-frame limit:
+// a command full of quotes or backslashes can double when escaped, and an
+// oversized frame write would otherwise tear the session down.
+func auditCommandText(command string) (text, sha string) {
+	sum := sha256.Sum256([]byte(command))
+	sha = hex.EncodeToString(sum[:])
+	if encodedJSONLen(command) <= proto.MaxControlFrame-2048 {
+		return command, sha
+	}
+	return truncateRunes(command, maxAuditCommandText) + truncatedCommandMarker, sha
+}
+
+// encodedJSONLen returns the byte length of s once JSON-encoded (the string's
+// own quoted form), which is what the wire frame carries.
+func encodedJSONLen(s string) int {
+	raw, err := json.Marshal(s)
+	if err != nil {
+		return len(s)
+	}
+	if len(raw) < 2 {
+		return len(s)
+	}
+	return len(raw) - 2
+}
+
+// truncateRunes cuts s to at most max bytes without splitting a UTF-8 rune.
+func truncateRunes(s string, max int) string {
+	if len(s) <= max {
+		return s
+	}
+	cut := max
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
 }
 
 // beginKind is the shared start-gate path: it registers the pending record,
