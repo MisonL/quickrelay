@@ -2,6 +2,7 @@ package host
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -16,12 +17,15 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/coder/websocket"
+	"github.com/pkg/sftp"
 	"golang.org/x/crypto/ssh"
 
+	"github.com/MisonL/quickrelay/internal/agent"
 	"github.com/MisonL/quickrelay/internal/proto"
 	"github.com/MisonL/quickrelay/internal/relay"
 )
@@ -31,12 +35,15 @@ type testAuditSink struct {
 	fail           bool
 	failFileStart  bool
 	failFileResult bool
-	starts         []json.RawMessage
-	results        []json.RawMessage
-	unknowns       []uint64
-	fileStarts     []auditFrame
-	fileResults    []auditFrame
-	fileUnknowns   []uint64
+	// resultHold delays the relay ack for command results: the record is
+	// written first, then the handler blocks until the channel closes.
+	resultHold   chan struct{}
+	starts       []json.RawMessage
+	results      []json.RawMessage
+	unknowns     []uint64
+	fileStarts   []auditFrame
+	fileResults  []auditFrame
+	fileUnknowns []uint64
 }
 
 func (s *testAuditSink) RecordCommandStart(_ string, payload json.RawMessage) error {
@@ -51,12 +58,30 @@ func (s *testAuditSink) RecordCommandStart(_ string, payload json.RawMessage) er
 
 func (s *testAuditSink) RecordCommandResult(_ string, payload json.RawMessage) error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.fail {
+		s.mu.Unlock()
 		return io.ErrClosedPipe
 	}
 	s.results = append(s.results, append(json.RawMessage(nil), payload...))
+	hold := s.resultHold
+	s.mu.Unlock()
+	if hold != nil {
+		// The record is durable but the ack has not gone out yet, so the host
+		// still has the result in flight.
+		<-hold
+	}
 	return nil
+}
+
+// holdResults delays command result acks until the returned release function
+// runs, so a test can act while a result is in flight.
+func (s *testAuditSink) holdResults() (release func()) {
+	hold := make(chan struct{})
+	s.mu.Lock()
+	s.resultHold = hold
+	s.mu.Unlock()
+	var once sync.Once
+	return func() { once.Do(func() { close(hold) }) }
 }
 
 func (s *testAuditSink) RecordCommandUnknown(_ string, id uint64) error {
@@ -573,6 +598,135 @@ func TestSSHFreshExec(t *testing.T) {
 	if !strings.Contains(out.stdout, "persistent") || strings.Contains(out.stdout, "/tmp") {
 		t.Fatalf("persistent shell state changed by fresh exec: %+v", out)
 	}
+}
+
+// TestShellCommandNamesBackpressureTimeout pins the client-visible command
+// error at the sshd refusal: a command that waits out the admission
+// backpressure must report the wait bound and that the command did not run.
+// A live in-flight result would hard-pause the gate first, so the backpressure
+// wording is reachable on this path only while the relay control write stalls;
+// this drives the same response composition the client receives.
+func TestShellCommandNamesBackpressureTimeout(t *testing.T) {
+	conn, fc := newAuditTestConn()
+	gate := newAuditGate(conn, 40*time.Millisecond)
+	pendingResultFor(gate, auditKindCommand, 1)
+
+	svc := &sshService{
+		ctx:     context.Background(),
+		audit:   gate,
+		results: make(map[uint64]*requestRecord),
+	}
+	var out bytes.Buffer
+	enc := &jsonLineWriter{w: &out}
+	var sh *persistentShell
+	svc.handleShellRequest(enc, shellRequest{ID: 2, Cmd: "echo must-not-run"}, &sh,
+		func() error {
+			t.Fatal("the shell started despite the audit refusal")
+			return nil
+		}, new(atomic.Uint64))
+
+	var reply shellResponse
+	if err := json.Unmarshal(out.Bytes(), &reply); err != nil {
+		t.Fatalf("decode reply %q: %v", out.String(), err)
+	}
+	const want = "上一条审计结果在 40ms 内未落盘确认，命令未执行"
+	if reply.Error != want {
+		t.Fatalf("command error = %q, want %q", reply.Error, want)
+	}
+	if frames := fc.snapshot(); len(frames) != 0 {
+		t.Fatalf("start frame sent without the previous result confirmed: %+v", frames)
+	}
+}
+
+// TestSequentialOpsWaitForResultAck reproduces the 81.4 field report: an agent
+// issues exec, push and pull back to back. The command's result ack is still in
+// flight when the next transfer begins, and the transfer must wait for it
+// instead of being refused with "上一条审计结果在 … 内未落盘确认".
+func TestSequentialOpsWaitForResultAck(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX path assertions; Windows covered on a real machine")
+	}
+	// This case alone uses a larger audit timeout: the test holds a result ack
+	// while the transfer waits, so slow scheduling must not turn the wait into
+	// a timeout. The other rigs explicitly use 2s; the production default is 10s.
+	rig := newSecureRigWith(t, time.Minute, Options{SFTP: SFTPSubsystem, AuditTimeout: 5 * time.Second})
+	client := dialSSHClient(t, rig)
+	shell := openShellOn(t, client)
+	sftpClient, err := sftp.NewClient(client)
+	if err != nil {
+		t.Fatalf("sftp client: %v", err)
+	}
+	t.Cleanup(func() { sftpClient.Close() })
+
+	dir := t.TempDir()
+	src := filepath.Join(dir, "source.txt")
+	content := "连续审计 sequential\n"
+	if err := os.WriteFile(src, []byte(content), 0o644); err != nil {
+		t.Fatalf("write source: %v", err)
+	}
+	remote := filepath.Join(dir, "remote.txt")
+
+	release := rig.audit.holdResults()
+	t.Cleanup(release)
+	shell.send(t, 1, "true", false)
+	if reply := shell.reply(t); reply.Error != "" || reply.Exit != 0 {
+		t.Fatalf("exec reply = %+v", reply)
+	}
+	// The result is durably recorded but its ack is held, so the host still
+	// counts it as in flight while the transfer below starts. Wait for the
+	// record rather than for a fixed delay.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, results, _ := rig.audit.counts(); results >= 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("exec result never reached the audit sink")
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+
+	pushed := make(chan error, 1)
+	go func() { pushed <- agent.Push(sftpClient, src, remote) }()
+
+	// While the ack is held the push must neither fail nor begin transferring.
+	// Poll the push outcome and the file-start records for a generous window:
+	// the window only decides when to release, so a slow scheduler shortens it
+	// but can never fail the test; any early return is a real failure.
+	window := time.Now().Add(2 * time.Second)
+	for time.Now().Before(window) {
+		select {
+		case err := <-pushed:
+			t.Fatalf("push returned while the exec result ack was in flight: %v", err)
+		default:
+		}
+		if starts, _, _ := rig.audit.fileCounts(); starts != 0 {
+			t.Fatal("file start was recorded before the exec result was confirmed")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	release()
+	select {
+	case err := <-pushed:
+		if err != nil {
+			t.Fatalf("push after the result ack: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("push did not finish after the result ack arrived")
+	}
+	if got, err := os.ReadFile(remote); err != nil || string(got) != content {
+		t.Fatalf("pushed content = %q, err %v", got, err)
+	}
+
+	pulled := filepath.Join(dir, "pulled.txt")
+	if err := agent.Pull(sftpClient, remote, pulled); err != nil {
+		t.Fatalf("pull right after the push: %v", err)
+	}
+	if got, err := os.ReadFile(pulled); err != nil || string(got) != content {
+		t.Fatalf("pulled content = %q, err %v", got, err)
+	}
+	waitFileAudit(t, rig.audit, 2, 2, 0)
 }
 
 func TestSSHRejectsUnauthorizedKey(t *testing.T) {

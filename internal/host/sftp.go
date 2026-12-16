@@ -81,7 +81,8 @@ func (h *auditedFileCmder) Filecmd(r *sftp.Request) error {
 	id, err := h.audit.BeginFileCmd(h.ctx, op, path, target)
 	if err != nil {
 		if errors.Is(err, errAuditBackpressure) {
-			return fmt.Errorf("%w，本次操作被拒", errAuditBackpressure)
+			// Wrap the concrete error so its message keeps the wait bound.
+			return fmt.Errorf("%w，本次操作被拒", err)
 		}
 		if errors.Is(err, errAuditUnavailable) {
 			return errFileCmdAuditUnavailable
@@ -194,7 +195,8 @@ func (h *transferHandler) begin(dir string, verifySize bool, r *sftp.Request, op
 	id, err := h.audit.BeginFile(h.ctx, dir, r.Filepath)
 	if err != nil {
 		if errors.Is(err, errAuditBackpressure) {
-			return nil, fmt.Errorf("%w，本次传输被拒", errAuditBackpressure)
+			// Wrap the concrete error so its message keeps the wait bound.
+			return nil, fmt.Errorf("%w，本次传输被拒", err)
 		}
 		if errors.Is(err, errAuditUnavailable) {
 			return nil, errFileAuditUnavailable

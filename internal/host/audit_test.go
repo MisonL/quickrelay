@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"runtime"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -257,6 +259,69 @@ func TestAuditRunAcksPumpsRelayAcks(t *testing.T) {
 	}
 }
 
+// pendingResultFor records an unconfirmed result without a live result wait,
+// simulating an ack that is still in flight (or never arrives) without the
+// result handler's own timeout firing first.
+func pendingResultFor(gate *auditGate, kind string, id uint64) {
+	gate.mu.Lock()
+	gate.pendingResults[ackKey{kind, id}] = make(chan struct{}, 1)
+	gate.mu.Unlock()
+}
+
+// countStacksWith counts goroutines whose stack block contains every frame.
+// Stack scoping keeps a count immune to unrelated goroutines starting or
+// exiting around it, which a global goroutine count cannot promise.
+func countStacksWith(frames ...string) int {
+	buf := make([]byte, 256<<10)
+	for {
+		n := runtime.Stack(buf, true)
+		if n < len(buf) {
+			count := 0
+			for _, block := range strings.Split(string(buf[:n]), "\n\n") {
+				matched := true
+				for _, frame := range frames {
+					if !strings.Contains(block, frame) {
+						matched = false
+						break
+					}
+				}
+				if matched {
+					count++
+				}
+			}
+			return count
+		}
+		buf = make([]byte, 2*len(buf))
+	}
+}
+
+// parkedWaiters reports how many goroutines are blocked in admitStart on the
+// gate's condition variable. Wake tests use it as a barrier so they trigger the
+// event only once the waiter is really parked; a fixed sleep can silently pass
+// before the waiter starts, which would make the test vacuous under load.
+func parkedWaiters() int {
+	return countStacksWith("auditGate).admitStart", "Cond).Wait")
+}
+
+// gateWaitGoroutines counts goroutines still inside the admission wait: the
+// waiter itself and the watcher closure started alongside it.
+func gateWaitGoroutines() int {
+	return countStacksWith("auditGate).admitStart")
+}
+
+// waitParked blocks until want goroutines are parked in the admission wait, so
+// a wake test cannot pass before its waiter actually waits.
+func waitParked(t *testing.T, want int) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for parkedWaiters() < want {
+		if time.Now().After(deadline) {
+			t.Fatalf("%d of %d starts parked in the admission wait", parkedWaiters(), want)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
 func TestAuditResultBackpressure(t *testing.T) {
 	conn, fc := newAuditTestConn()
 	gate := newAuditGate(conn, 2*time.Second)
@@ -278,18 +343,34 @@ func TestAuditResultBackpressure(t *testing.T) {
 	for len(fc.snapshot()) < 2 && time.Now().Before(deadline) {
 		time.Sleep(time.Millisecond)
 	}
-	if gate.begin(context.Background(), 2, "echo second") {
-		t.Fatal("gate admitted a command while the previous result was unacknowledged")
+
+	// The next command must wait for the result ack instead of being refused.
+	secondDone := make(chan bool, 1)
+	go func() { secondDone <- gate.begin(context.Background(), 2, "echo second") }()
+	waitParked(t, 1)
+	select {
+	case ok := <-secondDone:
+		t.Fatalf("gate returned %v while the previous result was unacknowledged", ok)
+	default:
 	}
+	if frames := fc.snapshot(); len(frames) != 2 {
+		t.Fatalf("start frame sent before the result ack: %d frames", len(frames))
+	}
+
 	gate.Ack(1, "result")
 	if ok := <-resultDone; !ok {
 		t.Fatal("result was not acknowledged")
 	}
-	secondDone := make(chan bool, 1)
-	go func() { secondDone <- gate.begin(context.Background(), 2, "echo second") }()
 	deadline = time.Now().Add(time.Second)
 	for len(fc.snapshot()) < 3 && time.Now().Before(deadline) {
 		time.Sleep(time.Millisecond)
+	}
+	frames := fc.snapshot()
+	if len(frames) != 3 {
+		t.Fatalf("frames after the result ack = %d, want 3", len(frames))
+	}
+	if start := decodeAudit(t, frames[2]); start.Phase != "start" || start.ID != 2 {
+		t.Fatalf("second start frame = %+v", start)
 	}
 	gate.Ack(2, "start")
 	if ok := <-secondDone; !ok {
@@ -444,26 +525,21 @@ func TestAuditFileGateNoAckPausesTransfersAndCommands(t *testing.T) {
 }
 
 func TestAuditGateDistinguishesBackpressureFromUnavailable(t *testing.T) {
-	conn, fc := newAuditTestConn()
-	gate := newAuditGate(conn, time.Second)
+	conn, _ := newAuditTestConn()
+	gate := newAuditGate(conn, 40*time.Millisecond)
 
-	// Block a result to hold the gate in the "previous result unconfirmed"
-	// state, then both commands and transfers must name backpressure.
-	resultDone := make(chan bool, 1)
-	go func() { resultDone <- gate.result(context.Background(), 1, 0) }()
-	deadline := time.Now().Add(time.Second)
-	for len(fc.snapshot()) == 0 && time.Now().Before(deadline) {
-		time.Sleep(time.Millisecond)
-	}
+	// Hold the gate in the "previous result unconfirmed" state with an ack
+	// that never arrives: the bounded wait must time out, and both commands
+	// and transfers must name the wait rather than an outage.
+	pendingResultFor(gate, auditKindCommand, 1)
 	if _, err := gate.BeginFile(context.Background(), "push", "/srv/x"); !errors.Is(err, errAuditBackpressure) {
 		t.Fatalf("BeginFile error = %v, want errAuditBackpressure", err)
 	}
 	if err := gate.startCommand(context.Background(), 2, "echo hi"); !errors.Is(err, errAuditBackpressure) {
 		t.Fatalf("startCommand error = %v, want errAuditBackpressure", err)
 	}
-	gate.ack(auditKindCommand, 1, "result")
-	if ok := <-resultDone; !ok {
-		t.Fatal("result was not acknowledged")
+	if gate.paused {
+		t.Fatal("a backpressure wait timeout must not pause the session")
 	}
 
 	// A hard pause or failed ack is an outage, not backpressure.
@@ -474,6 +550,381 @@ func TestAuditGateDistinguishesBackpressureFromUnavailable(t *testing.T) {
 	gate2 := newAuditGate(conn2, time.Second)
 	if _, err := gate2.BeginFile(context.Background(), "push", "/srv/x"); !errors.Is(err, errAuditUnavailable) {
 		t.Fatalf("BeginFile after audit failure error = %v, want errAuditUnavailable", err)
+	}
+}
+
+// TestAuditBeginWaitsForInFlightResultAck pins the fix for the 81.4 field
+// report: a start arriving while the previous result's ack is still in flight
+// must wait for that ack and then proceed, not refuse the work.
+func TestAuditBeginWaitsForInFlightResultAck(t *testing.T) {
+	conn, fc := newAuditTestConn()
+	gate := newAuditGate(conn, 2*time.Second)
+	pendingResultFor(gate, auditKindCommand, 1)
+
+	begun := make(chan error, 1)
+	go func() { begun <- gate.startCommand(context.Background(), 2, "echo next") }()
+	waitParked(t, 1)
+	select {
+	case err := <-begun:
+		t.Fatalf("start returned %v while the previous result ack was in flight", err)
+	default:
+	}
+	if frames := fc.snapshot(); len(frames) != 0 {
+		t.Fatalf("start frame sent before the previous result was confirmed: %+v", frames)
+	}
+
+	gate.ack(auditKindCommand, 1, "result")
+	deadline := time.Now().Add(time.Second)
+	for len(fc.snapshot()) == 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	frames := fc.snapshot()
+	if len(frames) != 1 {
+		t.Fatalf("frames after the result ack = %d, want the start frame", len(frames))
+	}
+	if start := decodeAudit(t, frames[0]); start.Phase != "start" || start.ID != 2 {
+		t.Fatalf("start frame = %+v", start)
+	}
+	gate.Ack(2, "start")
+	select {
+	case err := <-begun:
+		if err != nil {
+			t.Fatalf("start reported %v after its ack", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("start did not return after its ack")
+	}
+}
+
+// TestAuditBeginBackpressureTimeoutRejects checks that an ack that never
+// arrives still refuses the work after the audit timeout, and that the refusal
+// leaves the session usable.
+func TestAuditBeginBackpressureTimeoutRejects(t *testing.T) {
+	conn, fc := newAuditTestConn()
+	gate := newAuditGate(conn, 60*time.Millisecond)
+	pendingResultFor(gate, auditKindFile, 5)
+
+	start := time.Now()
+	err := gate.startCommand(context.Background(), 6, "echo blocked")
+	elapsed := time.Since(start)
+	if !errors.Is(err, errAuditBackpressure) {
+		t.Fatalf("start error = %v, want errAuditBackpressure", err)
+	}
+	if want := "上一条审计结果在 60ms 内未落盘确认"; err.Error() != want {
+		t.Fatalf("start error text = %q, want %q", err.Error(), want)
+	}
+	if elapsed < gate.timeout {
+		t.Fatalf("start refused after %v, want a wait of at least %v", elapsed, gate.timeout)
+	}
+	if frames := fc.snapshot(); len(frames) != 0 {
+		t.Fatalf("start frame sent without the previous result confirmed: %+v", frames)
+	}
+	if gate.paused || gate.hardPaused {
+		t.Fatal("a backpressure wait timeout must not pause the session")
+	}
+}
+
+// TestAuditBeginWaitCancelsWithSession checks that ending the session context
+// interrupts the wait immediately instead of sitting out the audit timeout.
+func TestAuditBeginWaitCancelsWithSession(t *testing.T) {
+	conn, fc := newAuditTestConn()
+	gate := newAuditGate(conn, 30*time.Second)
+	pendingResultFor(gate, auditKindCommand, 1)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	begun := make(chan error, 1)
+	go func() { begun <- gate.startCommand(ctx, 2, "echo next") }()
+	waitParked(t, 1)
+	cancel()
+	select {
+	case err := <-begun:
+		if !errors.Is(err, errAuditUnavailable) {
+			t.Fatalf("start error = %v, want errAuditUnavailable after the session ended", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("start wait did not return when the session context ended")
+	}
+	if frames := fc.snapshot(); len(frames) != 0 {
+		t.Fatalf("start frame sent after the session ended: %+v", frames)
+	}
+}
+
+// TestAuditWaitWakesAllWaiters checks that one result ack wakes every start
+// waiting on it, not just one: with a Signal instead of a Broadcast the second
+// waiter is starved until its own backpressure timeout.
+func TestAuditWaitWakesAllWaiters(t *testing.T) {
+	conn, fc := newAuditTestConn()
+	gate := newAuditGate(conn, 2*time.Second)
+	pendingResultFor(gate, auditKindCommand, 1)
+
+	first := make(chan error, 1)
+	second := make(chan error, 1)
+	go func() { first <- gate.startCommand(context.Background(), 2, "echo first") }()
+	go func() { second <- gate.startCommand(context.Background(), 3, "echo second") }()
+
+	// Both starts must be parked behind the unconfirmed result.
+	waitParked(t, 2)
+	if frames := fc.snapshot(); len(frames) != 0 {
+		t.Fatalf("start frames sent before the result ack: %+v", frames)
+	}
+
+	gate.ack(auditKindCommand, 1, "result")
+	deadline := time.Now().Add(time.Second)
+	for len(fc.snapshot()) < 2 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	frames := fc.snapshot()
+	if len(frames) != 2 {
+		t.Fatalf("start frames after the result ack = %d, want 2", len(frames))
+	}
+	sent := map[uint64]bool{}
+	for _, fr := range frames {
+		start := decodeAudit(t, fr)
+		if start.Phase != "start" {
+			t.Fatalf("frame %+v is not a start", start)
+		}
+		sent[start.ID] = true
+		gate.Ack(start.ID, "start")
+	}
+	if !sent[2] || !sent[3] {
+		t.Fatalf("start ids = %v, want 2 and 3", sent)
+	}
+	for i, ch := range []chan error{first, second} {
+		select {
+		case err := <-ch:
+			if err != nil {
+				t.Fatalf("waiter %d returned %v after the result ack", i+1, err)
+			}
+		case <-time.After(time.Second):
+			t.Fatalf("waiter %d did not resume after the result ack", i+1)
+		}
+	}
+}
+
+// TestAuditWaitWakesOnHardPause checks that a hard pause wakes a waiting start
+// immediately with the outage error instead of letting it sit out the full
+// backpressure timeout.
+func TestAuditWaitWakesOnHardPause(t *testing.T) {
+	conn, _ := newAuditTestConn()
+	gate := newAuditGate(conn, 30*time.Second)
+	pendingResultFor(gate, auditKindCommand, 1)
+
+	begun := make(chan error, 1)
+	go func() { begun <- gate.startCommand(context.Background(), 2, "echo blocked") }()
+	waitParked(t, 1)
+
+	gate.hardPause(auditKindCommand, 1)
+	select {
+	case err := <-begun:
+		if !errors.Is(err, errAuditUnavailable) {
+			t.Fatalf("start error = %v, want errAuditUnavailable after the hard pause", err)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("start wait did not wake on the hard pause")
+	}
+}
+
+// TestAuditWaitWakesOnAbortResult checks that ending the in-flight result's
+// context wakes a waiting start right away with the outage error.
+func TestAuditWaitWakesOnAbortResult(t *testing.T) {
+	conn, fc := newAuditTestConn()
+	gate := newAuditGate(conn, 30*time.Second)
+	ctx, cancel := context.WithCancel(context.Background())
+
+	resultDone := make(chan bool, 1)
+	go func() { resultDone <- gate.result(ctx, 1, 0) }()
+	deadline := time.Now().Add(time.Second)
+	for len(fc.snapshot()) == 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if len(fc.snapshot()) == 0 {
+		t.Fatal("result frame was never sent")
+	}
+
+	begun := make(chan error, 1)
+	go func() { begun <- gate.startCommand(context.Background(), 2, "echo next") }()
+	waitParked(t, 1)
+
+	cancel()
+	select {
+	case err := <-begun:
+		if !errors.Is(err, errAuditUnavailable) {
+			t.Fatalf("start error = %v, want errAuditUnavailable after the result wait ended", err)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("start wait did not wake when the result wait ended")
+	}
+	if ok := <-resultDone; ok {
+		t.Fatal("result reported success after its context ended")
+	}
+}
+
+// TestAuditWaitWakesOnStartAbort checks the soft-pause wake path: an aborted
+// start pauses the gate, and a start waiting on a pending result must report
+// the outage instead of waiting out the backpressure timeout.
+func TestAuditWaitWakesOnStartAbort(t *testing.T) {
+	conn, _ := newAuditTestConn()
+	gate := newAuditGate(conn, 30*time.Second)
+	pendingResultFor(gate, auditKindCommand, 1)
+
+	begun := make(chan error, 1)
+	go func() { begun <- gate.startCommand(context.Background(), 2, "echo blocked") }()
+	waitParked(t, 1)
+
+	gate.abort(auditKindCommand, 99)
+	select {
+	case err := <-begun:
+		if !errors.Is(err, errAuditUnavailable) {
+			t.Fatalf("start error = %v, want errAuditUnavailable after the start abort", err)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("start wait did not wake on the start abort")
+	}
+}
+
+// TestAuditWaitTimeoutsLeaveNoGoroutines checks that the watcher goroutine and
+// timer of a waited-out start are cleaned up: 100 consecutive timeouts must not
+// leave any goroutine inside the gate wait. The count is stack-scoped, not the
+// global goroutine count, so unrelated test goroutines cannot mask a leak.
+func TestAuditWaitTimeoutsLeaveNoGoroutines(t *testing.T) {
+	conn, _ := newAuditTestConn()
+	gate := newAuditGate(conn, 5*time.Millisecond)
+	pendingResultFor(gate, auditKindCommand, 1)
+
+	deadline := time.Now().Add(time.Second)
+	for gateWaitGoroutines() != 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if got := gateWaitGoroutines(); got != 0 {
+		t.Fatalf("%d goroutines were already inside the gate wait before the loop", got)
+	}
+
+	for i := 0; i < 100; i++ {
+		err := gate.startCommand(context.Background(), uint64(i+2), "echo blocked")
+		if !errors.Is(err, errAuditBackpressure) {
+			t.Fatalf("iteration %d error = %v, want errAuditBackpressure", i, err)
+		}
+	}
+	// Every timeout's watcher must leave the wait; a watcher that outlives its
+	// timer keeps the count above zero here.
+	deadline = time.Now().Add(2 * time.Second)
+	for gateWaitGoroutines() != 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := gateWaitGoroutines(); got != 0 {
+		t.Fatalf("%d goroutines still inside the gate wait after 100 timeouts", got)
+	}
+}
+
+// TestAuditWaitWakesOnCmdError pins the relay cmd-error path: an admitted start
+// receives the error and hard-pauses the gate, which must wake a start waiting
+// on the previous result instead of leaving it to its own timeout.
+func TestAuditWaitWakesOnCmdError(t *testing.T) {
+	conn, fc := newAuditTestConn()
+	gate := newAuditGate(conn, 30*time.Second)
+
+	// One admitted start waiting for its own ack.
+	admittedDone := make(chan error, 1)
+	go func() { admittedDone <- gate.startCommand(context.Background(), 2, "echo admitted") }()
+	deadline := time.Now().Add(time.Second)
+	for len(fc.snapshot()) == 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if len(fc.snapshot()) != 1 {
+		t.Fatal("admitted start frame was not sent")
+	}
+
+	// A second start parked behind the previous result.
+	pendingResultFor(gate, auditKindCommand, 1)
+	waiterDone := make(chan error, 1)
+	go func() { waiterDone <- gate.startCommand(context.Background(), 3, "echo waiting") }()
+	waitParked(t, 1)
+
+	// The relay reports a cmd-error to the admitted start.
+	select {
+	case conn.auditSeen <- "audit-unavailable":
+	default:
+	}
+
+	select {
+	case err := <-waiterDone:
+		if !errors.Is(err, errAuditUnavailable) {
+			t.Fatalf("waiting start error = %v, want errAuditUnavailable after the cmd-error", err)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("waiting start did not wake on the cmd-error")
+	}
+	select {
+	case err := <-admittedDone:
+		if !errors.Is(err, errAuditUnavailable) {
+			t.Fatalf("admitted start error = %v, want errAuditUnavailable after the cmd-error", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("admitted start did not return on the cmd-error")
+	}
+	// The waiter must never have sent a start frame.
+	frames := fc.snapshot()
+	if len(frames) != 1 {
+		t.Fatalf("frames = %d, want only the admitted start", len(frames))
+	}
+	if id := decodeAudit(t, frames[0]).ID; id != 2 {
+		t.Fatalf("frame id = %d, want 2", id)
+	}
+}
+
+// TestAuditWaitEarlyExitLeavesNoGoroutines covers the ack-success path: the wait
+// ends because the result was acknowledged, and its watcher goroutine must exit
+// right away through the interrupted channel instead of living until the audit
+// timeout. The check counts goroutines by stack scope, not the global count, so
+// unrelated goroutines entering or leaving around it cannot mask a leak.
+func TestAuditWaitEarlyExitLeavesNoGoroutines(t *testing.T) {
+	conn, fc := newAuditTestConn()
+	gate := newAuditGate(conn, 30*time.Second)
+	pendingResultFor(gate, auditKindCommand, 1)
+
+	deadline := time.Now().Add(time.Second)
+	for gateWaitGoroutines() != 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if got := gateWaitGoroutines(); got != 0 {
+		t.Fatalf("%d goroutines were already inside the gate wait before the test", got)
+	}
+
+	begun := make(chan error, 1)
+	go func() { begun <- gate.startCommand(context.Background(), 2, "echo next") }()
+	waitParked(t, 1)
+	// A parked start means its waiter goroutine plus the watcher it started.
+	if got := gateWaitGoroutines(); got != 2 {
+		t.Fatalf("gate wait goroutines = %d while parked, want 2", got)
+	}
+
+	gate.ack(auditKindCommand, 1, "result")
+	deadline = time.Now().Add(time.Second)
+	for len(fc.snapshot()) == 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if len(fc.snapshot()) == 0 {
+		t.Fatal("start frame was not sent after the result ack")
+	}
+	gate.Ack(2, "start")
+	select {
+	case err := <-begun:
+		if err != nil {
+			t.Fatalf("start reported %v after its ack", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("start did not return after its ack")
+	}
+
+	// Both the waiter goroutine and its watcher must leave the wait; without
+	// closing the interrupted channel the watcher would sit until the 30s
+	// timeout. The scoped count ignores unrelated test goroutines.
+	deadline = time.Now().Add(2 * time.Second)
+	for gateWaitGoroutines() != 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := gateWaitGoroutines(); got != 0 {
+		t.Fatalf("%d goroutines still inside the gate wait after it ended", got)
 	}
 }
 

@@ -28,8 +28,11 @@ type Options struct {
 	// passed in so push/pull transfers are audited with the same
 	// durable-before-transfer backpressure as commands.
 	SFTP func(ctx context.Context, ch ssh.Channel, audit FileAuditor) error
-	// AuditTimeout bounds the wait for a relay ack before pausing commands and
-	// file transfers.
+	// AuditTimeout bounds the wait for a relay ack, and the two timeouts have
+	// different consequences: a start that waits this long for the previous
+	// result's ack is refused without pausing the session, while a start or
+	// result acknowledgement that times out pauses commands and file
+	// transfers.
 	AuditTimeout time.Duration
 	// Logger receives diagnostic output; defaults to io.Discard.
 	Logger *log.Logger

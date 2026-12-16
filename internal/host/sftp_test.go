@@ -431,14 +431,19 @@ func TestTransferKeepsRemotePathAndLocalPathSeparate(t *testing.T) {
 }
 
 func TestBeginTransferBackpressureMessage(t *testing.T) {
-	h := &transferHandler{ctx: context.Background(), audit: &stubAuditor{beginErr: errAuditBackpressure}}
+	backpressure := &backpressureError{timeout: 10 * time.Second}
+	h := &transferHandler{ctx: context.Background(), audit: &stubAuditor{beginErr: backpressure}}
 	r := sftp.NewRequest("Put", "/srv/x")
 	_, err := h.begin("push", true, r, func() (io.WriterAt, io.ReaderAt, error) { return nil, nil, nil })
-	if err == nil || !strings.Contains(err.Error(), "上一条审计结果尚未落盘确认") || !strings.Contains(err.Error(), "本次传输被拒") {
+	// The message must show that a bounded wait happened and name its bound.
+	if err == nil || !strings.Contains(err.Error(), "上一条审计结果在 10s 内未落盘确认") || !strings.Contains(err.Error(), "本次传输被拒") {
 		t.Fatalf("backpressure error = %v", err)
 	}
-	cmder := &auditedFileCmder{ctx: context.Background(), audit: &stubAuditor{beginErr: errAuditBackpressure}, fs: localFileSystem{}}
-	if err := cmder.Filecmd(sftp.NewRequest("Remove", "/srv/x")); err == nil || !strings.Contains(err.Error(), "本次操作被拒") {
+	if !errors.Is(err, errAuditBackpressure) {
+		t.Fatalf("backpressure error does not match the sentinel: %v", err)
+	}
+	cmder := &auditedFileCmder{ctx: context.Background(), audit: &stubAuditor{beginErr: backpressure}, fs: localFileSystem{}}
+	if err := cmder.Filecmd(sftp.NewRequest("Remove", "/srv/x")); err == nil || !strings.Contains(err.Error(), "10s") || !strings.Contains(err.Error(), "本次操作被拒") {
 		t.Fatalf("file command backpressure error = %v", err)
 	}
 
