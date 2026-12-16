@@ -1,0 +1,273 @@
+# 单机局域网部署（systemd 直跑，不使用 Docker）
+
+适用场景：一台内网 Linux 服务器（示例为 Ubuntu，root 直跑），用户在浏览器里访问
+`http://<内网IP>:<端口>`，运维侧在局域网内用 agent 接入。整条链路是明文 HTTP/WS，
+**只建议内网使用**；对公网暴露请按 [`docs/deploy-domain.md`](deploy-domain.md) 加
+TLS 边缘。
+
+本文命令已在本地按只读或单机方式验证的范围写在对应小节；systemd 单元与防火墙
+命令是服务器侧示例，替换 IP、端口和路径后再执行。
+
+## 0. 目录布局（示例）
+
+```text
+/opt/quickrelay/
+├── server        # server_linux_amd64-<deploytag> 复制过来并改名
+├── server.env    # 600 权限，只放 ADMIN_PASSWORD
+├── data/         # audit.jsonl 落盘目录，建议 700
+└── downloads/    # 下载页目录：11 个二进制 + SHA256SUMS
+```
+
+别把 `server.env`、`data/` 放进 `downloads/`，下载页会把目录里所有合法文件名公开
+提供下载。
+
+## 1. 构建
+
+在开发机仓库根目录执行，`--server-url` 必须等于最终服务的对外基地址（含端口）：
+
+```sh
+./build.sh --server-url http://192.0.2.10:18080 --deploytag lan-test
+```
+
+示例输出（实测，末段是整个产物清单）：
+
+```text
+building host_windows_amd64-lan-test.exe (windows/amd64)
+building host_darwin_arm64-lan-test (darwin/arm64)
+building host_darwin_amd64-lan-test (darwin/amd64)
+building host_linux_amd64-lan-test (linux/amd64)
+building host_linux_arm64-lan-test (linux/arm64)
+building agent_windows_amd64-lan-test.exe (windows/amd64)
+...
+artifacts in dist/:
+SHA256SUMS
+agent_darwin_amd64-lan-test
+agent_darwin_arm64-lan-test
+agent_linux_amd64-lan-test
+agent_linux_arm64-lan-test
+agent_windows_amd64-lan-test.exe
+host_darwin_amd64-lan-test
+host_darwin_arm64-lan-test
+host_linux_amd64-lan-test
+host_linux_arm64-lan-test
+host_windows_amd64-lan-test.exe
+server_linux_amd64-lan-test
+```
+
+清单共 12 个文件：11 个二进制 + `SHA256SUMS`。
+
+`build.sh` 通过 `-ldflags` 把服务端地址烧进 host；本机平台匹配时它会自动跑一次
+`--print-server` 自检，也可以手动确认：
+
+```sh
+./dist/host_darwin_amd64-lan-test --print-server   # 回显 http://192.0.2.10:18080
+```
+
+产物清单（实测 `--deploytag lan-test`）：`agent_darwin_amd64`、`agent_darwin_arm64`、
+`agent_linux_amd64`、`agent_linux_arm64`、`agent_windows_amd64.exe`、
+`host_darwin_amd64`、`host_darwin_arm64`、`host_linux_amd64`、`host_linux_arm64`、
+`host_windows_amd64.exe`、`server_linux_amd64`，均带 `-lan-test` 后缀，外加
+`SHA256SUMS`。
+
+`--deploytag` 建议带上：同一台服务器换构建时，文件名能区分新旧。文件名不同，下载页
+会同时列出新旧两套，所以上传新 deploytag 的产物后要删掉旧 tag 的二进制再重启服务
+（见第 4 节）。
+
+## 2. 上传与校验
+
+```sh
+ssh root@192.0.2.10 'install -d -m 700 /opt/quickrelay/data /opt/quickrelay/downloads'
+scp dist/* root@192.0.2.10:/opt/quickrelay/downloads/
+ssh root@192.0.2.10 'cd /opt/quickrelay/downloads && sha256sum -c SHA256SUMS'
+ssh root@192.0.2.10 \
+  'install -m 755 /opt/quickrelay/downloads/server_linux_amd64-lan-test /opt/quickrelay/server'
+```
+
+`sha256sum -c SHA256SUMS` 每个文件都应输出 `OK`。校验失败就重新上传，不要跳过
+这一步。开发机是 macOS 时用 `shasum -a 256 -c SHA256SUMS` 同样可验证。
+`data/` 里的 `audit.jsonl` 含命令原文与文件路径（含改名/链接的 `target`），按敏感
+数据保护：目录 700，备份同样收紧权限。
+
+## 3. 管理员口令：只进环境文件
+
+```sh
+printf 'ADMIN_PASSWORD=%s\n' '<占位口令>' > /opt/quickrelay/server.env
+chmod 600 /opt/quickrelay/server.env
+```
+
+- 环境文件一行一个 `KEY=VALUE`，不要 `export`、不要引号。
+- 口令不进 `ExecStart` 和任何命令行参数：命令行对同机所有用户可见（`ps`）。
+- `EnvironmentFile=` 只在 root 可读的 600 文件里，权限收紧；轮换口令就是改这个
+  文件再 `systemctl restart quickrelay`。
+
+## 4. systemd 单元（示例）
+
+`/etc/systemd/system/quickrelay.service`：
+
+```ini
+[Unit]
+Description=QuickRelay relay and console
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=/opt/quickrelay/server.env
+ExecStart=/opt/quickrelay/server --port 18080 --external-url http://192.0.2.10:18080 --data-dir /opt/quickrelay/data --downloads-dir /opt/quickrelay/downloads
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target
+```
+
+```sh
+systemctl daemon-reload
+systemctl enable --now quickrelay
+systemctl status quickrelay
+journalctl -u quickrelay -f
+```
+
+启动日志应出现（实测格式）：
+
+```text
+quickrelay: <UTC 时间> listening on :18080 external URL http://192.0.2.10:18080
+```
+
+不写时用默认值：`--session-ttl 30m`、`--token-ttl 5m`、
+`--code-ttl 10m`，都可用同名的 flag 覆盖。
+
+**替代写法（drop-in）**：不想建环境文件时，用 `systemctl edit quickrelay` 建
+override，写入 `[Service]` 段的 `Environment="ADMIN_PASSWORD=<占位口令>"`。它同样
+不进命令行，但 unit 覆盖文件默认 0644，写完必须收紧：
+
+```sh
+chmod 600 /etc/systemd/system/quickrelay.service.d/override.conf   # 路径以 systemctl edit 提示为准
+```
+
+能读 unit 文件的用户都能读到口令，务必量好权限；权限与备份都不如单独的 600
+环境文件直观，别把 unit 或环境文件放进可公开的目录。两种写法推荐 600 的
+`EnvironmentFile=`。
+
+服务监听所有接口（Linux 上通常 IPv4/IPv6 双栈）；需要限制来源时在主机防火墙上放行
+内网网段。下面的示例只匹配 IPv4 网段；`ufw` 本身支持 IPv6（`IPV6=yes` 时同时维护
+ip6tables），内网有 IPv6 时再按 IPv6 网段另加一条放行规则：
+
+```sh
+ufw allow from 192.0.2.0/24 to any port 18080 proto tcp     # 示例，按实际网段替换
+# IPv6 按实际前缀另加一条
+```
+
+**替换 downloads 里的二进制后要处理旧文件并重启服务**：文件名不同的旧 deploytag
+产物会和新产物一起列出，先删掉旧文件，再重启服务——下载页清单在启动时扫描一次，
+之后新放入的文件不会出现在页面上。升级顺序是先替换 relay 并重启，再替换 host：
+旧 relay 与带文件审计的新 host 混跑会暂停文件传输（原因见 README「部署」一节的
+升级顺序），两个版本不要混跑。
+
+## 5. 首次验证
+
+```sh
+curl -I http://192.0.2.10:18080/login
+curl -s http://192.0.2.10:18080/login | head -5
+```
+
+`-I` 应返回 `200 OK`。控制台页面需要登录：未登录访问 `/console`、
+`/console/download` 会 302 到 `/login`；`/dl/<文件名>` 按设计公开。本地实测过
+登录（`POST /login` 带同源 `Origin` 头，口令正确返回 302 进控制台）与下载页列出
+全部 12 个文件（11 个二进制 + `SHA256SUMS`），`/dl/SHA256SUMS` 返回 200。
+
+## 6. 端口被占用：换端口
+
+```sh
+sudo ss -ltnp | grep ':8080'          # 看 8080 被谁占用
+```
+
+换端口时 `--port` 与 `--external-url` **必须成对改**：
+
+- `--port` 决定监听端口；
+- `--external-url` 决定远程链接、控制台 cookie 的 scheme 和下载页给出的地址。
+
+只改其中一个，控制台能打开但链接仍指向旧端口。改完还需要重新构建并替换 host
+二进制：host 的服务器地址在构建时烧录，旧的 host 仍连旧端口。
+
+```sh
+./build.sh --server-url http://192.0.2.10:18080 --deploytag lan-test
+```
+
+重新上传 `dist/` 并重启服务即可（agent 不烧录地址，但建议随构建一起替换，
+保证下载页版本一致）。
+
+## 7. HTTP 内网形态与控制台 cookie
+
+控制台只在 `--external-url` 是 `https://` 时才给会话 cookie 加 `Secure`；写成
+`http://` 时不加，所以内网明文登录能正常进入控制台（PR #2 修复，见 README
+「配置」表的 `--external-url` 一行）。本地已用 `http://127.0.0.1:<端口>` 实测：
+登录成功、cookie 不带 `Secure`、下载页可访问。
+
+这同时意味着控制台口令和页面数据明文过网：只在可信内网使用，别把 HTTP 形态暴露
+到公网。
+
+## 8. 端到端验收清单
+
+准备：一台用户机（Windows 示例）和一台运维机，控制台用浏览器打开
+`http://192.0.2.10:18080/login`。
+
+1. 登录控制台，进入「下载客户端」，下载对应用户机平台的 host 和运维机平台的
+   agent；核对页面上的 SHA-256 与本地一致。
+2. 用户双击 host（Windows 会弹 UAC；Ubuntu 上 host 以 root 运行时不再提权），
+   窗口显示 `配对码 XXXX-XX · 等待运维接入`。把配对码告诉运维人员。
+3. 运维在控制台 `/console` 输入配对码批准；页面展示一次性远程链接。
+4. 运维机运行 `agent connect '<远程链接>'`。连接成功没有提示符，程序直接从标准输入
+   逐行读命令；能执行第 5 步的命令即说明接入成功。
+5. `exec <命令>` 的输出是 host 原样透传的 JSON 行（含 `stdout_tail`、`stderr_tail`
+   等字段），最后一行 `"done":true` 并带退出码 `"exit":N`；`push <本地> <远程>`、
+   `pull <远程> <本地>` 各跑一次，确认文件内容一致，两者完成后同样输出一行
+   `"done":true` 的 JSON。
+6. 打开 `/console/audit`：会话记录下应出现每条命令的时间、命令文本、退出码；服务端
+   `data/audit.jsonl` 里对应 `command-start` 与 `command-result` 两条记录，
+   `command-result` 的 `exit` 与第 5 步最后一行 JSON 的 `"exit"` 一致。同一页的
+   「文件传输」表格应出现第 5 步的 push/pull 记录：时间、操作/方向、远端路径、字节、
+   sha256 前 16 位和状态，`audit.jsonl` 里对应 `file-start` 与 `file-result`；
+   传输超过 256 MiB 时照常记 `status: completed`，只在 JSON 里记
+   `sha256_skipped: "超过 256 MiB"`，页面 sha256 列显示「未计算（超过 256 MiB）」；
+   中途失败记 `传输未完成`、状态为 failed。`无法读取文件` 要分两步看：文件信息
+   （`os.Stat`）读不到时状态为 failed；传输已经完成、只是算 sha256 时读不出内容时
+   状态仍是 `completed`，页面显示「完成」+「未计算（无法读取文件）」。带
+   `sha256_skipped` 的记录 sha256 列都显示「未计算（原因）」。删除/改名等破坏性操作同样
+   走这张表（`dir` 为 `remove`/`rmdir`/`rename` 等，改名与链接带 `target`），但
+   没有 `bytes` / `sha256`，页面这两列显示「-」；当前 agent REPL 只有
+   `exec`/`push`/`pull`，没有删除、改名命令，这一项由 `internal/host/sftp_test.go`
+   的自动化用例覆盖，手工验证需要能向同一会话发 SFTP 请求的客户端。审计页只保留
+   最近 5 分钟关闭的会话，更早的记录查 `audit.jsonl`。
+7. 断开验证，分三种情况：
+   - 运维端正常结束（`quit`/`exit`，或标准输入 EOF）：agent 先给 relay 发 `bye`，
+     relay 以 `agent-quit` 结束会话，host 窗口打印「运维端已结束会话。」，进程以
+     退出码 0 结束（`tasklist` / `ps` 里不再有该进程）。agent 连上了但还没完成 SSH
+     握手就退出（例如刚接入就 EOF）也走这条路径，打印同一句中文，不再报英文握手
+     错误。
+   - 运维端异常断开（进程被杀、网络中断，没来得及发 `bye`）：relay 以 `agent-lost`
+     结束会话，host 打印「运维端已断开，会话结束。」。两者的区别只在关闭原因：
+     `agent-quit` 是运维端主动结束，`agent-lost` 是连接意外中断。
+   - 直接关闭 host 窗口：host 进程结束，控制台会话状态变 closed；这条路径不打印
+     上面两句提示。
+8. 过期验证：只启动 host、不批准，等过 10 分钟（配对码有效期默认 10 分钟，可用
+   `--code-ttl` 调整），host 应显示「配对码已过期，请重新运行本程序获取新配对码。」
+   重新运行 host 换新配对码即可。
+9. 会话时限验证：批准后等到会话时限（默认 30 分钟，可用 `--session-ttl`
+   调整），host 窗口应打印「会话已到时限，已自动结束。如需继续，请重新运行本程序
+   获取新配对码。」，进程以退出码 0 结束；agent 是否已接入不影响这句提示和退出码。
+   控制台会话状态变 closed。本次验证中，审计里该会话的关闭原因可能是 `host-lost`
+   （host 先于 relay 的拆除断开）或 `ttl`（relay 先到期拆除），两者都对应时限到期。
+   但 `host-lost` 本身只说明 host 断开，手动结束 host 进程同样会记 `host-lost`，
+   不能反推为会话超时。
+
+任一步不通过，先看 `journalctl -u quickrelay` 与控制台审计页，再检查端口、防火墙和
+`--external-url` 是否与实际访问地址一致。
+
+## 9. 已知限制
+
+- 会话状态在 relay 进程内存里，单副本部署；重启服务会拆掉所有在途会话。
+- 下载页清单只在启动时扫描，替换二进制后要重启服务。
+- host 在 Ubuntu 上以 root 运行；没有 UAC，也没有二次提权提示。
+- 审计落在 `data/audit.jsonl`，命令全文与文件路径（`path`/`target`）明文记录；
+  备份和权限按敏感数据目录处理，并且不要把这个目录放进下载页。

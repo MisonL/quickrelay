@@ -46,6 +46,90 @@ type Config struct {
 // ErrConnClosed reports that the relay connection ended before approval.
 var ErrConnClosed = errors.New("host: connection to relay closed")
 
+// ErrSessionExpired reports that the session hit its deadline locally. The
+// relay tears the session down as well, but the host usually notices its own
+// deadline first, so this sentinel is what tells the end apart from a lost
+// connection.
+var ErrSessionExpired = errors.New("host: session expired")
+
+// RelayCloseError reports that the relay closed the session and carries the
+// relay's wire-level close reason (for example "code-expired").
+type RelayCloseError struct {
+	Reason string
+}
+
+func (e *RelayCloseError) Error() string {
+	return "host: relay closed the session: " + e.Reason
+}
+
+// closeNotices explains the relay close reasons we can act on in the final
+// stdout line. Reasons not listed here keep the relay's own text.
+var closeNotices = map[string]string{
+	"code-expired": "配对码已过期，请重新运行本程序获取新配对码。",
+	// "agent-quit" is the agent's orderly exit (quit/EOF sends bye); it must
+	// read differently from an abnormal disconnect, which the relay reports
+	// as "agent-lost".
+	"agent-quit": "运维端已结束会话。",
+	"agent-lost": "运维端已断开，会话结束。",
+	// "ttl" is the relay's own deadline teardown; the host normally returns
+	// ErrSessionExpired first, but whichever side fires first must read the
+	// same to the user.
+	"ttl": "会话已到时限，已自动结束。如需继续，请重新运行本程序获取新配对码。",
+}
+
+// CloseNotice renders the end of a session for the person running host:
+// recognized reasons get a Chinese next-step hint and known=true; any other
+// error (or nil) keeps its own text and reports known=false.
+func CloseNotice(err error) (text string, known bool) {
+	if errors.Is(err, ErrSessionExpired) {
+		return "会话已到时限，已自动结束。如需继续，请重新运行本程序获取新配对码。", true
+	}
+	var closed *RelayCloseError
+	if errors.As(err, &closed) {
+		if text, ok := closeNotices[closed.Reason]; ok {
+			return text, true
+		}
+	}
+	if err == nil {
+		return "", false
+	}
+	return err.Error(), false
+}
+
+// ErrHandshakeEnded marks an SSH handshake that stopped because the session
+// itself ended (the relay closed it, or its deadline passed) rather than a
+// protocol or key failure. The wrapped cause carries the close reason.
+var ErrHandshakeEnded = errors.New("host: ssh handshake ended with the session")
+
+// IsSessionExpired reports whether err means the session ran out of time,
+// whether the host noticed its own deadline or the relay reported "ttl".
+func IsSessionExpired(err error) bool {
+	if errors.Is(err, ErrSessionExpired) {
+		return true
+	}
+	var closed *RelayCloseError
+	return errors.As(err, &closed) && closed.Reason == "ttl"
+}
+
+// IsSessionEnd reports whether err is a normal end of the session rather than
+// a failure: a deadline, or a handshake that stopped because the session
+// ended. Protocol and key errors stay failures.
+func IsSessionEnd(err error) bool {
+	return errors.Is(err, ErrHandshakeEnded) || IsSessionExpired(err)
+}
+
+// Diagnose renders an end or error for the diagnostic stderr line. A
+// recognized relay reason becomes the same user-facing sentence when it
+// already states the outcome, so "host: 运维端已断开，会话结束。" stays
+// readable; other errors keep their original text unchanged.
+func Diagnose(err error) string {
+	text, known := CloseNotice(err)
+	if known {
+		return text
+	}
+	return err.Error()
+}
+
 // Approval is what the relay forwards once an agent is admitted.
 type Approval struct {
 	Pubkey   string
@@ -299,8 +383,14 @@ func (c *Conn) WaitApproved(ctx context.Context) (Approval, error) {
 }
 
 func (c *Conn) readLoop() {
-	defer close(c.done)
-	defer c.fc.Close("")
+	// The reason must be stored before done closes: callers use Done to know
+	// that Err is final, and a reader racing the close would otherwise print
+	// the generic "connection closed" line instead of the relay's reason.
+	// Done therefore closes before the socket cleanup below.
+	defer func() {
+		close(c.done)
+		c.fc.Close("")
+	}()
 	for {
 		f, err := c.dispatch.ReadControl(c.ctx)
 		if err != nil {
@@ -349,7 +439,7 @@ func (c *Conn) readLoop() {
 		case proto.FrameClose:
 			var cp closePayload
 			_ = json.Unmarshal(f.JSON, &cp)
-			c.setErr(fmt.Errorf("host: relay closed the session: %s", cp.Reason))
+			c.setErr(&RelayCloseError{Reason: cp.Reason})
 			return
 		}
 	}
@@ -393,6 +483,33 @@ func (c *Conn) SendControl(ctx context.Context, f proto.Frame) error {
 
 // Acks exposes relay acknowledgements for the audit gate.
 func (c *Conn) Acks() <-chan Ack { return c.acks }
+
+// Done is closed once the connection ended. Err reports the final reason, so
+// a caller that waits on Done reads a settled error instead of racing the
+// read loop.
+func (c *Conn) Done() <-chan struct{} { return c.done }
+
+// ErrAfter waits up to timeout for the connection to end and returns the
+// final error, or nil while it is still alive. The timeout bounds the wait
+// when the read loop is wedged, so an interrupted host still gets to print.
+func (c *Conn) ErrAfter(timeout time.Duration) error {
+	if timeout <= 0 {
+		return c.Err()
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-c.done:
+		return c.connErr()
+	case <-timer.C:
+		select {
+		case <-c.done:
+			return c.connErr()
+		default:
+			return nil
+		}
+	}
+}
 
 // queueAck hands one relay acknowledgement to the audit gate. It blocks
 // instead of dropping when the buffer is full: a dropped start ack would

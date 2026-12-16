@@ -29,6 +29,8 @@ go build -o agent ./cmd/agent && ./agent connect 'http://localhost:8080/#token=<
 
 批准后 Agent 进入 REPL：`exec <命令>`、`push <本地> <远程>`、`pull <远程> <本地>`、`quit`。一次性进程用连接级 `agent connect ... --fresh`，或在 JSON 请求里写 `{"op":"exec","fresh":true,"cmd":"..."}`；裸行糖不支持 `--fresh`。远程链接一次性有效，会话默认 30 分钟后自动拆除；任一端断线立即拆除，没有重连窗口。
 
+局域网内想跳过 Docker 直接试跑，按 [`docs/deploy-lan.md`](docs/deploy-lan.md) 用 `build.sh` 构建、systemd 常驻，并把内网地址烧进 host；同一套步骤包含端口冲突处理与端到端验收清单。
+
 ## 架构
 
 ```mermaid
@@ -42,7 +44,20 @@ flowchart LR
 - relay 与 Web 控制台是同一个进程，只监听明文 HTTP/WS，TLS 交给边缘终结，因此 Docker 自托管和免费 PaaS 都能部署。
 - host 在用户机内嵌 SSH server，通道内是管理员 shell；SSH 载荷在正常转发时端到端加密，relay 只做字节桥接，不解析命令内容。host 与 agent 各生成临时 ed25519 密钥：host 公钥在注册时绑定会话，agent 通过 `ready` 帧拿到并严格执行 HostKeyCallback，不匹配就不打开命令通道。
 - 授权链路：控制台管理员口令 -> 输入配对码批准 -> 一次性远程链接（短期 token，走首帧提交）-> Agent 零密钥接入。
-- 审计落在服务端 `data/audit.jsonl`（会话事件、控制台操作、命令 start/result、文件传输 start/result），写盘并 fsync 后才回 ack；未确认时 host 暂停执行命令与文件传输，断线中断的记录记为「结果未知」。relay 正常停机时按 `relay-shutdown` 关闭全部会话，重启时把上一进程遗留的 running 记录结算为 unknown、未关闭会话记 `relay-restart`。文件传输记录方向（push/pull，读写句柄记 rw）与破坏性文件操作（删除、删除目录、改名、截断、符号链接、硬链接；改名与链接记录目标），远端路径、字节数、sha256（超过 256 MiB 不计算并注明原因）与状态，不记录文件内容和 Agent 本地路径；目录枚举（list/stat/readlink）、mkdir 与 chmod/chown/时间等非破坏性操作不审计（已知边界：审计不能证明没有枚举目录）。控制台审计页按会话展示命令与文件传输表格，但只保留最近 5 分钟关闭的会话（与 relay 的关闭会话保留期一致），完整历史以 `audit.jsonl` 为准。用户机本地零残留。
+- 审计落在服务端 `data/audit.jsonl`（会话事件、控制台操作、命令 start/result、文件传输与破坏性文件操作的 start/result），写盘并 fsync 后才回 ack；未确认时 host 暂停执行命令与文件传输，断线中断的记录记为「结果未知」。relay 正常停机时按 `relay-shutdown` 关闭全部会话，重启时把上一进程遗留的 running 记录结算为 unknown、未关闭会话记 `relay-restart`。各类记录的字段、文件操作口径与已知边界见下文「审计记录」；用户机本地零残留。
+
+## 审计记录
+
+审计文件是 `<data-dir>/audit.jsonl`（默认 `data/audit.jsonl`），每行一个 JSON 对象，按 `kind` 区分：
+
+- `session`：会话生命周期事件 `registered` / `approved` / `closed`，带会话 ID、机器名和状态；关闭事件带 `reason`：`code-expired`、`ttl`、`agent-quit`（运维端正常退出）、`agent-lost`（运维端异常断开）、`host-lost`（host 断开），以及 relay 停机与重启时的 `relay-shutdown` / `relay-restart`。
+- `command-start`：命令开始，带会话 ID、命令 ID、命令全文 `text` 与 `text_sha256`。写盘并 fsync 成功后才回 ack，未确认前 host 不执行。
+- `command-result`：命令结果，带命令 ID 和退出码 `exit`；结果回报前会话断开时记 `status` 为 `unknown`。
+- `file-start`：文件传输或破坏性文件操作开始。`dir` 是方向或操作：`push`（上传）/ `pull`（下载），以及 `remove`、`rmdir`、`rename`、`truncate`（带 Size 的 `Setstat`）、`symlink`、`link`；`path` 是远端路径，改名与链接另记 `target`。随机读写的句柄记 `rw`，其中带 create/truncate 标志的（pkg/sftp 客户端的 `Create()`）按 `push` 记。写盘并 fsync 成功后才返回文件句柄或执行操作，未确认前不传输、不改文件系统。
+- `file-result`：传输或操作的结果，状态为 `completed` / `failed`。传输类（`push` / `pull` / `rw`）带 `bytes` 和 `sha256`；`rw` 的 `bytes` 是双向读写的 I/O 量，不做文件大小核对。句柄打开失败（open 失败、没有数据流动）的传输只记 `status: failed`、`bytes: 0`，不带 `sha256` / `sha256_skipped`，页面 sha256 列显示「-」。打开成功的传输里，文件超过 256 MiB 记 `sha256_skipped: 超过 256 MiB`、状态仍为 `completed`，传输中途失败记 `传输未完成`、状态为 `failed`。`无法读取文件` 分两种：文件信息（`os.Stat`）读不到时状态为 `failed`；传输已完成、只是计算 sha256 时内容读不出来时状态仍为 `completed`，页面显示「完成」+「未计算（无法读取文件）」。以上记录控制台 sha256 列都显示「未计算（原因）」。破坏性操作（`remove`、`rmdir`、`rename`、`truncate`、`symlink`、`link`）只记 `status`，不带 `bytes` / `sha256`，页面这两列显示「-」。结果回报前会话断开时记 `status` 为 `unknown`，只保留方向/操作、路径和 `target`。只记远端路径，不记文件内容和 Agent 本地路径；目录枚举与元数据请求（`List`、`stat`，以及 `lstat`、`readlink`、`realpath` 等）、`mkdir` 与非 Size 的 `Setstat`（chmod/chown/时间等）不审计——带 Size 的 `Setstat` 即使同时带 chmod 也只记一条 `truncate`。审计不能证明没有枚举目录。
+- `console`：控制台操作，`login-accepted`、`login-failed`、`login-throttled`、`logout`、`approve-failed`、`approve session <指纹>`、`reissue-failed`、`reissue session <指纹>`，以及重放/冲突标记 `command-start-replay`、`command-result-replay`、`command-result-conflict`、`file-start-replay`、`file-result-replay`、`file-result-conflict`。指纹是 SHA-256 前 8 字节（16 位十六进制）。
+
+控制台 `/console/audit` 展示会话、命令与文件传输历史，但只保留最近 5 分钟关闭的会话（与 relay 的关闭会话保留期一致），完整历史以 `audit.jsonl` 为准。命令全文、远端路径与改名/链接的 `target` 按设计明文写入 `<data-dir>/audit.jsonl`，`data/` 需按敏感数据目录保护和备份；配对码不写入审计，token 与远程链接不写入审计，服务端日志只记 SHA-256 前 8 字节指纹。
 
 ## 配置
 
@@ -79,6 +94,7 @@ Agent（`cmd/agent`）：`agent connect <远程链接> [--fresh]`，链接只在
 ## 部署
 
 - 自托管：`deploy/docker-compose.yml`、`deploy/nginx.conf.tmpl`、`deploy/Caddyfile.tmpl`
+- 局域网单机（systemd 直跑、明文 HTTP）：`docs/deploy-lan.md`
 - 免费 PaaS：`docs/deploy-paas.md`（Fly.io、Railway、Render、Koyeb）
 - 域名与证书：`docs/deploy-domain.md`（Cloudflare、阿里云 DNS、DNSPod，任意可解析域名均可）
 - 威胁模型：`docs/threat-model.md`

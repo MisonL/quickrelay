@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"os/exec"
 	"sync"
 	"sync/atomic"
@@ -109,14 +110,19 @@ func Serve(ctx context.Context, conn *Conn, opts Options) error {
 		return fmt.Errorf("host: parse agent public key: %w", err)
 	}
 
+	// parent keeps the caller's context so a Ctrl-C stays distinguishable
+	// from the session's own deadline. A deadline already in the past fires
+	// immediately.
+	parent := ctx
+	var deadline time.Time
 	if !approval.Deadline.IsZero() {
-		// A deadline already in the past fires immediately.
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, time.Until(approval.Deadline))
-		defer cancel()
+		deadline = approval.Deadline
 	} else if opts.SessionTTL > 0 {
+		deadline = time.Now().Add(opts.SessionTTL)
+	}
+	if !deadline.IsZero() {
 		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, opts.SessionTTL)
+		ctx, cancel = context.WithDeadline(ctx, deadline)
 		defer cancel()
 	}
 
@@ -140,7 +146,7 @@ func Serve(ctx context.Context, conn *Conn, opts Options) error {
 
 	sshConn, chans, reqs, err := ssh.NewServerConn(conn.Stream(), serverConfig)
 	if err != nil {
-		return fmt.Errorf("host: ssh handshake: %w", err)
+		return handshakeFailure(conn, ctx, parent, deadline, err)
 	}
 	defer sshConn.Close()
 
@@ -189,11 +195,50 @@ func Serve(ctx context.Context, conn *Conn, opts Options) error {
 		}(newCh)
 	}
 	wg.Wait()
+	if !deadline.IsZero() && errors.Is(ctx.Err(), context.DeadlineExceeded) && parent.Err() == nil {
+		return ErrSessionExpired
+	}
 	return nil
 }
 
 func equalPublicKeys(a, b ssh.PublicKey) bool {
 	return string(a.Marshal()) == string(b.Marshal())
+}
+
+// handshakeSettleWait bounds how long a handshake that failed on a closed
+// stream waits for the close reason the relay sent just before the stream
+// ended. It only applies to transport endings, so a key or protocol failure
+// is reported without delay.
+const handshakeSettleWait = 500 * time.Millisecond
+
+// handshakeFailure classifies a failed SSH handshake. The relay sends its
+// close frame before it closes the stream, but the two can reach the host in
+// either order; if the session was closed or its deadline passed, the end is
+// normal and carries the reason, otherwise the handshake error is real and
+// must not be hidden (a wrong key or a protocol error stays a failure).
+func handshakeFailure(conn *Conn, ctx, parent context.Context, deadline time.Time, handshakeErr error) error {
+	if parent.Err() != nil {
+		// The user interrupted the session; main keeps the generic line.
+		return fmt.Errorf("host: ssh handshake: %w", handshakeErr)
+	}
+	cause := conn.Err()
+	if cause == nil && streamEnded(handshakeErr) {
+		cause = conn.ErrAfter(handshakeSettleWait)
+	}
+	var closed *RelayCloseError
+	if errors.As(cause, &closed) {
+		return fmt.Errorf("%w: %w", ErrHandshakeEnded, closed)
+	}
+	if !deadline.IsZero() && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return fmt.Errorf("%w: %w", ErrHandshakeEnded, ErrSessionExpired)
+	}
+	return fmt.Errorf("host: ssh handshake: %w", handshakeErr)
+}
+
+// streamEnded reports whether a handshake error comes from the transport
+// closing rather than from the SSH protocol itself.
+func streamEnded(err error) bool {
+	return errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed)
 }
 
 func randomUUID() string {

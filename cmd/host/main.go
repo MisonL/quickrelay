@@ -31,6 +31,10 @@ var (
 	hostConnect        = host.Connect
 )
 
+// closeNoticeWait bounds how long the final status line waits for the read
+// loop to record the close reason before falling back to the generic line.
+const closeNoticeWait = time.Second
+
 // run is main without process exits so the early exit codes can be tested.
 func run(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("host", flag.ContinueOnError)
@@ -93,14 +97,67 @@ func run(args []string, stdout, stderr io.Writer) int {
 		SFTP:         host.SFTPSubsystem,
 		Logger:       log.New(stderr, "host: ", log.LstdFlags),
 	})
-	if err != nil && ctx.Err() == nil {
-		fmt.Fprintln(stderr, "host: "+err.Error())
-		return 1
-	}
-	if reason := conn.Err(); reason != nil {
-		fmt.Fprintln(stdout, "会话已结束："+reason.Error())
+	end := classifyServeEnd(ctx.Err(), err, conn.ErrAfter)
+	if end.stderr {
+		fmt.Fprintln(stderr, end.line)
 	} else {
-		fmt.Fprintln(stdout, "会话已结束，本程序退出。")
+		fmt.Fprintln(stdout, end.line)
 	}
-	return 0
+	return end.code
+}
+
+// serveEnd is the final report after Serve returns.
+type serveEnd struct {
+	line   string
+	stderr bool
+	code   int
+}
+
+// classifyServeEnd maps Serve's return and the caller's context to the final
+// line. A session that ran out of time (local deadline or the relay's "ttl")
+// is a normal end whatever route reported it; a failure keeps the diagnostic
+// on stderr with exit 1. A signal (Ctrl-C) keeps the generic line and skips
+// the wait, so the process never stalls on exit. Only when the context is
+// still alive does it wait (bounded) for the read loop to settle, because
+// Serve can return before the relay's close reason lands.
+func classifyServeEnd(ctxErr, serveErr error, settled func(time.Duration) error) serveEnd {
+	if ctxErr == nil && host.IsSessionEnd(serveErr) {
+		return serveEnd{line: endLine(serveErr)}
+	}
+	if ctxErr == nil && serveErr != nil {
+		return serveEnd{line: diagnosticLine(serveErr), stderr: true, code: 1}
+	}
+	var reason error
+	if ctxErr == nil {
+		reason = settled(closeNoticeWait)
+	}
+	// A signal can land inside the settle window; the read loop then stores
+	// context.Canceled, which must not leak into the user-facing line.
+	if errors.Is(reason, context.Canceled) {
+		reason = nil
+	}
+	return serveEnd{line: endLine(reason)}
+}
+
+// diagnosticLine puts exactly one "host: " prefix on a failure line; errors
+// from the host package already carry it.
+func diagnosticLine(err error) string {
+	text := host.Diagnose(err)
+	if strings.HasPrefix(text, "host: ") {
+		return text
+	}
+	return "host: " + text
+}
+
+// endLine renders the final stdout line. An explained relay reason is a
+// complete sentence on its own; anything else keeps the generic prefix.
+func endLine(reason error) string {
+	if reason == nil {
+		return "会话已结束，本程序退出。"
+	}
+	text, known := host.CloseNotice(reason)
+	if known {
+		return text
+	}
+	return "会话已结束：" + text
 }

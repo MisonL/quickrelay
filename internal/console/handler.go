@@ -297,7 +297,7 @@ func (m *Mux) handleLoginPost(w http.ResponseWriter, r *http.Request) {
 	ip := clientip.ClientIP(r, m.trustedHeader)
 	if !m.auth.guard.allowed(ip) {
 		m.log.Printf("console: login throttled")
-		m.emit("login throttled")
+		m.emit("login-throttled")
 		http.Error(w, "尝试过于频繁，请稍后再试", http.StatusTooManyRequests)
 		return
 	}
