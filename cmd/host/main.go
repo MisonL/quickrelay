@@ -21,11 +21,15 @@ import (
 )
 
 func main() {
-	code := run(os.Args[1:], os.Stdout, os.Stderr)
+	code, ranSession := runWithSession(os.Args[1:], os.Stdout, os.Stderr)
 	// On Windows a console program's window closes the moment the process
 	// exits, so the final reason would vanish. pauseIfInteractive keeps an
-	// interactive window open; scripts and redirected output are unaffected.
-	pauseIfInteractive(code)
+	// interactive window open after a real run; quick exits (help,
+	// --print-server, flag errors, the elevation launcher) do not pause, and
+	// scripts or redirected output are unaffected.
+	if ranSession {
+		pauseIfInteractive()
+	}
 	os.Exit(code)
 }
 
@@ -43,6 +47,15 @@ const closeNoticeWait = time.Second
 
 // run is main without process exits so the early exit codes can be tested.
 func run(args []string, stdout, stderr io.Writer) int {
+	code, _ := runWithSession(args, stdout, stderr)
+	return code
+}
+
+// runWithSession is run plus whether the exit follows a real run (a connect
+// attempt or a session) rather than a quick-exit path (help, --print-server,
+// flag errors, the elevation launcher). Only the former should hold an
+// interactive Windows console open.
+func runWithSession(args []string, stdout, stderr io.Writer) (int, bool) {
 	fs := flag.NewFlagSet("host", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	server := fs.String("server", os.Getenv("QUICKRELAY_SERVER"), "debug-only relay override; release builds bake the URL with -ldflags")
@@ -52,9 +65,9 @@ func run(args []string, stdout, stderr io.Writer) int {
 	wakeBudget := fs.Duration("wake-budget", 0, "how long to retry the initial registration while the relay wakes (0 uses the built-in default)")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
-			return 0
+			return 0, false
 		}
-		return 2
+		return 2, false
 	}
 
 	resolved := strings.TrimSpace(*server)
@@ -64,14 +77,14 @@ func run(args []string, stdout, stderr io.Writer) int {
 	if *printServer {
 		if resolved == "" {
 			fmt.Fprintln(stderr, "host: 本构建未烧录服务端地址")
-			return 2
+			return 2, false
 		}
 		fmt.Fprintln(stdout, resolved)
-		return 0
+		return 0, false
 	}
 	if resolved == "" {
 		fmt.Fprintln(stderr, "host: 本构建未烧录服务端地址；请使用 --server-url 重新构建，或调试时传 --server")
-		return 2
+		return 2, false
 	}
 
 	if !hostIsElevated() {
@@ -82,13 +95,13 @@ func run(args []string, stdout, stderr io.Writer) int {
 			// reason; propagate its code without a misleading second line.
 			var exitErr *host.ExitCodeError
 			if errors.As(err, &exitErr) {
-				return exitErr.Code
+				return exitErr.Code, false
 			}
 			fmt.Fprintln(stderr, diagnosticLine(err))
-			return 1
+			return 1, false
 		}
 		if handled {
-			return 0
+			return 0, false
 		}
 	}
 
@@ -112,7 +125,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	conn, err := hostConnect(ctx, host.Config{ServerURL: resolved, UI: ui, WakeBudget: *wakeBudget})
 	if err != nil {
 		fmt.Fprintln(stderr, diagnosticLine(err))
-		return 1
+		return 1, true
 	}
 	defer conn.Close()
 
@@ -128,7 +141,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	} else {
 		fmt.Fprintln(stdout, end.line)
 	}
-	return end.code
+	return end.code, true
 }
 
 // serveEndFor renders the final report. A window close (SIGHUP) is its own

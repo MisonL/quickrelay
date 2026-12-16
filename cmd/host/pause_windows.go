@@ -10,23 +10,25 @@ import (
 
 // pauseIfInteractive keeps a double-clicked console window open so the final
 // reason line is readable before the window closes with the process. It only
-// pauses when stdin is an interactive console (a character device); a script,
-// a redirected pipe, or a service host is not paused.
+// pauses when both stdin and stdout are interactive consoles: a script, a
+// redirected pipe on either side, or a service host is not paused, and the
+// caller only invokes it after a real run (not for --print-server, -h, flag
+// errors or the elevation launcher).
 //
-// Detection uses the stdin mode rather than a terminal ioctl so this build
-// needs no extra dependency. On a real Windows console stdin is a character
-// device; under a pipe or file redirect it is not.
-func pauseIfInteractive(code int) {
-	if !stdinIsConsole() {
+// Detection uses the file mode rather than a terminal ioctl so this build
+// needs no extra dependency. On a real Windows console stdin/stdout are
+// character devices; under a pipe or file redirect they are not.
+func pauseIfInteractive() {
+	if !isConsole(os.Stdin) || !isConsole(os.Stdout) {
 		return
 	}
 	fmt.Fprintf(os.Stdout, "\n按回车键关闭窗口…")
 	_, _ = bufio.NewReader(os.Stdin).ReadString('\n')
 }
 
-// stdinIsConsole reports whether stdin is an interactive console handle.
-func stdinIsConsole() bool {
-	info, err := os.Stdin.Stat()
+// isConsole reports whether f is an interactive console handle.
+func isConsole(f *os.File) bool {
+	info, err := f.Stat()
 	if err != nil {
 		return false
 	}

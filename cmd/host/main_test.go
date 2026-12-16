@@ -36,6 +36,66 @@ func TestRunEarlyExitCodes(t *testing.T) {
 	}
 }
 
+// TestRunWithSessionReportsWhenToPause covers P2-3: quick-exit paths (help,
+// --print-server, flag errors, the elevation launcher) must not hold an
+// interactive Windows console open; a real run (even one that fails to
+// connect) reports the session phase so the final reason stays readable.
+func TestRunWithSessionReportsWhenToPause(t *testing.T) {
+	t.Setenv("QUICKRELAY_SERVER", "")
+	saved := hostDefaultServerURL()
+	defer setHostDefaultServerURL(saved)
+	setHostDefaultServerURL("")
+
+	quick := []struct {
+		name string
+		args []string
+		want int
+	}{
+		{name: "help", args: []string{"--help"}, want: 0},
+		{name: "print-server without baked url", args: []string{"--print-server"}, want: 2},
+		{name: "missing baked url", args: nil, want: 2},
+		{name: "unknown flag", args: []string{"--nope"}, want: 2},
+	}
+	for _, tc := range quick {
+		var out, errOut bytes.Buffer
+		code, ran := runWithSession(tc.args, &out, &errOut)
+		if code != tc.want || ran {
+			t.Fatalf("runWithSession(%v) = (%d, %v), want (%d, false)", tc.args, code, ran, tc.want)
+		}
+	}
+
+	setHostDefaultServerURL("https://relay.example.test")
+	var out, errOut bytes.Buffer
+	if code, ran := runWithSession([]string{"--print-server"}, &out, &errOut); code != 0 || ran {
+		t.Fatalf("print-server = (%d, %v), want (0, false)", code, ran)
+	}
+
+	// The elevation launcher exits immediately and must not pause.
+	prevElevated, prevEnsure := hostIsElevated, hostEnsureElevated
+	t.Cleanup(func() { hostIsElevated = prevElevated; hostEnsureElevated = prevEnsure })
+	hostIsElevated = func() bool { return false }
+	hostEnsureElevated = func([]string) (bool, error) { return true, nil }
+	out.Reset()
+	errOut.Reset()
+	if code, ran := runWithSession(nil, &out, &errOut); code != 0 || ran {
+		t.Fatalf("elevation launcher = (%d, %v), want (0, false)", code, ran)
+	}
+
+	// A real run that fails to connect still reports the session phase.
+	hostIsElevated = func() bool { return true }
+	hostEnsureElevated = func([]string) (bool, error) { return false, nil }
+	prevConnect := hostConnect
+	hostConnect = func(context.Context, host.Config) (*host.Conn, error) {
+		return nil, errors.New("host: injected connect failure")
+	}
+	t.Cleanup(func() { hostConnect = prevConnect })
+	out.Reset()
+	errOut.Reset()
+	if code, ran := runWithSession([]string{"--server", "http://127.0.0.1:1"}, &out, &errOut); code != 1 || !ran {
+		t.Fatalf("connect failure = (%d, %v), want (1, true)", code, ran)
+	}
+}
+
 func TestRunPrintsBakedServer(t *testing.T) {
 	t.Setenv("QUICKRELAY_SERVER", "")
 	saved := hostDefaultServerURL()
