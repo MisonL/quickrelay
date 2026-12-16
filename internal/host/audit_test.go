@@ -257,6 +257,15 @@ func TestAuditRunAcksPumpsRelayAcks(t *testing.T) {
 	}
 }
 
+// pendingResultFor records an unconfirmed result without a live result wait,
+// simulating an ack that is still in flight (or never arrives) without the
+// result handler's own timeout firing first.
+func pendingResultFor(gate *auditGate, kind string, id uint64) {
+	gate.mu.Lock()
+	gate.pendingResults[ackKey{kind, id}] = make(chan struct{}, 1)
+	gate.mu.Unlock()
+}
+
 func TestAuditResultBackpressure(t *testing.T) {
 	conn, fc := newAuditTestConn()
 	gate := newAuditGate(conn, 2*time.Second)
@@ -278,18 +287,33 @@ func TestAuditResultBackpressure(t *testing.T) {
 	for len(fc.snapshot()) < 2 && time.Now().Before(deadline) {
 		time.Sleep(time.Millisecond)
 	}
-	if gate.begin(context.Background(), 2, "echo second") {
-		t.Fatal("gate admitted a command while the previous result was unacknowledged")
+
+	// The next command must wait for the result ack instead of being refused.
+	secondDone := make(chan bool, 1)
+	go func() { secondDone <- gate.begin(context.Background(), 2, "echo second") }()
+	select {
+	case ok := <-secondDone:
+		t.Fatalf("gate returned %v while the previous result was unacknowledged", ok)
+	case <-time.After(50 * time.Millisecond):
 	}
+	if frames := fc.snapshot(); len(frames) != 2 {
+		t.Fatalf("start frame sent before the result ack: %d frames", len(frames))
+	}
+
 	gate.Ack(1, "result")
 	if ok := <-resultDone; !ok {
 		t.Fatal("result was not acknowledged")
 	}
-	secondDone := make(chan bool, 1)
-	go func() { secondDone <- gate.begin(context.Background(), 2, "echo second") }()
 	deadline = time.Now().Add(time.Second)
 	for len(fc.snapshot()) < 3 && time.Now().Before(deadline) {
 		time.Sleep(time.Millisecond)
+	}
+	frames := fc.snapshot()
+	if len(frames) != 3 {
+		t.Fatalf("frames after the result ack = %d, want 3", len(frames))
+	}
+	if start := decodeAudit(t, frames[2]); start.Phase != "start" || start.ID != 2 {
+		t.Fatalf("second start frame = %+v", start)
 	}
 	gate.Ack(2, "start")
 	if ok := <-secondDone; !ok {
@@ -444,26 +468,21 @@ func TestAuditFileGateNoAckPausesTransfersAndCommands(t *testing.T) {
 }
 
 func TestAuditGateDistinguishesBackpressureFromUnavailable(t *testing.T) {
-	conn, fc := newAuditTestConn()
-	gate := newAuditGate(conn, time.Second)
+	conn, _ := newAuditTestConn()
+	gate := newAuditGate(conn, 40*time.Millisecond)
 
-	// Block a result to hold the gate in the "previous result unconfirmed"
-	// state, then both commands and transfers must name backpressure.
-	resultDone := make(chan bool, 1)
-	go func() { resultDone <- gate.result(context.Background(), 1, 0) }()
-	deadline := time.Now().Add(time.Second)
-	for len(fc.snapshot()) == 0 && time.Now().Before(deadline) {
-		time.Sleep(time.Millisecond)
-	}
+	// Hold the gate in the "previous result unconfirmed" state with an ack
+	// that never arrives: the bounded wait must time out, and both commands
+	// and transfers must name the wait rather than an outage.
+	pendingResultFor(gate, auditKindCommand, 1)
 	if _, err := gate.BeginFile(context.Background(), "push", "/srv/x"); !errors.Is(err, errAuditBackpressure) {
 		t.Fatalf("BeginFile error = %v, want errAuditBackpressure", err)
 	}
 	if err := gate.startCommand(context.Background(), 2, "echo hi"); !errors.Is(err, errAuditBackpressure) {
 		t.Fatalf("startCommand error = %v, want errAuditBackpressure", err)
 	}
-	gate.ack(auditKindCommand, 1, "result")
-	if ok := <-resultDone; !ok {
-		t.Fatal("result was not acknowledged")
+	if gate.paused {
+		t.Fatal("a backpressure wait timeout must not pause the session")
 	}
 
 	// A hard pause or failed ack is an outage, not backpressure.
@@ -474,6 +493,99 @@ func TestAuditGateDistinguishesBackpressureFromUnavailable(t *testing.T) {
 	gate2 := newAuditGate(conn2, time.Second)
 	if _, err := gate2.BeginFile(context.Background(), "push", "/srv/x"); !errors.Is(err, errAuditUnavailable) {
 		t.Fatalf("BeginFile after audit failure error = %v, want errAuditUnavailable", err)
+	}
+}
+
+// TestAuditBeginWaitsForInFlightResultAck pins the fix for the 81.4 field
+// report: a start arriving while the previous result's ack is still in flight
+// must wait for that ack and then proceed, not refuse the work.
+func TestAuditBeginWaitsForInFlightResultAck(t *testing.T) {
+	conn, fc := newAuditTestConn()
+	gate := newAuditGate(conn, 2*time.Second)
+	pendingResultFor(gate, auditKindCommand, 1)
+
+	begun := make(chan error, 1)
+	go func() { begun <- gate.startCommand(context.Background(), 2, "echo next") }()
+
+	select {
+	case err := <-begun:
+		t.Fatalf("start returned %v while the previous result ack was in flight", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	if frames := fc.snapshot(); len(frames) != 0 {
+		t.Fatalf("start frame sent before the previous result was confirmed: %+v", frames)
+	}
+
+	gate.ack(auditKindCommand, 1, "result")
+	deadline := time.Now().Add(time.Second)
+	for len(fc.snapshot()) == 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	frames := fc.snapshot()
+	if len(frames) != 1 {
+		t.Fatalf("frames after the result ack = %d, want the start frame", len(frames))
+	}
+	if start := decodeAudit(t, frames[0]); start.Phase != "start" || start.ID != 2 {
+		t.Fatalf("start frame = %+v", start)
+	}
+	gate.Ack(2, "start")
+	select {
+	case err := <-begun:
+		if err != nil {
+			t.Fatalf("start reported %v after its ack", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("start did not return after its ack")
+	}
+}
+
+// TestAuditBeginBackpressureTimeoutRejects checks that an ack that never
+// arrives still refuses the work after the audit timeout, and that the refusal
+// leaves the session usable.
+func TestAuditBeginBackpressureTimeoutRejects(t *testing.T) {
+	conn, fc := newAuditTestConn()
+	gate := newAuditGate(conn, 60*time.Millisecond)
+	pendingResultFor(gate, auditKindFile, 5)
+
+	start := time.Now()
+	err := gate.startCommand(context.Background(), 6, "echo blocked")
+	elapsed := time.Since(start)
+	if !errors.Is(err, errAuditBackpressure) {
+		t.Fatalf("start error = %v, want errAuditBackpressure", err)
+	}
+	if elapsed < gate.timeout {
+		t.Fatalf("start refused after %v, want a wait of at least %v", elapsed, gate.timeout)
+	}
+	if frames := fc.snapshot(); len(frames) != 0 {
+		t.Fatalf("start frame sent without the previous result confirmed: %+v", frames)
+	}
+	if gate.paused || gate.hardPaused {
+		t.Fatal("a backpressure wait timeout must not pause the session")
+	}
+}
+
+// TestAuditBeginWaitCancelsWithSession checks that ending the session context
+// interrupts the wait immediately instead of sitting out the audit timeout.
+func TestAuditBeginWaitCancelsWithSession(t *testing.T) {
+	conn, fc := newAuditTestConn()
+	gate := newAuditGate(conn, 30*time.Second)
+	pendingResultFor(gate, auditKindCommand, 1)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	begun := make(chan error, 1)
+	go func() { begun <- gate.startCommand(ctx, 2, "echo next") }()
+	time.Sleep(20 * time.Millisecond)
+	cancel()
+	select {
+	case err := <-begun:
+		if !errors.Is(err, errAuditUnavailable) {
+			t.Fatalf("start error = %v, want errAuditUnavailable after the session ended", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("start wait did not return when the session context ended")
+	}
+	if frames := fc.snapshot(); len(frames) != 0 {
+		t.Fatalf("start frame sent after the session ended: %+v", frames)
 	}
 }
 

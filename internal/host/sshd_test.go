@@ -20,8 +20,10 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	"github.com/pkg/sftp"
 	"golang.org/x/crypto/ssh"
 
+	"github.com/MisonL/quickrelay/internal/agent"
 	"github.com/MisonL/quickrelay/internal/proto"
 	"github.com/MisonL/quickrelay/internal/relay"
 )
@@ -31,12 +33,15 @@ type testAuditSink struct {
 	fail           bool
 	failFileStart  bool
 	failFileResult bool
-	starts         []json.RawMessage
-	results        []json.RawMessage
-	unknowns       []uint64
-	fileStarts     []auditFrame
-	fileResults    []auditFrame
-	fileUnknowns   []uint64
+	// resultHold delays the relay ack for command results: the record is
+	// written first, then the handler blocks until the channel closes.
+	resultHold   chan struct{}
+	starts       []json.RawMessage
+	results      []json.RawMessage
+	unknowns     []uint64
+	fileStarts   []auditFrame
+	fileResults  []auditFrame
+	fileUnknowns []uint64
 }
 
 func (s *testAuditSink) RecordCommandStart(_ string, payload json.RawMessage) error {
@@ -51,12 +56,30 @@ func (s *testAuditSink) RecordCommandStart(_ string, payload json.RawMessage) er
 
 func (s *testAuditSink) RecordCommandResult(_ string, payload json.RawMessage) error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.fail {
+		s.mu.Unlock()
 		return io.ErrClosedPipe
 	}
 	s.results = append(s.results, append(json.RawMessage(nil), payload...))
+	hold := s.resultHold
+	s.mu.Unlock()
+	if hold != nil {
+		// The record is durable but the ack has not gone out yet, so the host
+		// still has the result in flight.
+		<-hold
+	}
 	return nil
+}
+
+// holdResults delays command result acks until the returned release function
+// runs, so a test can act while a result is in flight.
+func (s *testAuditSink) holdResults() (release func()) {
+	hold := make(chan struct{})
+	s.mu.Lock()
+	s.resultHold = hold
+	s.mu.Unlock()
+	var once sync.Once
+	return func() { once.Do(func() { close(hold) }) }
 }
 
 func (s *testAuditSink) RecordCommandUnknown(_ string, id uint64) error {
@@ -573,6 +596,81 @@ func TestSSHFreshExec(t *testing.T) {
 	if !strings.Contains(out.stdout, "persistent") || strings.Contains(out.stdout, "/tmp") {
 		t.Fatalf("persistent shell state changed by fresh exec: %+v", out)
 	}
+}
+
+// TestSequentialOpsWaitForResultAck reproduces the 81.4 field report: an agent
+// issues exec, push and pull back to back. The command's result ack is still in
+// flight when the next transfer begins, and the transfer must wait for it
+// instead of being refused with "上一条审计结果尚未落盘确认".
+func TestSequentialOpsWaitForResultAck(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX path assertions; Windows covered on a real machine")
+	}
+	rig := newSecureRig(t)
+	client := dialSSHClient(t, rig)
+	shell := openShellOn(t, client)
+	sftpClient, err := sftp.NewClient(client)
+	if err != nil {
+		t.Fatalf("sftp client: %v", err)
+	}
+	t.Cleanup(func() { sftpClient.Close() })
+
+	dir := t.TempDir()
+	src := filepath.Join(dir, "source.txt")
+	content := "连续审计 sequential\n"
+	if err := os.WriteFile(src, []byte(content), 0o644); err != nil {
+		t.Fatalf("write source: %v", err)
+	}
+	remote := filepath.Join(dir, "remote.txt")
+
+	release := rig.audit.holdResults()
+	t.Cleanup(release)
+	shell.send(t, 1, "true", false)
+	if reply := shell.reply(t); reply.Error != "" || reply.Exit != 0 {
+		t.Fatalf("exec reply = %+v", reply)
+	}
+	// The result is durably recorded but its ack is held, so the host still
+	// counts it as in flight while the transfer below starts.
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		if _, results, _ := rig.audit.counts(); results >= 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("exec result never reached the audit sink")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	pushed := make(chan error, 1)
+	go func() { pushed <- agent.Push(sftpClient, src, remote) }()
+	select {
+	case err := <-pushed:
+		t.Fatalf("push failed while the exec result ack was in flight: %v", err)
+	case <-time.After(150 * time.Millisecond):
+	}
+
+	release()
+	select {
+	case err := <-pushed:
+		if err != nil {
+			t.Fatalf("push after the result ack: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("push did not finish after the result ack arrived")
+	}
+	if got, err := os.ReadFile(remote); err != nil || string(got) != content {
+		t.Fatalf("pushed content = %q, err %v", got, err)
+	}
+
+	pulled := filepath.Join(dir, "pulled.txt")
+	if err := agent.Pull(sftpClient, remote, pulled); err != nil {
+		t.Fatalf("pull right after the push: %v", err)
+	}
+	if got, err := os.ReadFile(pulled); err != nil || string(got) != content {
+		t.Fatalf("pulled content = %q, err %v", got, err)
+	}
+	waitFileAudit(t, rig.audit, 2, 2, 0)
 }
 
 func TestSSHRejectsUnauthorizedKey(t *testing.T) {

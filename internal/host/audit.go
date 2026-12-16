@@ -63,8 +63,8 @@ var (
 	// errAuditUnavailable means the audit channel cannot confirm records
 	// (a failed write, a timeout, or a hard pause).
 	errAuditUnavailable = errors.New("审计通道不可用")
-	// errAuditBackpressure means the previous result has not been confirmed
-	// durable yet; this is a wait state, not an outage.
+	// errAuditBackpressure means the previous result was still unconfirmed
+	// after the bounded wait; this is a wait timeout, not an outage.
 	errAuditBackpressure = errors.New("上一条审计结果尚未落盘确认")
 )
 
@@ -93,6 +93,9 @@ type auditGate struct {
 	pendingResults map[ackKey]chan struct{}
 	paused         bool
 	hardPaused     bool
+	// resultCleared wakes starts waiting for an in-flight result ack. It is
+	// tied to mu so the check and the wait cannot race with the ack pump.
+	resultCleared *sync.Cond
 	// onPause surfaces audit timeouts and hard pauses to the local UI/log.
 	onPause func(reason string)
 
@@ -104,12 +107,14 @@ func newAuditGate(conn *Conn, timeout time.Duration) *auditGate {
 	if timeout <= 0 {
 		timeout = 10 * time.Second
 	}
-	return &auditGate{
+	g := &auditGate{
 		conn:           conn,
 		timeout:        timeout,
 		pendingStarts:  make(map[ackKey]chan struct{}),
 		pendingResults: make(map[ackKey]chan struct{}),
 	}
+	g.resultCleared = sync.NewCond(&g.mu)
+	return g
 }
 
 // begin sends the command start record and waits for the relay ack. It
@@ -139,21 +144,13 @@ func (g *auditGate) beginKind(ctx context.Context, kind string, id uint64, paylo
 		return errAuditUnavailable
 	}
 	key := ackKey{kind, id}
-	g.mu.Lock()
-	if len(g.pendingResults) > 0 {
-		g.mu.Unlock()
-		return errAuditBackpressure
+	ch, err := g.admitStart(ctx, key)
+	if err != nil {
+		return err
 	}
-	if g.paused {
-		g.mu.Unlock()
-		return errAuditUnavailable
-	}
-	ch := make(chan struct{}, 1)
-	g.pendingStarts[key] = ch
-	g.mu.Unlock()
 
 	sendCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	err := g.conn.SendControl(sendCtx, proto.Frame{Type: proto.FrameCmd, JSON: payload})
+	err = g.conn.SendControl(sendCtx, proto.Frame{Type: proto.FrameCmd, JSON: payload})
 	cancel()
 	if err != nil {
 		g.abort(kind, id)
@@ -181,6 +178,77 @@ func (g *auditGate) beginKind(ctx context.Context, kind string, id uint64, paylo
 	}
 }
 
+// admitStart registers the pending start for key, first waiting for any
+// in-flight result record to be acknowledged. An agent issuing commands and
+// transfers back to back hits this constantly: the previous result's ack is
+// still on the wire when the next unit of work arrives, so refusing outright
+// turned a transport race into a user-visible failure. The wait is bounded by
+// the audit timeout and ends early when the session context ends.
+//
+// The lock is not held while waiting because RunAcks needs it to drain the
+// result count. Admission happens under the same lock as the wait, so no other
+// start can slip in while a result is still unconfirmed.
+func (g *auditGate) admitStart(ctx context.Context, key ackKey) (chan struct{}, error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if len(g.pendingResults) == 0 {
+		return g.admitLocked(key)
+	}
+
+	// sync.Cond only wakes on a broadcast, so a watcher ends the wait on the
+	// timeout or the session context. Reading the flag under the lock keeps it
+	// consistent with cond.Wait's atomic unlock.
+	var expired atomic.Bool
+	interrupted := make(chan struct{})
+	defer close(interrupted)
+	go func() {
+		timer := time.NewTimer(g.timeout)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+		case <-timer.C:
+			expired.Store(true)
+		case <-interrupted:
+			return
+		}
+		g.mu.Lock()
+		g.resultCleared.Broadcast()
+		g.mu.Unlock()
+	}()
+
+	for len(g.pendingResults) > 0 {
+		if g.paused {
+			return nil, errAuditUnavailable
+		}
+		if expired.Load() {
+			return nil, errAuditBackpressure
+		}
+		if ctx.Err() != nil {
+			return nil, errAuditUnavailable
+		}
+		g.resultCleared.Wait()
+	}
+	return g.admitLocked(key)
+}
+
+// admitLocked registers the pending start. The caller must hold g.mu.
+func (g *auditGate) admitLocked(key ackKey) (chan struct{}, error) {
+	if g.paused {
+		return nil, errAuditUnavailable
+	}
+	ch := make(chan struct{}, 1)
+	g.pendingStarts[key] = ch
+	return ch, nil
+}
+
+// signalResultsClearedLocked wakes starts waiting on the previous result. The
+// caller must hold g.mu.
+func (g *auditGate) signalResultsClearedLocked() {
+	if len(g.pendingResults) == 0 {
+		g.resultCleared.Broadcast()
+	}
+}
+
 func (g *auditGate) abort(kind string, id uint64) {
 	g.mu.Lock()
 	delete(g.pendingStarts, ackKey{kind, id})
@@ -199,6 +267,7 @@ func (g *auditGate) abortResult(kind string, id uint64) {
 	g.mu.Lock()
 	delete(g.pendingResults, ackKey{kind, id})
 	g.paused = true
+	g.signalResultsClearedLocked()
 	g.mu.Unlock()
 }
 
@@ -211,6 +280,9 @@ func (g *auditGate) hardPause(kind string, id uint64) {
 	already := g.hardPaused
 	g.paused = true
 	g.hardPaused = true
+	// Wake waiting starts so they see the hard pause instead of sitting out
+	// the full backpressure timeout.
+	g.resultCleared.Broadcast()
 	g.mu.Unlock()
 	if !already {
 		g.notifyPause("审计通道不可用，已暂停所有命令与文件传输")
@@ -239,6 +311,7 @@ func (g *auditGate) ack(kind string, id uint64, phase string) {
 		if ch, ok := g.pendingResults[key]; ok {
 			delete(g.pendingResults, key)
 			close(ch)
+			g.signalResultsClearedLocked()
 		}
 		return
 	}
