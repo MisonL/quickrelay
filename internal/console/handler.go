@@ -516,10 +516,11 @@ func (m *Mux) handleApprove(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := r.PostFormValue("session_id")
-	// Pairing codes are uppercase; accept a lowercase or surrounding-whitespace
-	// entry without weakening the constant-time comparison (the store still
-	// compares the string it is given). The dash separator is significant.
-	code := strings.ToUpper(strings.TrimSpace(r.PostFormValue("code")))
+	// Pairing codes are uppercase XXXX-XX; accept a lowercase entry or one with
+	// stray spaces (common when pasted) without weakening the constant-time
+	// comparison (the store still compares the string it is given). The dash
+	// separator is significant, so only whitespace is removed.
+	code := strings.ToUpper(strings.Join(strings.Fields(r.PostFormValue("code")), ""))
 	if id == "" || code == "" {
 		http.Error(w, "缺少 session_id 或配对码", http.StatusBadRequest)
 		return

@@ -1379,3 +1379,24 @@ func TestStatusLabelsTranslate(t *testing.T) {
 		t.Fatalf("cmd ExitLabel(unknown) = %q", got)
 	}
 }
+
+// TestApproveAcceptsSpacedLowercaseCode covers P3-7's "去空格": a code pasted
+// with surrounding and interior spaces still matches after normalization.
+func TestApproveAcceptsSpacedLowercaseCode(t *testing.T) {
+	rig := newConsoleRig(t)
+	sess, err := rig.store.Register(relay.HostInfo{Hostname: "PC-SPACE", OS: "linux", Arch: "amd64", HostPubkey: "ssh-ed25519 AAAA space", RemoteIP: "127.0.0.1"})
+	if err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	_ = rig.store.SetHostConnected(sess.ID, true)
+	client := rig.client(t)
+	login(t, rig, client)
+
+	// Lowercase and split with spaces on each side of the dash.
+	spaced := "  " + strings.ToLower(strings.ReplaceAll(sess.Code, "-", " - ")) + "  "
+	resp := postForm(t, client, rig.srv.URL, "/console/approve", url.Values{"session_id": {sess.ID}, "code": {spaced}}, rig.srv.URL)
+	body(t, resp)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("spaced code approve status = %d, want 200", resp.StatusCode)
+	}
+}
