@@ -72,6 +72,12 @@ agent 的在途握手各自计数。
 - `client_max_body_size` 只影响普通 HTTP 请求，SSH/SFTP 数据在 WebSocket 帧里。
 - 如果一定要在前面再加一层 CDN，确认它支持 WebSocket，并把空闲超时设到大于 relay 的
   ping 间隔（30 秒）。
+- 反代侧仍要配置并发连接数与请求超时（例如 nginx `limit_conn`/`proxy_read_timeout`、
+  Caddy 的连接限制）：源站只把控制台请求限时 30 秒、表单体限在 64 KiB，管不到边缘
+  侧堆积的慢连接与连接数。
+- 控制台页面由源站附带 `Content-Security-Policy`、`X-Frame-Options: DENY`、
+  `X-Content-Type-Options: nosniff`；外部地址是 HTTPS 时另带 HSTS。反代不要删改这些
+  响应头。
 
 ## 验证
 

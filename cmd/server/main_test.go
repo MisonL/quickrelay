@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -106,6 +108,105 @@ func TestRootRoutesValidPaths(t *testing.T) {
 	resp.Body.Close()
 	if !wsHit {
 		t.Fatal("ws route did not reach the websocket handler")
+	}
+}
+
+// TestNewHTTPServerTimeouts pins the timeouts the relay relies on. A
+// WriteTimeout would cut WebSocket streams, so its absence is part of the
+// contract.
+func TestNewHTTPServerTimeouts(t *testing.T) {
+	srv := newHTTPServer(":0", http.NotFoundHandler())
+	if srv.ReadHeaderTimeout != serverReadHeaderTimeout {
+		t.Fatalf("ReadHeaderTimeout = %v, want %v", srv.ReadHeaderTimeout, serverReadHeaderTimeout)
+	}
+	if srv.IdleTimeout != serverIdleTimeout {
+		t.Fatalf("IdleTimeout = %v, want %v", srv.IdleTimeout, serverIdleTimeout)
+	}
+	if srv.WriteTimeout != 0 {
+		t.Fatalf("WriteTimeout = %v, want 0 so long-lived WebSocket streams are not cut", srv.WriteTimeout)
+	}
+}
+
+// TestConsoleRequestTimeoutAndDownloadExemption checks the non-WebSocket
+// request deadline and the deliberate exemption for downloads, whose bodies
+// stream file contents instead of buffering them.
+func TestConsoleRequestTimeoutAndDownloadExemption(t *testing.T) {
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(150 * time.Millisecond)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("served"))
+	})
+	srv := httptest.NewServer(newRootHandlerWithTimeout(http.NotFoundHandler(), handler, 30*time.Millisecond))
+	defer srv.Close()
+
+	resp, err := srv.Client().Get(srv.URL + "/login")
+	if err != nil {
+		t.Fatalf("slow console request: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("slow console request status = %d, want 503", resp.StatusCode)
+	}
+
+	resp, err = srv.Client().Get(srv.URL + "/dl/host.exe")
+	if err != nil {
+		t.Fatalf("slow download request: %v", err)
+	}
+	raw, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || string(raw) != "served" {
+		t.Fatalf("download response status = %d body = %q, want the streamed body", resp.StatusCode, string(raw))
+	}
+}
+
+// TestPrepareDataDirTightensDirectoryOnly covers the startup permission
+// change: the audit directory itself becomes 0700 while existing contents
+// keep their modes.
+func TestPrepareDataDirTightensDirectoryOnly(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows file modes do not carry the Unix permission bits this test checks")
+	}
+	dir := filepath.Join(t.TempDir(), "data")
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatalf("mkdir data: %v", err)
+	}
+	if err := os.Chmod(dir, 0o755); err != nil {
+		t.Fatalf("chmod data: %v", err)
+	}
+	file := filepath.Join(dir, "audit.jsonl")
+	if err := os.WriteFile(file, []byte("{}\n"), 0o644); err != nil {
+		t.Fatalf("write audit: %v", err)
+	}
+	if err := os.Chmod(file, 0o644); err != nil {
+		t.Fatalf("chmod audit: %v", err)
+	}
+
+	if err := prepareDataDir(dir); err != nil {
+		t.Fatalf("prepareDataDir: %v", err)
+	}
+	info, err := os.Stat(dir)
+	if err != nil {
+		t.Fatalf("stat data dir: %v", err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o700 {
+		t.Fatalf("data dir mode = %04o, want 0700", perm)
+	}
+	fileInfo, err := os.Stat(file)
+	if err != nil {
+		t.Fatalf("stat audit file: %v", err)
+	}
+	if perm := fileInfo.Mode().Perm(); perm != 0o644 {
+		t.Fatalf("existing file mode = %04o, want it left at 0644", perm)
+	}
+
+	fresh := filepath.Join(t.TempDir(), "nested", "data")
+	if err := prepareDataDir(fresh); err != nil {
+		t.Fatalf("prepareDataDir on a missing directory: %v", err)
+	}
+	if info, err := os.Stat(fresh); err != nil {
+		t.Fatalf("stat fresh data dir: %v", err)
+	} else if perm := info.Mode().Perm(); perm != 0o700 {
+		t.Fatalf("fresh data dir mode = %04o, want 0700", perm)
 	}
 }
 

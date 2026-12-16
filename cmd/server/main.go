@@ -34,7 +34,9 @@ func main() {
 	}
 	port := flag.Int("port", defaultPort, "plain HTTP/WS listen port (TLS is terminated by the edge)")
 	externalURL := flag.String("external-url", os.Getenv("QUICKRELAY_EXTERNAL_URL"), "public base URL used in remote links, e.g. https://relay.example.com")
-	adminPassword := flag.String("admin-password", os.Getenv("ADMIN_PASSWORD"), "console administrator password (or ADMIN_PASSWORD)")
+	// The administrator password is env-only: a flag would put it in the
+	// process command line, where every local user can read it with ps.
+	adminPassword := os.Getenv("ADMIN_PASSWORD")
 	downloadsDir := flag.String("downloads-dir", os.Getenv("QUICKRELAY_DOWNLOADS_DIR"), "directory with host/agent binaries served by the download page")
 	dataDir := flag.String("data-dir", envOr("QUICKRELAY_DATA_DIR", "data"), "directory for the persisted audit log")
 	sessionTTL := flag.Duration("session-ttl", 30*time.Minute, "session lifetime before automatic teardown")
@@ -81,11 +83,11 @@ func main() {
 	if err := validateExternalURL(*externalURL); err != nil {
 		fatal("server: invalid --external-url: " + err.Error())
 	}
-	if *adminPassword == "" {
-		fatal("server: --admin-password or ADMIN_PASSWORD is required")
+	if adminPassword == "" {
+		fatal("server: ADMIN_PASSWORD is required")
 	}
-	if err := os.MkdirAll(*dataDir, 0o700); err != nil {
-		fatal("server: create data directory: " + err.Error())
+	if err := prepareDataDir(*dataDir); err != nil {
+		fatal("server: " + err.Error())
 	}
 
 	logger := startupLogger(*trustedProxy, os.Stdout)
@@ -104,7 +106,7 @@ func main() {
 
 	wsHandler := relay.NewHandlerConfig(st, handlerConfig(audit, *trustedProxy, limits))
 	webConsole := console.NewMux(st, audit, console.AuthConfig{
-		Password:           *adminPassword,
+		Password:           adminPassword,
 		TrustedProxyHeader: *trustedProxy,
 	})
 	webConsole.SetEventSink(audit)
@@ -117,11 +119,7 @@ func main() {
 
 	root := newRootHandler(wsHandler, webConsole)
 
-	server := &http.Server{
-		Addr:              net.JoinHostPort("", strconv.Itoa(*port)),
-		Handler:           root,
-		ReadHeaderTimeout: 10 * time.Second,
-	}
+	server := newHTTPServer(net.JoinHostPort("", strconv.Itoa(*port)), root)
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
@@ -417,12 +415,62 @@ func fatal(msg string) {
 	os.Exit(1)
 }
 
+const (
+	// serverReadHeaderTimeout bounds the request-header read, which is the
+	// slow-header defense; WebSocket reads after the upgrade set their own
+	// deadlines.
+	serverReadHeaderTimeout = 10 * time.Second
+	// serverIdleTimeout closes idle keep-alive connections. It does not apply
+	// to upgraded WebSocket connections, so long-lived tunnels are unaffected.
+	serverIdleTimeout = 120 * time.Second
+	// consoleRequestTimeout bounds a non-WebSocket console request. Download
+	// responses stream file bodies and are exempt: buffering a binary behind
+	// TimeoutHandler would hold the whole file in memory.
+	consoleRequestTimeout = 30 * time.Second
+)
+
+// newHTTPServer builds the production HTTP server with the timeouts the relay
+// relies on. WriteTimeout is deliberately absent: it would cut long-lived
+// WebSocket streams instead of only holding a handler to a deadline.
+func newHTTPServer(addr string, handler http.Handler) *http.Server {
+	return &http.Server{
+		Addr:              addr,
+		Handler:           handler,
+		ReadHeaderTimeout: serverReadHeaderTimeout,
+		IdleTimeout:       serverIdleTimeout,
+	}
+}
+
+// prepareDataDir creates the audit directory with owner-only permissions and
+// tightens an existing one. It changes only the directory itself, never its
+// contents: the operator may have placed readable backups or files there.
+func prepareDataDir(dir string) error {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("create data directory: %w", err)
+	}
+	if err := os.Chmod(dir, 0o700); err != nil {
+		return fmt.Errorf("tighten data directory permissions: %w", err)
+	}
+	return nil
+}
+
 // newRootHandler wraps the production router so a raw traversal path under
 // /dl/ gets a 404 before ServeMux can clean it into a 307 redirect.
 func newRootHandler(wsHandler, webConsole http.Handler) http.Handler {
+	return newRootHandlerWithTimeout(wsHandler, webConsole, consoleRequestTimeout)
+}
+
+func newRootHandlerWithTimeout(wsHandler, webConsole http.Handler, timeout time.Duration) http.Handler {
+	timedConsole := http.TimeoutHandler(webConsole, timeout, "请求超时，请重试")
 	mux := http.NewServeMux()
 	mux.Handle("/ws/", wsHandler)
-	mux.Handle("/", webConsole)
+	mux.Handle("/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/dl/") {
+			webConsole.ServeHTTP(w, r)
+			return
+		}
+		timedConsole.ServeHTTP(w, r)
+	}))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.URL.Path, "/dl/") && !console.ValidDownloadPath(r.URL.Path) {
 			http.NotFound(w, r)

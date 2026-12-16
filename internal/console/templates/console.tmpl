@@ -38,13 +38,13 @@ input.code{padding:.3rem .5rem;border:1px solid #d6d0c6;border-radius:6px;font-s
 </section>
 {{end}}
 <h2>待接入（输码批准）</h2>
+<p class="muted">列表不显示配对码，请向用户索取其窗口上的配对码。</p>
 {{if .Pending}}
 <table>
-<thead><tr><th>配对码</th><th>机器名</th><th>IP</th><th>系统</th><th>创建时间</th><th>批准</th></tr></thead>
+<thead><tr><th>机器名</th><th>IP</th><th>系统</th><th>创建时间</th><th>批准</th></tr></thead>
 <tbody>
 {{range .Pending}}
 <tr>
-<td>{{.Code}}</td>
 <td>{{.Hostname}}</td>
 <td>{{.RemoteIP}}</td>
 <td>{{.OS}}/{{.Arch}}</td>
@@ -61,11 +61,10 @@ input.code{padding:.3rem .5rem;border:1px solid #d6d0c6;border-radius:6px;font-s
 <h2>已批准（等待 Agent）</h2>
 {{if .Approved}}
 <table>
-<thead><tr><th>配对码</th><th>机器名</th><th>批准时间</th><th>截止时间</th><th>操作</th></tr></thead>
+<thead><tr><th>机器名</th><th>批准时间</th><th>截止时间</th><th>操作</th></tr></thead>
 <tbody>
 {{range .Approved}}
 <tr>
-<td>{{.Code}}</td>
 <td>{{.Hostname}}</td>
 <td>{{.ApprovedAt.Format "2006-01-02 15:04:05"}}</td>
 <td>{{.Deadline.Format "2006-01-02 15:04:05"}}</td>
@@ -81,11 +80,10 @@ input.code{padding:.3rem .5rem;border:1px solid #d6d0c6;border-radius:6px;font-s
 <h2>进行中</h2>
 {{if .Active}}
 <table>
-<thead><tr><th>配对码</th><th>机器名</th><th>状态</th><th>批准时间</th><th>截止时间</th></tr></thead>
+<thead><tr><th>机器名</th><th>状态</th><th>批准时间</th><th>截止时间</th></tr></thead>
 <tbody>
 {{range .Active}}
 <tr>
-<td>{{.Code}}</td>
 <td>{{.Hostname}}</td>
 <td>{{.State}}</td>
 <td>{{.ApprovedAt.Format "2006-01-02 15:04:05"}}</td>

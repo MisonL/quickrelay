@@ -23,7 +23,8 @@ GitGuardian 在 PR #1 上的 check 仍为 failure，摘要为
 
 ## 代码侧已做的约束
 
-- 真实管理员口令只来自 `--admin-password` 或 `ADMIN_PASSWORD`，不写入仓库、示例
+- 真实管理员口令只来自 `ADMIN_PASSWORD` 环境变量（服务端没有 `--admin-password`
+  flag），不写入仓库、示例
   配置或日志；日志只记会话/令牌的 SHA-256 指纹。
 - 测试失败消息只输出状态码、字段存在布尔、长度或指纹，不再回显配对码、token、
   页面原文或完整审计行。

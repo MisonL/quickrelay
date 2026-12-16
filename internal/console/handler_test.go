@@ -376,6 +376,72 @@ func TestLogoutClearsCookieOverPlainHTTP(t *testing.T) {
 	}
 }
 
+// TestConsoleSecurityHeaders pins the headers every rendered page carries.
+// HSTS follows the external URL's scheme; the inline stylesheet the pages use
+// must stay allowed by the policy.
+func TestConsoleSecurityHeaders(t *testing.T) {
+	rig := newConsoleRig(t)
+	client := rig.client(t)
+	resp, err := client.Get(rig.srv.URL + "/login")
+	if err != nil {
+		t.Fatalf("GET /login: %v", err)
+	}
+	page := body(t, resp)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /login status = %d, want 200", resp.StatusCode)
+	}
+	if got := resp.Header.Get("Content-Security-Policy"); got != consoleCSP {
+		t.Fatalf("Content-Security-Policy = %q, want %q", got, consoleCSP)
+	}
+	if got := resp.Header.Get("X-Frame-Options"); got != "DENY" {
+		t.Fatalf("X-Frame-Options = %q, want DENY", got)
+	}
+	if got := resp.Header.Get("X-Content-Type-Options"); got != "nosniff" {
+		t.Fatalf("X-Content-Type-Options = %q, want nosniff", got)
+	}
+	if got := resp.Header.Get("Strict-Transport-Security"); got != consoleHSTS {
+		t.Fatalf("Strict-Transport-Security = %q, want %q", got, consoleHSTS)
+	}
+	if !strings.Contains(page, "<style>") || !strings.Contains(page, "管理员口令") {
+		t.Fatalf("login page did not render its inline stylesheet and form")
+	}
+
+	// A plain-HTTP LAN deployment must not be pinned to HSTS.
+	plainRig := newConsoleRigServer(t, newFakeClock(), AuthConfig{Password: testConsolePassword}, "http://console.corp.test", true)
+	plainClient := plainHostClient(t, plainRig.srv)
+	plainResp, err := plainClient.Get("http://console.corp.test/login")
+	if err != nil {
+		t.Fatalf("GET plain /login: %v", err)
+	}
+	plainPage := body(t, plainResp)
+	if plainResp.StatusCode != http.StatusOK {
+		t.Fatalf("plain GET /login status = %d, want 200", plainResp.StatusCode)
+	}
+	if got := plainResp.Header.Get("Strict-Transport-Security"); got != "" {
+		t.Fatalf("plain-HTTP page carries HSTS %q, pinning a browser to TLS", got)
+	}
+	if got := plainResp.Header.Get("Content-Security-Policy"); got != consoleCSP {
+		t.Fatalf("plain page Content-Security-Policy = %q, want %q", got, consoleCSP)
+	}
+	if !strings.Contains(plainPage, "<style>") {
+		t.Fatalf("plain page did not render its inline stylesheet")
+	}
+}
+
+// TestOversizedFormBodyRejected covers the request-body cap with a fixed
+// 128 KiB body: well over the 64 KiB limit, but small enough that a relaxed
+// cap fails the test instead of quietly lifting the threshold along with it.
+func TestOversizedFormBodyRejected(t *testing.T) {
+	rig := newConsoleRig(t)
+	client := rig.client(t)
+	huge := strings.Repeat("a", 128<<10)
+	resp := postForm(t, client, rig.srv.URL, "/login", url.Values{"password": {huge}}, rig.srv.URL)
+	body(t, resp)
+	if resp.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized login body status = %d, want 413", resp.StatusCode)
+	}
+}
+
 func TestApproveFlowWithPairingCode(t *testing.T) {
 	rig := newConsoleRig(t)
 	sess, err := rig.store.Register(relay.HostInfo{Hostname: "PC-CONSOLE", OS: "windows", Arch: "amd64", HostPubkey: "ssh-ed25519 AAAA host", RemoteIP: "127.0.0.1"})
@@ -391,8 +457,14 @@ func TestApproveFlowWithPairingCode(t *testing.T) {
 		t.Fatalf("GET /console: %v", err)
 	}
 	page := body(t, resp)
-	if resp.StatusCode != http.StatusOK || !strings.Contains(page, sess.Code) || !strings.Contains(page, "PC-CONSOLE") {
+	if resp.StatusCode != http.StatusOK || !strings.Contains(page, "PC-CONSOLE") {
 		t.Fatalf("console page missing pending session (%s)", redactedPage(page))
+	}
+	if strings.Contains(page, sess.Code) {
+		t.Fatalf("console page leaked the pending pairing code")
+	}
+	if !strings.Contains(page, "请向用户索取其窗口上的配对码") {
+		t.Fatalf("console page does not tell the operator to ask the user for the code")
 	}
 
 	// Wrong code is rejected and the session stays pending.
@@ -403,6 +475,9 @@ func TestApproveFlowWithPairingCode(t *testing.T) {
 	}
 	if !strings.Contains(badPage, `class="error"`) {
 		t.Fatalf("wrong code page does not style the message as an error")
+	}
+	if strings.Contains(badPage, sess.Code) {
+		t.Fatalf("wrong code page leaked the pairing code")
 	}
 	if strings.Contains(badPage, "一次性远程链接") || strings.Contains(badPage, "/#token=") {
 		t.Fatalf("wrong code page shows a one-time link")
@@ -416,6 +491,9 @@ func TestApproveFlowWithPairingCode(t *testing.T) {
 	goodPage := body(t, resp)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("approve status = %d", resp.StatusCode)
+	}
+	if strings.Contains(goodPage, sess.Code) {
+		t.Fatalf("approve page leaked the pairing code")
 	}
 	assertNoStoreHeaders(t, "approve page", resp)
 	re := regexp.MustCompile(regexp.QuoteMeta(consoleExternalURL) + `/#token=([A-Za-z0-9_-]+)`)
@@ -439,12 +517,18 @@ func TestApproveFlowWithPairingCode(t *testing.T) {
 	if !strings.Contains(page, "/console/reissue") {
 		t.Fatalf("approved section missing reissue form")
 	}
+	if strings.Contains(page, sess.Code) {
+		t.Fatalf("approved section leaked the pairing code")
+	}
 
 	beforeReissue, _ := rig.store.Get(sess.ID)
 	resp = postForm(t, client, rig.srv.URL, "/console/reissue", url.Values{"session_id": {sess.ID}}, rig.srv.URL)
 	reissuePage := body(t, resp)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("reissue status = %d", resp.StatusCode)
+	}
+	if strings.Contains(reissuePage, sess.Code) {
+		t.Fatalf("reissue page leaked the pairing code")
 	}
 	assertNoStoreHeaders(t, "reissue page", resp)
 	m2 := re.FindStringSubmatch(reissuePage)
@@ -464,6 +548,14 @@ func TestApproveFlowWithPairingCode(t *testing.T) {
 	}
 	if _, err := rig.store.ConsumeToken(m2[1], "agent-key"); err != nil {
 		t.Fatalf("new token consume: %v", err)
+	}
+	resp, err = client.Get(rig.srv.URL + "/console")
+	if err != nil {
+		t.Fatalf("console after activation: %v", err)
+	}
+	activePage := body(t, resp)
+	if strings.Contains(activePage, sess.Code) {
+		t.Fatalf("active section leaked the pairing code")
 	}
 }
 

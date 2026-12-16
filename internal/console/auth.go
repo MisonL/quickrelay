@@ -19,6 +19,17 @@ import (
 
 const sessionCookieName = "qr_console_session"
 
+// Argon2id login parameters. 32 MiB per verification with at most two
+// verifications in flight keeps the peak at 64 MiB, which leaves room for the
+// rest of the process on a 128 MiB instance.
+const (
+	argon2MemoryKiB    = 32 * 1024
+	argon2Time         = 1
+	argon2Threads      = 4
+	argon2KeyLen       = 32
+	defaultMaxInflight = 2
+)
+
 // AuthConfig configures the administrator password, the console session
 // cookie and the login failure budget.
 type AuthConfig struct {
@@ -41,7 +52,7 @@ type AuthConfig struct {
 	// Verify overrides the Argon2id password check. Tests use it to hold a
 	// verification open and observe the in-flight budget.
 	Verify func(password string) bool
-	// MaxInflight bounds concurrent password verifications (default 4). A
+	// MaxInflight bounds concurrent password verifications (default 2). A
 	// request beyond the bound is rejected without entering Argon2id.
 	MaxInflight int
 }
@@ -194,7 +205,7 @@ func newAuthState(cfg AuthConfig) *authState {
 	}
 	maxInflight := cfg.MaxInflight
 	if maxInflight <= 0 {
-		maxInflight = 4
+		maxInflight = defaultMaxInflight
 	}
 	return &authState{
 		secret:   secret,
@@ -225,8 +236,9 @@ func hashPassword(password string) string {
 	if _, err := rand.Read(salt); err != nil {
 		panic(fmt.Sprintf("console: crypto/rand unavailable: %v", err))
 	}
-	key := argon2.IDKey([]byte(password), salt, 1, 64*1024, 4, 32)
-	return fmt.Sprintf("$argon2id$v=19$m=65536,t=1,p=4$%s$%s",
+	key := argon2.IDKey([]byte(password), salt, argon2Time, argon2MemoryKiB, argon2Threads, argon2KeyLen)
+	return fmt.Sprintf("$argon2id$v=19$m=%d,t=%d,p=%d$%s$%s",
+		argon2MemoryKiB, argon2Time, argon2Threads,
 		base64.RawStdEncoding.EncodeToString(salt),
 		base64.RawStdEncoding.EncodeToString(key))
 }
@@ -245,7 +257,7 @@ func verifyPassword(password, encoded string) bool {
 	if err != nil {
 		return false
 	}
-	got := argon2.IDKey([]byte(password), salt, 1, 64*1024, 4, uint32(len(want)))
+	got := argon2.IDKey([]byte(password), salt, argon2Time, argon2MemoryKiB, argon2Threads, uint32(len(want)))
 	return subtle.ConstantTimeCompare(got, want) == 1
 }
 

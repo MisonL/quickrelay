@@ -109,7 +109,7 @@
 **Interfaces:**
 - Consumes: Task 2 `Store`（Pending/Active/Approved 列表、Approve、`IssueNewLink(id)` 重签）；`AuditReader` 接口（Task 10 落地，本任务内存实现占位）。
 - Produces: `NewMux(st *Store, audit AuditReader, auth AuthConfig) *http.ServeMux`。
-  - `GET/POST /login`：口令 argon2id 校验（env `ADMIN_PASSWORD` 或 flag）；**进入 Argon2id 前先原子预占在途并发许可（复用全局预算），校验完成释放**——在途数量有界，防止一批请求同时进入昂贵哈希；**全局+按来源失败预算与指数退避**（注入时钟；可信代理 IP 经 `--trusted-proxy-header` 显式开启才信任转发头，默认忽略）；成功签发 cookie `HttpOnly+SameSite=Strict`（外部地址为 `https://` 时另加 `Secure`，内网 `http://` 形态不设，见备案 4），HMAC 签名内嵌到期（默认 12h），退出/到期失效。
+  - `GET/POST /login`：口令 argon2id 校验（只读 env `ADMIN_PASSWORD`，不提供 flag）；**进入 Argon2id 前先原子预占在途并发许可（复用全局预算），校验完成释放**——在途数量有界，防止一批请求同时进入昂贵哈希；**全局+按来源失败预算与指数退避**（注入时钟；可信代理 IP 经 `--trusted-proxy-header` 显式开启才信任转发头，默认忽略）；成功签发 cookie `HttpOnly+SameSite=Strict`（外部地址为 `https://` 时另加 `Secure`，内网 `http://` 形态不设，见备案 4），HMAC 签名内嵌到期（默认 12h），退出/到期失效。
   - `GET /console`：pending + approved + active 三段列表（approved 段含链接有效期显示）。
   - `POST /console/approve`：form {session_id, **code**}——调 `Store.Approve(id, code)`，错码/过期码在页面报错；成功展示远程链接（`https://<external>/#token=...` 形式的**展示用链接**，agent 本地解析，不作为服务端路由）；响应头 `Cache-Control: no-store`、`Referrer-Policy: no-referrer`。
   - `POST /console/reissue`：approved 会话重签链接（`Store.IssueNewLink`），**原子撤销旧令牌、不延长会话期限**。
@@ -214,8 +214,7 @@
 ### Task 10: 服务端组装与审计持久化
 
 **Files:**
-- Create: `cmd/server/main.go`（flag：`--port`=8080、`--external-url`、`--admin-password`/env、`--downloads-dir`、`--data-dir`、`--session-ttl`=30m、`--token-ttl`=5m、`--trusted-proxy-header`，以及可调预算 `--handshake-timeout`、`--max-inflight-handshakes`、`--max-handshakes-per-source`、`--register-burst`、`--register-refill`、`--max-pending`、`--max-auth-failures`，后七项另有 `QUICKRELAY_*` 环境变量且默认值不变；优先级为显式 flag > 环境变量 > 默认，实际生效值非法则启动失败；未配置信任头时启动打单 key 限速告警，配置时打 info 要求边缘覆盖该头）；审计 JSONL 落盘（`data-dir/audit.jsonl`：开始/结果/会话事件/控制台操作四类记录）
-- Test: `internal/relay/integration_test.go`
+- Create: `cmd/server/main.go`（配置：`--port`=8080、`--external-url`、`ADMIN_PASSWORD`（env only，无 flag）、`--downloads-dir`、`--data-dir`、`--session-ttl`=30m、`--token-ttl`=5m、`--trusted-proxy-header`，以及可调预算 `--handshake-timeout`、`--max-inflight-handshakes`、`--max-handshakes-per-source`、`--register-burst`、`--register-refill`、`--max-pending`、`--max-auth-failures`，后七项另有 `QUICKRELAY_*` 环境变量且默认值不变；优先级为显式 flag > 环境变量 > 默认，实际生效值非法则启动失败；未配置信任头时启动打单 key 限速告警，配置时打 info 要求边缘覆盖该头）；审计 JSONL 落盘（`data-dir/audit.jsonl`：开始/结果/会话事件/控制台操作四类记录）- Test: `internal/relay/integration_test.go`
 
 **Interfaces:**
 - Consumes: Task 2–5、7、8。
