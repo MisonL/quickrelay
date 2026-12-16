@@ -73,7 +73,7 @@
 **Interfaces:**
 - Produces:
   - `type SessionState string`（`pending`/`approved`/`active`/`closed`）；`type Session struct { ID, Code string; Hostname, OS, Arch, Version string; HostPubkey string; State SessionState; AgentPubkey string; CreatedAt, ApprovedAt, CodeExpiresAt time.Time; Deadline time.Time }`。
-  - `Store`：`Register(HostInfo) (*Session, error)`——**可失败**：按 IP 限速（令牌桶，注入时钟）与 pending 上限超限返回 `ErrRateLimited`/`ErrPendingFull`；生成 6 位配对码 `A4F2-9K`（charset 去 0O1I），**配对码/pending 有独立有效期**（Session 含 CodeExpiresAt）；hello 必须携带 host 临时公钥写入 Session.HostPubkey。`Approve(id, code string) (token string, err error)`——code 必须匹配且 pending 未过期（`ErrCodeMismatch`/`ErrCodeExpired`；重复批准/非 pending `ErrInvalidState`）；**批准即确定会话寿命**：`Deadline = ApprovedAt + SessionTTL`，关闭计时随批准启动（不依赖 agent 接入）；签发一次性令牌（32B 随机 base64url，**有效期 = min(令牌 TTL, 会话 Deadline)**）。`ConsumeToken(token, agentPubkey) (*Session, error)` 原子转换：同一临界区内 token 校验+消费+**会话期限复核（到期即拒）**+状态校验（approved 且 host 在线）+绑定 AgentPubkey（绑定后不可换）+置 active；`IssueNewLink(id) (token, err)`——**approved 会话重签**：原子撤销旧令牌、新令牌有效期同样 ≤ 会话 Deadline（**重签不延长会话寿命**）；非 approved / 会话过期 `ErrInvalidState`。`Close(id, reason)` 同步作废令牌与计时；`HostConnected(id) bool`；TTL goroutine 按批准时刻执行关闭。
+  - `Store`：`Register(HostInfo) (*Session, error)`——**可失败**：按 IP 限速（令牌桶，注入时钟）与 pending 上限超限返回 `ErrRateLimited`/`ErrPendingFull`；生成 6 位配对码 `A4F2-9K`（charset 去 0O1I），**配对码/pending 有独立有效期**（Session 含 CodeExpiresAt）；hello 必须携带 host 临时公钥写入 Session.HostPubkey。`Approve(id, code string) (token string, err error)`——code 必须匹配且 pending 未过期（`ErrCodeMismatch`/`ErrCodeExpired`：pending 过期无论是否已被 janitor 或列表清理回收，都返回 `ErrCodeExpired`，控制台按「配对码已过期」400 文案呈现；已批准、已关闭等其它非 pending 仍是 `ErrInvalidState`，控制台 409）；**批准即确定会话寿命**：`Deadline = ApprovedAt + SessionTTL`，关闭计时随批准启动（不依赖 agent 接入）；签发一次性令牌（32B 随机 base64url，**有效期 = min(令牌 TTL, 会话 Deadline)**）。`ConsumeToken(token, agentPubkey) (*Session, error)` 原子转换：同一临界区内 token 校验+消费+**会话期限复核（到期即拒）**+状态校验（approved 且 host 在线）+绑定 AgentPubkey（绑定后不可换）+置 active；`IssueNewLink(id) (token, err)`——**approved 会话重签**：原子撤销旧令牌、新令牌有效期同样 ≤ 会话 Deadline（**重签不延长会话寿命**）；非 approved / 会话过期 `ErrInvalidState`。`Close(id, reason)` 同步作废令牌与计时；`HostConnected(id) bool`；TTL goroutine 按批准时刻执行关闭。
   - `limits.go`：注册限速、pending 全局上限、握手超时常量、控制帧大小上限引用。**过期 pending 惰性回收**：Register 与 Pending() 列表时清理已过期 pending（不计入上限、不出现在列表），不依赖后台 goroutine。
   - TTL 到期由内部 goroutine `Close(id,"ttl")`。
 
@@ -290,6 +290,6 @@
    - 句柄关闭后按路径计算 sha256，与并发替换文件存在竞争；RW 句柄指向已 unlink 的文件时 finish 记 failed（失败而非伪造成功）。
    - 元数据句柄（FileList/Stat/Readlink 等）无并发上限，属 pkg/sftp 库行为。
    - `Remove` 失败会被 pkg/sftp 客户端重试成 `Rmdir`，一次删除可能产生两条 failed 审计记录；这是真实操作序列，排障时注意。
-   - 既有偶发失败 `TestExpiredPairingCodeIsClientError`（janitor 与 Approve 竞态，偶发 409/400），非本 PR 引入，本期不修。
+   - 既有偶发失败 `TestExpiredPairingCodeIsClientError`（janitor 与 Approve 竞态，偶发 409/400）已随过期码口径修复消除：回收前后两条路径都返回 `ErrCodeExpired`，该测试同时断言过期文案。
 
 本备案为冻结计划的正式组成部分，实现以备案后语义为准。

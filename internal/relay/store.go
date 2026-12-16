@@ -17,6 +17,12 @@ const (
 	StateClosed   SessionState = "closed"
 )
 
+// closeReasonCodeExpired is the CloseReason of a pending session reaped
+// because its pairing code expired. Approve reports such a session as
+// ErrCodeExpired rather than a state conflict: the operator retrying approval
+// needs to know the code is gone, not that the session already moved on.
+const closeReasonCodeExpired = "code-expired"
+
 // Sentinel errors returned by the store.
 var (
 	ErrSessionNotFound = errors.New("relay: session not found")
@@ -259,7 +265,7 @@ func (s *Store) janitor(interval time.Duration) {
 			switch sess.State {
 			case StatePending:
 				if !sess.CodeExpiresAt.IsZero() && !now.Before(sess.CodeExpiresAt) {
-					due = append(due, expiry{id, "code-expired"})
+					due = append(due, expiry{id, closeReasonCodeExpired})
 				}
 			case StateApproved, StateActive:
 				if !sess.Deadline.IsZero() && !now.Before(sess.Deadline) {
@@ -306,7 +312,7 @@ func (s *Store) reapNow() {
 		if sess.State == StatePending && !sess.CodeExpiresAt.IsZero() && !now.Before(sess.CodeExpiresAt) {
 			sess.State = StateClosed
 			sess.ClosedAt = now
-			sess.CloseReason = "code-expired"
+			sess.CloseReason = closeReasonCodeExpired
 			delete(s.codes, sess.Code)
 			delete(s.hostLive, id)
 			closed = append(closed, *copySession(sess))
@@ -422,7 +428,7 @@ func (s *Store) expirePendingLocked(now time.Time) []Session {
 		}
 		sess.State = StateClosed
 		sess.ClosedAt = now
-		sess.CloseReason = "code-expired"
+		sess.CloseReason = closeReasonCodeExpired
 		delete(s.codes, sess.Code)
 		delete(s.hostLive, id)
 		expired = append(expired, *copySession(sess))
@@ -447,7 +453,7 @@ func (s *Store) notifyClosed(list []Session) {
 		}
 		for _, fn := range subs {
 			fn := fn
-			go fn(cp.ID, "code-expired")
+			go fn(cp.ID, closeReasonCodeExpired)
 		}
 	}
 }
@@ -464,6 +470,12 @@ func (s *Store) Approve(id, code string) (string, error) {
 		return "", ErrSessionNotFound
 	}
 	if sess.State != StatePending {
+		// An expired pending session that the janitor or a listing already
+		// reaped is reported as an expired code, not as a state conflict:
+		// the operator's retry must not read as "already approved or closed".
+		if sess.State == StateClosed && sess.CloseReason == closeReasonCodeExpired {
+			return "", ErrCodeExpired
+		}
 		return "", ErrInvalidState
 	}
 	if !sess.CodeExpiresAt.IsZero() && !s.now().Before(sess.CodeExpiresAt) {

@@ -481,6 +481,30 @@ func TestCodeExpiryClosesPendingAndRejectsApprove(t *testing.T) {
 	t.Fatal("pending session was not reaped after its code expired")
 }
 
+// TestApproveAfterReapReportsCodeExpired pins the sentinel for the field
+// report: once a listing or the janitor has reaped the expired pending
+// session, a late approve must read as an expired code, not as a state
+// conflict. A session closed for any other reason keeps ErrInvalidState.
+func TestApproveAfterReapReportsCodeExpired(t *testing.T) {
+	clock := newFakeClock()
+	cfg := testConfig()
+	cfg.Now = clock.Now
+	cfg.CodeTTL = time.Minute
+	st := NewStore(cfg)
+	defer st.Stop()
+
+	sess := mustRegister(t, st, (&infoBuilder{}).next())
+	clock.Advance(2 * time.Minute)
+	st.Pending() // reaps the expired pending session on the fake clock
+	got, _ := st.Get(sess.ID)
+	if got.State != StateClosed || got.CloseReason != closeReasonCodeExpired {
+		t.Fatalf("reaped state=%q reason=%q, want closed/code-expired", got.State, got.CloseReason)
+	}
+	if _, err := st.Approve(sess.ID, sess.Code); !errors.Is(err, ErrCodeExpired) {
+		t.Fatalf("Approve after reap = %v, want ErrCodeExpired", err)
+	}
+}
+
 func TestApprovalClockDeadlineClosesWithoutAgent(t *testing.T) {
 	clock := newFakeClock()
 	cfg := testConfig()
