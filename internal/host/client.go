@@ -56,21 +56,37 @@ func (e *RelayCloseError) Error() string {
 	return "host: relay closed the session: " + e.Reason
 }
 
-// CloseNotice renders the end of a session for the person running host.
-// Known relay close reasons get a Chinese next-step hint; anything else keeps
-// the original error text unchanged.
-func CloseNotice(err error) string {
+// closeNotices explains the relay close reasons we can act on in the final
+// stdout line. Reasons not listed here keep the relay's own text.
+var closeNotices = map[string]string{
+	"code-expired": "配对码已过期，请重新运行本程序获取新配对码。",
+	"agent-lost":   "运维端已断开，会话结束。",
+}
+
+// CloseNotice renders the end of a session for the person running host:
+// recognized reasons get a Chinese next-step hint and known=true; any other
+// error (or nil) keeps its own text and reports known=false.
+func CloseNotice(err error) (text string, known bool) {
 	var closed *RelayCloseError
 	if errors.As(err, &closed) {
-		switch closed.Reason {
-		case "code-expired":
-			return "配对码已过期（有效期 10 分钟），请重新运行本程序获取新配对码。"
-		case "agent-lost":
-			return "运维端已断开，会话结束。"
+		if text, ok := closeNotices[closed.Reason]; ok {
+			return text, true
 		}
 	}
 	if err == nil {
-		return ""
+		return "", false
+	}
+	return err.Error(), false
+}
+
+// Diagnose renders an end or error for the diagnostic stderr line. A
+// recognized relay reason becomes the same user-facing sentence when it
+// already states the outcome, so "host: 运维端已断开，会话结束。" stays
+// readable; other errors keep their original text unchanged.
+func Diagnose(err error) string {
+	text, known := CloseNotice(err)
+	if known {
+		return text
 	}
 	return err.Error()
 }
@@ -326,8 +342,14 @@ func (c *Conn) WaitApproved(ctx context.Context) (Approval, error) {
 }
 
 func (c *Conn) readLoop() {
-	defer close(c.done)
-	defer c.fc.Close("")
+	// The reason must be stored before done closes: callers use Done to know
+	// that Err is final, and a reader racing the close would otherwise print
+	// the generic "connection closed" line instead of the relay's reason.
+	// Done therefore closes before the socket cleanup below.
+	defer func() {
+		close(c.done)
+		c.fc.Close("")
+	}()
 	for {
 		f, err := c.dispatch.ReadControl(c.ctx)
 		if err != nil {
@@ -422,6 +444,33 @@ func (c *Conn) SendControl(ctx context.Context, f proto.Frame) error {
 
 // Acks exposes relay acknowledgements for the audit gate.
 func (c *Conn) Acks() <-chan Ack { return c.acks }
+
+// Done is closed once the connection ended. Err reports the final reason, so
+// a caller that waits on Done reads a settled error instead of racing the
+// read loop.
+func (c *Conn) Done() <-chan struct{} { return c.done }
+
+// ErrAfter waits up to timeout for the connection to end and returns the
+// final error, or nil while it is still alive. The timeout bounds the wait
+// when the read loop is wedged, so an interrupted host still gets to print.
+func (c *Conn) ErrAfter(timeout time.Duration) error {
+	if timeout <= 0 {
+		return c.Err()
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-c.done:
+		return c.connErr()
+	case <-timer.C:
+		select {
+		case <-c.done:
+			return c.connErr()
+		default:
+			return nil
+		}
+	}
+}
 
 // Err returns the reason the relay connection ended, or nil while it is
 // still alive.

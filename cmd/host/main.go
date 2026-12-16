@@ -31,6 +31,10 @@ var (
 	hostConnect        = host.Connect
 )
 
+// closeNoticeWait bounds how long the final status line waits for the read
+// loop to record the close reason before falling back to the generic line.
+const closeNoticeWait = time.Second
+
 // run is main without process exits so the early exit codes can be tested.
 func run(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("host", flag.ContinueOnError)
@@ -94,13 +98,30 @@ func run(args []string, stdout, stderr io.Writer) int {
 		Logger:       log.New(stderr, "host: ", log.LstdFlags),
 	})
 	if err != nil && ctx.Err() == nil {
-		fmt.Fprintln(stderr, "host: "+host.CloseNotice(err))
+		fmt.Fprintln(stderr, "host: "+host.Diagnose(err))
 		return 1
 	}
-	if reason := conn.Err(); reason != nil {
-		fmt.Fprintln(stdout, "会话已结束："+host.CloseNotice(reason))
-	} else {
-		fmt.Fprintln(stdout, "会话已结束，本程序退出。")
+	// Print the final line the same way however Serve ended. Serve can return
+	// before the read loop stored the relay's close reason, so wait for the
+	// connection to settle (bounded by closeNoticeWait) before reading it; a
+	// signal short-circuits that wait so Ctrl-C never stalls on the print.
+	var reason error
+	if ctx.Err() == nil {
+		reason = conn.ErrAfter(closeNoticeWait)
 	}
+	fmt.Fprintln(stdout, endLine(reason))
 	return 0
+}
+
+// endLine renders the final stdout line. An explained relay reason is a
+// complete sentence on its own; anything else keeps the generic prefix.
+func endLine(reason error) string {
+	if reason == nil {
+		return "会话已结束，本程序退出。"
+	}
+	text, known := host.CloseNotice(reason)
+	if known {
+		return text
+	}
+	return "会话已结束：" + text
 }
