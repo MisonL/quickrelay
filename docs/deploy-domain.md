@@ -58,6 +58,7 @@ dig +short <域名>
 curl -I https://<域名>/login
 ```
 
-浏览器登录控制台后批准一次会话，确认 host 页面从“等待运维接入”进入“运维已接入”；
-Agent 执行 `exec echo ok` 应返回 `ok` 与 `[exit=0]`。若控制台能打开但 host 连不上，
-优先检查反代是否转发 `/ws/host` 与 `/ws/agent` 的 Upgrade 请求。
+浏览器登录控制台后批准一次会话；host 窗口不会打印新的状态行，接入是否成功以 agent
+端能否执行命令为准。Agent 执行 `exec echo ok` 后，输出是 host 原样透传的 JSON 行：
+含 `ok` 的 `"stdout_tail"`，最后一行 `"done":true` 且 `"exit":0`。若控制台能打开但
+host 连不上，优先检查反代是否转发 `/ws/host` 与 `/ws/agent` 的 Upgrade 请求。

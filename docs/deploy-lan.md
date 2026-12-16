@@ -29,7 +29,7 @@ TLS 边缘。
 ./build.sh --server-url http://192.0.2.10:18080 --deploytag lan-test
 ```
 
-示例输出（实测）：
+示例输出（实测，末段是整个产物清单）：
 
 ```text
 building host_windows_amd64-lan-test.exe (windows/amd64)
@@ -39,8 +39,22 @@ building host_linux_amd64-lan-test (linux/amd64)
 building host_linux_arm64-lan-test (linux/arm64)
 building agent_windows_amd64-lan-test.exe (windows/amd64)
 ...
-artifacts in dist/: 11 个二进制 + SHA256SUMS
+artifacts in dist/:
+SHA256SUMS
+agent_darwin_amd64-lan-test
+agent_darwin_arm64-lan-test
+agent_linux_amd64-lan-test
+agent_linux_arm64-lan-test
+agent_windows_amd64-lan-test.exe
+host_darwin_amd64-lan-test
+host_darwin_arm64-lan-test
+host_linux_amd64-lan-test
+host_linux_arm64-lan-test
+host_windows_amd64-lan-test.exe
+server_linux_amd64-lan-test
 ```
+
+清单共 12 个文件：11 个二进制 + `SHA256SUMS`。
 
 `build.sh` 通过 `-ldflags` 把服务端地址烧进 host；本机平台匹配时它会自动跑一次
 `--print-server` 自检，也可以手动确认：
@@ -55,8 +69,9 @@ artifacts in dist/: 11 个二进制 + SHA256SUMS
 `host_windows_amd64.exe`、`server_linux_amd64`，均带 `-lan-test` 后缀，外加
 `SHA256SUMS`。
 
-`--deploytag` 建议带上：同一台服务器换构建时，文件名能区分新旧，下载页不会把两个
-版本混在一起。
+`--deploytag` 建议带上：同一台服务器换构建时，文件名能区分新旧。文件名不同，下载页
+会同时列出新旧两套，所以上传新 deploytag 的产物后要删掉旧 tag 的二进制再重启服务
+（见第 4 节）。
 
 ## 2. 上传与校验
 
@@ -70,6 +85,7 @@ ssh root@192.0.2.10 \
 
 `sha256sum -c SHA256SUMS` 每个文件都应输出 `OK`。校验失败就重新上传，不要跳过
 这一步。开发机是 macOS 时用 `shasum -a 256 -c SHA256SUMS` 同样可验证。
+`data/` 里的 `audit.jsonl` 含命令原文，按敏感数据保护：目录 700，备份同样收紧权限。
 
 ## 3. 管理员口令：只进环境文件
 
@@ -122,14 +138,27 @@ quickrelay: <UTC 时间> listening on :18080 external URL http://192.0.2.10:1808
 
 **替代写法（drop-in）**：不想建环境文件时，用 `systemctl edit quickrelay` 建
 override，写入 `[Service]` 段的 `Environment="ADMIN_PASSWORD=<占位口令>"`。它同样
-不进命令行，但值散落在 unit 覆盖文件里，权限与备份不如单独的 600 环境文件直观；
-两种方式 root 都能读到口令，别把 unit 或环境文件放进可公开的目录。
+不进命令行，但 unit 覆盖文件默认 0644，写完必须收紧：
 
-服务监听 `0.0.0.0:<端口>`；需要限制来源时在主机防火墙上放行内网网段，例如
-`ufw allow from 192.0.2.0/24 to any port 18080 proto tcp`（示例，按实际网段替换）。
+```sh
+chmod 600 /etc/systemd/system/quickrelay.service.d/override.conf   # 路径以 systemctl edit 提示为准
+```
 
-**替换 downloads 里的二进制后要重启服务**：下载页清单在启动时扫描一次，之后新放入
-的文件不会出现在页面上。
+能读 unit 文件的用户都能读到口令，务必量好权限；权限与备份都不如单独的 600
+环境文件直观，别把 unit 或环境文件放进可公开的目录。两种写法推荐 600 的
+`EnvironmentFile=`。
+
+服务监听所有接口（Linux 上通常 IPv4/IPv6 双栈）；需要限制来源时在主机防火墙上放行
+内网网段。`ufw` 只匹配 IPv4，有 IPv6 还要另加规则：
+
+```sh
+ufw allow from 192.0.2.0/24 to any port 18080 proto tcp     # 示例，按实际网段替换
+# IPv6 按实际前缀另加一条
+```
+
+**替换 downloads 里的二进制后要处理旧文件并重启服务**：文件名不同的旧 deploytag
+产物会和新产物一起列出，先删掉旧文件，再重启服务——下载页清单在启动时扫描一次，
+之后新放入的文件不会出现在页面上。
 
 ## 5. 首次验证
 
@@ -184,15 +213,21 @@ sudo ss -ltnp | grep ':8080'          # 看 8080 被谁占用
 2. 用户双击 host（Windows 会弹 UAC；Ubuntu 上 host 以 root 运行时不再提权），
    窗口显示 `配对码 XXXX-XX · 等待运维接入`。把配对码告诉运维人员。
 3. 运维在控制台 `/console` 输入配对码批准；页面展示一次性远程链接。
-4. 运维机运行 `agent connect '<远程链接>'`，出现 REPL 提示符后说明接入成功。
-5. `exec <命令>` 返回输出与 `[exit=N]`；`push <本地> <远程>`、`pull <远程> <本地>`
-   各跑一次，确认文件内容一致。
+4. 运维机运行 `agent connect '<远程链接>'`。连接成功没有提示符，程序直接从标准输入
+   逐行读命令；能执行第 5 步的命令即说明接入成功。
+5. `exec <命令>` 的输出是 host 原样透传的 JSON 行（含 `stdout_tail`、`stderr_tail`
+   等字段），最后一行 `"done":true` 并带退出码 `"exit":N`；`push <本地> <远程>`、
+   `pull <远程> <本地>` 各跑一次，确认文件内容一致，两者完成后同样输出一行
+   `"done":true` 的 JSON。
 6. 打开 `/console/audit`：会话记录下应出现每条命令的时间、命令文本、退出码；服务端
-   `data/audit.jsonl` 里对应 `command-start` 与 `command-result` 两条记录，`exit`
-   与 REPL 显示一致。
-7. 断开验证：`agent` 里 `quit`（或直接关闭用户机窗口）。host 窗口应显示
-   `会话已结束…`，随后 host 进程退出（`tasklist` / `ps` 里不再有该进程），控制台
-   会话状态变为 closed。运维端先断开时，host 显示「运维端已断开，会话结束。」
+   `data/audit.jsonl` 里对应 `command-start` 与 `command-result` 两条记录，
+   `command-result` 的 `exit` 与第 5 步最后一行 JSON 的 `"exit"` 一致。
+7. 断开验证，分两种情况：
+   - 运维端主动 `quit`：relay 以 `agent-lost` 结束会话，host 窗口打印
+     `会话已结束：运维端已断开，会话结束。`，随后 host 进程退出
+     （`tasklist` / `ps` 里不再有该进程）。
+   - 直接关闭 host 窗口：host 进程结束，控制台会话状态变 closed；这条路径不打印
+     上面那句提示。
 8. 过期验证：只启动 host、不批准，等过 10 分钟，host 应显示「配对码已过期（有效期
    10 分钟），请重新运行本程序获取新配对码。」重新运行 host 换新配对码即可。
 
@@ -204,4 +239,5 @@ sudo ss -ltnp | grep ':8080'          # 看 8080 被谁占用
 - 会话状态在 relay 进程内存里，单副本部署；重启服务会拆掉所有在途会话。
 - 下载页清单只在启动时扫描，替换二进制后要重启服务。
 - host 在 Ubuntu 上以 root 运行；没有 UAC，也没有二次提权提示。
-- 审计落在 `data/audit.jsonl`，备份按普通文件处理；不要把这个目录放进下载页。
+- 审计落在 `data/audit.jsonl`，命令全文明文记录；备份和权限按敏感数据目录处理，
+  并且不要把这个目录放进下载页。

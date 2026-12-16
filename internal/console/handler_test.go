@@ -814,3 +814,107 @@ func TestRedactedPageHidesCredentials(t *testing.T) {
 		t.Fatalf("redacted page leaks credential-shaped values: %s", out)
 	}
 }
+
+// recordingSink captures audit events so tests can assert their exact names.
+type recordingSink struct {
+	mu     sync.Mutex
+	events []string
+}
+
+func (r *recordingSink) RecordConsoleEvent(event string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.events = append(r.events, event)
+	return nil
+}
+
+func (r *recordingSink) snapshot() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]string(nil), r.events...)
+}
+
+// TestLoginThrottleEventsShareOneName drives both throttling branches (source
+// backoff and the in-flight verification budget) and pins the audit event
+// name to "login-throttled"; the log line keeps its own wording.
+func TestLoginThrottleEventsShareOneName(t *testing.T) {
+	rig := newConsoleRig(t)
+	sink := &recordingSink{}
+	rig.mux.SetEventSink(sink)
+	client := rig.client(t)
+
+	for i := 0; i < 5; i++ {
+		resp := postForm(t, client, rig.srv.URL, "/login", url.Values{"password": {"wrong"}}, rig.srv.URL)
+		body(t, resp)
+		if resp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("wrong login %d status = %d, want 401", i, resp.StatusCode)
+		}
+	}
+	resp := postForm(t, client, rig.srv.URL, "/login", url.Values{"password": {testConsolePassword}}, rig.srv.URL)
+	body(t, resp)
+	if resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("login during backoff status = %d, want 429", resp.StatusCode)
+	}
+
+	clock := newFakeClock()
+	entered := make(chan struct{}, 1)
+	release := make(chan struct{})
+	rig2 := newConsoleRigWith(t, clock, AuthConfig{
+		Now:         clock.Now,
+		MaxInflight: 1,
+		Verify: func(string) bool {
+			entered <- struct{}{}
+			<-release
+			return true
+		},
+	})
+	sink2 := &recordingSink{}
+	rig2.mux.SetEventSink(sink2)
+	held := make(chan int, 1)
+	go func() {
+		req, err := http.NewRequest(http.MethodPost, rig2.srv.URL+"/login", strings.NewReader("password=x"))
+		if err != nil {
+			held <- -1
+			return
+		}
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.Header.Set("Origin", rig2.srv.URL)
+		resp, err := rig2.srv.Client().Do(req)
+		if err != nil {
+			held <- -1
+			return
+		}
+		body(t, resp)
+		held <- resp.StatusCode
+	}()
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("verification never entered")
+	}
+	resp2 := postForm(t, rig2.client(t), rig2.srv.URL, "/login", url.Values{"password": {"x"}}, rig2.srv.URL)
+	body(t, resp2)
+	if resp2.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("login over the in-flight budget status = %d, want 429", resp2.StatusCode)
+	}
+	close(release)
+	if code := <-held; code != http.StatusFound {
+		t.Fatalf("held login status = %d, want 302", code)
+	}
+
+	for name, sink := range map[string]*recordingSink{"source throttle": sink, "inflight throttle": sink2} {
+		events := sink.snapshot()
+		found := false
+		for _, e := range events {
+			if e == "login throttled" {
+				t.Fatalf("%s emitted the old spaced event name: %v", name, events)
+			}
+			if e == "login-throttled" {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("%s did not emit login-throttled: %v", name, events)
+		}
+	}
+}

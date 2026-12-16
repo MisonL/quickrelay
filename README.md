@@ -50,12 +50,12 @@ flowchart LR
 
 审计文件是 `<data-dir>/audit.jsonl`（默认 `data/audit.jsonl`），每行一个 JSON 对象，按 `kind` 区分：
 
-- `session`：会话生命周期事件 `registered` / `closed`，带会话 ID、机器名和状态；关闭事件带 `reason`（如 `code-expired`、`ttl`、`agent-lost`、`host-lost`）。
+- `session`：会话生命周期事件 `registered` / `approved` / `closed`，带会话 ID、机器名和状态；关闭事件带 `reason`（如 `code-expired`、`ttl`、`agent-lost`、`host-lost`）。
 - `command-start`：命令开始，带会话 ID、命令 ID、命令全文 `text` 与 `text_sha256`。写盘并 fsync 成功后才回 ack，未确认前 host 不执行。
 - `command-result`：命令结果，带命令 ID 和退出码 `exit`；结果回报前会话断开时记 `status` 为 `unknown`。
 - `console`：控制台操作，`login-accepted`、`login-failed`、`login-throttled`、`logout`、`approve-failed`、`approve session <指纹>`、`reissue-failed`、`reissue session <指纹>`，以及重放/冲突标记 `command-start-replay`、`command-result-replay`、`command-result-conflict`。指纹是 SHA-256 前 8 字节（16 位十六进制）。
 
-控制台 `/console/audit` 展示会话与命令历史；审计文本、配对码、token 和远程链接都只记指纹，不落明文。文件传输（`push`/`pull`）目前不计入审计，对应的文件传输审计 PR 尚未合入，合入后再补充传输记录格式。
+控制台 `/console/audit` 展示会话与命令历史。命令全文按设计明文写入 `<data-dir>/audit.jsonl`，`data/` 需按敏感数据目录保护和备份；配对码不写入审计，token 与远程链接不写入审计，服务端日志只记 SHA-256 前 8 字节指纹。文件传输（`push`/`pull`）目前不计入审计，对应的文件传输审计 PR 尚未合入，合入后再补充传输记录格式。
 
 ## 配置
 
