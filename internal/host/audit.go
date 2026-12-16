@@ -29,6 +29,7 @@ type auditFrame struct {
 	ID            uint64 `json:"id"`
 	Dir           string `json:"dir,omitempty"`
 	Path          string `json:"path,omitempty"`
+	Target        string `json:"target,omitempty"`
 	Text          string `json:"text,omitempty"`
 	TextSHA256    string `json:"text_sha256,omitempty"`
 	Exit          int    `json:"exit,omitempty"`
@@ -45,6 +46,12 @@ type auditFrame struct {
 type FileAuditor interface {
 	BeginFile(ctx context.Context, dir, path string) (uint64, error)
 	FinishFile(ctx context.Context, id uint64, dir, path string, bytes int64, sha256sum, shaSkipped, status string) bool
+	// BeginFileCmd records a destructive FileCmd (remove/rmdir/rename/
+	// truncate/symlink/link) and returns once the start is durable. The
+	// operation must not touch the filesystem before this returns nil.
+	BeginFileCmd(ctx context.Context, op, path, target string) (uint64, error)
+	// FinishFileCmd records the FileCmd outcome (completed/failed).
+	FinishFileCmd(ctx context.Context, id uint64, op, path, target, status string) bool
 }
 
 // Sentinel errors for a refused audit gate.
@@ -297,6 +304,39 @@ func (g *auditGate) resultKind(ctx context.Context, kind string, id uint64, payl
 		g.hardPause(kind, id)
 		return false
 	}
+}
+
+// BeginFileCmd audits one destructive FileCmd start. The id shares the file
+// sequence, so a session never reuses an id across transfers and commands.
+func (g *auditGate) BeginFileCmd(ctx context.Context, op, path, target string) (uint64, error) {
+	id := g.fileSeq.Add(1)
+	payload, _ := json.Marshal(auditFrame{
+		Kind:   auditKindFile,
+		Phase:  "start",
+		ID:     id,
+		Dir:    op,
+		Path:   path,
+		Target: target,
+	})
+	if err := g.beginKind(ctx, auditKindFile, id, payload); err != nil {
+		return 0, err
+	}
+	return id, nil
+}
+
+// FinishFileCmd audits one destructive FileCmd outcome. It carries no byte
+// count or checksum because these operations do not move file content.
+func (g *auditGate) FinishFileCmd(ctx context.Context, id uint64, op, path, target, status string) bool {
+	payload, _ := json.Marshal(auditFrame{
+		Kind:   auditKindFile,
+		Phase:  "result",
+		ID:     id,
+		Dir:    op,
+		Path:   path,
+		Target: target,
+		Status: status,
+	})
+	return g.resultKind(ctx, auditKindFile, id, payload)
 }
 
 // MaxOpenFileTransfers bounds how many audited file handles one session may

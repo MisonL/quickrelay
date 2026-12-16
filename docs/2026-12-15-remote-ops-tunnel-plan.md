@@ -267,7 +267,7 @@
    - 冻结计划的审计契约只覆盖 shell 命令，实际 SFTP 子系统此前用 `sftp.NewServer` 裸跑，push/pull 完全无记录。现改用 `sftp.NewRequestServer` + `Handlers`，`FileGet`（pull）/`FilePut`（push）以与命令相同的两阶段语义审计：start（方向、远端路径）落盘确认后才返回文件句柄（传输数据前背压），result 携带字节数、sha256 与状态；start 落盘失败拒绝本次传输并进入既有「审计不可用暂停」；result 落盘失败时数据已经传完，本次记为 failed 且后续传输与命令暂停。断线中断不伪造结果、由 relay 在会话关闭时补记 `unknown`。
    - **`sftp.NewLocalFileSystem` 在 pkg/sftp v1.13.6 不存在**（计划草稿的实现提示有误）：本地文件系统的四个 handler 在 `internal/host/sftp.go` 按库内置 server 的语义自行实现（打开标志、Setstat/Rename/Mkdir/Symlink、List/Stat/Lstat/Readlink/RealPath），不新增依赖。Setstat 按内置 server 的顺序处理 size → permissions → acmodtime → uid/gid，首个失败即返回其错误；`Open` 的读写句柄通过 `OpenFileWriter` 保留原 server 能力。
    - 文件帧与控制帧共用 `FrameCmd`，用 `kind:"command"` / `kind:"file"` 区分；ack 带同一 `kind`，两族各自使用独立的 id 空间（文件 id 由 host 会话内自增，避免与 agent REPL 的命令 id 混淆）。审计 JSONL 新增 `file-start` / `file-result` 两类记录，控制台审计页按会话展示文件传输表格（时间、方向、远端路径、字节、sha256 前 16 位、状态）。
-   - 已知边界：SFTP 的 `FileCmd`（mkdir/rename/setstat/remove 等）与 `FileList`（list/stat/readlink）不审计，只审计会搬运文件内容的 put/get。传播路径只记远端路径，不记文件内容与 agent 本地路径；stat/sha256 使用映射后的本地路径，审计字段保持 SFTP 远端路径（Windows `/C:/...` 与 `C:\...` 都能正确收尾）。
+   - 已知边界：SFTP 的 `FileList`（list/stat/readlink）、`Mkdir` 与 `Setstat` 的非 Size 属性（chmod/chown/时间）不审计，审计不能证明没有枚举目录。破坏性 `FileCmd` 已由 2026-12-16 追加备案（第 9 条）纳入。传播路径只记远端路径，不记文件内容与 agent 本地路径；stat/sha256 使用映射后的本地路径，审计字段保持 SFTP 远端路径（Windows `/C:/...` 与 `C:\...` 都能正确收尾）。
    - 结束时的内容 sha256 在句柄关闭时流式计算；超过 256 MiB 记 `sha256_skipped` 与原因，避免审计收尾阻塞在大文件重读上。pkg/sftp 客户端的 `Create()` 走读写句柄，按创建/截断标志记为 `push`；其他随机读写句柄记 `rw`，字节数为双向 I/O 量、不做文件大小对账。
    - agent REPL `quit`/`exit` 以及输入 EOF（例如 stdin 管道关闭）都会在退出前发送 `bye` 控制帧，relay 据此把关闭原因记为 `agent-quit`；没有 `bye` 的异常断线仍记 `agent-lost`。
    - relay 重启/停机结算：启动加载日志后，把上一进程遗留的 `running` 命令/文件记录补记 `unknown`，未关闭会话记 `closed`（原因 `relay-restart`）；SIGTERM 时先按 `relay-shutdown` 关闭全部会话（在途记录即由会话关闭清扫记 `unknown`）再停 HTTP、关审计文件。若 start 行写入成功而 fsync 失败，本进程内存里没有该记录（relay 未 track），重启加载能看到这一行并由结算补 unknown；同一进程内不会补，这是「先落盘后确认」语义的取舍。
@@ -278,5 +278,7 @@
 7. **部署顺序与旧 relay 边界**（2026-12-16 评审 r2）：新 host 的 `kind:"file"` 审计帧依赖新 relay 的 kind 路由与独立 id 空间；旧 relay 会把文件帧当命令 start/result 记录（文本为空），并因 ack 不带 kind 导致 host 文件 start 等不到确认而暂停。当前协议没有能力协商，部署时必须**先升级 relay、再升级 host**。host 对旧 relay 的失败是安全侧失败（暂停而非未审计放行），但审计内容会被旧 relay 记错，因此不要把旧 relay 与新 host 混跑。
 
 8. **SFTP request-server 的路径语义边界**（2026-12-16 评审 r2，架构限制，不改实现）：`Fstat`/`Fsetstat` 由请求携带路径而不是句柄，若客户端在打开句柄后 `rename` 了该文件，后续 `Fstat`/`Fsetstat` 可能作用到同路径的新文件；`FileList` 分页（offset 翻页）每次重读整个目录再切片，大目录翻页是 O(n²)，未做句柄级快照缓存。两者只影响非审计路径的元数据操作，不影响 put/get 的审计记录。
+
+9. **破坏性 FileCmd 纳入审计**（2026-12-16 评审后主人拍板）：`Remove`、`Rmdir`、`Rename`/`PosixRename`、带 Size 的 `Setstat`（截断）、`Symlink`、`Link` 复用 `kind:"file"` 两阶段通道审计：start 的 `dir` 记操作标签（remove/rmdir/rename/truncate/symlink/link）、`path` 记远端路径、`target` 记改名/链接目标；start 未确认不执行文件系统变更，result 记 `completed`/`failed`（不落底层错误原文），result 未确认时操作已发生、本次报错并进入既有暂停语义。文件操作与 put/get 共用会话内自增 id，断线在 start 与 result 之间由会话关闭清扫补 `unknown`。控制台方向列显示「删除/删除目录/改名/截断/符号链接/硬链接」，改名与链接显示 `path → target`，无字节与 sha 的记录显示「-」。`FileList`、`Mkdir` 与非 Size 的 Setstat 维持不审计：审计不能证明没有枚举目录，mkdir/chmod 等非破坏性操作不记。
 
 本备案为冻结计划的正式组成部分，实现以备案后语义为准。

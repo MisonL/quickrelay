@@ -27,6 +27,7 @@ type auditLine struct {
 	ID            uint64 `json:"id,omitempty"`
 	Dir           string `json:"dir,omitempty"`
 	Path          string `json:"path,omitempty"`
+	Target        string `json:"target,omitempty"`
 	Text          string `json:"text,omitempty"`
 	TextSHA256    string `json:"text_sha256,omitempty"`
 	Exit          int    `json:"exit,omitempty"`
@@ -243,6 +244,7 @@ func (a *AuditLog) apply(line auditLine) {
 			ID:        line.ID,
 			Dir:       line.Dir,
 			Path:      line.Path,
+			Target:    line.Target,
 			Status:    "running",
 			At:        line.TS,
 		}
@@ -257,12 +259,16 @@ func (a *AuditLog) apply(line auditLine) {
 			// A result line can be loaded before its start (for example after
 			// an out-of-order merge); keep the direction and path it carries so
 			// the record stays reconcilable on its own.
-			rec = &FileRecord{SessionID: line.SessionID, ID: line.ID, Dir: line.Dir, Path: line.Path, At: line.TS}
+			rec = &FileRecord{SessionID: line.SessionID, ID: line.ID, Dir: line.Dir, Path: line.Path, Target: line.Target, At: line.TS}
 			a.transfers[line.SessionID][line.ID] = rec
 			a.fileOrder[line.SessionID] = append(a.fileOrder[line.SessionID], line.ID)
 		}
 		if line.Bytes != nil {
 			rec.Bytes = *line.Bytes
+			rec.BytesSet = true
+		}
+		if line.Target != "" {
+			rec.Target = line.Target
 		}
 		rec.SHA256 = line.SHA256
 		rec.SHA256Skipped = line.SHA256Skipped
@@ -390,12 +396,14 @@ func (a *AuditLog) RecordCommandUnknown(sessionID string, commandID uint64) erro
 	}, true)
 }
 
-// RecordFileStart durably appends a file transfer start record.
+// RecordFileStart durably appends a file start record (content move or
+// destructive file command).
 func (a *AuditLog) RecordFileStart(sessionID string, payload json.RawMessage) error {
 	var rec struct {
-		ID   uint64 `json:"id"`
-		Dir  string `json:"dir"`
-		Path string `json:"path"`
+		ID     uint64 `json:"id"`
+		Dir    string `json:"dir"`
+		Path   string `json:"path"`
+		Target string `json:"target"`
 	}
 	if err := json.Unmarshal(payload, &rec); err != nil {
 		return fmt.Errorf("console: malformed file-start payload: %w", err)
@@ -414,10 +422,12 @@ func (a *AuditLog) RecordFileStart(sessionID string, payload json.RawMessage) er
 		ID:        rec.ID,
 		Dir:       rec.Dir,
 		Path:      rec.Path,
+		Target:    rec.Target,
 	}, true)
 }
 
-// RecordFileResult durably appends the deduplicated file transfer result.
+// RecordFileResult durably appends the deduplicated file result (content move
+// or destructive file command).
 // An identical replay is idempotent; a different outcome for the same id is
 // refused.
 func (a *AuditLog) RecordFileResult(sessionID string, payload json.RawMessage) error {
@@ -425,6 +435,7 @@ func (a *AuditLog) RecordFileResult(sessionID string, payload json.RawMessage) e
 		ID            uint64 `json:"id"`
 		Dir           string `json:"dir"`
 		Path          string `json:"path"`
+		Target        string `json:"target"`
 		Bytes         int64  `json:"bytes"`
 		SHA256        string `json:"sha256"`
 		SHA256Skipped string `json:"sha256_skipped"`
@@ -436,7 +447,7 @@ func (a *AuditLog) RecordFileResult(sessionID string, payload json.RawMessage) e
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if existing := a.transfers[sessionID][rec.ID]; existing != nil && existing.Status != "running" {
-		if existing.Bytes == rec.Bytes && existing.SHA256 == rec.SHA256 && existing.SHA256Skipped == rec.SHA256Skipped && existing.Status == rec.Status {
+		if existing.Bytes == rec.Bytes && existing.SHA256 == rec.SHA256 && existing.SHA256Skipped == rec.SHA256Skipped && existing.Status == rec.Status && existing.Target == rec.Target {
 			return a.appendLine(auditLine{Kind: "console", SessionID: sessionID, Event: "file-result-replay"}, false)
 		}
 		if err := a.appendLine(auditLine{Kind: "console", SessionID: sessionID, Event: "file-result-conflict"}, false); err != nil {
@@ -444,17 +455,22 @@ func (a *AuditLog) RecordFileResult(sessionID string, payload json.RawMessage) e
 		}
 		return fmt.Errorf("console: file-result id %d conflicts with the recorded outcome", rec.ID)
 	}
-	return a.appendLine(auditLine{
+	line := auditLine{
 		Kind:          "file-result",
 		SessionID:     sessionID,
 		ID:            rec.ID,
 		Dir:           rec.Dir,
 		Path:          rec.Path,
-		Bytes:         &rec.Bytes,
+		Target:        rec.Target,
 		SHA256:        rec.SHA256,
 		SHA256Skipped: rec.SHA256Skipped,
 		Status:        rec.Status,
-	}, true)
+	}
+	// Only content moves carry a byte count; destructive commands do not.
+	if transferDir(rec.Dir) {
+		line.Bytes = &rec.Bytes
+	}
+	return a.appendLine(line, true)
 }
 
 // RecordFileUnknown marks an interrupted file transfer's result as unknown.
@@ -476,6 +492,7 @@ func (a *AuditLog) RecordFileUnknown(sessionID string, fileID uint64) error {
 	if existing != nil {
 		line.Dir = existing.Dir
 		line.Path = existing.Path
+		line.Target = existing.Target
 	}
 	return a.appendLine(line, true)
 }
@@ -514,6 +531,12 @@ func (a *AuditLog) AuditUnavailable() bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return a.unavailable
+}
+
+// transferDir reports whether a file record is a content move (which carries a
+// byte count) rather than a destructive FileCmd.
+func transferDir(dir string) bool {
+	return dir == "push" || dir == "pull" || dir == "rw"
 }
 
 // Reclaim drops the per-session command and transfer tables once the session

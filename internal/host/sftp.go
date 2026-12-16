@@ -33,16 +33,17 @@ var errFileAuditUnavailable = errors.New("审计通道不可用，文件传输�
 
 // SFTPSubsystem serves the sftp subsystem on one SSH channel. The agent's
 // push (put) and pull (get) commands talk to this server; each file transfer
-// is two-phase audited through the session audit gate. FileCmd and FileList
-// requests (mkdir/rename/stat/list) are delegated without audit, a documented
-// boundary.
+// and each destructive FileCmd (remove/rmdir/rename/truncate/symlink/link) is
+// two-phase audited through the session audit gate. FileList requests and
+// non-destructive commands (mkdir, chmod/chown/times) stay unaudited, a
+// documented boundary: the audit cannot prove that no directory was listed.
 func SFTPSubsystem(ctx context.Context, ch ssh.Channel, audit FileAuditor) error {
 	fs := localFileSystem{}
 	base := &transferHandler{ctx: ctx, audit: audit, fs: fs}
 	server := sftp.NewRequestServer(ch, sftp.Handlers{
 		FileGet:  &fileGetHandler{base},
 		FilePut:  &filePutHandler{base},
-		FileCmd:  fs,
+		FileCmd:  &auditedFileCmder{ctx: ctx, audit: audit, fs: fs},
 		FileList: fs,
 	})
 	defer server.Close()
@@ -50,6 +51,88 @@ func SFTPSubsystem(ctx context.Context, ch ssh.Channel, audit FileAuditor) error
 		return err
 	}
 	return nil
+}
+
+// errFileCmdAuditUnavailable refuses a destructive FileCmd when its start
+// record cannot be made durable.
+var errFileCmdAuditUnavailable = errors.New("审计通道不可用，文件操作未执行")
+
+// auditedFileCmder audits destructive FileCmd requests before they run. The
+// operation is only executed after the start record is durable.
+type auditedFileCmder struct {
+	ctx   context.Context
+	audit FileAuditor
+	fs    localFileSystem
+}
+
+func (h *auditedFileCmder) Filecmd(r *sftp.Request) error {
+	op, ok := fileCmdAuditOp(r)
+	if !ok {
+		return h.fs.Filecmd(r)
+	}
+	if h.audit == nil {
+		return errFileCmdAuditUnavailable
+	}
+	path, target := fileCmdAuditPaths(r, op)
+	id, err := h.audit.BeginFileCmd(h.ctx, op, path, target)
+	if err != nil {
+		if errors.Is(err, errAuditBackpressure) {
+			return fmt.Errorf("%w，已暂停新的文件操作", errAuditBackpressure)
+		}
+		if errors.Is(err, errAuditUnavailable) {
+			return errFileCmdAuditUnavailable
+		}
+		return err
+	}
+
+	execErr := h.fs.Filecmd(r)
+	status := "completed"
+	if execErr != nil {
+		status = "failed"
+	}
+	if !h.audit.FinishFileCmd(h.ctx, id, op, path, target, status) {
+		// The operation already ran; the result is just not confirmed.
+		return fmt.Errorf("%w（%s）", errFileAuditResult, op)
+	}
+	return execErr
+}
+
+// fileCmdAuditOp maps a FileCmd to the audited operation label. Only
+// destructive operations are audited; Setstat counts only when it truncates.
+func fileCmdAuditOp(r *sftp.Request) (string, bool) {
+	switch r.Method {
+	case "Remove":
+		return "remove", true
+	case "Rmdir":
+		return "rmdir", true
+	case "Rename", "PosixRename":
+		return "rename", true
+	case "Symlink":
+		return "symlink", true
+	case "Link":
+		return "link", true
+	case "Setstat":
+		if r.AttrFlags().Size {
+			return "truncate", true
+		}
+	}
+	return "", false
+}
+
+// fileCmdAuditPaths returns the remote path and, for link-like operations,
+// the target. Symlink requests carry the link target in Filepath and the new
+// link in Target (the same mapping localFileSystem uses).
+func fileCmdAuditPaths(r *sftp.Request, op string) (path, target string) {
+	switch op {
+	case "rename":
+		return r.Filepath, r.Target
+	case "link", "symlink":
+		// Both create r.Target as a link to r.Filepath; record the new link
+		// first so the console reads "link → destination".
+		return r.Target, r.Filepath
+	default:
+		return r.Filepath, ""
+	}
 }
 
 // transferHandler is the shared audit plumbing for FileGet/FilePut.
@@ -489,6 +572,7 @@ var (
 	_ sftp.FileWriter         = (*filePutHandler)(nil)
 	_ sftp.OpenFileWriter     = (*filePutHandler)(nil)
 	_ sftp.FileCmder          = localFileSystem{}
+	_ sftp.FileCmder          = (*auditedFileCmder)(nil)
 	_ sftp.FileLister         = localFileSystem{}
 	_ sftp.LstatFileLister    = localFileSystem{}
 	_ sftp.ReadlinkFileLister = localFileSystem{}

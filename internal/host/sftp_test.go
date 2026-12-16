@@ -346,6 +346,7 @@ func TestSFTPAbortedPullIsRecordedAsFailed(t *testing.T) {
 type stubAuditor struct {
 	beginErr   error
 	failFinish bool
+	cmdStarts  []auditFrame
 	finished   []auditFrame
 }
 
@@ -360,6 +361,23 @@ func (s *stubAuditor) FinishFile(_ context.Context, id uint64, dir, path string,
 	s.finished = append(s.finished, auditFrame{
 		Kind: auditKindFile, Phase: "result", ID: id, Dir: dir, Path: path,
 		Bytes: bytes, SHA256: sha, SHA256Skipped: skipped, Status: status,
+	})
+	return !s.failFinish
+}
+
+func (s *stubAuditor) BeginFileCmd(_ context.Context, op, path, target string) (uint64, error) {
+	if s.beginErr != nil {
+		return 0, s.beginErr
+	}
+	s.cmdStarts = append(s.cmdStarts, auditFrame{
+		Kind: auditKindFile, Phase: "start", ID: 9, Dir: op, Path: path, Target: target,
+	})
+	return 9, nil
+}
+
+func (s *stubAuditor) FinishFileCmd(_ context.Context, id uint64, op, path, target, status string) bool {
+	s.finished = append(s.finished, auditFrame{
+		Kind: auditKindFile, Phase: "result", ID: id, Dir: op, Path: path, Target: target, Status: status,
 	})
 	return !s.failFinish
 }
@@ -747,5 +765,224 @@ func TestBeginTransferSurfacesOpenLimitError(t *testing.T) {
 	})
 	if !errors.Is(err, errTooManyTransfers) {
 		t.Fatalf("begin error = %v, want errTooManyTransfers", err)
+	}
+}
+
+// TestSFTPDestructiveFileCommandsAreAudited covers the FileCmd operations the
+// owner chose to audit: remove, rmdir, rename, truncate, symlink and link.
+func TestSFTPDestructiveFileCommandsAreAudited(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX symlink/link semantics; Windows covered on a real machine")
+	}
+	rig := newSecureRig(t)
+	client := dialSFTP(t, rig)
+	root := t.TempDir()
+
+	victim := filepath.Join(root, "victim.txt")
+	if err := os.WriteFile(victim, []byte("gone"), 0o644); err != nil {
+		t.Fatalf("write victim: %v", err)
+	}
+	if err := client.Remove(victim); err != nil {
+		t.Fatalf("Remove: %v", err)
+	}
+
+	oldDir := filepath.Join(root, "olddir")
+	if err := os.Mkdir(oldDir, 0o755); err != nil {
+		t.Fatalf("mkdir olddir: %v", err)
+	}
+	if err := client.RemoveDirectory(oldDir); err != nil {
+		t.Fatalf("RemoveDirectory: %v", err)
+	}
+
+	src := filepath.Join(root, "a.bin")
+	if err := os.WriteFile(src, []byte("content"), 0o644); err != nil {
+		t.Fatalf("write src: %v", err)
+	}
+	dst := filepath.Join(root, "b.bin")
+	if err := client.Rename(src, dst); err != nil {
+		t.Fatalf("Rename: %v", err)
+	}
+
+	trunc := filepath.Join(root, "trunc.bin")
+	if err := os.WriteFile(trunc, []byte("0123456789"), 0o644); err != nil {
+		t.Fatalf("write trunc: %v", err)
+	}
+	if err := client.Truncate(trunc, 3); err != nil {
+		t.Fatalf("Truncate: %v", err)
+	}
+
+	link := filepath.Join(root, "link.bin")
+	if err := client.Symlink(trunc, link); err != nil {
+		t.Fatalf("Symlink: %v", err)
+	}
+	hard := filepath.Join(root, "hard.bin")
+	if err := client.Link(trunc, hard); err != nil {
+		t.Fatalf("Link: %v", err)
+	}
+
+	waitFileAudit(t, rig.audit, 6, 6, 0)
+	starts, results := rig.audit.fileTransferRecords()
+	if len(starts) != 6 || len(results) != 6 {
+		t.Fatalf("file records = %d starts / %d results, want 6/6", len(starts), len(results))
+	}
+	byStart := make(map[string]auditFrame, len(starts))
+	for _, start := range starts {
+		if start.Kind != auditKindFile || start.Phase != "start" {
+			t.Fatalf("start record = %+v", start)
+		}
+		byStart[start.Dir] = start
+	}
+	want := map[string]struct{ path, target string }{
+		"remove":   {victim, ""},
+		"rmdir":    {oldDir, ""},
+		"rename":   {src, dst},
+		"truncate": {trunc, ""},
+		"symlink":  {link, trunc},
+		"link":     {hard, trunc},
+	}
+	for op, exp := range want {
+		got, ok := byStart[op]
+		if !ok {
+			t.Fatalf("no audit start for %q (starts=%+v)", op, starts)
+		}
+		if got.Path != exp.path || got.Target != exp.target {
+			t.Errorf("%s start path/target = %q/%q, want %q/%q", op, got.Path, got.Target, exp.path, exp.target)
+		}
+		if got.Bytes != 0 || got.SHA256 != "" || got.SHA256Skipped != "" {
+			t.Errorf("%s start carries content fields: %+v", op, got)
+		}
+	}
+	for _, result := range results {
+		if result.Status != "completed" {
+			t.Errorf("%s result status = %q, want completed", result.Dir, result.Status)
+		}
+		if result.Bytes != 0 || result.SHA256 != "" {
+			t.Errorf("%s result carries content fields: %+v", result.Dir, result)
+		}
+	}
+
+	// The operations really ran.
+	if _, err := os.Stat(victim); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("victim still exists: %v", err)
+	}
+	if _, err := os.Stat(oldDir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("rmdir target still exists: %v", err)
+	}
+	if _, err := os.Stat(src); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("rename source still exists: %v", err)
+	}
+	if info, err := os.Stat(dst); err != nil || info.Size() != 7 {
+		t.Fatalf("rename target = %+v, %v", info, err)
+	}
+	if info, err := os.Stat(trunc); err != nil || info.Size() != 3 {
+		t.Fatalf("truncate result = %+v, %v", info, err)
+	}
+	if target, err := os.Readlink(link); err != nil || target != trunc {
+		t.Fatalf("symlink target = %q, %v", target, err)
+	}
+	if info, err := os.Stat(hard); err != nil || info.Size() != 3 {
+		t.Fatalf("hardlink = %+v, %v", info, err)
+	}
+}
+
+// TestSFTPNonDestructiveCommandsStayUnaudited pins the boundary: mkdir,
+// directory listing/stat and non-size Setstat (chmod, times) produce no file
+// audit records.
+func TestSFTPNonDestructiveCommandsStayUnaudited(t *testing.T) {
+	rig := newSecureRig(t)
+	client := dialSFTP(t, rig)
+	root := t.TempDir()
+
+	file := filepath.Join(root, "plain.txt")
+	if err := os.WriteFile(file, []byte("plain"), 0o644); err != nil {
+		t.Fatalf("write file: %v", err)
+	}
+	sub := filepath.Join(root, "sub")
+	if err := client.Mkdir(sub); err != nil {
+		t.Fatalf("Mkdir: %v", err)
+	}
+	if _, err := client.ReadDir(root); err != nil {
+		t.Fatalf("ReadDir: %v", err)
+	}
+	if _, err := client.Stat(file); err != nil {
+		t.Fatalf("Stat: %v", err)
+	}
+	if err := client.Chmod(file, 0o600); err != nil {
+		t.Fatalf("Chmod: %v", err)
+	}
+	stamp := time.Unix(1700000000, 0)
+	if err := client.Chtimes(file, stamp, stamp); err != nil {
+		t.Fatalf("Chtimes: %v", err)
+	}
+
+	// Give the relay goroutines a moment; nothing should ever be recorded.
+	time.Sleep(150 * time.Millisecond)
+	if starts, results, unknowns := rig.audit.fileCounts(); starts != 0 || results != 0 || unknowns != 0 {
+		t.Fatalf("non-destructive commands produced audit records: %d/%d/%d", starts, results, unknowns)
+	}
+}
+
+// TestSFTPDestructiveCommandRefusedWhenStartFails covers the first invariant:
+// a Remove whose start record cannot be persisted must not touch the file.
+func TestSFTPDestructiveCommandRefusedWhenStartFails(t *testing.T) {
+	rig := newSecureRig(t)
+	client := dialSFTP(t, rig)
+	victim := filepath.Join(t.TempDir(), "victim.txt")
+	if err := os.WriteFile(victim, []byte("keep"), 0o644); err != nil {
+		t.Fatalf("write victim: %v", err)
+	}
+	rig.audit.setFileFailures(true, false)
+
+	err := client.Remove(victim)
+	if err == nil || !strings.Contains(err.Error(), "审计通道不可用") {
+		t.Fatalf("Remove with a failed start audit = %v, want the audit-unavailable error", err)
+	}
+	if _, statErr := os.Stat(victim); statErr != nil {
+		t.Fatalf("file was removed before its audit start was confirmed: %v", statErr)
+	}
+}
+
+// TestSFTPDestructiveCommandResultFailurePauses covers the second invariant:
+// the operation runs before the result is persisted, so a failed result means
+// the operation happened and later operations are refused.
+func TestSFTPDestructiveCommandResultFailurePauses(t *testing.T) {
+	rig := newSecureRig(t)
+	client := dialSFTP(t, rig)
+	root := t.TempDir()
+	first := filepath.Join(root, "first.txt")
+	second := filepath.Join(root, "second.txt")
+	targets := []string{
+		filepath.Join(root, "first-moved.txt"),
+		filepath.Join(root, "second-moved.txt"),
+	}
+	for _, p := range []string{first, second} {
+		if err := os.WriteFile(p, []byte("data"), 0o644); err != nil {
+			t.Fatalf("write %s: %v", p, err)
+		}
+	}
+	rig.audit.setFileFailures(false, true)
+
+	// Rename, not Remove: the sftp client retries a failed Remove as rmdir,
+	// which would replace the result-audit error with the pause refusal.
+	err := client.Rename(first, targets[0])
+	if err == nil || !strings.Contains(err.Error(), "审计记录写入失败") {
+		t.Fatalf("Rename with a failed result audit = %v, want the audit-result error", err)
+	}
+	if _, statErr := os.Stat(first); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("operation did not run before its result was recorded: %v", statErr)
+	}
+	if _, statErr := os.Stat(targets[0]); statErr != nil {
+		t.Fatalf("rename target missing after a failed result audit: %v", statErr)
+	}
+
+	err = client.Rename(second, targets[1])
+	if err == nil {
+		t.Fatal("later operation succeeded after a failed result audit")
+	}
+	if _, statErr := os.Stat(second); statErr != nil {
+		t.Fatalf("later operation ran despite the audit pause: %v", statErr)
+	}
+	if starts, _, _ := rig.audit.fileCounts(); starts != 1 {
+		t.Fatalf("audited starts = %d, want 1 (the refused second start must not reach the relay)", starts)
 	}
 }

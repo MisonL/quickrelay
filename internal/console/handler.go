@@ -50,7 +50,9 @@ type FileRecord struct {
 	ID            uint64
 	Dir           string
 	Path          string
+	Target        string
 	Bytes         int64
+	BytesSet      bool
 	SHA256        string
 	SHA256Skipped string
 	Status        string
@@ -66,6 +68,18 @@ func (f FileRecord) DirLabel() string {
 		return "下载"
 	case "rw":
 		return "读写"
+	case "remove":
+		return "删除"
+	case "rmdir":
+		return "删除目录"
+	case "rename":
+		return "改名"
+	case "truncate":
+		return "截断"
+	case "symlink":
+		return "符号链接"
+	case "link":
+		return "硬链接"
 	default:
 		return f.Dir
 	}
@@ -74,10 +88,20 @@ func (f FileRecord) DirLabel() string {
 // BytesLabel renders the transferred byte count; an interrupted transfer has
 // no known count, so it must not read as zero.
 func (f FileRecord) BytesLabel() string {
-	if f.Status == "unknown" {
+	// Destructive FileCmd records carry no byte count; only moves do.
+	if f.Status == "unknown" || !f.BytesSet {
 		return "-"
 	}
 	return strconv.FormatInt(f.Bytes, 10)
+}
+
+// PathLabel renders the remote path, adding the rename/link target when the
+// operation has one.
+func (f FileRecord) PathLabel() string {
+	if f.Target == "" {
+		return f.Path
+	}
+	return f.Path + " → " + f.Target
 }
 
 // SHA256Short renders the first 16 hex characters, or the skip reason when
@@ -88,6 +112,9 @@ func (f FileRecord) SHA256Short() string {
 	}
 	if f.SHA256Skipped != "" {
 		return "未计算（" + f.SHA256Skipped + "）"
+	}
+	if f.SHA256 == "" {
+		return "-"
 	}
 	if len(f.SHA256) > 16 {
 		return f.SHA256[:16]

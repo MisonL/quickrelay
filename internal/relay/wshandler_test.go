@@ -1061,18 +1061,22 @@ func TestFileAuditUnknownOnDisconnectKeepsKind(t *testing.T) {
 	_ = readAck(t, host)
 	writeJSON(t, host.fc, proto.FrameCmd, auditPayload{Kind: auditKindFile, Phase: "start", ID: 5, Dir: "pull", Path: "/srv/secret.bin"})
 	_ = readAck(t, host)
+	// A destructive FileCmd left between start and result must also become
+	// unknown; it shares the file id space.
+	writeJSON(t, host.fc, proto.FrameCmd, auditPayload{Kind: auditKindFile, Phase: "start", ID: 6, Dir: "remove", Path: "/srv/secret.bin"})
+	_ = readAck(t, host)
 	host.close()
 
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		cmdIDs := rig.audit.unknownIDs()
 		fileIDs := rig.audit.fileUnknownIDs()
-		if len(cmdIDs) == 1 && len(fileIDs) == 1 && cmdIDs[0] == 5 && fileIDs[0] == 5 {
+		if len(cmdIDs) == 1 && cmdIDs[0] == 5 && len(fileIDs) == 2 && fileIDs[0] == 5 && fileIDs[1] == 6 {
 			return
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
-	t.Fatalf("unknown command ids = %v, unknown file ids = %v, want [5] each", rig.audit.unknownIDs(), rig.audit.fileUnknownIDs())
+	t.Fatalf("unknown command ids = %v, unknown file ids = %v, want [5] and [5 6]", rig.audit.unknownIDs(), rig.audit.fileUnknownIDs())
 }
 
 func TestFileAuditWriteFailureWithholdsAck(t *testing.T) {

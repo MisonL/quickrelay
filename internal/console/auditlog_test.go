@@ -264,12 +264,38 @@ func TestFileRecordLabels(t *testing.T) {
 	if got := unknown.StatusLabel(); got != "结果未知" {
 		t.Fatalf("unknown status label = %q", got)
 	}
-	empty := FileRecord{Dir: "push", Status: "completed"}
+	empty := FileRecord{Dir: "push", Status: "completed", BytesSet: true}
 	if got := empty.BytesLabel(); got != "0" {
 		t.Fatalf("zero-byte label = %q, want 0", got)
 	}
+	cmd := FileRecord{Dir: "remove", Status: "completed"}
+	if got := cmd.BytesLabel(); got != "-" {
+		t.Fatalf("file command bytes label = %q, want -", got)
+	}
+	if got := cmd.SHA256Short(); got != "-" {
+		t.Fatalf("file command sha label = %q, want -", got)
+	}
 	if got := (FileRecord{Dir: "rw"}).DirLabel(); got != "读写" {
 		t.Fatalf("rw label = %q", got)
+	}
+	for dir, want := range map[string]string{
+		"remove":   "删除",
+		"rmdir":    "删除目录",
+		"rename":   "改名",
+		"truncate": "截断",
+		"symlink":  "符号链接",
+		"link":     "硬链接",
+	} {
+		if got := (FileRecord{Dir: dir}).DirLabel(); got != want {
+			t.Errorf("dir %q label = %q, want %q", dir, got, want)
+		}
+	}
+	renamed := FileRecord{Path: "/srv/a.bin", Target: "/srv/b.bin"}
+	if got := renamed.PathLabel(); got != "/srv/a.bin → /srv/b.bin" {
+		t.Fatalf("rename path label = %q", got)
+	}
+	if got := (FileRecord{Path: "/srv/a.bin"}).PathLabel(); got != "/srv/a.bin" {
+		t.Fatalf("plain path label = %q", got)
 	}
 }
 
@@ -397,6 +423,85 @@ func TestReclaimDropsClosedSessionTables(t *testing.T) {
 	for _, sess := range audit.Sessions() {
 		if sess.SessionID == "s1" {
 			t.Fatal("reclaim kept the closed session row")
+		}
+	}
+}
+
+// TestAuditLogFileCommandRecords covers destructive FileCmd records: a rename
+// keeps its target, the result has no byte count, and an interrupted operation
+// becomes unknown with dir/path still attached.
+func TestAuditLogFileCommandRecords(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.jsonl")
+	audit, err := OpenAuditLog(path, nil)
+	if err != nil {
+		t.Fatalf("OpenAuditLog: %v", err)
+	}
+	defer audit.Close()
+
+	cmdStart := func(id uint64, dir, p, target string) json.RawMessage {
+		raw, err := json.Marshal(map[string]any{"kind": "file", "phase": "start", "id": id, "dir": dir, "path": p, "target": target})
+		if err != nil {
+			t.Fatalf("marshal start: %v", err)
+		}
+		return raw
+	}
+	cmdResult := func(id uint64, dir, p, target, status string) json.RawMessage {
+		raw, err := json.Marshal(map[string]any{"kind": "file", "phase": "result", "id": id, "dir": dir, "path": p, "target": target, "status": status})
+		if err != nil {
+			t.Fatalf("marshal result: %v", err)
+		}
+		return raw
+	}
+
+	if err := audit.RecordFileStart("s1", cmdStart(5, "rename", "/srv/a.bin", "/srv/b.bin")); err != nil {
+		t.Fatalf("rename start: %v", err)
+	}
+	if err := audit.RecordFileResult("s1", cmdResult(5, "rename", "/srv/a.bin", "/srv/b.bin", "completed")); err != nil {
+		t.Fatalf("rename result: %v", err)
+	}
+	if err := audit.RecordFileStart("s2", cmdStart(1, "remove", "/srv/x.bin", "")); err != nil {
+		t.Fatalf("remove start: %v", err)
+	}
+	if err := audit.RecordFileUnknown("s2", 1); err != nil {
+		t.Fatalf("remove unknown: %v", err)
+	}
+
+	files := audit.Files("s1")
+	if len(files) != 1 {
+		t.Fatalf("s1 files = %+v", files)
+	}
+	renamed := files[0]
+	if renamed.Dir != "rename" || renamed.Path != "/srv/a.bin" || renamed.Target != "/srv/b.bin" || renamed.Status != "completed" {
+		t.Fatalf("rename record = %+v", renamed)
+	}
+	if renamed.BytesSet || renamed.BytesLabel() != "-" || renamed.SHA256Short() != "-" {
+		t.Fatalf("rename byte/checksum labels = %q/%q (set %v), want -/-", renamed.BytesLabel(), renamed.SHA256Short(), renamed.BytesSet)
+	}
+	if got := renamed.PathLabel(); got != "/srv/a.bin → /srv/b.bin" {
+		t.Fatalf("rename path label = %q", got)
+	}
+	interrupted := audit.Files("s2")
+	if len(interrupted) != 1 || interrupted[0].Dir != "remove" || interrupted[0].Path != "/srv/x.bin" || interrupted[0].Status != "unknown" {
+		t.Fatalf("interrupted remove record = %+v", interrupted)
+	}
+
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read audit: %v", err)
+	}
+	for _, line := range strings.Split(string(raw), "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		var rec map[string]any
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			t.Fatalf("decode line: %v", err)
+		}
+		if rec["kind"] != "file-result" {
+			continue
+		}
+		if _, present := rec["bytes"]; present {
+			t.Fatalf("file command result carries bytes: %v", rec)
 		}
 	}
 }
