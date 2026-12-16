@@ -784,26 +784,35 @@ func TestAuditWaitWakesOnStartAbort(t *testing.T) {
 
 // TestAuditWaitTimeoutsLeaveNoGoroutines checks that the watcher goroutine and
 // timer of a waited-out start are cleaned up: 100 consecutive timeouts must not
-// grow the goroutine count.
+// leave any goroutine inside the gate wait. The count is stack-scoped, not the
+// global goroutine count, so unrelated test goroutines cannot mask a leak.
 func TestAuditWaitTimeoutsLeaveNoGoroutines(t *testing.T) {
 	conn, _ := newAuditTestConn()
 	gate := newAuditGate(conn, 5*time.Millisecond)
 	pendingResultFor(gate, auditKindCommand, 1)
 
-	time.Sleep(20 * time.Millisecond)
-	baseline := runtime.NumGoroutine()
+	deadline := time.Now().Add(time.Second)
+	for gateWaitGoroutines() != 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if got := gateWaitGoroutines(); got != 0 {
+		t.Fatalf("%d goroutines were already inside the gate wait before the loop", got)
+	}
+
 	for i := 0; i < 100; i++ {
 		err := gate.startCommand(context.Background(), uint64(i+2), "echo blocked")
 		if !errors.Is(err, errAuditBackpressure) {
 			t.Fatalf("iteration %d error = %v, want errAuditBackpressure", i, err)
 		}
 	}
-	deadline := time.Now().Add(2 * time.Second)
-	for runtime.NumGoroutine() > baseline && time.Now().Before(deadline) {
+	// Every timeout's watcher must leave the wait; a watcher that outlives its
+	// timer keeps the count above zero here.
+	deadline = time.Now().Add(2 * time.Second)
+	for gateWaitGoroutines() != 0 && time.Now().Before(deadline) {
 		time.Sleep(5 * time.Millisecond)
 	}
-	if got := runtime.NumGoroutine(); got > baseline {
-		t.Fatalf("goroutines grew from %d to %d after 100 wait timeouts", baseline, got)
+	if got := gateWaitGoroutines(); got != 0 {
+		t.Fatalf("%d goroutines still inside the gate wait after 100 timeouts", got)
 	}
 }
 
