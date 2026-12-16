@@ -31,12 +31,15 @@ func resultPayload(t *testing.T, id uint64, exit int) json.RawMessage {
 
 func TestAuditLiveSessionsUseUTC(t *testing.T) {
 	zone := time.FixedZone("CST", 8*60*60)
-	now := time.Date(2026, 12, 16, 18, 19, 21, 0, zone)
+	// The store's janitor reads the injected clock from its own goroutine, so
+	// the test clock must be synchronized (fakeClock locks its value).
+	clock := &fakeClock{now: time.Date(2026, 12, 16, 18, 19, 21, 0, zone)}
 	st := relay.NewStore(relay.Config{
-		SessionTTL:  time.Minute,
-		TokenTTL:    time.Minute,
-		ExternalURL: "https://relay.example.test",
-		Now:         func() time.Time { return now },
+		SessionTTL:      time.Minute,
+		TokenTTL:        time.Minute,
+		ExternalURL:     "https://relay.example.test",
+		JanitorInterval: time.Hour, // keep the background janitor from reaping the pending session before the explicit Close
+		Now:             clock.Now,
 	})
 	defer st.Stop()
 	audit, err := OpenAuditLog(filepath.Join(t.TempDir(), "audit.jsonl"), st)
@@ -55,7 +58,7 @@ func TestAuditLiveSessionsUseUTC(t *testing.T) {
 	if got := records[0].CreatedAt; got != "2026-12-16T10:19:21Z" {
 		t.Fatalf("live CreatedAt = %q, want UTC RFC3339", got)
 	}
-	now = now.Add(time.Hour)
+	clock.Advance(time.Hour)
 	if err := st.Close(records[0].SessionID, "ttl"); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
@@ -65,6 +68,12 @@ func TestAuditLiveSessionsUseUTC(t *testing.T) {
 	}
 	if got := records[0].ClosedAt; got != "2026-12-16T11:19:21Z" {
 		t.Fatalf("live ClosedAt = %q, want UTC RFC3339", got)
+	}
+	if got := records[0].State; got != relay.StateClosed {
+		t.Fatalf("live State = %q, want closed", got)
+	}
+	if got := records[0].CloseReason; got != "ttl" {
+		t.Fatalf("live CloseReason = %q, want ttl from the explicit Close", got)
 	}
 }
 

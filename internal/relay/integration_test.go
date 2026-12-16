@@ -398,21 +398,60 @@ func TestEndToEndQuitRecordsAgentQuit(t *testing.T) {
 		t.Fatalf("Run quit: %v", err)
 	}
 
+	sessionID := rig.host.SessionID()
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
-		got, ok := rig.store.Get(rig.host.SessionID())
+		got, ok := rig.store.Get(sessionID)
 		if ok && got.State == relay.StateClosed {
 			if got.CloseReason != "agent-quit" {
 				t.Fatalf("close reason = %q, want agent-quit", got.CloseReason)
 			}
-			if !strings.Contains(rig.auditText(t), `"reason":"agent-quit"`) {
-				t.Fatalf("audit log lacks the agent-quit close record")
-			}
+			// Store.Close publishes StateClosed before it runs the synchronous
+			// OnSessionEvent write, so a single read of the audit file can
+			// race the durable record; wait for the record to land.
+			waitAuditSessionClose(t, rig, sessionID, "agent-quit")
 			return
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatal("session was not closed with agent-quit after the REPL quit")
+}
+
+// waitAuditSessionClose waits until the audit JSONL carries the session close
+// record for sessionID with the expected reason, then checks its fields. The
+// record is written after the store marks the session closed, so polling is
+// the condition; the timeout only bounds a hang.
+func waitAuditSessionClose(t *testing.T, rig *fullChain, sessionID, reason string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		for _, line := range strings.Split(rig.auditText(t), "\n") {
+			if strings.TrimSpace(line) == "" {
+				continue
+			}
+			var rec struct {
+				Kind      string `json:"kind"`
+				SessionID string `json:"session_id"`
+				State     string `json:"state"`
+				Event     string `json:"event"`
+				Reason    string `json:"reason"`
+			}
+			if err := json.Unmarshal([]byte(line), &rec); err != nil {
+				continue
+			}
+			if rec.Kind != "session" || rec.SessionID != sessionID || rec.Event != "closed" {
+				continue
+			}
+			if rec.State != string(relay.StateClosed) || rec.Reason != reason {
+				t.Fatalf("session close record = %+v, want state closed reason %s", rec, reason)
+			}
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("audit log lacks the %s close record", reason)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 }
 
 // TestEndToEndEOFRecordsAgentQuit covers a REPL that ends by closing its
