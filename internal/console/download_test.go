@@ -34,6 +34,103 @@ func setupDownloads(t *testing.T) (srvURL string, client *http.Client, dir strin
 	return rig.srv.URL, client, dir
 }
 
+func TestDownloadPageLabelsChecksumAndHumanSize(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "SHA256SUMS"), []byte("checksum-file"), 0o644); err != nil {
+		t.Fatalf("write checksum: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "host_windows_amd64.exe"), make([]byte, 1536), 0o644); err != nil {
+		t.Fatalf("write binary: %v", err)
+	}
+	rig := newConsoleRig(t)
+	if err := rig.mux.EnableDownloads(dir); err != nil {
+		t.Fatalf("EnableDownloads: %v", err)
+	}
+	client := rig.client(t)
+	login(t, rig, client)
+
+	resp, err := client.Get(rig.srv.URL + "/console/download")
+	if err != nil {
+		t.Fatalf("GET download page: %v", err)
+	}
+	page := body(t, resp)
+	for _, want := range []string{"校验文件", "1.5 KiB", "/dl/&lt;文件名&gt;"} {
+		if !strings.Contains(page, want) {
+			t.Fatalf("download page missing %q", want)
+		}
+	}
+}
+
+func TestDownloadHidesDotfiles(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, ".env"), []byte("SECRET=must-not-leak"), 0o600); err != nil {
+		t.Fatalf("write hidden file: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "agent_linux_amd64"), []byte("x"), 0o644); err != nil {
+		t.Fatalf("write binary: %v", err)
+	}
+	rig := newConsoleRig(t)
+	if err := rig.mux.EnableDownloads(dir); err != nil {
+		t.Fatalf("EnableDownloads: %v", err)
+	}
+	client := rig.client(t)
+	login(t, rig, client)
+
+	resp, err := client.Get(rig.srv.URL + "/console/download")
+	if err != nil {
+		t.Fatalf("GET download page: %v", err)
+	}
+	page := body(t, resp)
+	if strings.Contains(page, ".env") || strings.Contains(page, "must-not-leak") {
+		t.Fatal("download page lists a dotfile")
+	}
+	resp, err = client.Get(rig.srv.URL + "/dl/.env")
+	if err != nil {
+		t.Fatalf("GET hidden file: %v", err)
+	}
+	body(t, resp)
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("hidden file status = %d, want 404", resp.StatusCode)
+	}
+}
+
+func TestDownloadScanLogsUnreadableFile(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "agent_linux_amd64")
+	if err := os.WriteFile(path, []byte("x"), 0o644); err != nil {
+		t.Fatalf("write fixture: %v", err)
+	}
+	if err := os.Chmod(path, 0); err != nil {
+		t.Fatalf("chmod fixture: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(path, 0o644) })
+
+	rig := newConsoleRig(t)
+	if err := rig.mux.EnableDownloads(dir); err != nil {
+		t.Fatalf("EnableDownloads: %v", err)
+	}
+	if !strings.Contains(rig.logs.String(), `skip download "agent_linux_amd64"`) {
+		t.Fatalf("scan did not log the skipped file (logs_len=%d)", rig.logs.Len())
+	}
+}
+
+func TestHumanBytes(t *testing.T) {
+	for _, tc := range []struct {
+		in   int64
+		want string
+	}{
+		{0, "0 B"},
+		{1023, "1023 B"},
+		{1024, "1.0 KiB"},
+		{1536, "1.5 KiB"},
+		{5 << 20, "5.0 MiB"},
+	} {
+		if got := humanBytes(tc.in); got != tc.want {
+			t.Errorf("humanBytes(%d) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
 func TestDownloadPageListsFilesWithChecksums(t *testing.T) {
 	srvURL, client, _ := setupDownloads(t)
 	resp, err := client.Get(srvURL + "/console/download")

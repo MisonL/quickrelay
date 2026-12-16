@@ -343,6 +343,32 @@ func (r *testRig) approve(t *testing.T, reg registeredPayload) string {
 	return token
 }
 
+func TestOversizedHelloRejected(t *testing.T) {
+	rig := newTestRig(t)
+	host := dialWS(t, wsURL(rig.srv, "/ws/host"))
+	defer host.close()
+	writeJSON(t, host.fc, proto.FrameHello, helloPayload{
+		Hostname:   strings.Repeat("x", maxHostnameLen+1),
+		OS:         "windows",
+		Arch:       "amd64",
+		HostPubkey: wsHostPubkey,
+	})
+	f := readFrame(t, host)
+	if f.Type != proto.FrameClose {
+		t.Fatalf("oversized hello got %q, want close", f.Type)
+	}
+	var cp closePayload
+	if err := json.Unmarshal(f.JSON, &cp); err != nil {
+		t.Fatalf("decode close: %v", err)
+	}
+	if cp.Reason != "protocol-error" {
+		t.Fatalf("close reason = %q, want protocol-error", cp.Reason)
+	}
+	if got := len(rig.store.Pending()); got != 0 {
+		t.Fatalf("oversized hello registered %d pending sessions, want 0", got)
+	}
+}
+
 func TestHostAgentBridgeFlow(t *testing.T) {
 	rig := newTestRig(t)
 	host, reg := rig.registerHost(t, wsHostPubkey)

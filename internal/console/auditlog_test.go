@@ -29,6 +29,90 @@ func resultPayload(t *testing.T, id uint64, exit int) json.RawMessage {
 	return raw
 }
 
+func TestAuditLiveSessionsUseUTC(t *testing.T) {
+	zone := time.FixedZone("CST", 8*60*60)
+	now := time.Date(2026, 12, 16, 18, 19, 21, 0, zone)
+	st := relay.NewStore(relay.Config{
+		SessionTTL:  time.Minute,
+		TokenTTL:    time.Minute,
+		ExternalURL: "https://relay.example.test",
+		Now:         func() time.Time { return now },
+	})
+	defer st.Stop()
+	audit, err := OpenAuditLog(filepath.Join(t.TempDir(), "audit.jsonl"), st)
+	if err != nil {
+		t.Fatalf("OpenAuditLog: %v", err)
+	}
+	defer audit.Close()
+	if _, err := st.Register(relay.HostInfo{Hostname: "PC-UTC", HostPubkey: "ssh-ed25519 AAAA utc"}); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+
+	records := audit.Sessions()
+	if len(records) != 1 {
+		t.Fatalf("sessions = %+v, want one live record", records)
+	}
+	if got := records[0].CreatedAt; got != "2026-12-16T10:19:21Z" {
+		t.Fatalf("live CreatedAt = %q, want UTC RFC3339", got)
+	}
+}
+
+func TestAuditCommandResultExitZeroIsExplicit(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.jsonl")
+	audit, err := OpenAuditLog(path, nil)
+	if err != nil {
+		t.Fatalf("OpenAuditLog: %v", err)
+	}
+	defer audit.Close()
+
+	if err := audit.RecordCommandStart("s1", startPayload(t, 1, "echo ok")); err != nil {
+		t.Fatalf("command start: %v", err)
+	}
+	if err := audit.RecordCommandResult("s1", resultPayload(t, 1, 0)); err != nil {
+		t.Fatalf("command result: %v", err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read audit: %v", err)
+	}
+	for _, line := range strings.Split(string(raw), "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		var rec map[string]any
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			t.Fatalf("decode line: %v", err)
+		}
+		if rec["kind"] != "command-result" {
+			continue
+		}
+		exit, ok := rec["exit"]
+		if !ok || exit != float64(0) {
+			t.Fatalf("exit-0 result line = %v (exit present %v), want an explicit 0", rec, ok)
+		}
+		return
+	}
+	t.Fatal("command-result line missing")
+}
+
+func TestAuditLoadsLegacyResultWithoutExitAsZero(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.jsonl")
+	legacy := `{"kind":"command-start","session_id":"s1","id":1,"text":"echo old","ts":"2026-12-16T00:00:00Z"}` + "\n" +
+		`{"kind":"command-result","session_id":"s1","id":1,"status":"completed","ts":"2026-12-16T00:00:01Z"}` + "\n"
+	if err := os.WriteFile(path, []byte(legacy), 0o600); err != nil {
+		t.Fatalf("write audit: %v", err)
+	}
+	audit, err := OpenAuditLog(path, nil)
+	if err != nil {
+		t.Fatalf("OpenAuditLog: %v", err)
+	}
+	defer audit.Close()
+	cmds := audit.Commands("s1")
+	if len(cmds) != 1 || cmds[0].Status != "completed" || cmds[0].Exit != 0 {
+		t.Fatalf("legacy result = %+v, want completed/exit 0", cmds)
+	}
+}
+
 func TestAuditRejectsDuplicatedCommandPairs(t *testing.T) {
 	st := relay.NewStore(relay.Config{SessionTTL: 60, TokenTTL: 60, ExternalURL: consoleExternalURL})
 	defer st.Stop()

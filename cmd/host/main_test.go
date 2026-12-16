@@ -80,11 +80,17 @@ func TestRunConnectFailureExitsOne(t *testing.T) {
 	stubElevation(t)
 	prev := hostConnect
 	hostConnect = func(ctx context.Context, cfg host.Config) (*host.Conn, error) {
-		return nil, errors.New("injected connect failure")
+		return nil, errors.New("host: injected connect failure")
 	}
 	t.Cleanup(func() { hostConnect = prev })
 	var stdout, stderr bytes.Buffer
 	if code := run([]string{"--server", "http://127.0.0.1:1"}, &stdout, &stderr); code != 1 {
 		t.Fatalf("exit code = %d, want 1", code)
+	}
+	if strings.Contains(stderr.String(), "host: host:") {
+		t.Fatalf("stderr repeats the host prefix: %q", stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "host: injected connect failure") {
+		t.Fatalf("stderr missing the diagnostic: %q", stderr.String())
 	}
 }

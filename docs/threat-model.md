@@ -16,7 +16,7 @@ QuickRelay 的信任域是**运营方自己掌控的边缘 + relay + 控制台**
 | 失陷服务端 | 篡改批准、授权攻击者公钥、伪造审计、冒充双方终结新会话 SSH | 可信第三方前提成立（服务端是运营方自己）；影响面=全部会话（含新建立会话的数据面）；历史抓包按 SSH 前向保密不可解，但审计文本本身在服务端可见 |
 | SSH 对端替换（桥上 MITM） | 交换桥接流两端的对端 | host 启动生成临时 ed25519 host key（内存态，随进程消失），公钥经 hello 帧绑定 session；agent 的 HostKeyCallback 只接受 relay 转发的 ready 帧公钥，不匹配立即终止握手，不打开任何命令通道 |
 | 控制台跨站 | 浏览器携 cookie 发跨源 POST | cookie `HttpOnly + SameSite=Strict`，外部地址为 `https://` 时另加 `Secure`，HMAC 签名内嵌到期；所有状态变更 POST 校验 `Origin` 同源；登录在进入 Argon2id 前占用在途并发许可；页面带 CSP（`default-src 'none'`、仅内联样式）、`X-Frame-Options: DENY`、`nosniff`，HTTPS 外部地址另发 HSTS |
-| 本地日志/审计读取者 | 从日志或审计文件里找凭据 | 日志与审计只记 SHA-256 指纹前 8 字节；配对码、令牌、远程链接明文不进任何日志；远程链接只在控制台授权响应里展示，并带 `Cache-Control: no-store` 与 `Referrer-Policy: no-referrer` |
+| 本地日志/审计读取者 | 从日志或审计文件里找凭据 | 凭据类（配对码、令牌、远程链接）只记 SHA-256 指纹前 8 字节，明文不进任何日志；命令全文、远端路径与 `target` 按 README 明文审计，`data/` 需按敏感数据目录保护；远程链接只在控制台授权响应里展示，并带 `Cache-Control: no-store` 与 `Referrer-Policy: no-referrer` |
 
 ## 明确不做的防护
 

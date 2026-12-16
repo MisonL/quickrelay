@@ -183,6 +183,22 @@ type hostHello struct {
 	HostPubkey string `json:"host_pubkey"`
 }
 
+// Display strings from hello are bounded before they reach the store or the
+// console: a hostile host could otherwise fill every pending row and the
+// audit page with 64 KiB of text.
+const (
+	maxHostnameLen = 128
+	maxHelloField  = 64
+)
+
+func validHostHello(h hostHello) bool {
+	return h.HostPubkey != "" &&
+		len(h.Hostname) <= maxHostnameLen &&
+		len(h.OS) <= maxHelloField &&
+		len(h.Arch) <= maxHelloField &&
+		len(h.Version) <= maxHelloField
+}
+
 type agentHello struct {
 	Token  string `json:"token"`
 	Pubkey string `json:"pubkey"`
@@ -286,7 +302,7 @@ func (h *Handler) handleHost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var hello hostHello
-	if err := json.Unmarshal(f.JSON, &hello); err != nil || hello.HostPubkey == "" {
+	if err := json.Unmarshal(f.JSON, &hello); err != nil || !validHostHello(hello) {
 		p.close("protocol-error")
 		return
 	}

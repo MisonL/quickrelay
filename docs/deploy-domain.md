@@ -68,7 +68,10 @@ agent 的在途握手各自计数。
 
 - `/ws/` 必须带 `Upgrade` 与 `Connection: upgrade` 头，且关闭响应缓冲
   （nginx 的 `proxy_buffering off`）；`proxy_read_timeout` 至少 1 小时。
-- 不要改写 `Host`；relay 不依赖 Host，但控制台 cookie 与链接都按外部域名生成。
+- **必须保留 `Host`**，并让它与浏览器地址的 host（含非默认端口）一致：控制台所有状态变更
+  POST 都用浏览器 `Origin` 与 `r.Host` 做同源校验，反代把 Host 改写成上游地址（如
+  `127.0.0.1:8080`）后登录、批准、重签和登出都会返回 403。nginx 用
+  `proxy_set_header Host $http_host`（`$host` 会丢掉非默认端口），Caddy 默认透传原始 Host。
 - `client_max_body_size` 只影响普通 HTTP 请求，SSH/SFTP 数据在 WebSocket 帧里。
 - 如果一定要在前面再加一层 CDN，确认它支持 WebSocket，并把空闲超时设到大于 relay 的
   ping 间隔（30 秒）。

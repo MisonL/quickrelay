@@ -17,7 +17,7 @@
 
 ```sh
 # 1. 启动服务端（本机演示；生产请按 docs 部署到容器或 PaaS）
-docker build -t quickrelay-server . && docker run --rm -p 8080:8080 \
+docker build -t quickrelay-server . && docker run --rm -p 127.0.0.1:8080:8080 \
   -e QUICKRELAY_EXTERNAL_URL=http://localhost:8080 -e ADMIN_PASSWORD=demo-pass quickrelay-server
 
 # 2. 另开终端运行用户机客户端（需要管理员权限，会请求提权）
@@ -29,6 +29,8 @@ go build -o agent ./cmd/agent && ./agent connect 'http://localhost:8080/#token=<
 ```
 
 批准后 Agent 进入 REPL：`exec <命令>`、`push <本地> <远程>`、`pull <远程> <本地>`、`quit`。一次性进程用连接级 `agent connect ... --fresh`，或在 JSON 请求里写 `{"op":"exec","fresh":true,"cmd":"..."}`；裸行糖不支持 `--fresh`。远程链接一次性有效，会话默认 30 分钟后自动拆除；任一端断线立即拆除，没有重连窗口。
+
+Docker 自托管要提供下载页时，把 `build.sh` 生成的 `dist/` 挂到容器的 `/srv/downloads` 并设置 `QUICKRELAY_DOWNLOADS_DIR=/srv/downloads`；`deploy/docker-compose.yml` 默认使用仓库根目录的 `../dist`。
 
 局域网内想跳过 Docker 直接试跑，按 [`docs/deploy-lan.md`](docs/deploy-lan.md) 用 `build.sh` 构建、systemd 常驻，并把内网地址烧进 host；同一套步骤包含端口冲突处理与端到端验收清单。
 
@@ -53,12 +55,12 @@ flowchart LR
 
 - `session`：会话生命周期事件 `registered` / `approved` / `closed`，带会话 ID、机器名和状态；关闭事件带 `reason`：`code-expired`、`ttl`、`agent-quit`（运维端正常退出）、`agent-lost`（运维端异常断开）、`host-lost`（host 断开），以及 relay 停机与重启时的 `relay-shutdown` / `relay-restart`。
 - `command-start`：命令开始，带会话 ID、命令 ID、命令全文 `text` 与 `text_sha256`。写盘并 fsync 成功后才回 ack，未确认前 host 不执行。
-- `command-result`：命令结果，带命令 ID 和退出码 `exit`；结果回报前会话断开时记 `status` 为 `unknown`。
+- `command-result`：命令结果，带命令 ID 和退出码 `exit`；成功命令也显式写 `"exit":0`，结果回报前会话断开时记 `status` 为 `unknown`，这条记录没有 `exit`。旧日志里 `completed` 结果缺 `exit` 时按 0 读取。
 - `file-start`：文件传输或破坏性文件操作开始。`dir` 是方向或操作：`push`（上传）/ `pull`（下载），以及 `remove`、`rmdir`、`rename`、`truncate`（带 Size 的 `Setstat`）、`symlink`、`link`；`path` 是远端路径，改名与链接另记 `target`。随机读写的句柄记 `rw`，其中带 create/truncate 标志的（pkg/sftp 客户端的 `Create()`）按 `push` 记。写盘并 fsync 成功后才返回文件句柄或执行操作，未确认前不传输、不改文件系统。
 - `file-result`：传输或操作的结果，状态为 `completed` / `failed`。传输类（`push` / `pull` / `rw`）带 `bytes` 和 `sha256`；`rw` 的 `bytes` 是双向读写的 I/O 量，不做文件大小核对。句柄打开失败（open 失败、没有数据流动）的传输只记 `status: failed`、`bytes: 0`，不带 `sha256` / `sha256_skipped`，页面 sha256 列显示「-」。打开成功的传输里，文件超过 256 MiB 记 `sha256_skipped: 超过 256 MiB`、状态仍为 `completed`，传输中途失败记 `传输未完成`、状态为 `failed`。`无法读取文件` 分两种：文件信息（`os.Stat`）读不到时状态为 `failed`；传输已完成、只是计算 sha256 时内容读不出来时状态仍为 `completed`，页面显示「完成」+「未计算（无法读取文件）」。以上记录控制台 sha256 列都显示「未计算（原因）」。破坏性操作（`remove`、`rmdir`、`rename`、`truncate`、`symlink`、`link`）只记 `status`，不带 `bytes` / `sha256`，页面这两列显示「-」。结果回报前会话断开时记 `status` 为 `unknown`，只保留方向/操作、路径和 `target`。只记远端路径，不记文件内容和 Agent 本地路径；目录枚举与元数据请求（`List`、`stat`，以及 `lstat`、`readlink`、`realpath` 等）、`mkdir` 与非 Size 的 `Setstat`（chmod/chown/时间等）不审计——带 Size 的 `Setstat` 即使同时带 chmod 也只记一条 `truncate`。审计不能证明没有枚举目录。
 - `console`：控制台操作，`login-accepted`、`login-failed`、`login-throttled`、`logout`、`approve-failed`、`approve session <指纹>`、`reissue-failed`、`reissue session <指纹>`，以及重放/冲突标记 `command-start-replay`、`command-result-replay`、`command-result-conflict`、`file-start-replay`、`file-result-replay`、`file-result-conflict`。指纹是 SHA-256 前 8 字节（16 位十六进制）。
 
-控制台 `/console/audit` 展示会话、命令与文件传输历史，但只保留最近 5 分钟关闭的会话（与 relay 的关闭会话保留期一致），完整历史以 `audit.jsonl` 为准。命令全文、远端路径与改名/链接的 `target` 按设计明文写入 `<data-dir>/audit.jsonl`，`data/` 需按敏感数据目录保护和备份；配对码不写入审计，token 与远程链接不写入审计，服务端日志只记 SHA-256 前 8 字节指纹。
+控制台 `/console/audit` 展示会话、命令与文件传输历史，但只保留最近 5 分钟关闭的会话（与 relay 的关闭会话保留期一致），完整历史以 `audit.jsonl` 为准。`audit.jsonl` 的时间戳一律为 UTC RFC3339；控制台与审计页的时间列同样按 UTC 显示并标注 `UTC`。每个会话的命令/文件表最多显示最近 200 条，更早记录查 `audit.jsonl`。命令全文、远端路径与改名/链接的 `target` 按设计明文写入 `<data-dir>/audit.jsonl`，`data/` 需按敏感数据目录保护和备份；配对码不写入审计，token 与远程链接不写入审计，服务端日志只记 SHA-256 前 8 字节指纹。
 
 ## 配置
 
@@ -96,7 +98,8 @@ Agent（`cmd/agent`）：`agent connect <远程链接> [--fresh]`，链接只在
 - 反目标（本项目不做）：加壳、混淆、隐藏进程、注入、写注册表持久化、装系统服务、静默自启动。
 - 限速与握手预算按入口与来源分开计数：`/ws/host` 与 `/ws/agent` 的在途握手预算各自独立，一个入口被半开连接打满不会让另一个入口 429；来源地址默认取连接对端，只有显式开启 `--trusted-proxy-header` 才信任反代写入的转发头（默认部署方式见「配置」与 `docs/deploy-*.md`）。
 - 日志不得出现配对码、token 或远程链接明文，只记 SHA-256 指纹前 8 字节。
-- 配对码与远程链接均一次性；重放、过期、伪造都会被拒绝。控制台待接入列表不显示配对码，运维必须向用户索取其窗口上的码后再批准。未登录无法批准会话或查看下载清单；`/dl` 分享链接按设计公开，只提供清单内的文件名，并做白名单与穿越防护。
+- 配对码与远程链接均一次性；重放、过期、伪造都会被拒绝。控制台待接入列表不显示配对码，运维必须向用户索取其窗口上的码后再批准。未登录无法批准会话或查看下载清单；`/dl` 分享链接按设计公开，只提供清单内的文件名（隐藏文件不列出），并做白名单与穿越防护。
+- 退出登录只清当前浏览器的控制台 cookie；服务端不维护撤销列表，已泄露的签名 cookie 在 12 小时到期或 relay 重启前仍有效。共享浏览器用完后应关闭，发现泄露时重启 relay 使其全部失效。
 - host 只接受控制台批准的 Agent 公钥，SSH host key 是启动时生成的临时密钥；agent 只认 relay 在 `ready` 帧转发的 host 公钥。
 - 控制面（配对码、机器名、审计文本、公钥）对边缘/服务端可见，数据面加密只在正常转发时成立；完整边界见 [`docs/threat-model.md`](docs/threat-model.md)。
 - 发布二进制不做代码签名，release 工作流预留可选签名步骤槽位；无签名前提下的误报对策见 `docs/2026-12-15-remote-ops-tunnel-design.md`。

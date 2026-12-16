@@ -1,5 +1,7 @@
 # QuickRelay 实施计划（远程运维临时隧道）v7
 
+> 历史记录：本计划冻结于 2026-12-15，后续实现与文档以 README 和当前代码为准（差异见文末「实现偏差备案」）。
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **v3 修订记录（第 2 轮复评后，全部采纳）：** ①Task 1 BinaryStream；②Task 2 Register 错误返回/pending 码有效期/Approve 内 Deadline/IssueNewLink；③Task 3 AuditWriter 注入/ready 携 host 公钥/限速拆分；④Task 4 Argon2id 在途预算/脱敏断言改写；⑤Task 7 PS 退出码双语义/审计身份绑定；⑥Task 9 pin 来源/两层 schema；⑦Task 10 同协议路径；⑧Task 11 agent 纳入构建/UTF-16 校验。
@@ -214,7 +216,7 @@
 ### Task 10: 服务端组装与审计持久化
 
 **Files:**
-- Create: `cmd/server/main.go`（配置：`--port`=8080、`--external-url`、`ADMIN_PASSWORD`（env only，无 flag）、`--downloads-dir`、`--data-dir`、`--session-ttl`=30m、`--token-ttl`=5m、`--trusted-proxy-header`，以及可调预算 `--handshake-timeout`、`--max-inflight-handshakes`、`--max-handshakes-per-source`、`--register-burst`、`--register-refill`、`--max-pending`、`--max-auth-failures`，后七项另有 `QUICKRELAY_*` 环境变量且默认值不变；优先级为显式 flag > 环境变量 > 默认，实际生效值非法则启动失败；未配置信任头时启动打单 key 限速告警，配置时打 info 要求边缘覆盖该头）；审计 JSONL 落盘（`data-dir/audit.jsonl`：开始/结果/会话事件/控制台操作四类记录）
+- Create: `cmd/server/main.go`（配置：`--port`=8080、`--external-url`、`ADMIN_PASSWORD`（env only，无 flag）、`--downloads-dir`、`--data-dir`、`--session-ttl`=30m、`--token-ttl`=5m、`--code-ttl`=10m、`--trusted-proxy-header`，以及可调预算 `--handshake-timeout`、`--max-inflight-handshakes`、`--max-handshakes-per-source`、`--register-burst`、`--register-refill`、`--max-pending`、`--max-auth-failures`，后七项另有 `QUICKRELAY_*` 环境变量且默认值不变；优先级为显式 flag > 环境变量 > 默认，实际生效值非法则启动失败；未配置信任头时启动打单 key 限速告警，配置时打 info 要求边缘覆盖该头）；审计 JSONL 落盘（`data-dir/audit.jsonl`：开始/结果/会话事件/控制台操作四类记录）
 - Test: `internal/relay/integration_test.go`
 
 **Interfaces:**

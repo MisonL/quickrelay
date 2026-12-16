@@ -27,7 +27,7 @@ services:
       - "127.0.0.1:8080:8080"
     volumes:
       - quickrelay-data:/data
-      - ${QUICKRELAY_DOWNLOADS_DIR:-./downloads}:/srv/downloads:ro
+      - ${QUICKRELAY_DOWNLOADS_DIR:-../dist}:/srv/downloads:ro
 
 volumes:
   quickrelay-data:

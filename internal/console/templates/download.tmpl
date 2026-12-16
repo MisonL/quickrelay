@@ -23,7 +23,7 @@ a{color:#c96f4a}
 <main>
 <h1>客户端下载</h1>
 <nav><a href="/console">会话</a>{{if .DownloadsEnabled}}<a href="/console/download">下载客户端</a>{{end}}<a href="/console/audit">审计</a><form class="inline" method="post" action="/console/logout"><button class="logout" type="submit">退出</button></form></nav>
-<p class="muted">host 为用户机免安装客户端；agent 为运维侧 CLI。发布前请核对 SHA-256。</p>
+<p class="muted">host 为用户机免安装客户端；agent 为运维侧 CLI。发布前请核对 SHA-256。本页与下载清单需登录；<code>/dl/&lt;文件名&gt;</code> 链接按设计公开，下载目录里不要放敏感文件。</p>
 {{if .Error}}<p class="muted">{{.Error}}</p>{{else if .Files}}
 <table>
 <thead><tr><th>平台</th><th>文件</th><th>大小</th><th>SHA-256</th></tr></thead>
@@ -32,7 +32,7 @@ a{color:#c96f4a}
 <tr>
 <td>{{.Platform}}</td>
 <td><a href="/dl/{{.Name}}">{{.Name}}</a></td>
-<td>{{.Size}}</td>
+<td>{{.SizeLabel}}</td>
 <td><code>{{.SHA256}}</code></td>
 </tr>
 {{end}}
