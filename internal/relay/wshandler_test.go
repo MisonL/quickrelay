@@ -284,11 +284,12 @@ func newTestRig(t *testing.T) *testRig {
 }
 
 type helloPayload struct {
-	Hostname   string `json:"hostname"`
-	OS         string `json:"os"`
-	Arch       string `json:"arch"`
-	Version    string `json:"version"`
-	HostPubkey string `json:"host_pubkey"`
+	Hostname     string   `json:"hostname"`
+	OS           string   `json:"os"`
+	Arch         string   `json:"arch"`
+	Version      string   `json:"version"`
+	HostPubkey   string   `json:"host_pubkey"`
+	Capabilities []string `json:"capabilities,omitempty"`
 }
 
 type closePayload struct {
@@ -302,6 +303,7 @@ func (r *testRig) registerHost(t *testing.T, pubkey string) (wsPair, registeredP
 	host := dialWS(t, wsURL(r.srv, "/ws/host"))
 	writeJSON(t, host.fc, proto.FrameHello, helloPayload{
 		Hostname: "PC-TEST", OS: "windows", Arch: "amd64", Version: "test", HostPubkey: pubkey,
+		Capabilities: []string{proto.CapabilityPong},
 	})
 	f := readFrame(t, host)
 	if f.Type != proto.FrameRegistered {
@@ -318,7 +320,11 @@ func (r *testRig) registerHost(t *testing.T, pubkey string) (wsPair, registeredP
 func (r *testRig) connectAgent(t *testing.T, token string) (wsPair, readyPayload) {
 	t.Helper()
 	agent := dialWS(t, wsURL(r.srv, "/ws/agent"))
-	writeJSON(t, agent.fc, proto.FrameAgentHello, map[string]string{"token": token, "pubkey": wsAgentPubkey})
+	writeJSON(t, agent.fc, proto.FrameAgentHello, struct {
+		Token        string   `json:"token"`
+		Pubkey       string   `json:"pubkey"`
+		Capabilities []string `json:"capabilities,omitempty"`
+	}{Token: token, Pubkey: wsAgentPubkey, Capabilities: []string{proto.CapabilityPong}})
 	f := readFrame(t, agent)
 	if f.Type != proto.FrameReady {
 		t.Fatalf("agent got %q, want ready (frame_len=%d)", f.Type, len(f.JSON))
@@ -609,6 +615,78 @@ func TestAuditResultFailureWithholdsAck(t *testing.T) {
 	f := readFrame(t, host)
 	if f.Type != proto.FrameCmdError {
 		t.Fatalf("host got %q after a failed result write, want cmd-error", f.Type)
+	}
+}
+
+// TestAuditResultRequiresStart pins the start→result ordering on the relay: a
+// result whose id has no open start is refused (nothing persisted, no ack)
+// whether it arrives alone or before its start. The start is still accepted
+// afterwards and settles as unknown when the session ends.
+func TestAuditResultRequiresStart(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		kind string
+	}{
+		{"command", auditKindCommand},
+		{"file", auditKindFile},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rig := newTestRig(t)
+			host, reg := rig.registerHost(t, wsHostPubkey)
+			defer host.close()
+			token := rig.approve(t, reg)
+			agent, _ := rig.connectAgent(t, token)
+			defer agent.close()
+			_ = readFrame(t, host)
+
+			result := auditPayload{Kind: tc.kind, Phase: "result", ID: 9, Exit: 0}
+			start := auditPayload{Kind: tc.kind, Phase: "start", ID: 9, Text: "echo hi"}
+			if tc.kind == auditKindFile {
+				result.Dir, result.Path, result.Status = "push", "/srv/x.bin", "completed"
+				start.Text = ""
+				start.Dir, start.Path = "push", "/srv/x.bin"
+			}
+
+			// Result before any start: refused and dropped.
+			writeJSON(t, host.fc, proto.FrameCmd, result)
+			f := readFrame(t, host)
+			if f.Type != proto.FrameCmdError {
+				t.Fatalf("result without start got %q, want cmd-error", f.Type)
+			}
+			var refused map[string]string
+			if err := json.Unmarshal(f.JSON, &refused); err != nil || refused["reason"] != "result-without-start" {
+				t.Fatalf("refusal = %+v (err %v), want reason result-without-start", refused, err)
+			}
+			if tc.kind == auditKindFile {
+				if starts, results := rig.audit.fileCounts(); starts != 0 || results != 0 {
+					t.Fatalf("file audit = %d starts / %d results, want 0/0", starts, results)
+				}
+			} else {
+				if starts, results := rig.audit.counts(); starts != 0 || results != 0 {
+					t.Fatalf("command audit = %d starts / %d results, want 0/0", starts, results)
+				}
+			}
+
+			// The start itself is accepted; the refused result left no outcome
+			// behind, so the open start settles as unknown on close.
+			writeJSON(t, host.fc, proto.FrameCmd, start)
+			if ack := readAck(t, host); ack.Kind != tc.kind || ack.ID != 9 || ack.Phase != "start" {
+				t.Fatalf("start ack = %+v", ack)
+			}
+			host.close()
+			deadline := time.Now().Add(2 * time.Second)
+			for time.Now().Before(deadline) {
+				if tc.kind == auditKindFile {
+					if ids := rig.audit.fileUnknownIDs(); len(ids) == 1 && ids[0] == 9 {
+						return
+					}
+				} else if ids := rig.audit.unknownIDs(); len(ids) == 1 && ids[0] == 9 {
+					return
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+			t.Fatal("open start after the refused result was not settled as unknown on close")
+		})
 	}
 }
 
@@ -1756,6 +1834,34 @@ func TestAuditStartRefusedWhenPendingLimitReached(t *testing.T) {
 	}
 	if f.Type != proto.FrameCmdError {
 		t.Fatalf("refusal frame = %q, want %q", f.Type, proto.FrameCmdError)
+	}
+}
+
+// TestCommandPendingLimitMatchesHostAdmission pins the per-session command
+// pending cap at the host's own in-flight admission bound (64): a host that
+// opens several shell channels concurrently must not be refused by the relay,
+// while a misbehaving host is still bounded.
+func TestCommandPendingLimitMatchesHostAdmission(t *testing.T) {
+	if maxPendingCommandsPerSession < 64 {
+		t.Fatalf("maxPendingCommandsPerSession = %d, want at least the host's 64 in-flight admission bound", maxPendingCommandsPerSession)
+	}
+	rig := newTestRig(t)
+	host, reg := rig.registerHost(t, wsHostPubkey)
+	defer host.close()
+	token := rig.approve(t, reg)
+	agent, _ := rig.connectAgent(t, token)
+	defer agent.close()
+	_ = readFrame(t, host)
+
+	for id := uint64(1); id <= maxPendingCommandsPerSession; id++ {
+		writeJSON(t, host.fc, proto.FrameCmd, auditPayload{Phase: "start", ID: id, Text: "echo hi"})
+		if ack := readAck(t, host); ack.Kind != auditKindCommand || ack.ID != id || ack.Phase != "start" {
+			t.Fatalf("start %d ack = %+v", id, ack)
+		}
+	}
+	writeJSON(t, host.fc, proto.FrameCmd, auditPayload{Phase: "start", ID: maxPendingCommandsPerSession + 1, Text: "echo one too many"})
+	if f := readFrame(t, host); f.Type != proto.FrameCmdError {
+		t.Fatalf("start past the pending cap got %q, want cmd-error", f.Type)
 	}
 }
 

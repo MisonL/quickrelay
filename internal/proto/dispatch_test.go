@@ -23,6 +23,7 @@ type channelFC struct {
 
 	mu         sync.Mutex
 	blockWrite bool
+	writeErr   error
 }
 
 func newChannelFC() *channelFC {
@@ -50,7 +51,11 @@ func (f *channelFC) ReadFrame(ctx context.Context) (Frame, error) {
 func (f *channelFC) WriteFrame(ctx context.Context, fr Frame) error {
 	f.mu.Lock()
 	block := f.blockWrite
+	writeErr := f.writeErr
 	f.mu.Unlock()
+	if writeErr != nil {
+		return writeErr
+	}
 	if block {
 		<-ctx.Done()
 		return ctx.Err()
@@ -73,6 +78,12 @@ func (f *channelFC) Close(reason string) error {
 func (f *channelFC) setBlockWrite(block bool) {
 	f.mu.Lock()
 	f.blockWrite = block
+	f.mu.Unlock()
+}
+
+func (f *channelFC) setWriteErr(err error) {
+	f.mu.Lock()
+	f.writeErr = err
 	f.mu.Unlock()
 }
 
@@ -139,6 +150,57 @@ func TestDispatchRoutesInterleavedFrames(t *testing.T) {
 	buf, err := readWithin(t, d.Stream(), 1, 2*time.Second)
 	if !errors.Is(err, io.EOF) {
 		t.Fatalf("stream read after close = %v (n=%d), want io.EOF", err, len(buf))
+	}
+}
+
+// TestDispatchAnswersPingWithPong pins the heartbeat reply at the protocol
+// layer: every inbound ping is answered with a pong, so host and agent (both
+// Dispatch users) reply without their own control loop. The ping is still
+// delivered to the control queue for consumers that observe it.
+func TestDispatchAnswersPingWithPong(t *testing.T) {
+	fc := newChannelFC()
+	d := newDispatchContext(context.Background(), fc, 4, 4)
+	defer d.Close()
+
+	fc.in <- Frame{Type: FramePing}
+	select {
+	case got := <-fc.writes:
+		if got.Type != FramePong {
+			t.Fatalf("reply frame = %q, want %q", got.Type, FramePong)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("dispatch did not answer the ping with a pong")
+	}
+	select {
+	case f := <-d.Control():
+		if f.Type != FramePing {
+			t.Fatalf("control frame = %q, want ping", f.Type)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("ping was not delivered to the control queue")
+	}
+}
+
+// TestDispatchPongWriteFailureCloses pins the failure side of the heartbeat:
+// when the pong cannot be written the dispatch ends, so a dead connection is
+// closed instead of silently dropping its heartbeat replies.
+func TestDispatchPongWriteFailureCloses(t *testing.T) {
+	fc := newChannelFC()
+	fc.setWriteErr(errors.New("socket write failed"))
+	d := newDispatchContext(context.Background(), fc, 4, 4)
+	defer d.Close()
+
+	fc.in <- Frame{Type: FramePing}
+	select {
+	case <-d.Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("dispatch stayed open after the pong write failed")
+	}
+	if err := d.Err(); err == nil || errors.Is(err, io.EOF) {
+		t.Fatalf("dispatch err = %v, want the write failure", err)
+	}
+	if got := d.Reason(); got != "write-failed" {
+		t.Fatalf("dispatch reason = %q, want write-failed", got)
 	}
 }
 

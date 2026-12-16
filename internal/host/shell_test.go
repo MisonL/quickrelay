@@ -23,12 +23,18 @@ func sentinelLine(uuid string, seq uint64, exit int) string {
 
 func TestParseSentinelLine(t *testing.T) {
 	line := sentinelLine("deadbeef", 7, 3)
-	seq, exit, ok := parseSentinelLine(line + "\r\n")
+	seq, exit, ok := parseSentinelLine(line+"\r\n", "deadbeef")
 	if !ok || seq != 7 || exit != 3 {
 		t.Fatalf("ParseSentinelLine(%q) = %d, %d, %v; want 7, 3, true", line, seq, exit, ok)
 	}
-	if _, _, ok := parseSentinelLine("hello world"); ok {
+	if _, _, ok := parseSentinelLine("hello world", "deadbeef"); ok {
 		t.Fatal("ParseSentinelLine accepted a plain output line")
+	}
+	if _, _, ok := parseSentinelLine(sentinelLine("otheruuid", 7, 3), "deadbeef"); ok {
+		t.Fatal("ParseSentinelLine accepted a sentinel with a different session marker")
+	}
+	if _, _, ok := parseSentinelLine(sentinelPrefix+"deadbeef_7__0", "deadbeef"); !ok {
+		t.Fatal("ParseSentinelLine rejected a well-formed sentinel")
 	}
 }
 
@@ -53,7 +59,7 @@ func runShellCommand(t *testing.T, sh *persistentShell, uuid string, seq uint64,
 		for {
 			line, err := sh.stdout.ReadString('\n')
 			if line != "" {
-				if gotSeq, exit, ok := parseSentinelLine(line); ok && gotSeq == seq {
+				if gotSeq, exit, ok := parseSentinelLine(line, uuid); ok && gotSeq == seq {
 					done <- lineResult{output: out.String(), exit: exit}
 					return
 				}
@@ -122,5 +128,27 @@ func TestPersistentShell(t *testing.T) {
 	res = runShellCommand(t, sh, "testuuid", 8, "printf 'no-newline-output'")
 	if !strings.Contains(res.output, "no-newline-output") {
 		t.Fatalf("output without trailing newline lost: %q", res.output)
+	}
+
+	// The command's stdin is /dev/null, so read gets EOF instead of the
+	// wrapper line that carries the sentinel marker and sequence number.
+	res = runShellCommand(t, sh, "testuuid", 9, "read line")
+	if res.exit != 1 {
+		t.Fatalf("read from command stdin exit = %d, want 1 (EOF); output %q", res.exit, res.output)
+	}
+	res = runShellCommand(t, sh, "testuuid", 10, "read line; printf 'LINE=[%s]\\n' \"$line\"")
+	if res.exit != 0 || !strings.Contains(res.output, "LINE=[]") || strings.Contains(res.output, "__QR_") {
+		t.Fatalf("command read the wrapper line: exit=%d output=%q", res.exit, res.output)
+	}
+
+	// Redirecting fd 1 must not move the sentinel off the host's stdout
+	// reader: the command and the next one still complete.
+	res = runShellCommand(t, sh, "testuuid", 11, "exec 1>&2; true")
+	if res.exit != 0 {
+		t.Fatalf("exec 1>&2; true exit = %d, want 0", res.exit)
+	}
+	res = runShellCommand(t, sh, "testuuid", 12, "echo after-redirect >&2")
+	if res.exit != 0 {
+		t.Fatalf("command after stdout redirect exit = %d, want 0", res.exit)
 	}
 }

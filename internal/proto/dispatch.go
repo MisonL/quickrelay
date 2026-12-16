@@ -199,6 +199,17 @@ func (d *Dispatch) readLoop() {
 				d.finish(errControlOverflow, CloseReasonControlOverflow)
 				return
 			}
+			if f.Type == FramePing {
+				// Heartbeat: answer every ping with a pong from the protocol
+				// layer so host, agent and relay all reply without their own
+				// control loop, and a half-dead connection is detectable by
+				// the sender. The reply takes the normal control path; a full
+				// send queue or a failed write ends the session under the same
+				// overflow rules as any other control frame.
+				if err := d.SendControl(d.ctx, Frame{Type: FramePong}); err != nil {
+					return
+				}
+			}
 		}
 	}
 }

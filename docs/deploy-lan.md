@@ -181,7 +181,10 @@ ufw allow from 192.0.2.0/24 to any port 18080 proto tcp     # 示例，按实际
 产物会和新产物一起列出，先删掉旧文件，再重启服务——下载页清单在启动时扫描一次，
 之后新放入的文件不会出现在页面上。升级顺序是先替换 relay 并重启，再替换 host：
 旧 relay 与带文件审计的新 host 混跑会暂停文件传输（原因见 README「部署」一节的
-升级顺序），两个版本不要混跑。
+升级顺序），两个版本不要混跑。心跳已做能力协商：新 host/agent 在 hello 里声明
+`capabilities:["pong"]`，新 relay 只对声明方等待 pong；未声明的旧 host/agent 保持
+「ping 写成功即存活」的旧语义，先升 relay 不会把未升级客户端在心跳后关闭；先升
+host/agent 接旧 relay 时，旧 relay 只检查 ping 写成功、忽略对端回的 pong，同样兼容。
 
 ## 5. 首次验证
 
@@ -317,3 +320,15 @@ sudo ss -ltnp | grep ':18080'         # 换成实际 --port；示例用 18080
   帧（不改协议）。
 - 重签链接是两步确认：点「重签链接」先进入确认页（不撤销旧链接），确认后才撤销并签发新
   链接；页面不依赖内联脚本（控制台 CSP 为 `default-src 'none'`，没有 `script-src`）。
+- 心跳默认每 30s 发 ping、每次 ping 写与等 pong 各 10s 上限（`--heartbeat-interval` /
+  `--heartbeat-timeout`，环境变量 `QUICKRELAY_HEARTBEAT_INTERVAL` /
+  `QUICKRELAY_HEARTBEAT_TIMEOUT`）；只对 hello 声明 `capabilities:["pong"]` 的
+  host/agent 等待 pong，未声明的旧对端保持「ping 写成功即存活」。ping/pong 与 32 KiB
+  流帧共用单写队列，极慢链路（约 <3–5 KB/s 或严重拥塞）可能 10s 内发不出或回不来而误关
+  活跃会话，需按链路调大超时。
+- 持久 shell（POSIX）执行命令时命令的 stdin 指向 `/dev/null`（exec 协议不带 stdin），
+  哨兵行只走独立 fd 9（原始 stdout 的副本），由 host 校验会话 marker 后从输出中剥离，
+  不会出现在返回给 agent 的 stdout/stderr 里。marker 不是针对已授权运维的安全边界
+  （运维本来就能执行任意命令）；同一 shell 进程内的命令仍可能通过 shell 自己保留的
+  原 stdin fd（如 bash/zsh/sh 的 `/dev/fd/10`）读到 marker，伪造哨兵行提前结束命令或
+  伪造退出码。该机制只避免命令无意读走后续 wrapper 行，不防主动伪造。

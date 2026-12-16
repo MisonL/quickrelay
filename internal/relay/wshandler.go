@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/coder/websocket"
@@ -47,6 +48,15 @@ type HandlerConfig struct {
 	// budget), so saturating one endpoint never refuses the other.
 	MaxInflightHandshakes  int
 	MaxHandshakesPerSource int
+	// HeartbeatInterval is how often each live peer is pinged and
+	// HeartbeatTimeout bounds the ping write and the wait for a pong for
+	// peers that declared proto.CapabilityPong (legacy peers only need the
+	// write to succeed). Zero values select the documented defaults (30s and
+	// 10s). Ping, pong and 32 KiB stream frames share one writer, so a very
+	// slow link (roughly below 3-5 KB/s or badly congested) can need a
+	// larger timeout to avoid closing a live session.
+	HeartbeatInterval time.Duration
+	HeartbeatTimeout  time.Duration
 }
 
 // AuditSink is kept as an alias for the earlier name.
@@ -63,6 +73,14 @@ func NewHandler(st *Store, audit AuditWriter) *http.ServeMux {
 func NewHandlerConfig(st *Store, cfg HandlerConfig) *http.ServeMux {
 	_, mux := newHandler(st, cfg)
 	return mux
+}
+
+// NewHandlerConfigWithHandler is NewHandlerConfig that also returns the live
+// Handler, so the server can call Shutdown and WaitHandlers to drain in-flight
+// WebSocket handlers before shared resources such as the audit file close.
+func NewHandlerConfigWithHandler(st *Store, cfg HandlerConfig) (*http.ServeMux, *Handler) {
+	h, mux := newHandler(st, cfg)
+	return mux, h
 }
 
 func newHandler(st *Store, cfg HandlerConfig) (*Handler, *http.ServeMux) {
@@ -84,13 +102,23 @@ func newHandler(st *Store, cfg HandlerConfig) (*Handler, *http.ServeMux) {
 	if cfg.MaxHandshakesPerSource <= 0 {
 		cfg.MaxHandshakesPerSource = DefaultMaxHandshakesPerSource
 	}
+	if cfg.HeartbeatInterval <= 0 {
+		cfg.HeartbeatInterval = DefaultHeartbeatInterval
+	}
+	if cfg.HeartbeatTimeout <= 0 {
+		cfg.HeartbeatTimeout = DefaultHeartbeatTimeout
+	}
+	shutdownCtx, shutdownCancel := context.WithCancel(context.Background())
 	h := &Handler{
-		st:       st,
-		cfg:      cfg,
-		peers:    make(map[string]*sessionPeers),
-		pending:  make(map[string]map[pendingKey]struct{}),
-		failures: make(map[string][]time.Time),
-		logger:   log.Default(),
+		st:             st,
+		cfg:            cfg,
+		peers:          make(map[string]*sessionPeers),
+		pending:        make(map[string]map[pendingKey]struct{}),
+		failures:       make(map[string][]time.Time),
+		logger:         log.Default(),
+		workers:        newActiveTracker(),
+		shutdownCtx:    shutdownCtx,
+		shutdownCancel: shutdownCancel,
 	}
 	for i := range h.handshakes {
 		h.handshakes[i].perSource = make(map[string]int)
@@ -124,6 +152,86 @@ type Handler struct {
 	handshakes       [2]handshakeBudget
 	lastFailurePrune time.Time
 	logger           *log.Logger
+	// workers tracks live WebSocket handler goroutines and bridge copies so
+	// shutdown can wait for every in-flight audit writer before the audit
+	// file closes.
+	workers *activeTracker
+	// shutdownCtx is canceled by Shutdown to abort handshakes still waiting
+	// for their first frame. Established sessions are closed by the store, so
+	// they do not depend on it.
+	shutdownCtx    context.Context
+	shutdownCancel context.CancelFunc
+}
+
+// Shutdown aborts WebSocket handshakes that are still waiting for their first
+// frame. Established sessions are unaffected; the store closes those. The
+// server calls it during shutdown so pre-session connections cannot hold
+// handler goroutines until the handshake timeout.
+func (h *Handler) Shutdown() {
+	h.shutdownCancel()
+}
+
+// WaitHandlers blocks until every WebSocket handler goroutine and bridge copy
+// has returned, or ctx ends. It reports whether the drain completed.
+func (h *Handler) WaitHandlers(ctx context.Context) bool {
+	return h.workers.wait(ctx)
+}
+
+// ActiveHandlers reports the number of live WebSocket handler goroutines and
+// bridge copies; shutdown logs it when the drain times out.
+func (h *Handler) ActiveHandlers() int {
+	return h.workers.count()
+}
+
+// activeTracker counts live WebSocket handler goroutines and bridge copies so
+// shutdown can wait for them. wait observes a channel closed while the count
+// is zero, so it respects a context deadline without a polling loop.
+type activeTracker struct {
+	mu     sync.Mutex
+	active int
+	idle   chan struct{}
+}
+
+func newActiveTracker() *activeTracker {
+	t := &activeTracker{idle: make(chan struct{})}
+	close(t.idle)
+	return t
+}
+
+func (t *activeTracker) add() {
+	t.mu.Lock()
+	if t.active == 0 {
+		t.idle = make(chan struct{})
+	}
+	t.active++
+	t.mu.Unlock()
+}
+
+func (t *activeTracker) done() {
+	t.mu.Lock()
+	t.active--
+	if t.active == 0 {
+		close(t.idle)
+	}
+	t.mu.Unlock()
+}
+
+func (t *activeTracker) count() int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.active
+}
+
+func (t *activeTracker) wait(ctx context.Context) bool {
+	t.mu.Lock()
+	idle := t.idle
+	t.mu.Unlock()
+	select {
+	case <-idle:
+		return true
+	case <-ctx.Done():
+		return false
+	}
 }
 
 // sessionPeers holds the live connections of one session. Entries survive a
@@ -154,10 +262,37 @@ type peer struct {
 	fc        proto.FrameConn
 	dispatch  *proto.Dispatch
 	closeOnce sync.Once
+	// pong carries the answer to the latest heartbeat ping. The handler loop
+	// calls notePong when a FramePong arrives; the channel is buffered so a
+	// late pong from an earlier round can never block the reader.
+	pong chan struct{}
+	// requiresPong is set when the peer's hello declared proto.CapabilityPong.
+	// Peers that predate the capability keep the old write-success liveness
+	// rule, so a new relay does not drop their sessions after one heartbeat.
+	requiresPong bool
+	// heartbeatFailed marks a peer the heartbeat loop is closing after a
+	// failed ping write or a missing pong, so the session records
+	// heartbeat-timeout instead of host-lost/agent-lost.
+	heartbeatFailed atomic.Bool
+	// sendingPing is true while a heartbeat ping write is in flight. If the
+	// connection dies during that write, peerCloseReason still attributes the
+	// close to the heartbeat instead of the generic write-failed fallback.
+	sendingPing atomic.Bool
 }
 
 func newPeer(id string, role peerRole, fc proto.FrameConn, dispatch *proto.Dispatch) *peer {
-	return &peer{id: id, role: role, fc: fc, dispatch: dispatch}
+	return &peer{id: id, role: role, fc: fc, dispatch: dispatch, pong: make(chan struct{}, 1)}
+}
+
+// notePong records one heartbeat reply for the waiting pingPeer call.
+func (p *peer) notePong() {
+	if p.pong == nil {
+		return
+	}
+	select {
+	case p.pong <- struct{}{}:
+	default:
+	}
 }
 
 func (p *peer) stream() net.Conn { return p.dispatch.Stream() }
@@ -176,11 +311,12 @@ func (p *peer) close(reason string) {
 }
 
 type hostHello struct {
-	Hostname   string `json:"hostname"`
-	OS         string `json:"os"`
-	Arch       string `json:"arch"`
-	Version    string `json:"version"`
-	HostPubkey string `json:"host_pubkey"`
+	Hostname     string   `json:"hostname"`
+	OS           string   `json:"os"`
+	Arch         string   `json:"arch"`
+	Version      string   `json:"version"`
+	HostPubkey   string   `json:"host_pubkey"`
+	Capabilities []string `json:"capabilities,omitempty"`
 }
 
 // Display strings from hello are bounded before they reach the store or the
@@ -209,8 +345,9 @@ func hostHelloProblem(h hostHello) string {
 }
 
 type agentHello struct {
-	Token  string `json:"token"`
-	Pubkey string `json:"pubkey"`
+	Token        string   `json:"token"`
+	Pubkey       string   `json:"pubkey"`
+	Capabilities []string `json:"capabilities,omitempty"`
 }
 
 type registeredPayload struct {
@@ -277,6 +414,8 @@ func defaultUpgrader(w http.ResponseWriter, r *http.Request) (*websocket.Conn, e
 }
 
 func (h *Handler) handleHost(w http.ResponseWriter, r *http.Request) {
+	h.workers.add()
+	defer h.workers.done()
 	ip := clientip.ClientIP(r, h.cfg.TrustedProxyHeader)
 	if !h.acquireHandshake(handshakeHost, ip) {
 		http.Error(w, "too many pending handshakes", http.StatusTooManyRequests)
@@ -301,7 +440,11 @@ func (h *Handler) handleHost(w http.ResponseWriter, r *http.Request) {
 	defer func() { h.closeOnExit(sessionID, "host-closed", p) }()
 
 	hsCtx, cancelHS := context.WithTimeout(runCtx, h.cfg.HandshakeTimeout)
+	// Shutdown aborts a connection that never sent its first frame; the
+	// established session path below is closed by the store instead.
+	stopShutdown := context.AfterFunc(h.shutdownCtx, cancelHS)
 	f, err := dispatch.ReadControl(hsCtx)
+	stopShutdown()
 	cancelHS()
 	if err != nil {
 		return
@@ -319,6 +462,7 @@ func (h *Handler) handleHost(w http.ResponseWriter, r *http.Request) {
 		p.close(problem)
 		return
 	}
+	p.requiresPong = proto.HasCapability(hello.Capabilities, proto.CapabilityPong)
 	sess, err := h.st.Register(HostInfo{
 		Hostname:   hello.Hostname,
 		OS:         hello.OS,
@@ -353,7 +497,7 @@ func (h *Handler) handleHost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	go heartbeat(runCtx, p)
+	go heartbeat(runCtx, p, h.cfg.HeartbeatInterval, h.cfg.HeartbeatTimeout)
 
 	for {
 		f, err := dispatch.ReadControl(runCtx)
@@ -364,6 +508,8 @@ func (h *Handler) handleHost(w http.ResponseWriter, r *http.Request) {
 		switch f.Type {
 		case proto.FrameCmd:
 			h.handleAuditFrame(sess.ID, p, runCtx, f.JSON)
+		case proto.FramePong:
+			p.notePong()
 		case proto.FrameClose:
 			h.hostGone(sess.ID)
 			return
@@ -372,6 +518,8 @@ func (h *Handler) handleHost(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleAgent(w http.ResponseWriter, r *http.Request) {
+	h.workers.add()
+	defer h.workers.done()
 	ip := clientip.ClientIP(r, h.cfg.TrustedProxyHeader)
 	if h.authFailureExceeded(ip) {
 		http.Error(w, "too many failed authentications", http.StatusTooManyRequests)
@@ -399,7 +547,11 @@ func (h *Handler) handleAgent(w http.ResponseWriter, r *http.Request) {
 	defer func() { h.closeOnExit(sessionID, "agent-closed", p) }()
 
 	hsCtx, cancelHS := context.WithTimeout(runCtx, h.cfg.HandshakeTimeout)
+	// Shutdown aborts a connection that never sent its first frame; the
+	// established session path below is closed by the store instead.
+	stopShutdown := context.AfterFunc(h.shutdownCtx, cancelHS)
 	f, err := dispatch.ReadControl(hsCtx)
+	stopShutdown()
 	cancelHS()
 	if err != nil {
 		return
@@ -414,6 +566,7 @@ func (h *Handler) handleAgent(w http.ResponseWriter, r *http.Request) {
 		p.close("auth-required")
 		return
 	}
+	p.requiresPong = proto.HasCapability(hello.Capabilities, proto.CapabilityPong)
 	sess, err := h.st.ConsumeToken(hello.Token, hello.Pubkey)
 	if err != nil {
 		release()
@@ -459,9 +612,13 @@ func (h *Handler) handleAgent(w http.ResponseWriter, r *http.Request) {
 		h.agentGone(sess.ID)
 		return
 	}
-	go h.bridge(sess.ID, host, p)
+	h.workers.add()
+	go func() {
+		defer h.workers.done()
+		h.bridge(sess.ID, host, p)
+	}()
 
-	go heartbeat(runCtx, p)
+	go heartbeat(runCtx, p, h.cfg.HeartbeatInterval, h.cfg.HeartbeatTimeout)
 	for {
 		f, err := dispatch.ReadControl(runCtx)
 		if err != nil {
@@ -469,6 +626,8 @@ func (h *Handler) handleAgent(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		switch f.Type {
+		case proto.FramePong:
+			p.notePong()
 		case proto.FrameBye:
 			// An orderly agent shutdown names the close reason; teardown still
 			// removes both peers immediately.
@@ -512,6 +671,14 @@ func (h *Handler) handleAuditFrame(sessionID string, p *peer, ctx context.Contex
 		}
 	case "result":
 		if err := h.finishAuditRecord(sessionID, kind, rec.ID, raw); err != nil {
+			if errors.Is(err, errResultWithoutStart) {
+				// A modified host must not be able to write an outcome with no
+				// command text or transfer path: the result is dropped and
+				// named in the relay log instead of reaching the audit file.
+				h.logger.Printf("relay: rejected audit result without a start for session %s kind %s id %d", Fingerprint(sessionID), kind, rec.ID)
+				h.refuseAuditReason(p, ctx, "result-without-start")
+				return
+			}
 			h.logger.Printf("relay: audit result failed for session %s kind %s: %v", Fingerprint(sessionID), kind, err)
 			h.refuseAudit(p, ctx)
 			return
@@ -549,12 +716,14 @@ func (h *Handler) persistAudit(phase auditPhase, kind, sessionID string, raw jso
 }
 
 // Per-session caps on started-but-unfinished records, so a misbehaving host
-// cannot grow relay bookkeeping without bound. The host enforces the same
-// open-transfer cap before it sends a start, and commands execute serially, so
-// a compliant session never reaches either limit.
+// cannot grow relay bookkeeping without bound. Both caps match the host's own
+// admission bounds: maxInflightRequests (64) for commands and
+// MaxOpenFileTransfers (64) for file transfers. A compliant host that opens
+// several shell channels at once can therefore never be refused by the relay;
+// a misbehaving one is still bounded.
 const (
 	maxPendingFilesPerSession    = 64
-	maxPendingCommandsPerSession = 8
+	maxPendingCommandsPerSession = 64
 )
 
 // errTooManyPendingRecords refuses a start record once the session has the
@@ -597,12 +766,25 @@ func (h *Handler) beginAuditRecord(sessionID, kind string, id uint64, raw json.R
 	return closed, nil
 }
 
+// errResultWithoutStart refuses an audit result whose id has no open start.
+// Without the check a modified host could write a result line with only an
+// exit code and no command text (or a file outcome with no path).
+var errResultWithoutStart = errors.New("relay: audit result without a start")
+
 // finishAuditRecord persists a result and clears the pending id under the
-// same lock. A failed write keeps the pending entry so the close sweep still
-// records it as unknown.
+// same lock. The id must have an open start: a result without one is refused
+// so the audit trail never holds an outcome without its command or transfer.
+// A failed write keeps the pending entry so the close sweep still records it
+// as unknown.
 func (h *Handler) finishAuditRecord(sessionID, kind string, id uint64, raw json.RawMessage) error {
 	h.auditMu.Lock()
 	defer h.auditMu.Unlock()
+	h.mu.Lock()
+	_, started := h.pending[sessionID][pendingKey{kind, id}]
+	h.mu.Unlock()
+	if !started {
+		return errResultWithoutStart
+	}
 	if err := h.persistAudit(auditResult, kind, sessionID, raw); err != nil {
 		return err
 	}
@@ -658,8 +840,14 @@ func (h *Handler) ackAudit(p *peer, ctx context.Context, kind string, id uint64,
 }
 
 func (h *Handler) refuseAudit(p *peer, ctx context.Context) {
-	reason, _ := json.Marshal(map[string]string{"reason": "audit-unavailable"})
-	_ = writePeer(ctx, p, proto.Frame{Type: proto.FrameCmdError, JSON: reason})
+	h.refuseAuditReason(p, ctx, "audit-unavailable")
+}
+
+// refuseAuditReason sends the host a cmd-error control frame naming why its
+// audit record was refused.
+func (h *Handler) refuseAuditReason(p *peer, ctx context.Context, reason string) {
+	raw, _ := json.Marshal(map[string]string{"reason": reason})
+	_ = writePeer(ctx, p, proto.Frame{Type: proto.FrameCmdError, JSON: raw})
 }
 
 // finishSession records interrupted commands and file transfers as unknown
@@ -742,18 +930,37 @@ func (h *Handler) overflowReason(sessionID string) string {
 }
 
 // peerCloseReason maps a peer's recorded close reason to the session reason.
-// Only overflows the relay produced itself replace the caller's transport
-// fallback; a genuine socket drop keeps naming the peer that disappeared.
+// A heartbeat close maps to heartbeat-timeout (and is sent to the other side)
+// instead of host-lost or agent-lost, except that overflow reasons the relay
+// produced itself take precedence: a ping enqueue can overflow the control
+// send queue, which also marks the peer heartbeat-failed. Overflows also
+// replace the caller's transport fallback; a genuine socket drop keeps naming
+// the peer that disappeared.
 func peerCloseReason(p *peer, fallback string) string {
-	if p == nil || p.dispatch == nil {
+	if p == nil {
 		return fallback
 	}
-	switch p.dispatch.Reason() {
-	case proto.CloseReasonStreamBackpressure, proto.CloseReasonControlOverflow, proto.CloseReasonControlSendOverflow:
-		return p.dispatch.Reason()
-	default:
+	if p.dispatch != nil {
+		switch p.dispatch.Reason() {
+		case proto.CloseReasonStreamBackpressure, proto.CloseReasonControlOverflow, proto.CloseReasonControlSendOverflow:
+			// A ping enqueue hitting a full control send queue finishes
+			// Dispatch as control-send-overflow and pingPeer also sets
+			// heartbeatFailed on the same error; the overflow is the cause.
+			return p.dispatch.Reason()
+		}
+	}
+	if p.heartbeatFailed.Load() {
+		return "heartbeat-timeout"
+	}
+	if p.dispatch == nil {
 		return fallback
 	}
+	if p.dispatch.Reason() == "write-failed" && p.sendingPing.Load() {
+		// The heartbeat's own ping write failed and Dispatch closed the
+		// connection before the heartbeat loop could mark the peer.
+		return "heartbeat-timeout"
+	}
+	return fallback
 }
 
 // addPeer records a live connection for the session and reports whether the
@@ -885,24 +1092,77 @@ func (h *Handler) teardown(sessionID, reason string) {
 	wg.Wait()
 }
 
-// heartbeat sends an application-level ping every 30 seconds so idle
-// sessions detect a dead edge; a failed ping closes the connection.
-func heartbeat(ctx context.Context, p *peer) {
-	ticker := time.NewTicker(30 * time.Second)
+// Default heartbeat timings. The relay pings every 30s and expects a pong
+// within 10s; the ping write and the pong wait each get their own bound so a
+// slow write cannot eat the peer's reply window.
+const (
+	DefaultHeartbeatInterval = 30 * time.Second
+	DefaultHeartbeatTimeout  = 10 * time.Second
+)
+
+// heartbeat pings the peer every interval. A peer that declared the pong
+// capability must answer within timeout; a peer that predates the capability
+// keeps the old rule where a successful ping write is the liveness proof. A
+// ping that cannot be written, or a pong that does not arrive in time, closes
+// the peer as heartbeat-timeout, so a half-dead connection (NAT drop, pulled
+// cable) is detected on the next tick instead of waiting for a TCP timeout or
+// the session TTL. The peer answers pings in its protocol layer (Dispatch), so
+// host and agent both reply without their own control loop.
+func heartbeat(ctx context.Context, p *peer, interval, timeout time.Duration) {
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			pingCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-			err := p.dispatch.SendControlSync(pingCtx, proto.Frame{Type: proto.FramePing})
-			cancel()
-			if err != nil {
+			if err := pingPeer(ctx, p, timeout); err != nil {
+				if ctx.Err() != nil {
+					// The session is ending on its own; do not overwrite the
+					// recorded close reason with a heartbeat timeout.
+					return
+				}
+				p.heartbeatFailed.Store(true)
 				p.close("heartbeat-timeout")
 				return
 			}
 		}
+	}
+}
+
+// pingPeer sends one ping and checks liveness. A peer that declared the pong
+// capability waits up to timeout for its pong; a legacy peer without the
+// capability treats a successful ping write as proof of life, matching the
+// pre-negotiation relay behaviour. Both forms bound the write itself so a
+// stuck connection is still closed as heartbeat-timeout.
+func pingPeer(ctx context.Context, p *peer, timeout time.Duration) error {
+	// Drop a stale pong from an earlier round so it cannot satisfy this one.
+	select {
+	case <-p.pong:
+	default:
+	}
+	p.sendingPing.Store(true)
+	writeCtx, cancelWrite := context.WithTimeout(ctx, timeout)
+	err := p.dispatch.SendControlSync(writeCtx, proto.Frame{Type: proto.FramePing})
+	cancelWrite()
+	if err != nil {
+		if ctx.Err() == nil {
+			p.heartbeatFailed.Store(true)
+		}
+		p.sendingPing.Store(false)
+		return err
+	}
+	p.sendingPing.Store(false)
+	if !p.requiresPong {
+		return nil
+	}
+	pongCtx, cancelPong := context.WithTimeout(ctx, timeout)
+	defer cancelPong()
+	select {
+	case <-p.pong:
+		return nil
+	case <-pongCtx.Done():
+		return pongCtx.Err()
 	}
 }
 

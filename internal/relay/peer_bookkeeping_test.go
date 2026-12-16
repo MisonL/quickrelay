@@ -540,3 +540,21 @@ func TestTeardownWaitsForBothPeerCloses(t *testing.T) {
 		t.Fatalf("teardown returned in %s, faster than one close-frame write (%s)", elapsed, delay)
 	}
 }
+
+// TestHeartbeatReasonReachesStoreAndOtherPeer pins the P2-1 path for a failed
+// heartbeat write: once the heartbeat loop marks the peer as failed, the gone
+// handler records heartbeat-timeout on the session and closes the other peer
+// with the same reason.
+func TestHeartbeatReasonReachesStoreAndOtherPeer(t *testing.T) {
+	st, h := newUnitRig(t)
+	sess := openSession(t, st)
+	hostPeer, _ := stubPeer(t, sess.ID, peerHost)
+	agentPeer, agentConn := stubPeer(t, sess.ID, peerAgent)
+	if !h.addPeer(sess.ID, hostPeer) || !h.addPeer(sess.ID, agentPeer) {
+		t.Fatal("addPeer rejected a live session")
+	}
+	hostPeer.heartbeatFailed.Store(true)
+	h.hostGoneWith(sess.ID, peerCloseReason(hostPeer, ""))
+	assertCloseReason(t, st, sess.ID, "heartbeat-timeout")
+	waitCloseReasons(t, agentConn, "heartbeat-timeout")
+}
