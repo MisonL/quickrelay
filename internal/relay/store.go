@@ -111,9 +111,60 @@ type Store struct {
 	limiter    *Limiter
 	closeSub   []func(id, reason string)
 	janitorFns []func(time.Time)
-	// closeWG tracks asynchronous close subscribers so shutdown can wait for
-	// their audit settlement before the audit file closes.
-	closeWG sync.WaitGroup
+	// closeDrain lets shutdown wait for close subscribers (teardown and its
+	// audit settlement) without racing concurrent Close calls.
+	closeDrain *closeDrain
+}
+
+// closeDrain tracks close subscribers. wait seals the drain: while it waits
+// for the active count to reach zero, no new subscriber can be spawned
+// asynchronously; a subscriber requested after the seal runs inline in its
+// Close caller (never dropped). Slots are reserved before the seal decision
+// and released only when the subscriber returns, so "wait returned" means no
+// subscriber of any Close that began before it is still running, and none can
+// be spawned asynchronously afterwards.
+type closeDrain struct {
+	mu     sync.Mutex
+	cond   *sync.Cond
+	active int
+	sealed bool
+}
+
+func newCloseDrain() *closeDrain {
+	d := &closeDrain{}
+	d.cond = sync.NewCond(&d.mu)
+	return d
+}
+
+// begin reserves a subscriber slot for one Close call: the caller runs the
+// subscriber asynchronously when it returns true, inline when it returns
+// false (the drain is sealed). Either way the slot stays active until done,
+// so a Close that started before wait sealed the drain is always waited for.
+func (d *closeDrain) begin() bool {
+	d.mu.Lock()
+	d.active++
+	async := !d.sealed
+	d.mu.Unlock()
+	return async
+}
+
+func (d *closeDrain) done() {
+	d.mu.Lock()
+	d.active--
+	if d.active == 0 {
+		d.cond.Broadcast()
+	}
+	d.mu.Unlock()
+}
+
+// wait seals the drain and blocks until every reserved subscriber finished.
+func (d *closeDrain) wait() {
+	d.mu.Lock()
+	d.sealed = true
+	for d.active > 0 {
+		d.cond.Wait()
+	}
+	d.mu.Unlock()
 }
 
 // NewStore creates a store and starts per-session TTL timers when a session
@@ -139,15 +190,16 @@ func NewStore(cfg Config) *Store {
 		cfg.ClosedRetention = DefaultClosedRetention
 	}
 	st := &Store{
-		cfg:       cfg,
-		sessions:  make(map[string]*Session),
-		codes:     make(map[string]string),
-		tokens:    make(map[string]*tokenEntry),
-		sessToken: make(map[string]string),
-		stop:      make(chan struct{}),
-		hostLive:  make(map[string]bool),
-		now:       now,
-		limiter:   NewLimiter(now, cfg.RegisterBurst, cfg.RegisterRefill),
+		cfg:        cfg,
+		sessions:   make(map[string]*Session),
+		codes:      make(map[string]string),
+		tokens:     make(map[string]*tokenEntry),
+		sessToken:  make(map[string]string),
+		stop:       make(chan struct{}),
+		hostLive:   make(map[string]bool),
+		now:        now,
+		limiter:    NewLimiter(now, cfg.RegisterBurst, cfg.RegisterRefill),
+		closeDrain: newCloseDrain(),
 	}
 	go st.janitor(cfg.JanitorInterval)
 	return st
@@ -556,20 +608,27 @@ func (s *Store) Close(id, reason string) error {
 		cb(*cp, "closed")
 	}
 	for _, fn := range subs {
-		s.closeWG.Add(1)
-		go func(fn func(string, string)) {
-			defer s.closeWG.Done()
-			fn(id, reason)
-		}(fn)
+		if s.closeDrain.begin() {
+			go func(fn func(string, string)) {
+				defer s.closeDrain.done()
+				fn(id, reason)
+			}(fn)
+			continue
+		}
+		// The shutdown drain is sealed: run teardown inline so it is never
+		// dropped and this Close does not return before it finishes.
+		fn(id, reason)
+		s.closeDrain.done()
 	}
 	return nil
 }
 
-// WaitCloseSubscribers blocks until every close subscriber spawned by Close
-// has returned. The shutdown path uses it so a teardown's unknown records are
-// durable before the audit file is closed.
+// WaitCloseSubscribers seals the subscriber drain and blocks until every
+// subscriber spawned by Close has returned. The shutdown path uses it so a
+// teardown's unknown records are durable before the audit file is closed.
+// After it returns, later Close calls run their subscribers inline.
 func (s *Store) WaitCloseSubscribers() {
-	s.closeWG.Wait()
+	s.closeDrain.wait()
 }
 
 // Get returns a copy of the session with the given ID.
