@@ -1099,8 +1099,13 @@ func TestApproveAlreadyApprovedIsConflict(t *testing.T) {
 	if resp.StatusCode != http.StatusConflict {
 		t.Fatalf("second approve status = %d, want 409", resp.StatusCode)
 	}
-	if !strings.Contains(page, "会话已批准或已关闭") {
+	if !strings.Contains(page, "已批准或已关闭") {
 		t.Fatal("second approve does not report the state conflict")
+	}
+	// P3-5: the conflict renders the console page (navigation present) with a
+	// next step rather than a bare text response.
+	if !strings.Contains(page, "/console") || !strings.Contains(page, "重新运行 host") {
+		t.Fatalf("conflict page lacks navigation or next step: %s", redactedPage(page))
 	}
 	if strings.Contains(page, "配对码已过期") {
 		t.Fatal("second approve misreports the state conflict as an expired code")
@@ -1329,5 +1334,48 @@ func TestAuditPageRendersFileTransfers(t *testing.T) {
 	}
 	if strings.Contains(page, "0123456789abcdef0123456789abcdef") {
 		t.Fatal("audit page shows the full sha256 instead of its 16-character prefix")
+	}
+}
+
+// TestApproveAcceptsLowercaseCode covers P3-7: the pairing code is uppercased
+// and de-spaced before the constant-time compare, so a lowercase entry works.
+func TestApproveAcceptsLowercaseCode(t *testing.T) {
+	rig := newConsoleRig(t)
+	sess, err := rig.store.Register(relay.HostInfo{Hostname: "PC-CASE", OS: "linux", Arch: "amd64", HostPubkey: "ssh-ed25519 AAAA host", RemoteIP: "127.0.0.1"})
+	if err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	_ = rig.store.SetHostConnected(sess.ID, true)
+	client := rig.client(t)
+	login(t, rig, client)
+
+	lower := strings.ToLower(sess.Code)
+	resp := postForm(t, client, rig.srv.URL, "/console/approve", url.Values{"session_id": {sess.ID}, "code": {lower}}, rig.srv.URL)
+	body(t, resp)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("lowercase code approve status = %d, want 200", resp.StatusCode)
+	}
+}
+
+// TestStatusLabelsTranslate covers P3-5: session state, close reason and command
+// status render in Chinese, with the wire value kept for matching logs.
+func TestStatusLabelsTranslate(t *testing.T) {
+	if got := stateLabel(relay.StateClosed); got != "已关闭" {
+		t.Fatalf("stateLabel(closed) = %q", got)
+	}
+	if got := stateLabel(relay.StateActive); got != "进行中" {
+		t.Fatalf("stateLabel(active) = %q", got)
+	}
+	if got := CloseReasonLabel("host-lost"); got != "用户端断开（host-lost）" {
+		t.Fatalf("CloseReasonLabel(host-lost) = %q", got)
+	}
+	if got := CloseReasonLabel("some-new-reason"); got != "some-new-reason" {
+		t.Fatalf("CloseReasonLabel(unknown) = %q", got)
+	}
+	if got := (CmdRecord{Status: "completed"}).StatusLabel(); got != "完成" {
+		t.Fatalf("cmd StatusLabel(completed) = %q", got)
+	}
+	if got := (CmdRecord{Status: "unknown"}).ExitLabel(); got != "-" {
+		t.Fatalf("cmd ExitLabel(unknown) = %q", got)
 	}
 }

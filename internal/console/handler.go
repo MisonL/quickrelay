@@ -220,6 +220,31 @@ func auditTime(raw string) string {
 	return utcTime(t)
 }
 
+// CloseReasonLabel renders a session close reason for the console in Chinese,
+// keeping the wire value in parentheses so operators can still match logs.
+func CloseReasonLabel(reason string) string {
+	if reason == "" {
+		return ""
+	}
+	labels := map[string]string{
+		"agent-quit":          "运维端正常结束",
+		"agent-lost":          "运维端断开",
+		"host-lost":           "用户端断开",
+		"ttl":                 "到时限",
+		"code-expired":        "配对码过期",
+		"relay-shutdown":      "服务端关闭",
+		"relay-restart":       "服务端重启结算",
+		"heartbeat-timeout":   "心跳超时",
+		"stream-backpressure": "输出限流",
+		"control-overflow":    "控制消息积压",
+		"read-failed":         "连接断开",
+	}
+	if label, ok := labels[reason]; ok {
+		return label + "（" + reason + "）"
+	}
+	return reason
+}
+
 // AuditReader supplies persisted audit data to the console.
 type AuditReader interface {
 	Sessions() []AuditRecord
@@ -230,6 +255,14 @@ type AuditReader interface {
 // EventSink receives redacted console operations for the audit log.
 type EventSink interface {
 	RecordConsoleEvent(event string) error
+}
+
+// templateFuncs maps the view helpers into the templates.
+var templateFuncs = template.FuncMap{
+	"utcTime":          utcTime,
+	"auditTime":        auditTime,
+	"stateLabel":       stateLabel,
+	"closeReasonLabel": CloseReasonLabel,
 }
 
 // Mux is the console's HTTP handler. Use SetLogger to route the redacted
@@ -262,7 +295,7 @@ func NewMux(st *relay.Store, audit AuditReader, cfg AuthConfig) *Mux {
 		store:         st,
 		audit:         audit,
 		auth:          auth,
-		tmpl:          template.Must(template.New("").Funcs(template.FuncMap{"utcTime": utcTime, "auditTime": auditTime, "stateLabel": stateLabel}).ParseFS(templateFS, "templates/*.tmpl")),
+		tmpl:          template.Must(template.New("").Funcs(templateFuncs).ParseFS(templateFS, "templates/*.tmpl")),
 		mux:           http.NewServeMux(),
 		log:           log.New(io.Discard, "", 0),
 		trustedHeader: cfg.TrustedProxyHeader,
@@ -483,7 +516,10 @@ func (m *Mux) handleApprove(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := r.PostFormValue("session_id")
-	code := strings.TrimSpace(r.PostFormValue("code"))
+	// Pairing codes are uppercase; accept a lowercase or surrounding-whitespace
+	// entry without weakening the constant-time comparison (the store still
+	// compares the string it is given). The dash separator is significant.
+	code := strings.ToUpper(strings.TrimSpace(r.PostFormValue("code")))
 	if id == "" || code == "" {
 		http.Error(w, "缺少 session_id 或配对码", http.StatusBadRequest)
 		return
@@ -500,7 +536,7 @@ func (m *Mux) handleApprove(w http.ResponseWriter, r *http.Request) {
 		case errors.Is(err, relay.ErrCodeExpired):
 			m.writePage(w, http.StatusBadRequest, "console.tmpl", m.page("配对码已过期，请让用户重新启动客户端获取新码"))
 		case errors.Is(err, relay.ErrInvalidState):
-			http.Error(w, "会话已批准或已关闭", http.StatusConflict)
+			m.writePage(w, http.StatusConflict, "console.tmpl", m.page("该会话已批准或已关闭，请刷新列表后重试；如需新建会话，请让用户重新运行 host。"))
 		default:
 			http.Error(w, "批准失败", http.StatusInternalServerError)
 		}
@@ -531,7 +567,7 @@ func (m *Mux) handleReissue(w http.ResponseWriter, r *http.Request) {
 		case errors.Is(err, relay.ErrSessionNotFound):
 			http.Error(w, "会话不存在", http.StatusNotFound)
 		case errors.Is(err, relay.ErrInvalidState):
-			http.Error(w, "只有待接入（已批准）会话可以重签链接", http.StatusConflict)
+			m.writePage(w, http.StatusConflict, "console.tmpl", m.page("只有待接入（已批准、尚未接入）的会话可以重签链接；进行中或已结束的会话不能重签。"))
 		default:
 			http.Error(w, "重签失败", http.StatusInternalServerError)
 		}

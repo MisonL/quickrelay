@@ -69,7 +69,7 @@ input.code{padding:.3rem .5rem;border:1px solid #d6d0c6;border-radius:6px;font-s
 <td>{{.Hostname}}</td>
 <td>{{utcTime .ApprovedAt}}</td>
 <td>{{utcTime .Deadline}}</td>
-<td><form class="inline" method="post" action="/console/reissue"><input type="hidden" name="session_id" value="{{.ID}}"><button type="submit">重签链接</button></form></td>
+<td><form class="inline" method="post" action="/console/reissue" onsubmit="return confirm('重签会使旧链接立即失效，确定继续？');"><input type="hidden" name="session_id" value="{{.ID}}"><button type="submit" title="重签后旧链接立即失效">重签链接</button></form></td>
 </tr>
 {{end}}
 </tbody>
