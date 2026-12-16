@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/MisonL/quickrelay/internal/relay"
 )
@@ -269,5 +270,133 @@ func TestFileRecordLabels(t *testing.T) {
 	}
 	if got := (FileRecord{Dir: "rw"}).DirLabel(); got != "读写" {
 		t.Fatalf("rw label = %q", got)
+	}
+}
+
+// TestAuditOpenSettlesRunningRecords covers a relay that died (or was killed)
+// with commands or transfers in flight: reopening the log must append an
+// unknown result for each and close the session, so no record stays running
+// forever.
+func TestAuditOpenSettlesRunningRecords(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.jsonl")
+	first, err := OpenAuditLog(path, nil)
+	if err != nil {
+		t.Fatalf("OpenAuditLog: %v", err)
+	}
+	if err := first.RecordCommandStart("s1", startPayload(t, 1, "echo hi")); err != nil {
+		t.Fatalf("command start: %v", err)
+	}
+	if err := first.RecordFileStart("s1", fileStartPayload(t, 2, "pull", "/srv/data.bin")); err != nil {
+		t.Fatalf("file start: %v", err)
+	}
+	first.OnSessionEvent(relay.Session{ID: "s1", Hostname: "PC-TEST", State: relay.StateActive}, "created")
+	if err := first.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+
+	reopened, err := OpenAuditLog(path, nil)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	cmds := reopened.Commands("s1")
+	if len(cmds) != 1 || cmds[0].Status != "unknown" {
+		t.Fatalf("command after restart = %+v, want one unknown record", cmds)
+	}
+	files := reopened.Files("s1")
+	if len(files) != 1 || files[0].Status != "unknown" || files[0].Dir != "pull" || files[0].Path != "/srv/data.bin" {
+		t.Fatalf("file after restart = %+v, want one unknown record with dir/path", files)
+	}
+	var closed AuditRecord
+	found := false
+	for _, sess := range reopened.Sessions() {
+		if sess.SessionID == "s1" {
+			closed, found = sess, true
+		}
+	}
+	if !found || closed.State != relay.StateClosed || closed.CloseReason != "relay-restart" {
+		t.Fatalf("session after restart = %+v, want closed/relay-restart", closed)
+	}
+
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read audit: %v", err)
+	}
+	if n := strings.Count(string(raw), `"status":"unknown"`); n != 2 {
+		t.Fatalf("unknown result lines = %d, want 2", n)
+	}
+	if n := strings.Count(string(raw), `"reason":"relay-restart"`); n != 3 {
+		t.Fatalf("relay-restart lines = %d, want 3 (two unknowns and one session close)", n)
+	}
+
+	// A second open must not append duplicate settlements.
+	again, err := OpenAuditLog(path, nil)
+	if err != nil {
+		t.Fatalf("second reopen: %v", err)
+	}
+	again.Close()
+	raw, err = os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read audit again: %v", err)
+	}
+	if n := strings.Count(string(raw), `"status":"unknown"`); n != 2 {
+		t.Fatalf("unknown result lines after second open = %d, want 2", n)
+	}
+}
+
+// TestAuditLoadKeepsDirPathFromEarlyFileResult covers JSONL where a result is
+// loaded before its start (for example an out-of-order merge): the record must
+// still show the direction and path carried by the result line.
+func TestAuditLoadKeepsDirPathFromEarlyFileResult(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.jsonl")
+	line := `{"kind":"file-result","session_id":"s9","id":4,"dir":"push","path":"/srv/out.bin","bytes":5,"status":"completed","ts":"2026-12-16T00:00:00Z"}` + "\n"
+	if err := os.WriteFile(path, []byte(line), 0o600); err != nil {
+		t.Fatalf("write audit: %v", err)
+	}
+	audit, err := OpenAuditLog(path, nil)
+	if err != nil {
+		t.Fatalf("OpenAuditLog: %v", err)
+	}
+	defer audit.Close()
+	files := audit.Files("s9")
+	if len(files) != 1 {
+		t.Fatalf("files = %+v", files)
+	}
+	if files[0].Dir != "push" || files[0].Path != "/srv/out.bin" || files[0].Bytes != 5 || files[0].Status != "completed" {
+		t.Fatalf("early result record = %+v, want dir/path/bytes/status preserved", files[0])
+	}
+}
+
+// TestReclaimDropsClosedSessionTables covers memory reclamation: once a
+// session has been closed for the retention window, its command and transfer
+// tables are dropped instead of growing without bound.
+func TestReclaimDropsClosedSessionTables(t *testing.T) {
+	audit, err := OpenAuditLog(filepath.Join(t.TempDir(), "audit.jsonl"), nil)
+	if err != nil {
+		t.Fatalf("OpenAuditLog: %v", err)
+	}
+	defer audit.Close()
+
+	base := time.Date(2026, 12, 16, 0, 0, 0, 0, time.UTC)
+	audit.now = func() time.Time { return base }
+	if err := audit.RecordCommandStart("s1", startPayload(t, 1, "echo hi")); err != nil {
+		t.Fatalf("command start: %v", err)
+	}
+	if err := audit.RecordFileStart("s1", fileStartPayload(t, 2, "pull", "/srv/old.bin")); err != nil {
+		t.Fatalf("file start: %v", err)
+	}
+	audit.OnSessionEvent(relay.Session{ID: "s1", Hostname: "PC-TEST", State: relay.StateClosed, CloseReason: "agent-quit"}, "closed")
+
+	audit.Reclaim(base.Add(relay.DefaultClosedRetention - time.Second))
+	if len(audit.Commands("s1")) != 1 || len(audit.Files("s1")) != 1 {
+		t.Fatal("reclaim dropped records before the retention window elapsed")
+	}
+	audit.Reclaim(base.Add(relay.DefaultClosedRetention))
+	if len(audit.Commands("s1")) != 0 || len(audit.Files("s1")) != 0 {
+		t.Fatal("reclaim kept command/transfer tables past the retention window")
+	}
+	for _, sess := range audit.Sessions() {
+		if sess.SessionID == "s1" {
+			t.Fatal("reclaim kept the closed session row")
+		}
 	}
 }

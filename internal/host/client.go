@@ -330,10 +330,7 @@ func (c *Conn) readLoop() {
 		case proto.FrameAck:
 			var ack ackPayload
 			if err := json.Unmarshal(f.JSON, &ack); err == nil {
-				select {
-				case c.acks <- Ack{Kind: ack.Kind, ID: ack.ID, Phase: ack.Phase}:
-				default:
-				}
+				c.queueAck(Ack{Kind: ack.Kind, ID: ack.ID, Phase: ack.Phase})
 			}
 		case proto.FrameCmdError:
 			var cp closePayload
@@ -346,7 +343,8 @@ func (c *Conn) readLoop() {
 			}
 			select {
 			case c.auditSeen <- cp.Reason:
-			default:
+			case <-c.ctx.Done():
+				return
 			}
 		case proto.FrameClose:
 			var cp closePayload
@@ -395,6 +393,23 @@ func (c *Conn) SendControl(ctx context.Context, f proto.Frame) error {
 
 // Acks exposes relay acknowledgements for the audit gate.
 func (c *Conn) Acks() <-chan Ack { return c.acks }
+
+// queueAck hands one relay acknowledgement to the audit gate. It blocks
+// instead of dropping when the buffer is full: a dropped start ack would
+// soft-pause the session and a dropped result ack would hard-pause it, both
+// for reasons the relay never caused. Backpressure through the frame reader
+// is the correct response, and the connection context unblocks a session that
+// is already ending.
+func (c *Conn) queueAck(a Ack) {
+	if c.ctx == nil {
+		c.acks <- a
+		return
+	}
+	select {
+	case c.acks <- a:
+	case <-c.ctx.Done():
+	}
+}
 
 // Err returns the reason the relay connection ended, or nil while it is
 // still alive.

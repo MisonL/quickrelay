@@ -108,7 +108,12 @@ func (h *transferHandler) begin(dir string, verifySize bool, r *sftp.Request, op
 		if errors.Is(err, errAuditBackpressure) {
 			return nil, fmt.Errorf("%w，已暂停新的文件传输", errAuditBackpressure)
 		}
-		return nil, errFileAuditUnavailable
+		if errors.Is(err, errAuditUnavailable) {
+			return nil, errFileAuditUnavailable
+		}
+		// The gate refused for a reason that is not an audit outage, such as
+		// the per-session open-transfer limit; surface it as is.
+		return nil, err
 	}
 	wr, rd, openErr := open()
 	if openErr != nil {
@@ -140,6 +145,7 @@ type fileTransfer struct {
 	rd io.ReaderAt
 
 	bytes       atomic.Int64
+	maxEnd      atomic.Int64
 	interrupted atomic.Bool
 	failed      atomic.Bool
 
@@ -154,6 +160,7 @@ func newFileTransfer(ctx context.Context, audit FileAuditor, dir string, verifyS
 func (t *fileTransfer) ReadAt(p []byte, off int64) (int, error) {
 	n, err := t.rd.ReadAt(p, off)
 	t.bytes.Add(int64(n))
+	t.observeEnd(off + int64(n))
 	if err != nil && !errors.Is(err, io.EOF) {
 		t.failed.Store(true)
 	}
@@ -163,10 +170,22 @@ func (t *fileTransfer) ReadAt(p []byte, off int64) (int, error) {
 func (t *fileTransfer) WriteAt(p []byte, off int64) (int, error) {
 	n, err := t.wr.WriteAt(p, off)
 	t.bytes.Add(int64(n))
+	t.observeEnd(off + int64(n))
 	if err != nil {
 		t.failed.Store(true)
 	}
 	return n, err
+}
+
+// observeEnd tracks the highest offset touched. A resumed or sparse transfer
+// can write a file of size N with fewer than N cumulative bytes, so the
+// completeness check compares the file size against this end, not the total.
+func (t *fileTransfer) observeEnd(end int64) {
+	for cur := t.maxEnd.Load(); end > cur; cur = t.maxEnd.Load() {
+		if t.maxEnd.CompareAndSwap(cur, end) {
+			return
+		}
+	}
 }
 
 // TransferError is called by the request server when the connection ends
@@ -205,7 +224,7 @@ func (t *fileTransfer) finish() error {
 	case statErr != nil:
 		status = "failed"
 		skipped = "无法读取文件"
-	case t.verifySize && info.Size() != bytes:
+	case t.verifySize && info.Size() != t.maxEnd.Load():
 		// A short read/write (for example a local I/O error on the agent
 		// side that still closed the handle) must not look like success.
 		status = "failed"
@@ -344,6 +363,11 @@ func setstat(r *sftp.Request) error {
 		return errors.New("sftp: malformed file attributes")
 	}
 	flags := r.AttrFlags()
+	if !flags.Size && !flags.Permissions && !flags.Acmodtime && !flags.UidGid {
+		// A Setstat with no recognised attribute would otherwise look like a
+		// successful no-op; say so instead.
+		return errors.New("sftp: setstat without attributes")
+	}
 	path := localPath(r.Filepath)
 	if flags.Size {
 		if err := os.Truncate(path, int64(attrs.Size)); err != nil {
@@ -414,7 +438,18 @@ func (localFileSystem) RealPath(p string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return filepath.ToSlash(abs), nil
+	return realPath(abs), nil
+}
+
+// realPath converts a local absolute path to the SFTP form. On Windows a
+// drive path needs a leading slash ("/C:/srv"), because POSIX clients read
+// "C:/srv" as a relative path; UNC paths keep their "//server/share" shape.
+func realPath(local string) string {
+	p := filepath.ToSlash(local)
+	if filepath.Separator == '\\' && len(p) >= 2 && p[1] == ':' {
+		return "/" + p
+	}
+	return p
 }
 
 // fileInfoLister adapts a directory listing to the request server's paged

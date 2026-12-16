@@ -442,14 +442,18 @@ func (h *Handler) handleAuditFrame(sessionID string, p *peer, ctx context.Contex
 		if closed {
 			return
 		}
-		h.ackAudit(p, ctx, kind, rec.ID, "start")
+		if err := h.ackAudit(p, ctx, kind, rec.ID, "start"); err != nil {
+			h.logger.Printf("relay: audit start ack failed for session %s kind %s id %d: %v", Fingerprint(sessionID), kind, rec.ID, err)
+		}
 	case "result":
 		if err := h.finishAuditRecord(sessionID, kind, rec.ID, raw); err != nil {
 			h.logger.Printf("relay: audit result failed for session %s kind %s: %v", Fingerprint(sessionID), kind, err)
 			h.refuseAudit(p, ctx)
 			return
 		}
-		h.ackAudit(p, ctx, kind, rec.ID, "result")
+		if err := h.ackAudit(p, ctx, kind, rec.ID, "result"); err != nil {
+			h.logger.Printf("relay: audit result ack failed for session %s kind %s id %d: %v", Fingerprint(sessionID), kind, rec.ID, err)
+		}
 	}
 }
 
@@ -479,11 +483,40 @@ func (h *Handler) persistAudit(phase auditPhase, kind, sessionID string, raw jso
 	}
 }
 
+// Per-session caps on started-but-unfinished records, so a misbehaving host
+// cannot grow relay bookkeeping without bound. The host enforces the same
+// open-transfer cap before it sends a start, and commands execute serially, so
+// a compliant session never reaches either limit.
+const (
+	maxPendingFilesPerSession    = 64
+	maxPendingCommandsPerSession = 8
+)
+
+// errTooManyPendingRecords refuses a start record once the session has the
+// maximum number of unfinished records.
+var errTooManyPendingRecords = errors.New("在途审计记录过多")
+
 // beginAuditRecord persists a start record and tracks the pending id as one
 // step under auditMu. If the session ended before the record became durable,
 // the start is immediately followed by an unknown result and no ack is sent.
 func (h *Handler) beginAuditRecord(sessionID, kind string, id uint64, raw json.RawMessage) (closed bool, err error) {
 	h.auditMu.Lock()
+	h.mu.Lock()
+	pending := 0
+	for key := range h.pending[sessionID] {
+		if key.kind == kind {
+			pending++
+		}
+	}
+	h.mu.Unlock()
+	limit := maxPendingCommandsPerSession
+	if kind == auditKindFile {
+		limit = maxPendingFilesPerSession
+	}
+	if pending >= limit {
+		h.auditMu.Unlock()
+		return false, errTooManyPendingRecords
+	}
 	if err := h.persistAudit(auditStart, kind, sessionID, raw); err != nil {
 		h.auditMu.Unlock()
 		return false, err
@@ -549,9 +582,14 @@ func (h *Handler) recordUnknown(kind, sessionID string, id uint64) {
 	}
 }
 
-func (h *Handler) ackAudit(p *peer, ctx context.Context, kind string, id uint64, phase string) {
+// ackAudit reports a failed ack write so a full urgent send queue (which ends
+// the connection) is visible in the relay log instead of looking like a
+// silent disconnect. Audit frames are handled serially per session, so at most
+// one ack per session is in flight; the overflow that closes a peer comes from
+// stream or teardown traffic, and the close reason names it.
+func (h *Handler) ackAudit(p *peer, ctx context.Context, kind string, id uint64, phase string) error {
 	ackRaw, _ := json.Marshal(ackPayload{Kind: kind, ID: id, Phase: phase})
-	_ = writePeer(ctx, p, proto.Frame{Type: proto.FrameAck, JSON: ackRaw})
+	return writePeer(ctx, p, proto.Frame{Type: proto.FrameAck, JSON: ackRaw})
 }
 
 func (h *Handler) refuseAudit(p *peer, ctx context.Context) {

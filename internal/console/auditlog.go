@@ -53,6 +53,9 @@ type AuditLog struct {
 	transfers map[string]map[uint64]*FileRecord
 	fileOrder map[string][]uint64
 	sessions  map[string]AuditRecord
+	// closedAt feeds the retention sweep; the store's janitor calls Reclaim.
+	closedAt  map[string]time.Time
+	retention time.Duration
 	logger    *log.Logger
 	// unavailable is set when the last append failed and cleared by the next
 	// successful one, so the console and logs can show a broken trail.
@@ -77,13 +80,91 @@ func OpenAuditLog(path string, st *relay.Store) (*AuditLog, error) {
 		transfers: make(map[string]map[uint64]*FileRecord),
 		fileOrder: make(map[string][]uint64),
 		sessions:  make(map[string]AuditRecord),
+		closedAt:  make(map[string]time.Time),
+		retention: relay.DefaultClosedRetention,
 		logger:    log.Default(),
 	}
 	if err := a.load(path); err != nil {
 		f.Close()
 		return nil, err
 	}
+	a.settleRunning(restartReason)
 	return a, nil
+}
+
+// restartReason is recorded on records and sessions a previous relay process
+// left unsettled (crash, kill, or a shutdown that could not finish its own
+// sweep).
+const restartReason = "relay-restart"
+
+// settleRunning closes the books on records a previous process left running:
+// every unfinished command/file record gets an unknown result and every
+// session that never saw a close event is marked closed. It runs once, right
+// after load, so the audit trail never contains a running record that no
+// future process can finish. A start line whose fsync failed in the previous
+// process is covered too: the line is in the file, load reads it, and the
+// settlement appends its unknown result.
+func (a *AuditLog) settleRunning(reason string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	var failures int
+	for sessionID, ids := range a.order {
+		for _, id := range ids {
+			rec := a.commands[sessionID][id]
+			if rec == nil || rec.Status != "running" {
+				continue
+			}
+			if _, done := a.results[sessionID][id]; done {
+				continue
+			}
+			if err := a.appendLine(auditLine{
+				Kind:      "command-result",
+				SessionID: sessionID,
+				ID:        id,
+				Status:    "unknown",
+				Reason:    reason,
+			}, true); err != nil {
+				failures++
+			}
+		}
+	}
+	for sessionID, ids := range a.fileOrder {
+		for _, id := range ids {
+			rec := a.transfers[sessionID][id]
+			if rec == nil || rec.Status != "running" {
+				continue
+			}
+			line := auditLine{
+				Kind:      "file-result",
+				SessionID: sessionID,
+				ID:        id,
+				Status:    "unknown",
+				Reason:    reason,
+			}
+			line.Dir, line.Path = rec.Dir, rec.Path
+			if err := a.appendLine(line, true); err != nil {
+				failures++
+			}
+		}
+	}
+	for sessionID, rec := range a.sessions {
+		if rec.State == relay.StateClosed {
+			continue
+		}
+		if err := a.appendLine(auditLine{
+			Kind:      "session",
+			SessionID: sessionID,
+			Hostname:  rec.Hostname,
+			State:     string(relay.StateClosed),
+			Event:     "closed",
+			Reason:    reason,
+		}, true); err != nil {
+			failures++
+		}
+	}
+	if failures > 0 {
+		a.logger.Printf("console: audit restart settlement left %d records unwritten", failures)
+	}
 }
 
 // SetStore attaches the live store used to merge current session state into
@@ -173,7 +254,10 @@ func (a *AuditLog) apply(line auditLine) {
 		}
 		rec := a.transfers[line.SessionID][line.ID]
 		if rec == nil {
-			rec = &FileRecord{SessionID: line.SessionID, ID: line.ID, At: line.TS}
+			// A result line can be loaded before its start (for example after
+			// an out-of-order merge); keep the direction and path it carries so
+			// the record stays reconcilable on its own.
+			rec = &FileRecord{SessionID: line.SessionID, ID: line.ID, Dir: line.Dir, Path: line.Path, At: line.TS}
 			a.transfers[line.SessionID][line.ID] = rec
 			a.fileOrder[line.SessionID] = append(a.fileOrder[line.SessionID], line.ID)
 		}
@@ -197,6 +281,9 @@ func (a *AuditLog) apply(line auditLine) {
 		if line.Reason != "" {
 			rec.ClosedAt = line.TS
 			rec.CloseReason = line.Reason
+			if at, err := time.Parse(time.RFC3339, line.TS); err == nil {
+				a.closedAt[line.SessionID] = at
+			}
 		}
 		a.sessions[line.SessionID] = rec
 	case "console":
@@ -427,6 +514,29 @@ func (a *AuditLog) AuditUnavailable() bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return a.unavailable
+}
+
+// Reclaim drops the per-session command and transfer tables once the session
+// has been closed for the audit retention window (the same window the store
+// uses to drop closed sessions). Session rows go too; the JSONL remains the
+// historical record. It is wired to the store janitor, which supplies the
+// injected clock.
+func (a *AuditLog) Reclaim(now time.Time) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for id, closed := range a.closedAt {
+		if now.Sub(closed) < a.retention {
+			continue
+		}
+		delete(a.commands, id)
+		delete(a.order, id)
+		delete(a.starts, id)
+		delete(a.results, id)
+		delete(a.transfers, id)
+		delete(a.fileOrder, id)
+		delete(a.sessions, id)
+		delete(a.closedAt, id)
+	}
 }
 
 // Sessions returns persisted session records merged with live store state.

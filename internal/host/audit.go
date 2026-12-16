@@ -85,7 +85,8 @@ type auditGate struct {
 	// onPause surfaces audit timeouts and hard pauses to the local UI/log.
 	onPause func(reason string)
 
-	fileSeq atomic.Uint64
+	fileSeq       atomic.Uint64
+	openTransfers atomic.Int64
 }
 
 func newAuditGate(conn *Conn, timeout time.Duration) *auditGate {
@@ -180,6 +181,16 @@ func (g *auditGate) abort(kind string, id uint64) {
 	}
 }
 
+// abortResult drops a result wait whose session context ended. The session is
+// gone, so there is nothing left to pause; the point is to return promptly so
+// the subsystem can finish.
+func (g *auditGate) abortResult(kind string, id uint64) {
+	g.mu.Lock()
+	delete(g.pendingResults, ackKey{kind, id})
+	g.paused = true
+	g.mu.Unlock()
+}
+
 // hardPause stops all further commands and file transfers for the rest of
 // the session.
 func (g *auditGate) hardPause(kind string, id uint64) {
@@ -243,13 +254,13 @@ func (g *auditGate) RunAcks(ctx context.Context) {
 
 // result sends the command result record and waits for the relay to confirm
 // it is durable. The next command is not accepted until that ack arrives; a
-// write failure or a missing ack pauses the gate.
-func (g *auditGate) result(id uint64, exit int) bool {
+// write failure, a missing ack, or the session ending pauses the gate.
+func (g *auditGate) result(ctx context.Context, id uint64, exit int) bool {
 	payload, _ := json.Marshal(auditFrame{Kind: auditKindCommand, Phase: "result", ID: id, Exit: exit})
-	return g.resultKind(auditKindCommand, id, payload)
+	return g.resultKind(ctx, auditKindCommand, id, payload)
 }
 
-func (g *auditGate) resultKind(kind string, id uint64, payload []byte) bool {
+func (g *auditGate) resultKind(ctx context.Context, kind string, id uint64, payload []byte) bool {
 	key := ackKey{kind, id}
 	g.mu.Lock()
 	ch := make(chan struct{}, 1)
@@ -258,8 +269,8 @@ func (g *auditGate) resultKind(kind string, id uint64, payload []byte) bool {
 
 	written := false
 	for attempt := 0; attempt < 2; attempt++ {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		err := g.conn.SendControl(ctx, proto.Frame{Type: proto.FrameCmd, JSON: payload})
+		sendCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		err := g.conn.SendControl(sendCtx, proto.Frame{Type: proto.FrameCmd, JSON: payload})
 		cancel()
 		if err == nil {
 			written = true
@@ -276,6 +287,9 @@ func (g *auditGate) resultKind(kind string, id uint64, payload []byte) bool {
 	select {
 	case <-ch:
 		return true
+	case <-ctx.Done():
+		g.abortResult(kind, id)
+		return false
 	case <-g.conn.AuditSeen():
 		g.hardPause(kind, id)
 		return false
@@ -285,10 +299,23 @@ func (g *auditGate) resultKind(kind string, id uint64, payload []byte) bool {
 	}
 }
 
+// MaxOpenFileTransfers bounds how many audited file handles one session may
+// hold at once, so an approved operator cannot exhaust the relay's audit
+// bookkeeping or the host's file descriptors in one burst. It is a variable so
+// tests can exercise the limit without 65 concurrent transfers.
+var MaxOpenFileTransfers int64 = 64
+
+// errTooManyTransfers refuses a new transfer when the session already holds
+// the maximum number of audited handles.
+var errTooManyTransfers = errors.New("并发文件传输过多")
+
 // BeginFile records a file transfer start and returns its per-session id once
 // the record is durable. The transfer must not touch file data before this
 // returns nil.
 func (g *auditGate) BeginFile(ctx context.Context, dir, path string) (uint64, error) {
+	if !g.acquireTransferSlot() {
+		return 0, errTooManyTransfers
+	}
 	id := g.fileSeq.Add(1)
 	payload, _ := json.Marshal(auditFrame{
 		Kind:  auditKindFile,
@@ -298,15 +325,31 @@ func (g *auditGate) BeginFile(ctx context.Context, dir, path string) (uint64, er
 		Path:  path,
 	})
 	if err := g.beginKind(ctx, auditKindFile, id, payload); err != nil {
+		g.releaseTransferSlot()
 		return 0, err
 	}
 	return id, nil
 }
 
+func (g *auditGate) acquireTransferSlot() bool {
+	if g.openTransfers.Add(1) <= MaxOpenFileTransfers {
+		return true
+	}
+	g.openTransfers.Add(-1)
+	return false
+}
+
+func (g *auditGate) releaseTransferSlot() {
+	if g.openTransfers.Add(-1) < 0 {
+		g.openTransfers.Store(0)
+	}
+}
+
 // FinishFile records a file transfer result and waits for the relay ack. A
 // false return means the result is not durable: the transfer must report an
 // error and the gate stays paused.
-func (g *auditGate) FinishFile(_ context.Context, id uint64, dir, path string, bytes int64, sha256sum, shaSkipped, status string) bool {
+func (g *auditGate) FinishFile(ctx context.Context, id uint64, dir, path string, bytes int64, sha256sum, shaSkipped, status string) bool {
+	g.releaseTransferSlot()
 	payload, _ := json.Marshal(auditFrame{
 		Kind:          auditKindFile,
 		Phase:         "result",
@@ -318,7 +361,7 @@ func (g *auditGate) FinishFile(_ context.Context, id uint64, dir, path string, b
 		SHA256Skipped: shaSkipped,
 		Status:        status,
 	})
-	return g.resultKind(auditKindFile, id, payload)
+	return g.resultKind(ctx, auditKindFile, id, payload)
 }
 
 var _ FileAuditor = (*auditGate)(nil)

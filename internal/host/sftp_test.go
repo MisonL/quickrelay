@@ -657,3 +657,95 @@ func TestTransferFinishesOnLocalPathNotAuditPath(t *testing.T) {
 		t.Fatalf("audit path = %q, want the remote SFTP path %q", record.Path, remote)
 	}
 }
+
+// TestRealPathKeepsPOSIXShape checks the non-Windows half of realPath: an
+// absolute local path is already a valid SFTP path.
+func TestRealPathKeepsPOSIXShape(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows covered by TestWindowsRealPathDrivePrefix")
+	}
+	dir := t.TempDir()
+	got, err := localFileSystem{}.RealPath(dir)
+	if err != nil {
+		t.Fatalf("RealPath: %v", err)
+	}
+	if got != filepath.ToSlash(dir) {
+		t.Fatalf("RealPath(%q) = %q, want %q", dir, got, filepath.ToSlash(dir))
+	}
+}
+
+// TestTransferSizeCheckUsesMaxOffset covers a resumed or sparse upload: the
+// client writes only the tail of an existing file, so cumulative bytes are
+// smaller than the file and a byte-total comparison would report failure.
+func TestTransferSizeCheckUsesMaxOffset(t *testing.T) {
+	local := filepath.Join(t.TempDir(), "resumed.bin")
+	if err := os.WriteFile(local, make([]byte, 100), 0o644); err != nil {
+		t.Fatalf("write file: %v", err)
+	}
+	f, err := os.OpenFile(local, os.O_WRONLY, 0o644)
+	if err != nil {
+		t.Fatalf("open file: %v", err)
+	}
+	auditor := &stubAuditor{}
+	tr := newFileTransfer(context.Background(), auditor, "push", true, filepath.ToSlash(local), local, 1, f, nil)
+	if _, err := tr.WriteAt([]byte("0123456789"), 90); err != nil {
+		t.Fatalf("WriteAt tail: %v", err)
+	}
+	if err := tr.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if len(auditor.finished) != 1 {
+		t.Fatalf("finished records = %+v", auditor.finished)
+	}
+	if got := auditor.finished[0]; got.Status != "completed" || got.Bytes != 10 {
+		t.Fatalf("resumed result = %+v, want completed with 10 bytes", got)
+	}
+}
+
+// TestTransferShortWriteStillFails keeps the short-write guard honest: when
+// the highest offset written is below the file size, the result is failed.
+func TestTransferShortWriteStillFails(t *testing.T) {
+	local := filepath.Join(t.TempDir(), "short.bin")
+	if err := os.WriteFile(local, make([]byte, 100), 0o644); err != nil {
+		t.Fatalf("write file: %v", err)
+	}
+	f, err := os.OpenFile(local, os.O_WRONLY, 0o644)
+	if err != nil {
+		t.Fatalf("open file: %v", err)
+	}
+	auditor := &stubAuditor{}
+	tr := newFileTransfer(context.Background(), auditor, "push", true, filepath.ToSlash(local), local, 1, f, nil)
+	if _, err := tr.WriteAt(make([]byte, 50), 0); err != nil {
+		t.Fatalf("WriteAt: %v", err)
+	}
+	if err := tr.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if got := auditor.finished[0]; got.Status != "failed" {
+		t.Fatalf("short write status = %q, want failed", got.Status)
+	}
+}
+
+// TestSetstatWithoutAttributesReturnsError covers the malformed Setstat path:
+// a request with no attributes must fail with a clear error instead of a
+// silent success.
+func TestSetstatWithoutAttributesReturnsError(t *testing.T) {
+	err := setstat(&sftp.Request{Method: "Setstat", Filepath: filepath.Join(t.TempDir(), "x"), Attrs: []byte{0x01}})
+	if err == nil || !strings.Contains(err.Error(), "without attributes") {
+		t.Fatalf("setstat without attributes = %v, want an explicit attributes error", err)
+	}
+}
+
+// TestBeginTransferSurfacesOpenLimitError checks that the per-session open
+// cap reaches the operator as its own error instead of being flattened into
+// "audit channel unavailable".
+func TestBeginTransferSurfacesOpenLimitError(t *testing.T) {
+	h := &transferHandler{ctx: context.Background(), audit: &stubAuditor{beginErr: errTooManyTransfers}, fs: localFileSystem{}}
+	_, err := h.begin("push", true, sftp.NewRequest("Put", "/srv/nope.bin"), func() (io.WriterAt, io.ReaderAt, error) {
+		t.Fatal("open ran for a refused transfer")
+		return nil, nil, nil
+	})
+	if !errors.Is(err, errTooManyTransfers) {
+		t.Fatalf("begin error = %v, want errTooManyTransfers", err)
+	}
+}

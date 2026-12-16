@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -1193,6 +1194,32 @@ func TestAuditStartPersistedDuringCloseIsMarkedUnknown(t *testing.T) {
 // the same step and is never acked, so a host cannot begin a transfer that no
 // later sweep will finish. The peer stays readable, so a start ack is directly
 // observable; there is no host connection to rescue the record either.
+// newTestPeer wires a peer to a WebSocket client that stays readable, so
+// relay-side writes are observable without a real host session.
+func newTestPeer(t *testing.T) (wsPair, *peer) {
+	t.Helper()
+	relayCh := make(chan *websocket.Conn, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ws, err := defaultUpgrader(w, r)
+		if err != nil {
+			return
+		}
+		relayCh <- ws
+	}))
+	t.Cleanup(srv.Close)
+	client := dialWS(t, wsURL(srv, "/peer"))
+	t.Cleanup(client.close)
+	var relayWS *websocket.Conn
+	select {
+	case relayWS = <-relayCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("peer websocket was not upgraded")
+	}
+	fc := proto.NewFrameConn(relayWS)
+	t.Cleanup(func() { _ = fc.Close("test") })
+	return client, newPeer("test-peer", fc, proto.NewDispatch(fc))
+}
+
 func TestAuditStartAfterSessionCloseIsUnknownWithoutAck(t *testing.T) {
 	st := NewStore(Config{
 		SessionTTL:    time.Minute,
@@ -1212,27 +1239,7 @@ func TestAuditStartAfterSessionCloseIsUnknownWithoutAck(t *testing.T) {
 		t.Fatalf("Close: %v", err)
 	}
 
-	// Peer that stays readable so a start ack is observable.
-	relayCh := make(chan *websocket.Conn, 1)
-	peerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		ws, err := defaultUpgrader(w, r)
-		if err != nil {
-			return
-		}
-		relayCh <- ws
-	}))
-	t.Cleanup(peerSrv.Close)
-	client := dialWS(t, wsURL(peerSrv, "/peer"))
-	t.Cleanup(client.close)
-	var relayWS *websocket.Conn
-	select {
-	case relayWS = <-relayCh:
-	case <-time.After(3 * time.Second):
-		t.Fatal("peer websocket was not upgraded")
-	}
-	fc := proto.NewFrameConn(relayWS)
-	t.Cleanup(func() { _ = fc.Close("test") })
-	p := newPeer("test-peer", fc, proto.NewDispatch(fc))
+	client, p := newTestPeer(t)
 
 	raw, err := json.Marshal(auditPayload{Kind: auditKindFile, Phase: "start", ID: 9, Dir: "push", Path: "/srv/closed.bin"})
 	if err != nil {
@@ -1250,5 +1257,89 @@ func TestAuditStartAfterSessionCloseIsUnknownWithoutAck(t *testing.T) {
 	defer cancel()
 	if f, err := client.dispatch.ReadControl(ctx); err == nil {
 		t.Fatalf("closed session still acked the start: %+v", f)
+	}
+}
+
+// TestAuditAckFailureIsVisibleInLog covers the choice for a full urgent send
+// queue: the ack cannot be dropped silently, so a failed write is logged with
+// the session fingerprint and the frame identity instead of looking like an
+// unexplained disconnect.
+func TestAuditAckFailureIsVisibleInLog(t *testing.T) {
+	st := NewStore(Config{
+		SessionTTL:    time.Minute,
+		TokenTTL:      time.Minute,
+		ExternalURL:   "https://relay.example.test",
+		RegisterBurst: 100,
+	})
+	t.Cleanup(st.Stop)
+	audit := &fakeAudit{}
+	h, _ := newHandler(st, HandlerConfig{Audit: audit})
+	var logs bytes.Buffer
+	h.logger = log.New(&logs, "", 0)
+
+	sess, err := st.Register(HostInfo{Hostname: "PC-TEST", OS: "windows", Arch: "amd64", Version: "test", HostPubkey: wsHostPubkey})
+	if err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	_, p := newTestPeer(t)
+	_ = p.dispatch.Close()
+
+	raw, err := json.Marshal(auditPayload{Kind: auditKindFile, Phase: "start", ID: 4, Dir: "push", Path: "/srv/x.bin"})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	h.handleAuditFrame(sess.ID, p, context.Background(), raw)
+
+	if !strings.Contains(logs.String(), "audit start ack failed") {
+		t.Fatalf("failed ack was not logged: %q", logs.String())
+	}
+	if starts, _ := audit.fileCounts(); starts != 1 {
+		t.Fatalf("start records = %d, want 1", starts)
+	}
+}
+
+// TestAuditStartRefusedWhenPendingLimitReached covers the per-session pending
+// cap: once a session has the maximum outstanding starts, a new start is
+// refused before it is persisted, and the refusal reaches the host as an
+// audit error instead of being silently dropped.
+func TestAuditStartRefusedWhenPendingLimitReached(t *testing.T) {
+	st := NewStore(Config{
+		SessionTTL:    time.Minute,
+		TokenTTL:      time.Minute,
+		ExternalURL:   "https://relay.example.test",
+		RegisterBurst: 100,
+	})
+	t.Cleanup(st.Stop)
+	audit := &fakeAudit{}
+	h, _ := newHandler(st, HandlerConfig{Audit: audit})
+	sess, err := st.Register(HostInfo{Hostname: "PC-TEST", OS: "windows", Arch: "amd64", Version: "test", HostPubkey: wsHostPubkey})
+	if err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	h.mu.Lock()
+	h.pending[sess.ID] = make(map[pendingKey]struct{}, maxPendingFilesPerSession)
+	for i := 0; i < maxPendingFilesPerSession; i++ {
+		h.pending[sess.ID][pendingKey{kind: auditKindFile, id: uint64(1000 + i)}] = struct{}{}
+	}
+	h.mu.Unlock()
+
+	client, p := newTestPeer(t)
+	raw, err := json.Marshal(auditPayload{Kind: auditKindFile, Phase: "start", ID: 1, Dir: "push", Path: "/srv/one-too-many.bin"})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	h.handleAuditFrame(sess.ID, p, context.Background(), raw)
+
+	if starts, _ := audit.fileCounts(); starts != 0 {
+		t.Fatalf("refused start was persisted (%d records)", starts)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	f, err := client.dispatch.ReadControl(ctx)
+	if err != nil {
+		t.Fatalf("host did not receive the refusal: %v", err)
+	}
+	if f.Type != proto.FrameCmdError {
+		t.Fatalf("refusal frame = %q, want %q", f.Type, proto.FrameCmdError)
 	}
 }

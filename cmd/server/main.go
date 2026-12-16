@@ -68,6 +68,9 @@ func main() {
 		OnSessionEvent: audit.OnSessionEvent,
 	})
 	audit.SetStore(st)
+	// The store's janitor also drives the audit retention sweep, so per-session
+	// command and transfer tables stop growing with closed sessions.
+	st.AddJanitor(audit.Reclaim)
 	defer st.Stop()
 	defer audit.Close()
 
@@ -106,9 +109,36 @@ func main() {
 	}()
 
 	<-ctx.Done()
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	shutdown(context.Background(), server, st, "relay-shutdown")
+}
+
+// shutdown settles live sessions before the HTTP server stops: every open
+// session is closed with the shutdown reason, which makes the relay record
+// unfinished commands and transfers as unknown and closes both peers. Without
+// this, a SIGTERM would leave "running" records for the next process to guess
+// about. The 5s deadline bounds a wedged peer; the store stays readable until
+// Stop.
+func shutdown(ctx context.Context, server *http.Server, st *relay.Store, reason string) {
+	// Closing peers first lets Shutdown finish instead of waiting out its
+	// deadline on long-lived WebSocket handlers.
+	closeSessions(st, reason)
+	shutdownCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	_ = server.Shutdown(shutdownCtx)
+	// A host may have re-registered between the first sweep and the listener
+	// closing; sweep again so nothing is left running for the next process.
+	closeSessions(st, reason)
+}
+
+// closeSessions closes every session that is not already closed. Closing is
+// idempotent, so already-closed sessions are skipped but harmless.
+func closeSessions(st *relay.Store, reason string) {
+	for _, sess := range st.All() {
+		if sess.State == relay.StateClosed {
+			continue
+		}
+		_ = st.Close(sess.ID, reason)
+	}
 }
 
 func envOr(key, fallback string) string {

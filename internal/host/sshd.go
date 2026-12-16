@@ -527,7 +527,7 @@ func (s *sshService) handleShellRequest(enc *jsonLineWriter, req shellRequest, s
 	}
 	s.completeRequest(rec, exit, errText)
 	if s.ctx.Err() == nil && !s.isDead() {
-		s.audit.result(req.ID, exit)
+		s.audit.result(s.ctx, req.ID, exit)
 	}
 }
 

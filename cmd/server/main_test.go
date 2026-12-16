@@ -1,9 +1,18 @@
 package main
 
 import (
+	"context"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
+	"time"
+
+	"github.com/MisonL/quickrelay/internal/console"
+	"github.com/MisonL/quickrelay/internal/relay"
 )
 
 func TestRootRejectsRawDownloadTraversal(t *testing.T) {
@@ -93,4 +102,85 @@ func TestRootRoutesValidPaths(t *testing.T) {
 	if !wsHit {
 		t.Fatal("ws route did not reach the websocket handler")
 	}
+}
+
+// TestShutdownClosesSessionsAndStopsServer covers the SIGTERM path without
+// starting a real process: shutdown must close every live session with the
+// shutdown reason (which settles in-flight audit records) before the HTTP
+// server stops accepting.
+func TestShutdownClosesSessionsAndStopsServer(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.jsonl")
+	audit, err := console.OpenAuditLog(path, nil)
+	if err != nil {
+		t.Fatalf("open audit: %v", err)
+	}
+	defer audit.Close()
+	st := relay.NewStore(relay.Config{
+		SessionTTL:     time.Minute,
+		TokenTTL:       time.Minute,
+		ExternalURL:    "https://relay.example.test",
+		OnSessionEvent: audit.OnSessionEvent,
+	})
+	defer st.Stop()
+	audit.SetStore(st)
+
+	sess, err := st.Register(relay.HostInfo{Hostname: "PC-TEST", OS: "windows", Arch: "amd64", Version: "test", HostPubkey: "ssh-ed25519 AAAA host"})
+	if err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})}
+	go func() { _ = srv.Serve(ln) }()
+	addr := ln.Addr().String()
+
+	client := &http.Client{Timeout: time.Second}
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		resp, err := client.Get("http://" + addr)
+		if err == nil {
+			resp.Body.Close()
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("test server never served: %v", err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	shutdown(context.Background(), srv, st, "relay-shutdown")
+
+	got, ok := st.Get(sess.ID)
+	if !ok || got.State != relay.StateClosed {
+		t.Fatalf("session after shutdown = %+v (found %v), want closed", got, ok)
+	}
+	if got.CloseReason != "relay-shutdown" {
+		t.Fatalf("close reason = %q, want relay-shutdown", got.CloseReason)
+	}
+	if _, err := client.Get("http://" + addr); err == nil {
+		t.Fatal("HTTP server still accepts connections after shutdown")
+	}
+	// Tolerate a lazily reaped session's close event racing the read.
+	deadline = time.Now().Add(2 * time.Second)
+	for {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("read audit: %v", err)
+		}
+		if strings.Contains(string(raw), `"reason":"relay-shutdown"`) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("audit log lacks the relay-shutdown close record")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// A second call is harmless and does not change the recorded reason.
+	shutdown(context.Background(), srv, st, "relay-shutdown")
 }

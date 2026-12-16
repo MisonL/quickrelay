@@ -42,7 +42,7 @@ flowchart LR
 - relay 与 Web 控制台是同一个进程，只监听明文 HTTP/WS，TLS 交给边缘终结，因此 Docker 自托管和免费 PaaS 都能部署。
 - host 在用户机内嵌 SSH server，通道内是管理员 shell；SSH 载荷在正常转发时端到端加密，relay 只做字节桥接，不解析命令内容。host 与 agent 各生成临时 ed25519 密钥：host 公钥在注册时绑定会话，agent 通过 `ready` 帧拿到并严格执行 HostKeyCallback，不匹配就不打开命令通道。
 - 授权链路：控制台管理员口令 -> 输入配对码批准 -> 一次性远程链接（短期 token，走首帧提交）-> Agent 零密钥接入。
-- 审计落在服务端 `data/audit.jsonl`（会话事件、控制台操作、命令 start/result、文件传输 start/result），写盘并 fsync 后才回 ack；未确认时 host 暂停执行命令与文件传输，断线中断的记录记为「结果未知」。文件传输记录方向（push/pull，读写句柄记 rw）、远端路径、字节数、sha256（超过 256 MiB 不计算并注明原因）与状态，不记录文件内容和 Agent 本地路径；SFTP 的 mkdir/rename/stat/list 不审计（已知边界）。控制台审计页按会话展示命令与文件传输表格。用户机本地零残留。
+- 审计落在服务端 `data/audit.jsonl`（会话事件、控制台操作、命令 start/result、文件传输 start/result），写盘并 fsync 后才回 ack；未确认时 host 暂停执行命令与文件传输，断线中断的记录记为「结果未知」。relay 正常停机时按 `relay-shutdown` 关闭全部会话，重启时把上一进程遗留的 running 记录结算为 unknown、未关闭会话记 `relay-restart`。文件传输记录方向（push/pull，读写句柄记 rw）、远端路径、字节数、sha256（超过 256 MiB 不计算并注明原因）与状态，不记录文件内容和 Agent 本地路径；SFTP 的 mkdir/rename/stat/list 不审计（已知边界）。控制台审计页按会话展示命令与文件传输表格。用户机本地零残留。
 
 ## 配置
 
@@ -83,6 +83,7 @@ Agent（`cmd/agent`）：`agent connect <远程链接> [--fresh]`，链接只在
 - 域名与证书：`docs/deploy-domain.md`（Cloudflare、阿里云 DNS、DNSPod，任意可解析域名均可）
 - 威胁模型：`docs/threat-model.md`
 - 设计与实施记录：`docs/2026-12-15-remote-ops-tunnel-design.md`、`docs/2026-12-15-remote-ops-tunnel-plan.md`
+- 升级顺序：先升 relay，再升 host。旧 relay 会把新 host 的文件审计帧当命令记录（且 ack 不带 kind，文件传输会被暂停），两者不要混跑；当前协议不做能力协商。
 
 局域网部署可以省略 TLS 边缘，直接用 `--external-url http://<内网地址>:8080` 对接明文 HTTP；此时控制台 cookie 不设 Secure（仅 `https://` 外部地址才设），登录后能正常进入控制台。**HTTP（无 TLS）形态仅建议内网使用，控制台口令与数据明文过网。**
 

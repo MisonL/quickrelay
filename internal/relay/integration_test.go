@@ -414,3 +414,30 @@ func TestEndToEndQuitRecordsAgentQuit(t *testing.T) {
 	}
 	t.Fatal("session was not closed with agent-quit after the REPL quit")
 }
+
+// TestEndToEndEOFRecordsAgentQuit covers a REPL that ends by closing its
+// input (EOF) rather than typing quit: the bye frame must still name the
+// close reason, unlike a dropped connection which records agent-lost.
+func TestEndToEndEOFRecordsAgentQuit(t *testing.T) {
+	rig := startFullChain(t, chainOptions{})
+	link := rig.approve(t)
+	sess := rig.connectAgent(t, link)
+
+	var out bytes.Buffer
+	if err := sess.Run(strings.NewReader(""), &out); err != nil {
+		t.Fatalf("Run EOF: %v", err)
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		got, ok := rig.store.Get(rig.host.SessionID())
+		if ok && got.State == relay.StateClosed {
+			if got.CloseReason != "agent-quit" {
+				t.Fatalf("close reason = %q, want agent-quit", got.CloseReason)
+			}
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("session was not closed with agent-quit after the REPL EOF")
+}

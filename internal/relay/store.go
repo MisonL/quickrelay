@@ -540,7 +540,10 @@ func (s *Store) Close(id, reason string) error {
 	s.mu.Unlock()
 
 	if cb != nil {
-		go cb(*cp, "closed")
+		// Synchronous: the durable close record is part of the close, so a
+		// shutdown that closes sessions before closing the audit file cannot
+		// lose the reason to scheduling.
+		cb(*cp, "closed")
 	}
 	for _, fn := range subs {
 		go fn(id, reason)

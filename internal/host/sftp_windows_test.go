@@ -47,3 +47,26 @@ func TestSFTPWindowsDrivePathTransfer(t *testing.T) {
 		}
 	}
 }
+
+// TestWindowsRealPathDrivePrefix pins the SFTP form of a Windows real path: a
+// POSIX client treats "C:/srv" as relative, so the drive prefix needs a
+// leading slash.
+func TestWindowsRealPathDrivePrefix(t *testing.T) {
+	cases := []struct{ in, want string }{
+		{`C:\srv\data`, "/C:/srv/data"},
+		{`D:\`, "/D:/"},
+		{`\\server\share\file.txt`, "//server/share/file.txt"},
+	}
+	for _, c := range cases {
+		if got := realPath(c.in); got != c.want {
+			t.Errorf("realPath(%q) = %q, want %q", c.in, got, c.want)
+		}
+	}
+	got, err := localFileSystem{}.RealPath(`C:\srv\data`)
+	if err != nil {
+		t.Fatalf("RealPath: %v", err)
+	}
+	if got != "/C:/srv/data" {
+		t.Fatalf("RealPath = %q, want /C:/srv/data", got)
+	}
+}

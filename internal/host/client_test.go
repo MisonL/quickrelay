@@ -285,3 +285,55 @@ func TestConnectUsesBakedServerURL(t *testing.T) {
 		t.Fatal("baked-server connection has no pairing code")
 	}
 }
+
+// TestQueueAckAppliesBackpressure covers a full ack buffer: an acknowledgement
+// must wait for room instead of being dropped, because a dropped start/result
+// ack would pause the session for a reason the relay never caused.
+func TestQueueAckAppliesBackpressure(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	conn := &Conn{acks: make(chan Ack, 1), ctx: ctx}
+
+	conn.queueAck(Ack{Kind: "file", ID: 1, Phase: "start"})
+	delivered := make(chan struct{})
+	go func() {
+		conn.queueAck(Ack{Kind: "file", ID: 2, Phase: "result"})
+		close(delivered)
+	}()
+	select {
+	case <-delivered:
+		t.Fatal("second ack was not blocked by the full buffer")
+	case <-time.After(50 * time.Millisecond):
+	}
+	if got := <-conn.acks; got.ID != 1 {
+		t.Fatalf("first buffered ack = %+v", got)
+	}
+	select {
+	case <-delivered:
+	case <-time.After(time.Second):
+		t.Fatal("blocked ack was not released after room appeared")
+	}
+	if got := <-conn.acks; got.ID != 2 {
+		t.Fatalf("second buffered ack = %+v", got)
+	}
+}
+
+// TestQueueAckUnblocksWhenSessionEnds keeps a dead session from wedging the
+// frame reader on a full ack buffer.
+func TestQueueAckUnblocksWhenSessionEnds(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	conn := &Conn{acks: make(chan Ack, 1), ctx: ctx}
+	conn.queueAck(Ack{ID: 1})
+
+	done := make(chan struct{})
+	go func() {
+		conn.queueAck(Ack{ID: 2})
+		close(done)
+	}()
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("queueAck stayed blocked after the connection context ended")
+	}
+}

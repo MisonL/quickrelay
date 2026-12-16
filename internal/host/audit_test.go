@@ -94,7 +94,7 @@ func TestAuditGateWaitsForAckBeforeExecution(t *testing.T) {
 		}
 	}
 	resultDone := make(chan bool, 1)
-	go func() { resultDone <- gate.result(7, 0) }()
+	go func() { resultDone <- gate.result(context.Background(), 7, 0) }()
 	deadline = time.Now().Add(time.Second)
 	for len(fc.snapshot()) < 2 && time.Now().Before(deadline) {
 		time.Sleep(time.Millisecond)
@@ -171,7 +171,7 @@ func TestAuditResultRetriesOnce(t *testing.T) {
 	gate := newAuditGate(conn, time.Second)
 
 	done := make(chan bool, 1)
-	go func() { done <- gate.result(9, 4) }()
+	go func() { done <- gate.result(context.Background(), 9, 4) }()
 	deadline := time.Now().Add(time.Second)
 	for len(fc.snapshot()) == 0 && time.Now().Before(deadline) {
 		time.Sleep(time.Millisecond)
@@ -272,7 +272,7 @@ func TestAuditResultBackpressure(t *testing.T) {
 	}
 
 	resultDone := make(chan bool, 1)
-	go func() { resultDone <- gate.result(1, 0) }()
+	go func() { resultDone <- gate.result(context.Background(), 1, 0) }()
 	deadline = time.Now().Add(time.Second)
 	for len(fc.snapshot()) < 2 && time.Now().Before(deadline) {
 		time.Sleep(time.Millisecond)
@@ -301,7 +301,7 @@ func TestAuditResultWriteFailurePauses(t *testing.T) {
 	fc.failWrites = 2 // both result write attempts fail
 	gate := newAuditGate(conn, time.Second)
 
-	if gate.result(9, 0) {
+	if gate.result(context.Background(), 9, 0) {
 		t.Fatal("result reported success although every write failed")
 	}
 	if !gate.paused || !gate.hardPaused {
@@ -338,7 +338,7 @@ func TestAuditGateSurfacesTimeouts(t *testing.T) {
 		notices = append(notices, reason)
 		mu.Unlock()
 	}
-	if gate2.result(2, 0) {
+	if gate2.result(context.Background(), 2, 0) {
 		t.Fatal("result succeeded without a relay ack")
 	}
 	mu.Lock()
@@ -449,7 +449,7 @@ func TestAuditGateDistinguishesBackpressureFromUnavailable(t *testing.T) {
 	// Block a result to hold the gate in the "previous result unconfirmed"
 	// state, then both commands and transfers must name backpressure.
 	resultDone := make(chan bool, 1)
-	go func() { resultDone <- gate.result(1, 0) }()
+	go func() { resultDone <- gate.result(context.Background(), 1, 0) }()
 	deadline := time.Now().Add(time.Second)
 	for len(fc.snapshot()) == 0 && time.Now().Before(deadline) {
 		time.Sleep(time.Millisecond)
@@ -501,5 +501,59 @@ func TestAuditFileAckIsNotReleasedByCommandAck(t *testing.T) {
 	gate.ack(auditKindFile, 1, "result")
 	if ok := <-finished; !ok {
 		t.Fatal("file result was not acknowledged by its own ack")
+	}
+}
+
+// TestAuditResultReturnsPromptlyWhenSessionEnds checks that a result wait
+// gives up as soon as the session context ends instead of sitting out the
+// full ack timeout, so Serve can finish.
+func TestAuditResultReturnsPromptlyWhenSessionEnds(t *testing.T) {
+	conn, fc := newAuditTestConn()
+	gate := newAuditGate(conn, 30*time.Second)
+	ctx, cancel := context.WithCancel(context.Background())
+
+	done := make(chan bool, 1)
+	go func() { done <- gate.result(ctx, 3, 0) }()
+
+	deadline := time.Now().Add(time.Second)
+	for len(fc.snapshot()) == 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if len(fc.snapshot()) == 0 {
+		t.Fatal("result frame was not sent")
+	}
+	cancel()
+	select {
+	case ok := <-done:
+		if ok {
+			t.Fatal("result reported success without an ack")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("result waited for the ack timeout after the session context ended")
+	}
+}
+
+// TestAuditGateLimitsOpenFileTransfers pins the per-session cap that stops one
+// approved operator from exhausting audit bookkeeping and host file
+// descriptors.
+func TestAuditGateLimitsOpenFileTransfers(t *testing.T) {
+	old := MaxOpenFileTransfers
+	MaxOpenFileTransfers = 2
+	t.Cleanup(func() { MaxOpenFileTransfers = old })
+
+	conn, _ := newAuditTestConn()
+	gate := newAuditGate(conn, time.Second)
+	if !gate.acquireTransferSlot() || !gate.acquireTransferSlot() {
+		t.Fatal("slots under the limit were refused")
+	}
+	if gate.acquireTransferSlot() {
+		t.Fatal("a slot above the limit was granted")
+	}
+	if got := gate.openTransfers.Load(); got != 2 {
+		t.Fatalf("open transfers = %d, want 2 after the refused attempt", got)
+	}
+	gate.releaseTransferSlot()
+	if !gate.acquireTransferSlot() {
+		t.Fatal("released slot was not reusable")
 	}
 }
