@@ -805,3 +805,73 @@ func TestWaitCloseSubscribersWaitsForConcurrentClose(t *testing.T) {
 		t.Fatalf("late close did not run its subscriber inline before returning (finished %d -> %d)", before, got)
 	}
 }
+
+// TestWaitCloseSubscribersCoversCloseBeforeSubscriberSpawn covers the window
+// where Close has already marked the session closed and is blocked in the
+// synchronous OnSessionEvent (the durable close record fsync), before its
+// teardown subscriber is dispatched. The drain slot must be reserved at the
+// state change, so a concurrent WaitCloseSubscribers still counts this Close
+// and cannot return (letting shutdown close the audit file) before the
+// teardown ran.
+func TestWaitCloseSubscribersCoversCloseBeforeSubscriberSpawn(t *testing.T) {
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var enterOnce, releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	defer unblock()
+
+	st := NewStore(Config{
+		SessionTTL: time.Minute, TokenTTL: time.Minute, ExternalURL: "https://relay.example.test",
+		OnSessionEvent: func(_ Session, event string) {
+			if event != "closed" {
+				return
+			}
+			enterOnce.Do(func() { close(entered) })
+			<-release
+		},
+	})
+	defer st.Stop()
+
+	sess, err := st.Register(HostInfo{
+		Hostname: "PC-TEST", OS: "windows", Arch: "amd64", Version: "test",
+		HostPubkey: testHostPubkey, RemoteIP: "192.0.2.1",
+	})
+	if err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+
+	var teardownDone atomic.Bool
+	st.SubscribeClose(func(string, string) { teardownDone.Store(true) })
+
+	closeDone := make(chan error, 1)
+	go func() { closeDone <- st.Close(sess.ID, "test") }()
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("Close never reached the durable close record")
+	}
+
+	waitDone := make(chan struct{})
+	go func() {
+		st.WaitCloseSubscribers()
+		close(waitDone)
+	}()
+	select {
+	case <-waitDone:
+		t.Fatal("WaitCloseSubscribers returned while a Close was blocked before spawning its teardown")
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	unblock()
+	select {
+	case <-waitDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("WaitCloseSubscribers did not return after the blocked Close finished")
+	}
+	if err := <-closeDone; err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if !teardownDone.Load() {
+		t.Fatal("WaitCloseSubscribers returned before the teardown subscriber ran")
+	}
+}

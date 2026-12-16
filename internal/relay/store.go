@@ -599,6 +599,15 @@ func (s *Store) Close(id, reason string) error {
 	cp := copySession(sess)
 	cb := s.cfg.OnSessionEvent
 	subs := append([]func(string, string){}, s.closeSub...)
+	// Reserve a drain slot for every subscriber while the session state change
+	// is still under the store lock. A concurrent WaitCloseSubscribers that
+	// seals the drain after this point must count this Close even though it is
+	// still stuck in the synchronous OnSessionEvent below, so its teardown
+	// cannot land after the audit file closes.
+	async := make([]bool, len(subs))
+	for i := range subs {
+		async[i] = s.closeDrain.begin()
+	}
 	s.mu.Unlock()
 
 	if cb != nil {
@@ -607,8 +616,8 @@ func (s *Store) Close(id, reason string) error {
 		// lose the reason to scheduling.
 		cb(*cp, "closed")
 	}
-	for _, fn := range subs {
-		if s.closeDrain.begin() {
+	for i, fn := range subs {
+		if async[i] {
 			go func(fn func(string, string)) {
 				defer s.closeDrain.done()
 				fn(id, reason)
