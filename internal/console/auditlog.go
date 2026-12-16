@@ -85,6 +85,9 @@ func OpenAuditLog(path string, st *relay.Store) (*AuditLog, error) {
 		retention: relay.DefaultClosedRetention,
 		logger:    log.Default(),
 	}
+	if st != nil {
+		a.retention = st.ClosedRetention()
+	}
 	if err := a.load(path); err != nil {
 		f.Close()
 		return nil, err
@@ -142,7 +145,7 @@ func (a *AuditLog) settleRunning(reason string) {
 				Status:    "unknown",
 				Reason:    reason,
 			}
-			line.Dir, line.Path = rec.Dir, rec.Path
+			line.Dir, line.Path, line.Target = rec.Dir, rec.Path, rec.Target
 			if err := a.appendLine(line, true); err != nil {
 				failures++
 			}
@@ -173,6 +176,11 @@ func (a *AuditLog) settleRunning(reason string) {
 func (a *AuditLog) SetStore(st *relay.Store) {
 	a.mu.Lock()
 	a.store = st
+	if st != nil {
+		// Keep the audit memory reclamation window aligned with the store's
+		// configurable closed-session retention.
+		a.retention = st.ClosedRetention()
+	}
 	a.mu.Unlock()
 }
 

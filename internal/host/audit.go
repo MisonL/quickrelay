@@ -52,6 +52,10 @@ type FileAuditor interface {
 	BeginFileCmd(ctx context.Context, op, path, target string) (uint64, error)
 	// FinishFileCmd records the FileCmd outcome (completed/failed).
 	FinishFileCmd(ctx context.Context, id uint64, op, path, target, status string) bool
+	// AbandonFile releases the local per-session slot of a transfer that ended
+	// without a result. The relay marks it unknown when the session closes;
+	// this writes nothing.
+	AbandonFile(id uint64)
 }
 
 // Sentinel errors for a refused audit gate.
@@ -337,6 +341,12 @@ func (g *auditGate) FinishFileCmd(ctx context.Context, id uint64, op, path, targ
 		Status: status,
 	})
 	return g.resultKind(ctx, auditKindFile, id, payload)
+}
+
+// AbandonFile releases the open-transfer slot for a dropped transfer without
+// writing a result; the relay's close sweep owns the unknown record.
+func (g *auditGate) AbandonFile(uint64) {
+	g.releaseTransferSlot()
 }
 
 // MaxOpenFileTransfers bounds how many audited file handles one session may

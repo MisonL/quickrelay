@@ -74,7 +74,7 @@ Agent（`cmd/agent`）：`agent connect <远程链接> [--fresh]`，链接只在
 - 发布二进制不做代码签名，release 工作流预留可选签名步骤槽位；无签名前提下的误报对策见 `docs/2026-12-15-remote-ops-tunnel-design.md`。
 - 秘密扫描告警的复核记录见 [`docs/secret-scan.md`](docs/secret-scan.md)。
 
-已知限制：relay 的会话状态保存在单进程内存里，只支持单副本部署；免费 PaaS 的休眠/缩容会中断隧道，需要常驻实例。
+已知限制：relay 的会话状态保存在单进程内存里，只支持单副本部署；免费 PaaS 的休眠/缩容会中断隧道，需要常驻实例。审计是单文件 JSONL 追加、无轮转，启动时全量加载，适合单实例与有限历史，长期运行需要外部归档。
 
 ## 部署
 

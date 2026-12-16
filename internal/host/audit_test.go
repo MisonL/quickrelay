@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"sync"
 	"testing"
 	"time"
@@ -556,4 +557,66 @@ func TestAuditGateLimitsOpenFileTransfers(t *testing.T) {
 	if !gate.acquireTransferSlot() {
 		t.Fatal("released slot was not reusable")
 	}
+}
+
+// beginFileWithAck starts an audited transfer and acknowledges its start so
+// the test can drive the gate without a live relay.
+func beginFileWithAck(t *testing.T, gate *auditGate, fc *fakeFC, path string) uint64 {
+	t.Helper()
+	type result struct {
+		id  uint64
+		err error
+	}
+	done := make(chan result, 1)
+	go func() {
+		id, err := gate.BeginFile(context.Background(), "push", path)
+		done <- result{id, err}
+	}()
+	before := len(fc.snapshot())
+	deadline := time.Now().Add(time.Second)
+	for len(fc.snapshot()) == before && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	frames := fc.snapshot()
+	if len(frames) == before {
+		t.Fatal("file start frame was not sent")
+	}
+	start := decodeAudit(t, frames[len(frames)-1])
+	gate.ack(auditKindFile, start.ID, "start")
+	select {
+	case res := <-done:
+		if res.err != nil {
+			t.Fatalf("BeginFile: %v", res.err)
+		}
+		return res.id
+	case <-time.After(time.Second):
+		t.Fatal("BeginFile did not return after the ack")
+		return 0
+	}
+}
+
+// TestInterruptedTransfersReleaseOpenSlots covers dropped transfers: each one
+// releases its per-session slot, so repeated disconnects do not permanently
+// exhaust the open-transfer limit.
+func TestInterruptedTransfersReleaseOpenSlots(t *testing.T) {
+	old := MaxOpenFileTransfers
+	MaxOpenFileTransfers = 2
+	t.Cleanup(func() { MaxOpenFileTransfers = old })
+
+	conn, fc := newAuditTestConn()
+	gate := newAuditGate(conn, time.Second)
+
+	for i := 0; i < 2; i++ {
+		id := beginFileWithAck(t, gate, fc, fmt.Sprintf("/srv/drop-%d.bin", i))
+		tr := newFileTransfer(context.Background(), gate, "push", true, "/srv/remote", "/srv/local", id, nil, nil)
+		tr.TransferError(errors.New("connection dropped"))
+		if err := tr.Close(); err != nil {
+			t.Fatalf("Close interrupted transfer: %v", err)
+		}
+	}
+	if got := gate.openTransfers.Load(); got != 0 {
+		t.Fatalf("open transfers = %d, want 0 after two dropped transfers", got)
+	}
+	// A new transfer must fit again; with the leak it would exceed the limit.
+	_ = beginFileWithAck(t, gate, fc, "/srv/next.bin")
 }

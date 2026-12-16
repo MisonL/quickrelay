@@ -312,7 +312,11 @@ func TestAuditOpenSettlesRunningRecords(t *testing.T) {
 	if err := first.RecordCommandStart("s1", startPayload(t, 1, "echo hi")); err != nil {
 		t.Fatalf("command start: %v", err)
 	}
-	if err := first.RecordFileStart("s1", fileStartPayload(t, 2, "pull", "/srv/data.bin")); err != nil {
+	renameStart, err := json.Marshal(map[string]any{"kind": "file", "phase": "start", "id": 2, "dir": "rename", "path": "/srv/data.bin", "target": "/srv/data-moved.bin"})
+	if err != nil {
+		t.Fatalf("marshal rename start: %v", err)
+	}
+	if err := first.RecordFileStart("s1", renameStart); err != nil {
 		t.Fatalf("file start: %v", err)
 	}
 	first.OnSessionEvent(relay.Session{ID: "s1", Hostname: "PC-TEST", State: relay.StateActive}, "created")
@@ -329,8 +333,8 @@ func TestAuditOpenSettlesRunningRecords(t *testing.T) {
 		t.Fatalf("command after restart = %+v, want one unknown record", cmds)
 	}
 	files := reopened.Files("s1")
-	if len(files) != 1 || files[0].Status != "unknown" || files[0].Dir != "pull" || files[0].Path != "/srv/data.bin" {
-		t.Fatalf("file after restart = %+v, want one unknown record with dir/path", files)
+	if len(files) != 1 || files[0].Status != "unknown" || files[0].Dir != "rename" || files[0].Path != "/srv/data.bin" || files[0].Target != "/srv/data-moved.bin" {
+		t.Fatalf("file after restart = %+v, want one unknown record with dir/path/target", files)
 	}
 	var closed AuditRecord
 	found := false
@@ -503,5 +507,51 @@ func TestAuditLogFileCommandRecords(t *testing.T) {
 		if _, present := rec["bytes"]; present {
 			t.Fatalf("file command result carries bytes: %v", rec)
 		}
+	}
+}
+
+// TestAuditRetentionFollowsStoreConfig pins the retention alignment: the
+// console reclamation window comes from the store's configurable
+// ClosedRetention, not from a hard-coded default.
+func TestAuditRetentionFollowsStoreConfig(t *testing.T) {
+	st := relay.NewStore(relay.Config{
+		SessionTTL:      time.Minute,
+		TokenTTL:        time.Minute,
+		ExternalURL:     "https://relay.example.test",
+		ClosedRetention: 2 * time.Hour,
+	})
+	defer st.Stop()
+
+	audit, err := OpenAuditLog(filepath.Join(t.TempDir(), "audit.jsonl"), st)
+	if err != nil {
+		t.Fatalf("OpenAuditLog: %v", err)
+	}
+	defer audit.Close()
+	if audit.retention != 2*time.Hour {
+		t.Fatalf("retention from OpenAuditLog = %v, want 2h", audit.retention)
+	}
+
+	// The SetStore path (used by cmd/server after opening the log) aligns too.
+	later, err := OpenAuditLog(filepath.Join(t.TempDir(), "later.jsonl"), nil)
+	if err != nil {
+		t.Fatalf("OpenAuditLog later: %v", err)
+	}
+	defer later.Close()
+	later.SetStore(st)
+	if later.retention != 2*time.Hour {
+		t.Fatalf("retention from SetStore = %v, want 2h", later.retention)
+	}
+
+	// Behavioural check: a session closed ten minutes ago survives a sweep
+	// that would have dropped it under the five-minute default.
+	base := time.Date(2026, 12, 16, 0, 0, 0, 0, time.UTC)
+	later.now = func() time.Time { return base }
+	if err := later.RecordCommandStart("s1", startPayload(t, 1, "echo hi")); err != nil {
+		t.Fatalf("command start: %v", err)
+	}
+	later.OnSessionEvent(relay.Session{ID: "s1", State: relay.StateClosed, CloseReason: "agent-quit"}, "closed")
+	later.Reclaim(base.Add(10 * time.Minute))
+	if got := len(later.Commands("s1")); got != 1 {
+		t.Fatalf("records reclaimed under the store's 2h retention: %d left", got)
 	}
 }

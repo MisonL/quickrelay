@@ -57,6 +57,10 @@ func SFTPSubsystem(ctx context.Context, ch ssh.Channel, audit FileAuditor) error
 // record cannot be made durable.
 var errFileCmdAuditUnavailable = errors.New("审计通道不可用，文件操作未执行")
 
+// errFileCmdAuditResult reports that the operation ran but its result record
+// was not confirmed. It deliberately carries no underlying error text or path.
+var errFileCmdAuditResult = errors.New("操作已执行，但审计确认失败")
+
 // auditedFileCmder audits destructive FileCmd requests before they run. The
 // operation is only executed after the start record is durable.
 type auditedFileCmder struct {
@@ -77,7 +81,7 @@ func (h *auditedFileCmder) Filecmd(r *sftp.Request) error {
 	id, err := h.audit.BeginFileCmd(h.ctx, op, path, target)
 	if err != nil {
 		if errors.Is(err, errAuditBackpressure) {
-			return fmt.Errorf("%w，已暂停新的文件操作", errAuditBackpressure)
+			return fmt.Errorf("%w，本次操作被拒", errAuditBackpressure)
 		}
 		if errors.Is(err, errAuditUnavailable) {
 			return errFileCmdAuditUnavailable
@@ -91,8 +95,9 @@ func (h *auditedFileCmder) Filecmd(r *sftp.Request) error {
 		status = "failed"
 	}
 	if !h.audit.FinishFileCmd(h.ctx, id, op, path, target, status) {
-		// The operation already ran; the result is just not confirmed.
-		return fmt.Errorf("%w（%s）", errFileAuditResult, op)
+		// The operation already ran; the result is just not confirmed. Say so
+		// without echoing the underlying error or any local path.
+		return fmt.Errorf("%w（%s）", errFileCmdAuditResult, op)
 	}
 	return execErr
 }
@@ -189,7 +194,7 @@ func (h *transferHandler) begin(dir string, verifySize bool, r *sftp.Request, op
 	id, err := h.audit.BeginFile(h.ctx, dir, r.Filepath)
 	if err != nil {
 		if errors.Is(err, errAuditBackpressure) {
-			return nil, fmt.Errorf("%w，已暂停新的文件传输", errAuditBackpressure)
+			return nil, fmt.Errorf("%w，本次传输被拒", errAuditBackpressure)
 		}
 		if errors.Is(err, errAuditUnavailable) {
 			return nil, errFileAuditUnavailable
@@ -293,6 +298,9 @@ func (t *fileTransfer) finish() error {
 	if t.interrupted.Load() {
 		// The relay records the unfinished record as unknown when the
 		// session closes; never fabricate a result for a dropped transfer.
+		// Release the local slot so the end of a dropped transfer does not
+		// count against the session's open-transfer limit.
+		t.audit.AbandonFile(t.id)
 		return nil
 	}
 

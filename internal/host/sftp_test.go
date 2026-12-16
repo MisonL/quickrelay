@@ -382,6 +382,8 @@ func (s *stubAuditor) FinishFileCmd(_ context.Context, id uint64, op, path, targ
 	return !s.failFinish
 }
 
+func (s *stubAuditor) AbandonFile(uint64) {}
+
 func TestLocalPath(t *testing.T) {
 	cases := []struct{ in, windows string }{
 		{"/srv/data.bin", "/srv/data.bin"},
@@ -432,8 +434,12 @@ func TestBeginTransferBackpressureMessage(t *testing.T) {
 	h := &transferHandler{ctx: context.Background(), audit: &stubAuditor{beginErr: errAuditBackpressure}}
 	r := sftp.NewRequest("Put", "/srv/x")
 	_, err := h.begin("push", true, r, func() (io.WriterAt, io.ReaderAt, error) { return nil, nil, nil })
-	if err == nil || !strings.Contains(err.Error(), "上一条审计结果尚未落盘确认") || !strings.Contains(err.Error(), "文件传输") {
+	if err == nil || !strings.Contains(err.Error(), "上一条审计结果尚未落盘确认") || !strings.Contains(err.Error(), "本次传输被拒") {
 		t.Fatalf("backpressure error = %v", err)
+	}
+	cmder := &auditedFileCmder{ctx: context.Background(), audit: &stubAuditor{beginErr: errAuditBackpressure}, fs: localFileSystem{}}
+	if err := cmder.Filecmd(sftp.NewRequest("Remove", "/srv/x")); err == nil || !strings.Contains(err.Error(), "本次操作被拒") {
+		t.Fatalf("file command backpressure error = %v", err)
 	}
 
 	h.audit = &stubAuditor{beginErr: errAuditUnavailable}
@@ -965,8 +971,8 @@ func TestSFTPDestructiveCommandResultFailurePauses(t *testing.T) {
 	// Rename, not Remove: the sftp client retries a failed Remove as rmdir,
 	// which would replace the result-audit error with the pause refusal.
 	err := client.Rename(first, targets[0])
-	if err == nil || !strings.Contains(err.Error(), "审计记录写入失败") {
-		t.Fatalf("Rename with a failed result audit = %v, want the audit-result error", err)
+	if err == nil || !strings.Contains(err.Error(), "操作已执行，但审计确认失败") {
+		t.Fatalf("Rename with a failed result audit = %v, want the executed-but-unconfirmed error", err)
 	}
 	if _, statErr := os.Stat(first); !errors.Is(statErr, os.ErrNotExist) {
 		t.Fatalf("operation did not run before its result was recorded: %v", statErr)

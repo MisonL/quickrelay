@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -1071,12 +1072,18 @@ func TestFileAuditUnknownOnDisconnectKeepsKind(t *testing.T) {
 	for time.Now().Before(deadline) {
 		cmdIDs := rig.audit.unknownIDs()
 		fileIDs := rig.audit.fileUnknownIDs()
-		if len(cmdIDs) == 1 && cmdIDs[0] == 5 && len(fileIDs) == 2 && fileIDs[0] == 5 && fileIDs[1] == 6 {
+		slices.Sort(cmdIDs)
+		slices.Sort(fileIDs)
+		if slices.Equal(cmdIDs, []uint64{5}) && slices.Equal(fileIDs, []uint64{5, 6}) {
 			return
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
-	t.Fatalf("unknown command ids = %v, unknown file ids = %v, want [5] and [5 6]", rig.audit.unknownIDs(), rig.audit.fileUnknownIDs())
+	cmdIDs := rig.audit.unknownIDs()
+	fileIDs := rig.audit.fileUnknownIDs()
+	slices.Sort(cmdIDs)
+	slices.Sort(fileIDs)
+	t.Fatalf("unknown command ids = %v, unknown file ids = %v (order-independent), want [5] and [5 6]", cmdIDs, fileIDs)
 }
 
 func TestFileAuditWriteFailureWithholdsAck(t *testing.T) {

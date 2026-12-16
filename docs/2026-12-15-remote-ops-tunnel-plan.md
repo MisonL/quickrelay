@@ -281,4 +281,15 @@
 
 9. **破坏性 FileCmd 纳入审计**（2026-12-16 评审后主人拍板）：`Remove`、`Rmdir`、`Rename`/`PosixRename`、带 Size 的 `Setstat`（截断）、`Symlink`、`Link` 复用 `kind:"file"` 两阶段通道审计：start 的 `dir` 记操作标签（remove/rmdir/rename/truncate/symlink/link）、`path` 记远端路径、`target` 记改名/链接目标；start 未确认不执行文件系统变更，result 记 `completed`/`failed`（不落底层错误原文），result 未确认时操作已发生、本次报错并进入既有暂停语义。文件操作与 put/get 共用会话内自增 id，断线在 start 与 result 之间由会话关闭清扫补 `unknown`。控制台方向列显示「删除/删除目录/改名/截断/符号链接/硬链接」，改名与链接显示 `path → target`，无字节与 sha 的记录显示「-」。`FileList`、`Mkdir` 与非 Size 的 Setstat 维持不审计：审计不能证明没有枚举目录，mkdir/chmod 等非破坏性操作不记。
 
+10. **评审 r3 登记的已知边界**（2026-12-16，均不改行为）：
+   - 会话关闭路径的审计写入是同步 fsync，teardown 关闭 peer 后不 join；极端时序下最后一条 unknown 可能留到下次启动结算，标签会是 `relay-restart` 而非原关闭原因（自愈）。
+   - relay 的在途记录上限（每会话 64 文件 / 8 命令）拒绝时向 host 回 audit-unavailable，host 进入 hardPause；正常 host 先被自身 64 并发上限拦住，只有非合规或旧客户端能触发。
+   - 审计文件是单文件 JSONL 追加、无轮转，启动全量加载到内存；单实例假设下可接受，长期运行需要外部归档。
+   - host 的 `auditSeen` 通道改为阻塞发送，由连接 context 兜底解除；readLoop 可能在会话结束前短暂等待。
+   - 无 Windows CI 实跑；Windows 用例只做交叉编译。
+   - 句柄关闭后按路径计算 sha256，与并发替换文件存在竞争；RW 句柄指向已 unlink 的文件时 finish 记 failed（失败而非伪造成功）。
+   - 元数据句柄（FileList/Stat/Readlink 等）无并发上限，属 pkg/sftp 库行为。
+   - `Remove` 失败会被 pkg/sftp 客户端重试成 `Rmdir`，一次删除可能产生两条 failed 审计记录；这是真实操作序列，排障时注意。
+   - 既有偶发失败 `TestExpiredPairingCodeIsClientError`（janitor 与 Approve 竞态，偶发 409/400），非本 PR 引入，本期不修。
+
 本备案为冻结计划的正式组成部分，实现以备案后语义为准。

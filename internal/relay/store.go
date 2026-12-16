@@ -155,6 +155,13 @@ func (s *Store) ExternalURL() string {
 	return s.cfg.ExternalURL
 }
 
+// ClosedRetention returns the configured window during which closed sessions
+// stay visible. The console audit view uses the same value for its memory
+// reclamation so both sides drop a session at the same time.
+func (s *Store) ClosedRetention() time.Duration {
+	return s.cfg.ClosedRetention
+}
+
 // Stop ends the expiry janitor. The store remains readable.
 func (s *Store) Stop() {
 	s.mu.Lock()
