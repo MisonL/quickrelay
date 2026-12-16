@@ -128,10 +128,18 @@ func (s *Session) finishEOF(scanErr <-chan error) error {
 }
 
 // finishQuit ends Run on quit/exit; a transport failure earlier in the session
-// survives the explicit quit.
+// survives the explicit quit. The relay's echo of our own bye (agent-quit) or a
+// bare relay-closed is not a failure.
 func (s *Session) finishQuit() error {
 	s.sendBye()
-	return s.takeSessionErr()
+	if err := s.takeSessionErr(); err != nil {
+		var closed *SessionClosedError
+		if errors.As(err, &closed) && (closed.Reason == "agent-quit" || closed.Reason == "relay-closed") {
+			return nil
+		}
+		return err
+	}
+	return nil
 }
 
 // sessionEnd renders the reason Run stops when the session ended underneath
