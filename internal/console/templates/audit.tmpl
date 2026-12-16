@@ -23,23 +23,25 @@ pre{margin:0;white-space:pre-wrap;word-break:break-word;font-family:ui-monospace
 <body>
 <main>
 <h1>审计</h1>
+<p class="muted">时间统一为 UTC（与 audit.jsonl 一致）；命令与远端路径按明文记录。</p>
 {{if .Unavailable}}<p class="muted">警告：审计写入失败，部分记录可能未持久化。请检查数据目录与磁盘空间。</p>{{end}}
 <nav><a href="/console">会话</a>{{if .DownloadsEnabled}}<a href="/console/download">下载客户端</a>{{end}}<a href="/console/audit">审计</a><form class="inline" method="post" action="/console/logout"><button class="logout" type="submit">退出</button></form></nav>
 {{if .Records}}
 {{range .Records}}
 <section>
 <h2>会话 {{.SessionID}} · {{.Hostname}}</h2>
-<p class="muted">状态 {{.State}} · 创建 {{.CreatedAt}}{{if .ClosedAt}} · 关闭 {{.ClosedAt}}（{{.CloseReason}}）{{end}}</p>
+<p class="muted">状态 {{stateLabel .State}} · 创建 {{auditTime .CreatedAt}}{{if .ClosedAt}} · 关闭 {{auditTime .ClosedAt}}（{{.CloseReason}}）{{end}}</p>
 {{$cmds := index $.Commands .SessionID}}
 {{if $cmds}}
 <table>
-<thead><tr><th>时间</th><th>命令</th><th>状态</th><th>退出码</th></tr></thead>
+<thead><tr><th>时间（UTC）</th><th>命令</th><th>状态</th><th>退出码</th></tr></thead>
 <tbody>
 {{range $cmds}}
-<tr><td>{{.At}}</td><td><pre>{{.Text}}</pre></td><td>{{if eq .Status "unknown"}}结果未知{{else}}{{.Status}}{{end}}</td><td>{{if eq .Status "unknown"}}-{{else}}{{.Exit}}{{end}}</td></tr>
+<tr><td>{{auditTime .At}}</td><td><pre>{{.Text}}</pre></td><td>{{.StatusLabel}}</td><td>{{.ExitLabel}}</td></tr>
 {{end}}
 </tbody>
 </table>
+{{if index $.CommandsTruncated .SessionID}}<p class="muted">仅显示最近 {{$.AuditRowLimit}} 条命令；完整记录见 audit.jsonl。</p>{{end}}
 {{else}}
 <p class="muted">暂无命令记录。</p>
 {{end}}
@@ -47,13 +49,14 @@ pre{margin:0;white-space:pre-wrap;word-break:break-word;font-family:ui-monospace
 <h3>文件传输</h3>
 {{if $files}}
 <table>
-<thead><tr><th>时间</th><th>操作/方向</th><th>远端路径</th><th>字节</th><th>sha256</th><th>状态</th></tr></thead>
+<thead><tr><th>时间（UTC）</th><th>操作/方向</th><th>远端路径</th><th>字节</th><th>sha256</th><th>状态</th></tr></thead>
 <tbody>
 {{range $files}}
-<tr><td>{{.At}}</td><td>{{.DirLabel}}</td><td><pre>{{.PathLabel}}</pre></td><td>{{.BytesLabel}}</td><td><pre>{{.SHA256Short}}</pre></td><td>{{.StatusLabel}}</td></tr>
+<tr><td>{{auditTime .At}}</td><td>{{.DirLabel}}</td><td><pre>{{.PathLabel}}</pre></td><td>{{.BytesLabel}}</td><td><pre>{{.SHA256Short}}</pre></td><td>{{.StatusLabel}}</td></tr>
 {{end}}
 </tbody>
 </table>
+{{if index $.FilesTruncated .SessionID}}<p class="muted">仅显示最近 {{$.AuditRowLimit}} 条文件记录；完整记录见 audit.jsonl。</p>{{end}}
 {{else}}
 <p class="muted">暂无文件传输记录。</p>
 {{end}}

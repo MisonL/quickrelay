@@ -28,6 +28,7 @@ input.code{padding:.3rem .5rem;border:1px solid #d6d0c6;border-radius:6px;font-s
 <body>
 <main>
 <h1>QuickRelay 控制台</h1>
+<p class="muted">页面时间统一为 UTC；审计文件 audit.jsonl 同样使用 UTC。</p>
 <nav><a href="/console">会话</a>{{if .DownloadsEnabled}}<a href="/console/download">下载客户端</a>{{end}}<a href="/console/audit">审计</a><form class="inline" method="post" action="/console/logout"><button class="logout" type="submit">退出</button></form></nav>
 {{if .Error}}<p class="error">{{.Error}}</p>{{end}}
 {{if .RemoteURL}}
@@ -41,14 +42,14 @@ input.code{padding:.3rem .5rem;border:1px solid #d6d0c6;border-radius:6px;font-s
 <p class="muted">列表不显示配对码，请向用户索取其窗口上的配对码。</p>
 {{if .Pending}}
 <table>
-<thead><tr><th>机器名</th><th>IP</th><th>系统</th><th>创建时间</th><th>批准</th></tr></thead>
+<thead><tr><th>机器名</th><th>IP</th><th>系统</th><th>创建时间（UTC）</th><th>批准</th></tr></thead>
 <tbody>
 {{range .Pending}}
 <tr>
 <td>{{.Hostname}}</td>
 <td>{{.RemoteIP}}</td>
 <td>{{.OS}}/{{.Arch}}</td>
-<td>{{.CreatedAt.Format "2006-01-02 15:04:05"}}</td>
+<td>{{utcTime .CreatedAt}}</td>
 <td><form class="inline" method="post" action="/console/approve"><input type="hidden" name="session_id" value="{{.ID}}"><input class="code" name="code" placeholder="输入配对码" required><button type="submit">批准</button></form></td>
 </tr>
 {{end}}
@@ -61,13 +62,13 @@ input.code{padding:.3rem .5rem;border:1px solid #d6d0c6;border-radius:6px;font-s
 <h2>已批准（等待 Agent）</h2>
 {{if .Approved}}
 <table>
-<thead><tr><th>机器名</th><th>批准时间</th><th>截止时间</th><th>操作</th></tr></thead>
+<thead><tr><th>机器名</th><th>批准时间（UTC）</th><th>截止时间（UTC）</th><th>操作</th></tr></thead>
 <tbody>
 {{range .Approved}}
 <tr>
 <td>{{.Hostname}}</td>
-<td>{{.ApprovedAt.Format "2006-01-02 15:04:05"}}</td>
-<td>{{.Deadline.Format "2006-01-02 15:04:05"}}</td>
+<td>{{utcTime .ApprovedAt}}</td>
+<td>{{utcTime .Deadline}}</td>
 <td><form class="inline" method="post" action="/console/reissue"><input type="hidden" name="session_id" value="{{.ID}}"><button type="submit">重签链接</button></form></td>
 </tr>
 {{end}}
@@ -80,14 +81,14 @@ input.code{padding:.3rem .5rem;border:1px solid #d6d0c6;border-radius:6px;font-s
 <h2>进行中</h2>
 {{if .Active}}
 <table>
-<thead><tr><th>机器名</th><th>状态</th><th>批准时间</th><th>截止时间</th></tr></thead>
+<thead><tr><th>机器名</th><th>状态</th><th>批准时间（UTC）</th><th>截止时间（UTC）</th></tr></thead>
 <tbody>
 {{range .Active}}
 <tr>
 <td>{{.Hostname}}</td>
-<td>{{.State}}</td>
-<td>{{.ApprovedAt.Format "2006-01-02 15:04:05"}}</td>
-<td>{{.Deadline.Format "2006-01-02 15:04:05"}}</td>
+<td>{{stateLabel .State}}</td>
+<td>{{utcTime .ApprovedAt}}</td>
+<td>{{utcTime .Deadline}}</td>
 </tr>
 {{end}}
 </tbody>

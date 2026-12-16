@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 
 	"github.com/MisonL/quickrelay/internal/agent"
@@ -62,7 +63,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 
 		sess, err := agentConnect(ctx, link)
 		if err != nil {
-			fmt.Fprintln(stderr, "agent: "+err.Error())
+			fmt.Fprintln(stderr, diagnosticError(err))
 			if errors.Is(err, agent.ErrInvalidRemoteLink) || errors.Is(err, agent.ErrTokenRejected) {
 				return 2
 			}
@@ -71,7 +72,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		defer sess.Close()
 		sess.Fresh = *fresh
 		if err := agentRunSession(sess, stdin, stdout); err != nil {
-			fmt.Fprintln(stderr, "agent: "+err.Error())
+			fmt.Fprintln(stderr, diagnosticError(err))
 			return 1
 		}
 		return 0
@@ -83,4 +84,14 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		fmt.Fprint(stderr, usage)
 		return 2
 	}
+}
+
+// diagnosticError puts exactly one "agent: " prefix on a failure line;
+// errors from the agent package already carry it.
+func diagnosticError(err error) string {
+	text := err.Error()
+	if strings.HasPrefix(text, "agent: ") {
+		return text
+	}
+	return "agent: " + text
 }

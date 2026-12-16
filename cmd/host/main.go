@@ -72,7 +72,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "host: 需要管理员权限，正在请求提权…")
 		handled, err := hostEnsureElevated(args)
 		if err != nil {
-			fmt.Fprintln(stderr, "host: "+err.Error())
+			fmt.Fprintln(stderr, diagnosticLine(err))
 			return 1
 		}
 		if handled {
@@ -86,7 +86,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	ui := host.ConsoleUI{Out: stdout}
 	conn, err := hostConnect(ctx, host.Config{ServerURL: resolved, UI: ui, WakeBudget: *wakeBudget})
 	if err != nil {
-		fmt.Fprintln(stderr, "host: "+err.Error())
+		fmt.Fprintln(stderr, diagnosticLine(err))
 		return 1
 	}
 	defer conn.Close()

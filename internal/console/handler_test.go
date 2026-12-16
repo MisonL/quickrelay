@@ -705,6 +705,100 @@ func TestAuditPageRenders(t *testing.T) {
 	}
 }
 
+func TestConsoleAndAuditPagesLabelTimesUTC(t *testing.T) {
+	rig := newConsoleRig(t)
+	if _, err := rig.store.Register(relay.HostInfo{Hostname: "PC-UTC", HostPubkey: "ssh-ed25519 AAAA utc", RemoteIP: "127.0.0.1"}); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	rig.audit.sessions = []AuditRecord{{SessionID: "s1", Hostname: "PC", State: relay.StateClosed, CreatedAt: "2026-12-15T12:00:00Z"}}
+	rig.audit.commands = map[string][]CmdRecord{"s1": {{SessionID: "s1", ID: 1, Text: "echo hi", Status: "completed", At: "2026-12-15T12:00:01Z"}}}
+
+	client := rig.client(t)
+	login(t, rig, client)
+
+	resp, err := client.Get(rig.srv.URL + "/console")
+	if err != nil {
+		t.Fatalf("GET console: %v", err)
+	}
+	consolePage := body(t, resp)
+	for _, want := range []string{"创建时间（UTC）", "2026-12-15 12:00:00 UTC"} {
+		if !strings.Contains(consolePage, want) {
+			t.Fatalf("console page missing %q", want)
+		}
+	}
+
+	resp, err = client.Get(rig.srv.URL + "/console/audit")
+	if err != nil {
+		t.Fatalf("GET audit: %v", err)
+	}
+	auditPage := body(t, resp)
+	for _, want := range []string{"创建 2026-12-15 12:00:00 UTC", "时间（UTC）", "2026-12-15 12:00:01 UTC", "完成"} {
+		if !strings.Contains(auditPage, want) {
+			t.Fatalf("audit page missing %q", want)
+		}
+	}
+	if strings.Contains(auditPage, ">completed<") || strings.Contains(auditPage, ">closed<") {
+		t.Fatal("audit page still mixes English state labels")
+	}
+}
+
+func TestAuditTimeFallbackDoesNotClaimUTC(t *testing.T) {
+	if got := auditTime("2026-12-15T12:00:01Z"); got != "2026-12-15 12:00:01 UTC" {
+		t.Fatalf("valid auditTime = %q", got)
+	}
+	got := auditTime("legacy-timestamp")
+	if got != "legacy-timestamp（无法解析）" {
+		t.Fatalf("fallback auditTime = %q, want the raw value plus a marker", got)
+	}
+	if strings.Contains(got, " UTC") {
+		t.Fatalf("fallback auditTime claims UTC: %q", got)
+	}
+}
+
+func TestAuditPageRunningCommandShowsDashExit(t *testing.T) {
+	rig := newConsoleRig(t)
+	rig.audit.sessions = []AuditRecord{{SessionID: "s1", Hostname: "PC", State: relay.StateActive, CreatedAt: "2026-12-15T12:00:00Z"}}
+	rig.audit.commands = map[string][]CmdRecord{"s1": {{SessionID: "s1", ID: 1, Text: "echo running", Status: "running", At: "2026-12-15T12:00:01Z"}}}
+
+	client := rig.client(t)
+	login(t, rig, client)
+	resp, err := client.Get(rig.srv.URL + "/console/audit")
+	if err != nil {
+		t.Fatalf("GET audit: %v", err)
+	}
+	page := body(t, resp)
+	if !strings.Contains(page, "</pre></td><td>执行中</td><td>-</td></tr>") {
+		t.Fatal("running command row does not show a dash exit code")
+	}
+}
+
+func TestAuditPageCapsLongSessions(t *testing.T) {
+	rig := newConsoleRig(t)
+	rig.audit.sessions = []AuditRecord{{SessionID: "s1", Hostname: "PC", State: relay.StateClosed, CreatedAt: "2026-12-15T12:00:00Z"}}
+	cmds := make([]CmdRecord, 0, auditRowLimit+5)
+	for i := 0; i < auditRowLimit+5; i++ {
+		cmds = append(cmds, CmdRecord{SessionID: "s1", ID: uint64(i + 1), Text: fmt.Sprintf("cmd-%03d", i), Status: "completed", At: "2026-12-15T12:00:01Z"})
+	}
+	rig.audit.commands = map[string][]CmdRecord{"s1": cmds}
+
+	client := rig.client(t)
+	login(t, rig, client)
+	resp, err := client.Get(rig.srv.URL + "/console/audit")
+	if err != nil {
+		t.Fatalf("GET audit: %v", err)
+	}
+	page := body(t, resp)
+	if !strings.Contains(page, "cmd-204") {
+		t.Fatal("audit page dropped the newest command")
+	}
+	if strings.Contains(page, "cmd-000") {
+		t.Fatal("audit page still renders rows beyond the cap")
+	}
+	if !strings.Contains(page, "仅显示最近 200 条命令") {
+		t.Fatal("audit page does not explain the row cap")
+	}
+}
+
 func TestAuditLogStartIsDurable(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "audit.jsonl")

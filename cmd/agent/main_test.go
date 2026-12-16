@@ -40,6 +40,20 @@ func startRelayStub(t *testing.T) (*httptest.Server, *relay.Store) {
 	return srv, st
 }
 
+func TestInvalidLinkHasSingleAgentPrefix(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"connect", "https://relay.example.test/not-a-link"}, strings.NewReader(""), &stdout, &stderr)
+	if code != 2 {
+		t.Fatalf("exit code = %d, want 2", code)
+	}
+	if strings.Contains(stderr.String(), "agent: agent:") {
+		t.Fatalf("stderr repeats the agent prefix: %q", stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "agent: invalid remote link") {
+		t.Fatalf("stderr missing the diagnostic: %q", stderr.String())
+	}
+}
+
 func TestRunExitCodes(t *testing.T) {
 	cases := []struct {
 		name string

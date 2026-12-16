@@ -30,7 +30,7 @@ type auditLine struct {
 	Target        string `json:"target,omitempty"`
 	Text          string `json:"text,omitempty"`
 	TextSHA256    string `json:"text_sha256,omitempty"`
-	Exit          int    `json:"exit,omitempty"`
+	Exit          *int   `json:"exit,omitempty"`
 	Bytes         *int64 `json:"bytes,omitempty"`
 	SHA256        string `json:"sha256,omitempty"`
 	SHA256Skipped string `json:"sha256_skipped,omitempty"`
@@ -224,7 +224,13 @@ func (a *AuditLog) apply(line auditLine) {
 		if _, seen := a.results[line.SessionID][line.ID]; seen {
 			return
 		}
-		a.results[line.SessionID][line.ID] = line.Exit
+		// Older logs omitted exit when it was 0; a completed result without
+		// the field still means exit 0. Unknown results carry no exit.
+		exit := 0
+		if line.Exit != nil {
+			exit = *line.Exit
+		}
+		a.results[line.SessionID][line.ID] = exit
 		rec := a.commands[line.SessionID][line.ID]
 		if rec == nil {
 			rec = &CmdRecord{SessionID: line.SessionID, ID: line.ID, At: line.TS}
@@ -234,7 +240,9 @@ func (a *AuditLog) apply(line auditLine) {
 			a.commands[line.SessionID][line.ID] = rec
 			a.order[line.SessionID] = append(a.order[line.SessionID], line.ID)
 		}
-		rec.Exit = line.Exit
+		if line.Exit != nil {
+			rec.Exit = *line.Exit
+		}
 		rec.Status = line.Status
 		if rec.Status == "" {
 			rec.Status = "completed"
@@ -380,11 +388,12 @@ func (a *AuditLog) RecordCommandResult(sessionID string, payload json.RawMessage
 		}
 		return fmt.Errorf("console: command-result id %d conflicts with the recorded exit code", cmd.ID)
 	}
+	exit := cmd.Exit
 	return a.appendLine(auditLine{
 		Kind:      "command-result",
 		SessionID: sessionID,
 		ID:        cmd.ID,
-		Exit:      cmd.Exit,
+		Exit:      &exit,
 		Status:    "completed",
 	}, true)
 }
@@ -596,10 +605,10 @@ func (a *AuditLog) Sessions() []AuditRecord {
 				SessionID: sess.ID,
 				Hostname:  sess.Hostname,
 				State:     sess.State,
-				CreatedAt: sess.CreatedAt.Format(time.RFC3339),
+				CreatedAt: sess.CreatedAt.UTC().Format(time.RFC3339),
 			}
 			if sess.State == relay.StateClosed {
-				rec.ClosedAt = sess.ClosedAt.Format(time.RFC3339)
+				rec.ClosedAt = sess.ClosedAt.UTC().Format(time.RFC3339)
 				rec.CloseReason = sess.CloseReason
 			}
 			records = append(records, rec)

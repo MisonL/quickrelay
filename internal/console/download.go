@@ -3,7 +3,10 @@ package console
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"io"
+	"log"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -18,6 +21,28 @@ type downloadEntry struct {
 	Platform string
 	Size     int64
 	SHA256   string
+}
+
+// SizeLabel renders the file size in human-readable binary units.
+func (e downloadEntry) SizeLabel() string {
+	return humanBytes(e.Size)
+}
+
+func humanBytes(n int64) string {
+	if n < 1024 {
+		return fmt.Sprintf("%d B", n)
+	}
+	units := []string{"KiB", "MiB", "GiB", "TiB"}
+	value := float64(n)
+	for i, unit := range units {
+		value /= 1024
+		// Promote before %.1f can render a rounded 1024.0 in this unit.
+		rounded := math.Round(value*10) / 10
+		if i == len(units)-1 || rounded < 1024 {
+			return fmt.Sprintf("%.1f %s", value, unit)
+		}
+	}
+	return fmt.Sprintf("%d B", n)
 }
 
 type downloadPage struct {
@@ -38,7 +63,7 @@ func (m *Mux) DownloadsEnabled() bool {
 // EnableDownloads scans dir once, builds the download manifest and registers
 // the download routes. Files added after this call are not served.
 func (m *Mux) EnableDownloads(dir string) error {
-	entries, err := scanDownloads(dir)
+	entries, err := scanDownloads(dir, m.log)
 	if err != nil {
 		return err
 	}
@@ -56,7 +81,7 @@ func (m *Mux) EnableDownloads(dir string) error {
 	return nil
 }
 
-func scanDownloads(dir string) ([]downloadEntry, error) {
+func scanDownloads(dir string, logger *log.Logger) ([]downloadEntry, error) {
 	dirEntries, err := os.ReadDir(dir)
 	if err != nil {
 		return nil, err
@@ -73,10 +98,16 @@ func scanDownloads(dir string) ([]downloadEntry, error) {
 		path := filepath.Join(dir, name)
 		info, err := de.Info()
 		if err != nil {
+			if logger != nil {
+				logger.Printf("console: skip download %q: stat: %v", name, err)
+			}
 			continue
 		}
 		sum, err := fileSHA256(path)
 		if err != nil {
+			if logger != nil {
+				logger.Printf("console: skip download %q: sha256: %v", name, err)
+			}
 			continue
 		}
 		out = append(out, downloadEntry{
@@ -109,6 +140,9 @@ func fileSHA256(path string) (string, error) {
 }
 
 func platformOf(name string) string {
+	if strings.EqualFold(name, "SHA256SUMS") {
+		return "校验文件"
+	}
 	lower := strings.ToLower(name)
 	switch {
 	case strings.Contains(lower, "windows"):
@@ -123,7 +157,8 @@ func platformOf(name string) string {
 }
 
 func validDownloadName(name string) bool {
-	return name != "." && name != ".." && downloadNamePattern.MatchString(name)
+	// Hidden files (.env, dotfiles) are never listed or served.
+	return name != "" && !strings.HasPrefix(name, ".") && downloadNamePattern.MatchString(name)
 }
 
 func (m *Mux) handleDownload(w http.ResponseWriter, r *http.Request) {

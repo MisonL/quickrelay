@@ -18,8 +18,8 @@ TLS 边缘。
 └── downloads/    # 下载页目录：11 个二进制 + SHA256SUMS
 ```
 
-别把 `server.env`、`data/` 放进 `downloads/`，下载页会把目录里所有合法文件名公开
-提供下载。
+别把 `server.env`、`data/` 放进 `downloads/`。下载页会把目录里所有非隐藏、合法的
+文件名公开提供下载；以 `.` 开头的文件不会列出或提供下载。
 
 ## 1. 构建
 
@@ -198,13 +198,13 @@ curl -s http://192.0.2.10:18080/login | head -5
 ## 6. 端口被占用：换端口
 
 ```sh
-sudo ss -ltnp | grep ':8080'          # 看 8080 被谁占用
+sudo ss -ltnp | grep ':18080'         # 换成实际 --port；示例用 18080
 ```
 
 换端口时 `--port` 与 `--external-url` **必须成对改**：
 
 - `--port` 决定监听端口；
-- `--external-url` 决定远程链接、控制台 cookie 的 scheme 和下载页给出的地址。
+- `--external-url` 决定远程链接和控制台 cookie 的 scheme；下载页只输出相对链接 `/dl/<文件名>`，不依赖它。
 
 只改其中一个，控制台能打开但链接仍指向旧端口。改完还需要重新构建并替换 host
 二进制：host 的服务器地址在构建时烧录，旧的 host 仍连旧端口。
@@ -247,9 +247,10 @@ sudo ss -ltnp | grep ':8080'          # 看 8080 被谁占用
    等字段），最后一行 `"done":true` 并带退出码 `"exit":N`；`push <本地> <远程>`、
    `pull <远程> <本地>` 各跑一次，确认文件内容一致，两者完成后同样输出一行
    `"done":true` 的 JSON。
-6. 打开 `/console/audit`：会话记录下应出现每条命令的时间、命令文本、退出码；服务端
+6. 打开 `/console/audit`：会话记录下应出现每条命令的时间（UTC）、命令文本、退出码；服务端
    `data/audit.jsonl` 里对应 `command-start` 与 `command-result` 两条记录，
-   `command-result` 的 `exit` 与第 5 步最后一行 JSON 的 `"exit"` 一致。同一页的
+   `completed` 的 `command-result` 一定带数字 `exit`（成功命令也是 `"exit":0`），
+   与第 5 步最后一行 JSON 的 `"exit"` 一致；会话中断留下的 `unknown` 结果没有 `exit`。同一页的
    「文件传输」表格应出现第 5 步的 push/pull 记录：时间、操作/方向、远端路径、字节、
    sha256 前 16 位和状态，`audit.jsonl` 里对应 `file-start` 与 `file-result`；
    传输超过 256 MiB 时照常记 `status: completed`，只在 JSON 里记
@@ -262,7 +263,8 @@ sudo ss -ltnp | grep ':8080'          # 看 8080 被谁占用
    没有 `bytes` / `sha256`，页面这两列显示「-」；当前 agent REPL 只有
    `exec`/`push`/`pull`，没有删除、改名命令，这一项由 `internal/host/sftp_test.go`
    的自动化用例覆盖，手工验证需要能向同一会话发 SFTP 请求的客户端。审计页只保留
-   最近 5 分钟关闭的会话，更早的记录查 `audit.jsonl`。
+   最近 5 分钟关闭的会话，每个会话的命令/文件表最多显示最近 200 条；更早的记录查 `audit.jsonl`。
+   审计页和控制台的时间列都标注 UTC，`audit.jsonl` 也使用 UTC。
 7. 断开验证，分三种情况：
    - 运维端正常结束（`quit`/`exit`，或标准输入 EOF）：agent 先给 relay 发 `bye`，
      relay 以 `agent-quit` 结束会话，host 窗口打印「运维端已结束会话。」，进程以

@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/MisonL/quickrelay/internal/clientip"
 	"github.com/MisonL/quickrelay/internal/relay"
@@ -150,6 +151,75 @@ func (f FileRecord) StatusLabel() string {
 	}
 }
 
+// StatusLabel translates the command outcome for the audit page.
+func (c CmdRecord) StatusLabel() string {
+	switch c.Status {
+	case "completed":
+		return "完成"
+	case "running":
+		return "执行中"
+	case "failed":
+		return "失败"
+	case "unknown":
+		return "结果未知"
+	default:
+		return c.Status
+	}
+}
+
+// ExitLabel renders the exit code column; an unfinished command has no exit
+// code yet, so running and unknown both show "-".
+func (c CmdRecord) ExitLabel() string {
+	if c.Status == "running" || c.Status == "unknown" {
+		return "-"
+	}
+	return strconv.Itoa(c.Exit)
+}
+
+// auditRowLimit bounds one command or file table on the audit page. The JSONL
+// remains the complete record; the page keeps the newest rows of a long
+// session instead of growing without bound.
+const auditRowLimit = 200
+
+// stateLabel translates a session state for both console pages.
+func stateLabel(state relay.SessionState) string {
+	switch state {
+	case relay.StatePending:
+		return "待接入"
+	case relay.StateApproved:
+		return "已批准（等待 Agent）"
+	case relay.StateActive:
+		return "进行中"
+	case relay.StateClosed:
+		return "已关闭"
+	default:
+		return string(state)
+	}
+}
+
+// utcTime renders a time column in UTC with an explicit zone, matching the
+// UTC timestamps written to audit.jsonl.
+func utcTime(t time.Time) string {
+	if t.IsZero() {
+		return "-"
+	}
+	return t.UTC().Format("2006-01-02 15:04:05 UTC")
+}
+
+// auditTime renders an RFC3339 string from the audit log in the same UTC
+// form. Unparsable legacy values stay as-is with a marker: appending "UTC"
+// would present an unknown timestamp as if its zone were known.
+func auditTime(raw string) string {
+	if raw == "" {
+		return "-"
+	}
+	t, err := time.Parse(time.RFC3339, raw)
+	if err != nil {
+		return raw + "（无法解析）"
+	}
+	return utcTime(t)
+}
+
 // AuditReader supplies persisted audit data to the console.
 type AuditReader interface {
 	Sessions() []AuditRecord
@@ -192,7 +262,7 @@ func NewMux(st *relay.Store, audit AuditReader, cfg AuthConfig) *Mux {
 		store:         st,
 		audit:         audit,
 		auth:          auth,
-		tmpl:          template.Must(template.ParseFS(templateFS, "templates/*.tmpl")),
+		tmpl:          template.Must(template.New("").Funcs(template.FuncMap{"utcTime": utcTime, "auditTime": auditTime, "stateLabel": stateLabel}).ParseFS(templateFS, "templates/*.tmpl")),
 		mux:           http.NewServeMux(),
 		log:           log.New(io.Discard, "", 0),
 		trustedHeader: cfg.TrustedProxyHeader,
@@ -337,11 +407,14 @@ type loginPage struct {
 }
 
 type auditPage struct {
-	Records          []AuditRecord
-	Commands         map[string][]CmdRecord
-	Files            map[string][]FileRecord
-	Unavailable      bool
-	DownloadsEnabled bool
+	Records           []AuditRecord
+	Commands          map[string][]CmdRecord
+	Files             map[string][]FileRecord
+	CommandsTruncated map[string]bool
+	FilesTruncated    map[string]bool
+	AuditRowLimit     int
+	Unavailable       bool
+	DownloadsEnabled  bool
 }
 
 func (m *Mux) handleLoginGet(w http.ResponseWriter, r *http.Request) {
@@ -506,9 +579,12 @@ func (m *Mux) writePage(w http.ResponseWriter, status int, name string, data any
 
 func (m *Mux) handleAudit(w http.ResponseWriter, r *http.Request) {
 	data := auditPage{
-		Commands:         make(map[string][]CmdRecord),
-		Files:            make(map[string][]FileRecord),
-		DownloadsEnabled: m.DownloadsEnabled(),
+		Commands:          make(map[string][]CmdRecord),
+		Files:             make(map[string][]FileRecord),
+		CommandsTruncated: make(map[string]bool),
+		FilesTruncated:    make(map[string]bool),
+		AuditRowLimit:     auditRowLimit,
+		DownloadsEnabled:  m.DownloadsEnabled(),
 	}
 	if m.audit != nil {
 		if checker, ok := m.audit.(interface{ AuditUnavailable() bool }); ok {
@@ -516,8 +592,19 @@ func (m *Mux) handleAudit(w http.ResponseWriter, r *http.Request) {
 		}
 		data.Records = m.audit.Sessions()
 		for _, rec := range data.Records {
-			data.Commands[rec.SessionID] = m.audit.Commands(rec.SessionID)
-			data.Files[rec.SessionID] = m.audit.Files(rec.SessionID)
+			cmds := m.audit.Commands(rec.SessionID)
+			if len(cmds) > auditRowLimit {
+				cmds = cmds[len(cmds)-auditRowLimit:]
+				data.CommandsTruncated[rec.SessionID] = true
+			}
+			data.Commands[rec.SessionID] = cmds
+
+			files := m.audit.Files(rec.SessionID)
+			if len(files) > auditRowLimit {
+				files = files[len(files)-auditRowLimit:]
+				data.FilesTruncated[rec.SessionID] = true
+			}
+			data.Files[rec.SessionID] = files
 		}
 	}
 	m.writePage(w, http.StatusOK, "audit.tmpl", data)

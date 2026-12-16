@@ -32,7 +32,9 @@ server {
         proxy_http_version 1.1;
         proxy_set_header Upgrade $http_upgrade;
         proxy_set_header Connection "upgrade";
-        proxy_set_header Host $host;
+        # $http_host keeps the public port; the console checks Origin against
+        # Host, so $host would break POSTs on a non-default port.
+        proxy_set_header Host $http_host;
         proxy_set_header X-Forwarded-For $remote_addr;
         proxy_buffering off;
     }
@@ -40,7 +42,7 @@ server {
     # Console, download page and remote links.
     location / {
         proxy_pass http://quickrelay;
-        proxy_set_header Host $host;
+        proxy_set_header Host $http_host;
         proxy_set_header X-Forwarded-For $remote_addr;
     }
 }
