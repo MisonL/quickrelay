@@ -17,15 +17,62 @@ import (
 	"github.com/MisonL/quickrelay/internal/agent"
 )
 
-const usage = `用法: agent connect <远程链接> [--fresh]
+const usage = `用法: agent connect [--fresh] <远程链接>
 
 子命令:
-  connect   使用控制台签发的一次性远程链接接入用户机
+  connect   使用控制台签发的一次性远程链接接入用户机；--fresh 可写在链接前或后
 
 会话内命令:
   裸行 exec <命令>（单行糖） | push <本地> <远程> | pull <远程> <本地> | quit
   JSON 行 {"op":"exec","id":1,"cmd":"多行脚本..."} 可承载完整多行命令
 `
+
+var (
+	errMissingLink = errors.New("agent: 缺少远程链接")
+	errExtraArgs   = errors.New("agent: 多余的参数，connect 只接受一个远程链接")
+)
+
+// parseConnectArgs parses the arguments after "connect". Go's flag package
+// stops at the first positional argument, so `connect <link> --fresh` would
+// otherwise leave --fresh as a second positional argument that is silently
+// ignored. Flags are collected from anywhere before "--" and parsed first;
+// everything after "--" is positional. More than one positional argument is
+// an error instead of being dropped. Errors never echo argument values: a
+// stray argument may still carry a one-time link.
+func parseConnectArgs(fs *flag.FlagSet, args []string) (string, error) {
+	var flags, positional []string
+	afterDashDash := false
+	for _, arg := range args {
+		if afterDashDash {
+			positional = append(positional, arg)
+			continue
+		}
+		if arg == "--" {
+			afterDashDash = true
+			continue
+		}
+		if strings.HasPrefix(arg, "-") && arg != "-" {
+			flags = append(flags, arg)
+			continue
+		}
+		positional = append(positional, arg)
+	}
+	reordered := make([]string, 0, len(flags)+1+len(positional))
+	reordered = append(reordered, flags...)
+	reordered = append(reordered, "--")
+	reordered = append(reordered, positional...)
+	if err := fs.Parse(reordered); err != nil {
+		return "", err
+	}
+	switch fs.NArg() {
+	case 0:
+		return "", errMissingLink
+	case 1:
+		return fs.Arg(0), nil
+	default:
+		return "", errExtraArgs
+	}
+}
 
 func main() {
 	os.Exit(run(os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
@@ -64,13 +111,12 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		fs := flag.NewFlagSet("connect", flag.ContinueOnError)
 		fs.SetOutput(stderr)
 		fresh := fs.Bool("fresh", false, "所有 exec 使用一次性进程，而不是持久 shell")
-		if err := fs.Parse(args[1:]); err != nil {
-			return 2
-		}
-		link := fs.Arg(0)
-		if link == "" {
-			fmt.Fprintln(stderr, "agent: 缺少远程链接")
-			fmt.Fprint(stderr, usage)
+		link, err := parseConnectArgs(fs, args[1:])
+		if err != nil {
+			if errors.Is(err, errMissingLink) || errors.Is(err, errExtraArgs) {
+				fmt.Fprintln(stderr, err)
+				fmt.Fprint(stderr, usage)
+			}
 			return 2
 		}
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

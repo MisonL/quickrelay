@@ -242,11 +242,15 @@ func (g *auditGate) beginKind(ctx context.Context, kind string, id uint64, paylo
 		g.mu.Unlock()
 		return errAuditUnavailable
 	case <-ctx.Done():
-		g.abort(kind, id)
-		return errAuditUnavailable
+		if g.abort(kind, id) {
+			return errAuditUnavailable
+		}
+		return nil
 	case <-timer.C:
-		g.abort(kind, id)
-		return errAuditUnavailable
+		if g.abort(kind, id) {
+			return errAuditUnavailable
+		}
+		return nil
 	}
 }
 
@@ -342,9 +346,23 @@ func (g *auditGate) signalResultsClearedLocked() {
 	}
 }
 
-func (g *auditGate) abort(kind string, id uint64) {
+// abort cancels a pending start after a send failure, timeout or session end.
+// It returns false when the start was already settled by its acknowledgement
+// (the pending entry is gone and the gate is not hard-paused): when the ack
+// and the timeout race, the select can take the timeout branch even though
+// the ack already removed the pending entry and cleared the soft pause, and
+// pausing again would leave a permanent soft pause with nothing left to clear
+// it. It returns true when this call paused the gate or the gate is already
+// hard-paused.
+func (g *auditGate) abort(kind string, id uint64) bool {
 	g.mu.Lock()
-	delete(g.pendingStarts, ackKey{kind, id})
+	key := ackKey{kind, id}
+	if _, pending := g.pendingStarts[key]; !pending {
+		hard := g.hardPaused
+		g.mu.Unlock()
+		return hard
+	}
+	delete(g.pendingStarts, key)
 	wasPaused := g.paused
 	g.paused = true
 	// Wake result waiters so a paused gate reports the outage instead of
@@ -354,6 +372,7 @@ func (g *auditGate) abort(kind string, id uint64) {
 	if !wasPaused {
 		g.notifyPause("审计确认失败，已暂停接受新命令与文件传输")
 	}
+	return true
 }
 
 // abortResult drops a result wait whose session context ended. The session is
@@ -440,12 +459,34 @@ func (g *auditGate) result(ctx context.Context, id uint64, exit int) bool {
 	return g.resultKind(ctx, auditKindCommand, id, payload)
 }
 
+// resultAfterRelease is result with a hook that frees the caller's admission
+// slot after the pending result is registered. The shell handler uses it to
+// release the in-flight request count only once a new start would see the
+// pending result and wait.
+func (g *auditGate) resultAfterRelease(ctx context.Context, id uint64, exit int, release func()) bool {
+	payload, _ := json.Marshal(auditFrame{Kind: auditKindCommand, Phase: "result", ID: id, Exit: exit})
+	return g.resultKindAfterRelease(ctx, auditKindCommand, id, payload, release)
+}
+
 func (g *auditGate) resultKind(ctx context.Context, kind string, id uint64, payload []byte) bool {
+	return g.resultKindAfterRelease(ctx, kind, id, payload, nil)
+}
+
+// resultKindAfterRelease registers the pending result, runs release (when
+// set), then sends the result frame and waits for its ack. Registering before
+// release means a slot or in-flight count freed by release cannot admit a new
+// start ahead of this result: admitStart sees the pending result and waits,
+// so the relay never receives the next start while this session is already at
+// its per-session pending cap.
+func (g *auditGate) resultKindAfterRelease(ctx context.Context, kind string, id uint64, payload []byte, release func()) bool {
 	key := ackKey{kind, id}
 	g.mu.Lock()
 	ch := make(chan struct{}, 1)
 	g.pendingResults[key] = ch
 	g.mu.Unlock()
+	if release != nil {
+		release()
+	}
 
 	written := false
 	for attempt := 0; attempt < 2; attempt++ {
@@ -568,7 +609,6 @@ func (g *auditGate) releaseTransferSlot() {
 // false return means the result is not durable: the transfer must report an
 // error and the gate stays paused.
 func (g *auditGate) FinishFile(ctx context.Context, id uint64, dir, path string, bytes int64, sha256sum, shaSkipped, status string) bool {
-	g.releaseTransferSlot()
 	payload, _ := json.Marshal(auditFrame{
 		Kind:          auditKindFile,
 		Phase:         "result",
@@ -580,7 +620,7 @@ func (g *auditGate) FinishFile(ctx context.Context, id uint64, dir, path string,
 		SHA256Skipped: shaSkipped,
 		Status:        status,
 	})
-	return g.resultKind(ctx, auditKindFile, id, payload)
+	return g.resultKindAfterRelease(ctx, auditKindFile, id, payload, g.releaseTransferSlot)
 }
 
 var _ FileAuditor = (*auditGate)(nil)

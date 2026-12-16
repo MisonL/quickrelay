@@ -39,17 +39,45 @@ export GOFLAGS=-mod=readonly
 export PATH="$(go env GOPATH)/bin:$PATH"
 
 GOVERSIONINFO_VERSION=v1.4.0
-if ! command -v goversioninfo >/dev/null 2>&1; then
-  go install "github.com/josephspurrier/goversioninfo/cmd/goversioninfo@${GOVERSIONINFO_VERSION}"
-fi
-
 rm -rf "$OUT"
 mkdir -p "$OUT"
 
 SYSO="cmd/host/versioninfo_windows_amd64.syso"
-trap 'rm -f "$SYSO"' EXIT
+VERSIONINFO_TMP="$(mktemp "${TMPDIR:-/tmp}/quickrelay-versioninfo.XXXXXX.json")"
+trap 'rm -f "$SYSO" "$VERSIONINFO_TMP"' EXIT
 
-goversioninfo -64 -o "$SYSO" -manifest build/windows-manifest.xml build/versioninfo.json
+# The Windows version resource is generated from VERSION (a git tag or
+# --version value) instead of the fixed numbers in build/versioninfo.json, so
+# the exe metadata matches the -ldflags Version. The checked-in file stays the
+# template; the generated copy is temporary and never committed.
+VERSIONINFO_CHECK=""
+if command -v goversioninfo >/dev/null 2>&1 || go install "github.com/josephspurrier/goversioninfo/cmd/goversioninfo@${GOVERSIONINFO_VERSION}"; then
+  VERSIONINFO_CHECK="$(python3 - "$VERSION" build/versioninfo.json "$VERSIONINFO_TMP" <<'PY'
+import json, re, sys
+version, template, out = sys.argv[1], sys.argv[2], sys.argv[3]
+raw = version[1:] if version.startswith("v") else version
+m = re.match(r"^(\d+)\.(\d+)\.(\d+)", raw)
+if not m:
+    raise SystemExit(f"version must start with MAJOR.MINOR.PATCH: {version!r}")
+major, minor, patch = (int(part) for part in m.groups())
+fixed = {"Major": major, "Minor": minor, "Patch": patch, "Build": 0}
+with open(template, encoding="utf-8") as f:
+    data = json.load(f)
+data["FixedFileInfo"]["FileVersion"] = fixed
+data["FixedFileInfo"]["ProductVersion"] = dict(fixed)
+data["StringFileInfo"]["FileVersion"] = raw
+data["StringFileInfo"]["ProductVersion"] = raw
+with open(out, "w", encoding="utf-8") as f:
+    json.dump(data, f, indent="\t")
+    f.write("\n")
+print(raw)
+PY
+)"
+  echo "versioninfo: ${VERSIONINFO_CHECK}"
+  goversioninfo -64 -o "$SYSO" -manifest build/windows-manifest.xml "$VERSIONINFO_TMP"
+else
+  echo "warning: goversioninfo unavailable; skipping the Windows version resource" >&2
+fi
 
 LDFLAGS="-s -w -X github.com/MisonL/quickrelay/internal/host.Version=${VERSION}"
 if [ -n "$SERVER_URL" ]; then
@@ -82,10 +110,12 @@ build linux   arm64 ./cmd/agent "agent_linux_arm64${suffix}"
 build linux amd64 ./cmd/server "server_linux_amd64${suffix}"
 
 # Verify the Windows UAC manifest with a UTF-16LE aware scan. Plain
-# "strings | grep" misses the resource because it is stored as UTF-16LE.
+# "strings | grep" misses the resource because it is stored as UTF-16LE. When
+# the version resource was generated above, also verify the exe carries the
+# same VERSION string.
 WINDOWS_HOST="${OUT}/host_windows_amd64${suffix}.exe"
 if [ -f "$WINDOWS_HOST" ]; then
-  python3 - "$WINDOWS_HOST" <<'PY'
+  python3 - "$WINDOWS_HOST" "$VERSIONINFO_CHECK" <<'PY'
 import sys
 raw = open(sys.argv[1], "rb").read()
 needles = ["requireAdministrator"]
@@ -93,6 +123,13 @@ for needle in needles:
     utf16 = needle.encode("utf-16le")
     if utf16 not in raw and needle.encode() not in raw:
         raise SystemExit(f"manifest check failed: {needle} not found in {sys.argv[1]}")
+if len(sys.argv) > 2 and sys.argv[2]:
+    version = sys.argv[2]
+    # The resource stores StringFileInfo as UTF-16LE. Do not accept an ASCII
+    # match: -ldflags already embeds the same version string in the Go binary,
+    # so an ASCII hit would pass even when the resource still has 0.0.1.
+    if version.encode("utf-16le") not in raw:
+        raise SystemExit(f"version check failed: {version} not found as UTF-16LE in {sys.argv[1]}")
 PY
 fi
 

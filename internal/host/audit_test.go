@@ -768,11 +768,22 @@ func TestAuditWaitWakesOnStartAbort(t *testing.T) {
 	gate := newAuditGate(conn, 30*time.Second)
 	pendingResultFor(gate, auditKindCommand, 1)
 
+	// A start that is actually in flight when it is aborted: abort only pauses
+	// when the start was still pending.
+	gate.mu.Lock()
+	if _, err := gate.admitLocked(ackKey{auditKindCommand, 99}); err != nil {
+		gate.mu.Unlock()
+		t.Fatalf("admitLocked: %v", err)
+	}
+	gate.mu.Unlock()
+
 	begun := make(chan error, 1)
 	go func() { begun <- gate.startCommand(context.Background(), 2, "echo blocked") }()
 	waitParked(t, 1)
 
-	gate.abort(auditKindCommand, 99)
+	if !gate.abort(auditKindCommand, 99) {
+		t.Fatal("abort of a pending start did not pause the gate")
+	}
 	select {
 	case err := <-begun:
 		if !errors.Is(err, errAuditUnavailable) {
@@ -780,6 +791,41 @@ func TestAuditWaitWakesOnStartAbort(t *testing.T) {
 		}
 	case <-time.After(500 * time.Millisecond):
 		t.Fatal("start wait did not wake on the start abort")
+	}
+}
+
+// TestAuditAbortAfterAckDoesNotPause covers the ack/timeout tie: when the ack
+// is processed first (removing the pending start and clearing the soft pause)
+// and the select then takes the timeout branch, abort must not re-pause the
+// gate with no pending start left to clear it.
+func TestAuditAbortAfterAckDoesNotPause(t *testing.T) {
+	conn, _ := newAuditTestConn()
+	gate := newAuditGate(conn, time.Second)
+	pauses := 0
+	gate.onPause = func(string) { pauses++ }
+
+	gate.mu.Lock()
+	if _, err := gate.admitLocked(ackKey{auditKindCommand, 5}); err != nil {
+		gate.mu.Unlock()
+		t.Fatalf("admitLocked: %v", err)
+	}
+	gate.mu.Unlock()
+	gate.Ack(5, "start")
+
+	if aborted := gate.abort(auditKindCommand, 5); aborted {
+		t.Fatal("abort reported a pause after the start was acknowledged")
+	}
+	gate.mu.Lock()
+	paused := gate.paused
+	gate.mu.Unlock()
+	if paused {
+		t.Fatal("abort after ack soft-paused the gate with no pending start left to clear it")
+	}
+	if pauses != 0 {
+		t.Fatalf("abort after ack notified a pause %d time(s)", pauses)
+	}
+	if _, err := gate.admitStart(context.Background(), ackKey{auditKindCommand, 6}); err != nil {
+		t.Fatalf("gate unusable after the ack/abort race: %v", err)
 	}
 }
 
@@ -1139,4 +1185,78 @@ func TestAuditCommandTextCapsEscapedCommand(t *testing.T) {
 	if sum != hex.EncodeToString(wantSum[:]) {
 		t.Fatalf("text_sha256 = %q, want the full-command hash", sum)
 	}
+}
+
+// TestFinishFileReleasesSlotAfterResultRegistered covers the relay's 64-pending
+// cap versus the host's 64-admission bound: the host must register the pending
+// result before releasing the transfer slot, so a new start admitted by the
+// freed slot waits for the result ack instead of sending its start frame
+// ahead of the previous result (which the relay would refuse as too many
+// pending records and hard-pause the session).
+func TestFinishFileReleasesSlotAfterResultRegistered(t *testing.T) {
+	conn, fc := newAuditTestConn()
+	gate := newAuditGate(conn, time.Second)
+	oldMax := MaxOpenFileTransfers
+	MaxOpenFileTransfers = 1
+	t.Cleanup(func() { MaxOpenFileTransfers = oldMax })
+
+	ctx := context.Background()
+	type beginOutcome struct {
+		id  uint64
+		err error
+	}
+	begun := make(chan beginOutcome, 1)
+	go func() {
+		id, err := gate.BeginFile(ctx, "push", "/tmp/a")
+		begun <- beginOutcome{id, err}
+	}()
+	deadline := time.Now().Add(time.Second)
+	for len(fc.snapshot()) == 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if len(fc.snapshot()) == 0 {
+		t.Fatal("file start frame was never sent")
+	}
+	started := decodeAudit(t, fc.snapshot()[0])
+	gate.ack(auditKindFile, started.ID, "start")
+	out := <-begun
+	if out.err != nil {
+		t.Fatalf("BeginFile: %v", out.err)
+	}
+
+	// Hold the gate lock while FinishFile starts. With the result registered
+	// before the slot is released, FinishFile blocks on the lock with the slot
+	// still held. The old order released the slot first, so the slot was free
+	// while the pending result did not exist yet and a second BeginFile could
+	// pass admission.
+	gate.mu.Lock()
+	finished := make(chan bool, 1)
+	go func() {
+		finished <- gate.FinishFile(ctx, out.id, "push", "/tmp/a", 0, "", "", "completed")
+	}()
+	time.Sleep(100 * time.Millisecond)
+	if gate.acquireTransferSlot() {
+		gate.releaseTransferSlot()
+		gate.mu.Unlock()
+		t.Fatal("transfer slot was released before the pending result was registered")
+	}
+	gate.mu.Unlock()
+
+	deadline = time.Now().Add(time.Second)
+	for len(fc.snapshot()) < 2 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	gate.ack(auditKindFile, out.id, "result")
+	select {
+	case ok := <-finished:
+		if !ok {
+			t.Fatal("FinishFile did not report success after its result ack")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("FinishFile did not return after its result ack")
+	}
+	if !gate.acquireTransferSlot() {
+		t.Fatal("transfer slot was not released after FinishFile")
+	}
+	gate.releaseTransferSlot()
 }

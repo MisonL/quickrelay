@@ -633,3 +633,45 @@ func TestTerminateEndsSessionNormally(t *testing.T) {
 	}
 	_ = pw.Close()
 }
+
+// TestSessionClosedErrorNotices pins the Chinese close notices for the relay
+// reasons an operator can act on, including control-send-overflow.
+func TestSessionClosedErrorNotices(t *testing.T) {
+	cases := map[string]string{
+		"control-overflow":      "控制消息积压，服务端已结束本次会话。",
+		"control-send-overflow": "控制消息积压，服务端已结束本次会话。",
+		"host-lost":             "用户端已断开，会话结束。",
+		"relay-shutdown":        "服务端关闭了本会话（重启或升级），请回控制台重新获取链接。",
+	}
+	for reason, want := range cases {
+		if got := (&SessionClosedError{Reason: reason}).Error(); got != want {
+			t.Fatalf("SessionClosedError(%s) = %q, want %q", reason, got, want)
+		}
+	}
+	if got := (&SessionClosedError{Reason: "some-unknown"}).Error(); got != "agent: 会话已结束：some-unknown" {
+		t.Fatalf("unknown reason = %q", got)
+	}
+}
+
+// TestParseRemoteLinkFragment covers the strict fragment requirement: only a
+// `token=<value>` fragment is accepted; arbitrary fragments such as `#foo`,
+// an empty fragment or `#token=` are invalid links.
+func TestParseRemoteLinkFragment(t *testing.T) {
+	endpoint, token, err := parseRemoteLink("https://relay.example.test/#token=synthetic")
+	if err != nil || token != "synthetic" || endpoint != "wss://relay.example.test/ws/agent" {
+		t.Fatalf("parseRemoteLink(valid) = (%q, %q, %v)", endpoint, token, err)
+	}
+	invalid := []string{
+		"https://relay.example.test/#foo",
+		"https://relay.example.test/#",
+		"https://relay.example.test/#token=",
+		"https://relay.example.test/#token=a&b=c",
+		"https://relay.example.test/",
+		"https://relay.example.test/#Token=abc",
+	}
+	for _, raw := range invalid {
+		if _, _, err := parseRemoteLink(raw); !errors.Is(err, ErrInvalidRemoteLink) {
+			t.Fatalf("parseRemoteLink(%q) err = %v, want ErrInvalidRemoteLink", raw, err)
+		}
+	}
+}

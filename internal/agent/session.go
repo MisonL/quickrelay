@@ -76,14 +76,15 @@ func (e *SessionClosedError) Error() string {
 // agentCloseNotices renders the relay close reasons an operator can act on.
 // Anything not listed keeps the relay's own reason text.
 var agentCloseNotices = map[string]string{
-	"relay-shutdown":      "服务端关闭了本会话（重启或升级），请回控制台重新获取链接。",
-	"ttl":                 "会话已到时限，请回控制台重新获取链接。",
-	"host-lost":           "用户端已断开，会话结束。",
-	"heartbeat-timeout":   "与服务端的连接心跳超时，请检查网络后重新获取链接。",
-	"stream-backpressure": "输出量过大，服务端已结束本次会话。",
-	"control-overflow":    "控制消息积压，服务端已结束本次会话。",
-	"read-failed":         "与服务端的连接已断开，请检查网络后重新获取链接。",
-	"relay-closed":        "服务端已关闭连接。",
+	"relay-shutdown":        "服务端关闭了本会话（重启或升级），请回控制台重新获取链接。",
+	"ttl":                   "会话已到时限，请回控制台重新获取链接。",
+	"host-lost":             "用户端已断开，会话结束。",
+	"heartbeat-timeout":     "与服务端的连接心跳超时，请检查网络后重新获取链接。",
+	"stream-backpressure":   "输出量过大，服务端已结束本次会话。",
+	"control-overflow":      "控制消息积压，服务端已结束本次会话。",
+	"control-send-overflow": "控制消息积压，服务端已结束本次会话。",
+	"read-failed":           "与服务端的连接已断开，请检查网络后重新获取链接。",
+	"relay-closed":          "服务端已关闭连接。",
 }
 
 // TokenRejectedNotice renders a Chinese next-step hint for a refused link. An
@@ -189,7 +190,8 @@ func parseRemoteLink(raw string) (endpoint, token string, err error) {
 	default:
 		return "", "", ErrInvalidRemoteLink
 	}
-	if frag := strings.TrimPrefix(u.Fragment, "token="); u.Fragment != "" {
+	if strings.HasPrefix(u.Fragment, "token=") {
+		frag := strings.TrimPrefix(u.Fragment, "token=")
 		if frag != "" && !strings.Contains(frag, "&") {
 			token = frag
 		}

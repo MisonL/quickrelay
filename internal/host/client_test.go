@@ -3,9 +3,14 @@ package host
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"net"
+	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -228,8 +233,13 @@ func TestContextCancelExitsCleanly(t *testing.T) {
 }
 
 func TestConnectWakeBudget(t *testing.T) {
-	_, srv := startRelay(t)
-	srv.Close() // force connection refused
+	// A 5xx response is a transient failure (for example a PaaS cold start):
+	// Connect must keep retrying within the wake budget instead of failing on
+	// the first attempt.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "cold start", http.StatusServiceUnavailable)
+	}))
+	t.Cleanup(srv.Close)
 	ui := &fakeUI{}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -238,7 +248,7 @@ func TestConnectWakeBudget(t *testing.T) {
 	_, err := Connect(ctx, Config{ServerURL: srv.URL, UI: ui, WakeBudget: 600 * time.Millisecond})
 	elapsed := time.Since(start)
 	if err == nil {
-		t.Fatal("Connect against a closed server returned nil error")
+		t.Fatal("Connect against a cold-starting server returned nil error")
 	}
 	if !strings.Contains(err.Error(), "服务端在") {
 		t.Fatalf("wake-budget error = %v, want an explicit wake-up message", err)
@@ -252,6 +262,64 @@ func TestConnectWakeBudget(t *testing.T) {
 	}
 	if !strings.Contains(statuses[0], "服务端唤醒中") {
 		t.Fatalf("wake-up status = %q", statuses[0])
+	}
+}
+
+// TestConnectRefusedFailsFast covers P3: a refused connection is permanent, so
+// Connect must fail immediately with a Chinese hint instead of retrying for
+// the whole wake budget.
+func TestConnectRefusedFailsFast(t *testing.T) {
+	_, srv := startRelay(t)
+	srv.Close() // force connection refused
+	ui := &fakeUI{}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	start := time.Now()
+	_, err := Connect(ctx, Config{ServerURL: srv.URL, UI: ui, WakeBudget: 2 * time.Second})
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatal("Connect against a closed server returned nil error")
+	}
+	if !strings.Contains(err.Error(), "拒绝连接") {
+		t.Fatalf("refused connection error = %v, want a Chinese refusal hint", err)
+	}
+	if elapsed > time.Second {
+		t.Fatalf("Connect retried a refused connection for %v", elapsed)
+	}
+	_, statuses := ui.snapshot()
+	if len(statuses) != 0 {
+		t.Fatalf("refused connection reported wake-up retries: %v", statuses)
+	}
+}
+
+func TestDialFailureClassification(t *testing.T) {
+	refused := &net.OpError{Op: "dial", Net: "tcp", Err: &os.SyscallError{Syscall: "connect", Err: syscall.ECONNREFUSED}}
+	var permanent *permanentConnectError
+	if err := dialFailure(refused, nil); !errors.As(err, &permanent) {
+		t.Fatalf("ECONNREFUSED classified as transient: %v", err)
+	}
+	dnsNotFound := &net.DNSError{Err: "no such host", Name: "missing.invalid", IsNotFound: true}
+	if err := dialFailure(dnsNotFound, nil); !errors.As(err, &permanent) {
+		t.Fatalf("DNS not-found classified as transient: %v", err)
+	}
+	if err := dialFailure(errors.New("bad status"), &http.Response{StatusCode: http.StatusNotFound}); !errors.As(err, &permanent) {
+		t.Fatalf("HTTP 404 classified as transient: %v", err)
+	}
+	transient := []struct {
+		name string
+		err  error
+		resp *http.Response
+	}{
+		{"503 cold start", errors.New("bad status"), &http.Response{StatusCode: http.StatusServiceUnavailable}},
+		{"timeout", &net.DNSError{Err: "i/o timeout", Name: "slow.invalid", IsTimeout: true}, nil},
+		{"429 rate limited", errors.New("bad status"), &http.Response{StatusCode: http.StatusTooManyRequests}},
+		{"408 request timeout", errors.New("bad status"), &http.Response{StatusCode: http.StatusRequestTimeout}},
+	}
+	for _, tc := range transient {
+		if err := dialFailure(tc.err, tc.resp); errors.As(err, &permanent) {
+			t.Fatalf("%s classified as permanent: %v", tc.name, err)
+		}
 	}
 }
 

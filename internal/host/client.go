@@ -12,11 +12,13 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"net/url"
 	"os"
 	"runtime"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/coder/websocket"
@@ -71,6 +73,9 @@ var closeNotices = map[string]string{
 	// as "agent-lost".
 	"agent-quit": "运维端已结束会话。",
 	"agent-lost": "运维端已断开，会话结束。",
+	// "host-lost" is the relay's view of the host side disconnecting; it is a
+	// normal end (exit 0) and gets the same Chinese wording the agent sees.
+	"host-lost": "用户端已断开，会话结束。",
 	// "ttl" is the relay's own deadline teardown; the host normally returns
 	// ErrSessionExpired first, but whichever side fires first must read the
 	// same to the user.
@@ -236,6 +241,48 @@ type closePayload struct {
 	Reason string `json:"reason"`
 }
 
+// permanentConnectError marks a dial failure that retrying within the wake
+// budget cannot fix (connection refused, a DNS name that does not exist, an
+// HTTP 4xx response). Connect reports it at once with a Chinese hint instead
+// of burning the whole budget.
+type permanentConnectError struct {
+	hint string
+	err  error
+}
+
+func (e *permanentConnectError) Error() string {
+	return "host: " + e.hint + "：" + e.err.Error()
+}
+
+func (e *permanentConnectError) Unwrap() error { return e.err }
+
+// dialFailure classifies a WebSocket dial error. Timeouts, HTTP 5xx responses
+// and other transient failures stay retryable so PaaS cold starts are covered
+// by the wake budget; permanent failures fail fast.
+func dialFailure(err error, resp *http.Response) error {
+	if errors.Is(err, syscall.ECONNREFUSED) {
+		return &permanentConnectError{
+			hint: "服务端拒绝连接（服务未启动或地址、端口不对），不再重试",
+			err:  err,
+		}
+	}
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) && dnsErr.IsNotFound {
+		return &permanentConnectError{
+			hint: "服务端域名无法解析，请检查服务端地址，不再重试",
+			err:  err,
+		}
+	}
+	if resp != nil && resp.StatusCode >= 400 && resp.StatusCode < 500 &&
+		resp.StatusCode != http.StatusRequestTimeout && resp.StatusCode != http.StatusTooManyRequests {
+		return &permanentConnectError{
+			hint: fmt.Sprintf("服务端返回 HTTP %d，请检查服务端地址或边缘配置，不再重试", resp.StatusCode),
+			err:  err,
+		}
+	}
+	return fmt.Errorf("host: dial relay: %w", err)
+}
+
 // Connect dials the relay, registers the machine and waits up to the wake
 // budget for the server to answer. It returns once the pairing code is shown.
 func Connect(ctx context.Context, cfg Config) (*Conn, error) {
@@ -278,6 +325,10 @@ func Connect(ctx context.Context, cfg Config) (*Conn, error) {
 		if err == nil {
 			return conn, nil
 		}
+		var permanent *permanentConnectError
+		if errors.As(err, &permanent) {
+			return nil, permanent
+		}
 		lastErr = err
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
@@ -319,10 +370,10 @@ func wsEndpoint(serverURL, path string) (string, error) {
 
 func connectOnce(parent context.Context, endpoint string, ui UI, signer ssh.Signer, hostPubkey string) (*Conn, error) {
 	dialCtx, cancelDial := context.WithTimeout(parent, 10*time.Second)
-	ws, _, err := websocket.Dial(dialCtx, endpoint, nil)
+	ws, resp, err := websocket.Dial(dialCtx, endpoint, nil)
 	cancelDial()
 	if err != nil {
-		return nil, fmt.Errorf("host: dial relay: %w", err)
+		return nil, dialFailure(err, resp)
 	}
 	fc := proto.NewFrameConn(ws)
 	ctx, cancel := context.WithCancel(parent)

@@ -22,7 +22,7 @@ WebSocket 请求转发到 relay，套餐即可工作。
   的服务器。
 - 大文件 push/pull 走的是 SSH 通道内的 SFTP 数据，Cloudflare 只看 WebSocket 帧，
   不受 100MB 上传限制影响；但边缘空闲超时可能断开长时间无数据的连接，relay 每 30 秒
-  发送 WebSocket ping，通常足以保活。
+  发一次心跳 ping 控制帧（JSON 控制帧，不是 WebSocket 协议层 ping），通常足以保活。
 
 ## 阿里云 DNS / DNSPod / 其他解析服务
 
@@ -81,6 +81,10 @@ agent 的在途握手各自计数。
 - 控制台页面由源站附带 `Content-Security-Policy`、`X-Frame-Options: DENY`、
   `X-Content-Type-Options: nosniff`；外部地址是 HTTPS 时另带 HSTS。反代不要删改这些
   响应头。
+- 控制台登录失败预算分按来源与全局两级：全局退避生效时会暂时挡住所有来源（包括管理
+  员），匿名持续提交错误口令可以维持该状态；管理员可等待窗口（最长 5 分钟）或重启
+  服务（计数在内存里）。按来源的锁只影响该来源，取舍见
+  [`threat-model.md`](threat-model.md)「登录失败预算的取舍」。
 
 ## 验证
 

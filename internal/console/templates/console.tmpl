@@ -34,7 +34,7 @@ input.code{padding:.3rem .5rem;border:1px solid #d6d0c6;border-radius:6px;font-s
 {{if .RemoteURL}}
 <section class="link-box">
 <h2>一次性远程链接</h2>
-<p class="muted">把下面的链接交给 Agent，仅可使用一次，默认 5 分钟内有效。</p>
+<p class="muted">把下面的链接交给 Agent，仅可使用一次，{{.TokenTTL}}。</p>
 <code>{{.RemoteURL}}</code>
 </section>
 {{end}}
@@ -48,7 +48,7 @@ input.code{padding:.3rem .5rem;border:1px solid #d6d0c6;border-radius:6px;font-s
 <tr>
 <td>{{.Hostname}}</td>
 <td>{{.RemoteIP}}</td>
-<td>{{.OS}}/{{.Arch}}</td>
+<td>{{platformLabel .OS .Arch}}</td>
 <td>{{utcTime .CreatedAt}}</td>
 <td><form class="inline" method="post" action="/console/approve"><input type="hidden" name="session_id" value="{{.ID}}"><input class="code" name="code" placeholder="输入配对码" required><button type="submit">批准</button></form></td>
 </tr>

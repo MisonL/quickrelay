@@ -285,7 +285,7 @@
 
 10. **评审 r3 登记的已知边界**（2026-12-16，均不改行为）：
    - 会话关闭路径的审计写入是同步 fsync；运行期关闭仍是异步订阅回调，但停机路径会在关审计文件前等待 teardown 订阅者完成：drain 槽位在会话标记 closed 的同一次加锁内预占，因此卡在同步 OnSessionEvent（关闭记录 fsync）的 Close 也会被等待；`WaitCloseSubscribers` 封口后不会再异步启动新订阅者，封口后的关闭同步执行订阅者，不会丢弃。只有进程被强杀或崩溃、走不到停机路径时，最后一条 unknown 才可能留到下次启动以 `relay-restart` 结算（自愈）。
-   - relay 的在途记录上限（每会话 64 文件 / 8 命令）拒绝时向 host 回 audit-unavailable，host 进入 hardPause；正常 host 先被自身 64 并发上限拦住，只有非合规或旧客户端能触发。
+   - relay 的在途记录上限（每会话 64 文件 / 64 命令）拒绝时向 host 回 audit-unavailable，host 进入 hardPause；正常 host 先被自身 64 并发上限拦住，只有非合规或旧客户端能触发。
    - 审计文件是单文件 JSONL 追加、无轮转，启动全量加载到内存；单实例假设下可接受，长期运行需要外部归档。
    - host 的 `auditSeen` 通道改为阻塞发送，由连接 context 兜底解除；readLoop 可能在会话结束前短暂等待。
    - 无 Windows CI 实跑；Windows 用例只做交叉编译。
