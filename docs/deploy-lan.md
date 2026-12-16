@@ -298,7 +298,16 @@ sudo ss -ltnp | grep ':18080'         # 换成实际 --port；示例用 18080
 - 下载页清单只在启动时扫描，替换二进制后要重启服务。
 - host 在 Ubuntu 上以 root 运行；没有 UAC，也没有二次提权提示。Windows 上双击
   启动时，UAC 点「否」会直接结束进程、没有窗口内提示（这是 requireAdministrator
-  清单的行为）；交互式控制台退出前会暂停，便于看到最终原因，脚本或重定向输入不暂停。
-- 审计落在 `data/audit.jsonl`，命令全文与文件路径（`path`/`target`）明文记录；
-  备份和权限按敏感数据目录处理，并且不要把这个目录放进下载页。超过 8 KiB 的命令
-  只记录截断文本，另附完整命令的 `text_sha256`，可按哈希核对。
+  清单的行为）；真正运行会话后退出时，若标准输入和标准输出都是交互式控制台会暂停，
+  便于看到最终原因；`--print-server`、`-h`、参数错误和提权启动器不暂停，脚本或任一侧
+  重定向也不暂停。
+- 审计落在 `data/audit.jsonl`，命令文本与文件路径（`path`/`target`）明文记录；
+  备份和权限按敏感数据目录处理，并且不要把这个目录放进下载页。命令文本在 JSON 转义后
+  超过控制帧预算时截断：约 62 KiB 纯文本以内全文记录（引号、反斜杠等转义字符会提前
+  触顶），截断时保留约 8 KiB 前缀和截断标记，另附全文 `text_sha256`，可按哈希核对。
+- host 结束方式与退出码：`agent-quit`、`agent-lost`、`host-lost`、`ttl`、`code-expired`、
+  `relay-shutdown` 以及 relay 的保护性拆除（`stream-backpressure`、`control-overflow`、
+  `control-send-overflow`）按正常结束处理，原因打印到标准输出、退出码 0（审计里仍记
+  relay 给出的真实 reason）；连接类失败（`read-failed`、`heartbeat-timeout`、底层网络
+  断开）打印到标准错误、退出码 1，并给中文下一步提示；握手协议/密钥错误与提权失败同样
+  是标准错误 + 退出码 1。
