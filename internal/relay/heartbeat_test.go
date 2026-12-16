@@ -599,3 +599,55 @@ func TestPeerCloseReasonWriteFailedDuringPing(t *testing.T) {
 		t.Fatalf("peerCloseReason for non-heartbeat write failure = %q, want host-lost", got)
 	}
 }
+
+// TestPeerCloseReasonControlSendOverflowDuringPing covers the race where a
+// ping enqueue hits a full control send queue: Dispatch finishes the session
+// as control-send-overflow and pingPeer also sets heartbeatFailed on the same
+// error. The overflow is the real cause and must not be reported as
+// heartbeat-timeout.
+func TestPeerCloseReasonControlSendOverflowDuringPing(t *testing.T) {
+	conn := newHeartbeatConn()
+	started := make(chan struct{})
+	block := make(chan struct{})
+	var unblockOnce sync.Once
+	unblock := func() { unblockOnce.Do(func() { close(block) }) }
+	conn.onWrite = func(proto.Frame) {
+		select {
+		case <-started:
+		default:
+			close(started)
+		}
+		<-block
+	}
+	p := newPeer("sess", peerHost, conn, proto.NewDispatch(conn))
+	t.Cleanup(func() { _ = p.dispatch.Close() })
+	t.Cleanup(unblock)
+
+	if err := p.dispatch.SendControl(context.Background(), proto.Frame{Type: proto.FramePing}); err != nil {
+		t.Fatalf("first ping enqueue: %v", err)
+	}
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("writer never started")
+	}
+
+	var overflow error
+	for i := 0; i < proto.DefaultControlSendQueue+4; i++ {
+		if err := p.dispatch.SendControl(context.Background(), proto.Frame{Type: proto.FramePing}); err != nil {
+			overflow = err
+			break
+		}
+	}
+	unblock()
+	if overflow == nil {
+		t.Fatal("control send queue did not overflow")
+	}
+	if got := p.dispatch.Reason(); got != proto.CloseReasonControlSendOverflow {
+		t.Fatalf("dispatch reason = %q, want %q", got, proto.CloseReasonControlSendOverflow)
+	}
+	p.heartbeatFailed.Store(true)
+	if got := peerCloseReason(p, "host-lost"); got != proto.CloseReasonControlSendOverflow {
+		t.Fatalf("peerCloseReason with heartbeatFailed = %q, want %q", got, proto.CloseReasonControlSendOverflow)
+	}
+}

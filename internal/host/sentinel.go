@@ -12,9 +12,11 @@ const sentinelPrefix = "__QR_"
 
 // parseSentinelLine recognises the host marker line for one session marker
 // (the random uuid generated per session) and returns the command sequence
-// number and exit code. The marker must match the session's own: a command
-// that echoes a marker-shaped line with the right sequence number cannot
-// impersonate the host's end-of-command line and complete itself early.
+// number and exit code. The marker must match the session's own, which filters
+// out sentinel-shaped lines a command echoes without knowing the marker. The
+// marker is not a secret from commands in the same shell process (they can
+// read the shell's saved original stdin), so this check is a parser guard, not
+// a forgery boundary.
 func parseSentinelLine(line, marker string) (seq uint64, exit int, ok bool) {
 	line = strings.TrimRight(line, "\r\n")
 	if !strings.HasPrefix(line, sentinelPrefix) {

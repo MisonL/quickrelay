@@ -66,14 +66,16 @@ func freshExecCmd(command string) *exec.Cmd {
 // wrapShellCommand runs the command with stdin redirected to /dev/null and
 // appends the host-owned sentinel line carrying the exit status.
 //
-// The command is executed through eval with its stdin redirected so a command
-// that reads stdin cannot consume the wrapper line that follows (which carries
-// the session marker and sequence number) and forge an early sentinel. The
-// exec protocol has no stdin, so /dev/null loses nothing; eval keeps shell
-// state (cd, variables, functions) across commands. The sentinel goes to fd 9,
-// the duplicate of the original stdout that startPersistentShell took before
-// any command ran, so redirecting fd 1 cannot leak it to stderr or hide it
-// from the host.
+// The eval wrapper runs with stdin redirected so a command that reads stdin
+// does not accidentally consume the wrapper line that follows (which carries
+// the session marker and sequence number) and end itself early. This is not a
+// security boundary against the command itself: shells keep the original stdin
+// on a saved descriptor (bash/zsh/sh expose it as /dev/fd/10), so a command
+// that deliberately reads it can still reach the marker. The exec protocol has
+// no stdin, so /dev/null loses nothing; eval keeps shell state (cd, variables,
+// functions) across commands. The sentinel goes to fd 9, the duplicate of the
+// original stdout that startPersistentShell took before any command ran, so
+// redirecting fd 1 cannot leak it to stderr or hide it from the host.
 func wrapShellCommand(command, uuid string, seq uint64) string {
 	return "eval " + shellSingleQuote(command) + " </dev/null\n" +
 		"printf '\\n" + sentinelPrefix + "%s_%d__%s\\n' '" + uuid + "' '" +

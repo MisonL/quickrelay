@@ -930,14 +930,24 @@ func (h *Handler) overflowReason(sessionID string) string {
 }
 
 // peerCloseReason maps a peer's recorded close reason to the session reason.
-// A heartbeat close wins so a half-dead connection is recorded as
-// heartbeat-timeout (and sent to the other side) instead of host-lost or
-// agent-lost. Overflows the relay produced itself also replace the caller's
-// transport fallback; a genuine socket drop keeps naming the peer that
-// disappeared.
+// A heartbeat close maps to heartbeat-timeout (and is sent to the other side)
+// instead of host-lost or agent-lost, except that overflow reasons the relay
+// produced itself take precedence: a ping enqueue can overflow the control
+// send queue, which also marks the peer heartbeat-failed. Overflows also
+// replace the caller's transport fallback; a genuine socket drop keeps naming
+// the peer that disappeared.
 func peerCloseReason(p *peer, fallback string) string {
 	if p == nil {
 		return fallback
+	}
+	if p.dispatch != nil {
+		switch p.dispatch.Reason() {
+		case proto.CloseReasonStreamBackpressure, proto.CloseReasonControlOverflow, proto.CloseReasonControlSendOverflow:
+			// A ping enqueue hitting a full control send queue finishes
+			// Dispatch as control-send-overflow and pingPeer also sets
+			// heartbeatFailed on the same error; the overflow is the cause.
+			return p.dispatch.Reason()
+		}
 	}
 	if p.heartbeatFailed.Load() {
 		return "heartbeat-timeout"
@@ -945,15 +955,10 @@ func peerCloseReason(p *peer, fallback string) string {
 	if p.dispatch == nil {
 		return fallback
 	}
-	switch p.dispatch.Reason() {
-	case proto.CloseReasonStreamBackpressure, proto.CloseReasonControlOverflow, proto.CloseReasonControlSendOverflow:
-		return p.dispatch.Reason()
-	case "write-failed":
+	if p.dispatch.Reason() == "write-failed" && p.sendingPing.Load() {
 		// The heartbeat's own ping write failed and Dispatch closed the
 		// connection before the heartbeat loop could mark the peer.
-		if p.sendingPing.Load() {
-			return "heartbeat-timeout"
-		}
+		return "heartbeat-timeout"
 	}
 	return fallback
 }
