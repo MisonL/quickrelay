@@ -86,9 +86,44 @@ func newConsoleRigWith(t *testing.T, clock *fakeClock, auth AuthConfig) *console
 // attribute, so the two schemes are exercised with a real login flow.
 func newConsoleRigServer(t *testing.T, clock *fakeClock, auth AuthConfig, externalURL string, plain bool) *consoleRig {
 	t.Helper()
+	return newConsoleRigServerTokenTTL(t, clock, auth, externalURL, plain, time.Minute)
+}
+
+// newConsoleRigTokenTTL builds a console rig with a custom one-time link
+// lifetime so page rendering can be checked against the configured value.
+func newConsoleRigTokenTTL(t *testing.T, tokenTTL time.Duration) *consoleRig {
+	t.Helper()
+	return newConsoleRigTTLs(t, time.Hour, tokenTTL)
+}
+
+// newConsoleRigTTLs builds a console rig with explicit session and token TTLs.
+func newConsoleRigTTLs(t *testing.T, sessionTTL, tokenTTL time.Duration) *consoleRig {
+	t.Helper()
+	clock := newFakeClock()
+	st := relay.NewStore(relay.Config{
+		SessionTTL:    sessionTTL,
+		TokenTTL:      tokenTTL,
+		ExternalURL:   consoleExternalURL,
+		RegisterBurst: 100,
+		Now:           clock.Now,
+	})
+	audit := &emptyAudit{commands: make(map[string][]CmdRecord)}
+	m := NewMux(st, audit, AuthConfig{Password: testConsolePassword, Now: clock.Now})
+	var logs bytes.Buffer
+	m.SetLogger(log.New(&logs, "", 0))
+	srv := httptest.NewTLSServer(m)
+	t.Cleanup(func() {
+		srv.Close()
+		st.Stop()
+	})
+	return &consoleRig{srv: srv, store: st, clock: clock, logs: &logs, mux: m, audit: audit}
+}
+
+func newConsoleRigServerTokenTTL(t *testing.T, clock *fakeClock, auth AuthConfig, externalURL string, plain bool, tokenTTL time.Duration) *consoleRig {
+	t.Helper()
 	st := relay.NewStore(relay.Config{
 		SessionTTL:    time.Minute,
-		TokenTTL:      time.Minute,
+		TokenTTL:      tokenTTL,
 		ExternalURL:   externalURL,
 		RegisterBurst: 100,
 		Now:           clock.Now,
@@ -1459,6 +1494,9 @@ func TestStatusLabelsTranslate(t *testing.T) {
 	if got := CloseReasonLabel("host-lost"); got != "用户端断开（host-lost）" {
 		t.Fatalf("CloseReasonLabel(host-lost) = %q", got)
 	}
+	if got := CloseReasonLabel("control-send-overflow"); got != "控制消息积压（control-send-overflow）" {
+		t.Fatalf("CloseReasonLabel(control-send-overflow) = %q", got)
+	}
 	if got := CloseReasonLabel("some-new-reason"); got != "some-new-reason" {
 		t.Fatalf("CloseReasonLabel(unknown) = %q", got)
 	}
@@ -1488,5 +1526,115 @@ func TestApproveAcceptsSpacedLowercaseCode(t *testing.T) {
 	body(t, resp)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("spaced code approve status = %d, want 200", resp.StatusCode)
+	}
+}
+
+// TestConsoleLinkValidityFollowsTokenTTL covers P3: the one-time link box
+// renders the configured token TTL instead of a hard-coded "默认 5 分钟".
+func TestConsoleLinkValidityFollowsTokenTTL(t *testing.T) {
+	rig := newConsoleRigTokenTTL(t, 7*time.Minute)
+	sess, err := rig.store.Register(relay.HostInfo{Hostname: "PC-TTL", OS: "linux", Arch: "amd64", HostPubkey: "ssh-ed25519 AAAA ttl", RemoteIP: "127.0.0.1"})
+	if err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	_ = rig.store.SetHostConnected(sess.ID, true)
+	client := rig.client(t)
+	login(t, rig, client)
+
+	resp := postForm(t, client, rig.srv.URL, "/console/approve", url.Values{"session_id": {sess.ID}, "code": {sess.Code}}, rig.srv.URL)
+	page := body(t, resp)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("approve status = %d, want 200", resp.StatusCode)
+	}
+	if !strings.Contains(page, "有效期最长 7 分钟") {
+		t.Fatalf("console page missing configured token TTL: %s", redactedPage(page))
+	}
+	if strings.Contains(page, "默认 5 分钟") {
+		t.Fatal("console page still hard-codes the 5-minute default")
+	}
+}
+
+func TestTokenTTLText(t *testing.T) {
+	cases := []struct {
+		in   time.Duration
+		want string
+	}{
+		{5 * time.Minute, "有效期最长 5 分钟"},
+		{90 * time.Second, "有效期最长 90 秒"},
+		{0, "有效期以服务端配置为准"},
+		{-time.Second, "有效期以服务端配置为准"},
+	}
+	for _, tc := range cases {
+		if got := tokenTTLText(tc.in); got != tc.want {
+			t.Fatalf("tokenTTLText(%v) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestPlatformLabel(t *testing.T) {
+	cases := []struct {
+		goos, goarch, want string
+	}{
+		{"windows", "amd64", "Windows x64"},
+		{"linux", "amd64", "Linux x86_64"},
+		{"darwin", "arm64", "macOS arm64"},
+		{"linux", "arm64", "Linux arm64"},
+		{"darwin", "amd64", "macOS x86_64"},
+		{"freebsd", "amd64", "freebsd/amd64"},
+		{"linux", "riscv64", "linux/riscv64"},
+	}
+	for _, tc := range cases {
+		if got := platformLabel(tc.goos, tc.goarch); got != tc.want {
+			t.Fatalf("platformLabel(%s, %s) = %q, want %q", tc.goos, tc.goarch, got, tc.want)
+		}
+	}
+}
+
+// TestConsolePlatformColumnUsesReadableLabel covers the system column showing
+// raw Go values (windows/amd64) instead of a readable label.
+func TestConsolePlatformColumnUsesReadableLabel(t *testing.T) {
+	rig := newConsoleRig(t)
+	if _, err := rig.store.Register(relay.HostInfo{Hostname: "PC-PLAT", OS: "windows", Arch: "amd64", HostPubkey: "ssh-ed25519 AAAA plat", RemoteIP: "127.0.0.1"}); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	client := rig.client(t)
+	login(t, rig, client)
+
+	resp, err := client.Get(rig.srv.URL + "/console")
+	if err != nil {
+		t.Fatalf("GET console: %v", err)
+	}
+	page := body(t, resp)
+	if !strings.Contains(page, "Windows x64") {
+		t.Fatalf("console page missing readable platform label: %s", redactedPage(page))
+	}
+	if strings.Contains(page, "windows/amd64") {
+		t.Fatal("console page still shows raw GOOS/GOARCH")
+	}
+}
+
+// TestConsoleLinkValidityCappedBySessionTTL covers P3: a token never outlives
+// its session, so with session-ttl shorter than token-ttl the page must show
+// the session cap instead of the longer token TTL.
+func TestConsoleLinkValidityCappedBySessionTTL(t *testing.T) {
+	rig := newConsoleRigTTLs(t, 3*time.Minute, 7*time.Minute)
+	sess, err := rig.store.Register(relay.HostInfo{Hostname: "PC-CAP", OS: "linux", Arch: "amd64", HostPubkey: "ssh-ed25519 AAAA cap", RemoteIP: "127.0.0.1"})
+	if err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	_ = rig.store.SetHostConnected(sess.ID, true)
+	client := rig.client(t)
+	login(t, rig, client)
+
+	resp := postForm(t, client, rig.srv.URL, "/console/approve", url.Values{"session_id": {sess.ID}, "code": {sess.Code}}, rig.srv.URL)
+	page := body(t, resp)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("approve status = %d, want 200", resp.StatusCode)
+	}
+	if !strings.Contains(page, "有效期最长 3 分钟") {
+		t.Fatalf("console page missing session-capped validity: %s", redactedPage(page))
+	}
+	if strings.Contains(page, "7 分钟") {
+		t.Fatal("console page shows the longer token TTL instead of the session cap")
 	}
 }

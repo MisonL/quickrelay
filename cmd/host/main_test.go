@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -33,6 +35,20 @@ func TestRunEarlyExitCodes(t *testing.T) {
 				t.Fatalf("run(%v) = %d, want %d (stderr=%q)", tc.args, got, tc.want, errOut.String())
 			}
 		})
+	}
+}
+
+// TestHostFlagUsageIsChinese pins the host flag descriptions to Chinese, the
+// same language as the agent CLI flags.
+func TestHostFlagUsageIsChinese(t *testing.T) {
+	var out, errOut bytes.Buffer
+	if code := run([]string{"--help"}, &out, &errOut); code != 0 {
+		t.Fatalf("--help exit = %d, want 0", code)
+	}
+	for _, want := range []string{"仅调试用", "打印解析后的服务端地址后退出", "会话寿命兜底", "审计确认的超时", "初始注册退避重试的总预算"} {
+		if !strings.Contains(errOut.String(), want) {
+			t.Fatalf("host --help missing Chinese flag description %q: %q", want, errOut.String())
+		}
 	}
 }
 
@@ -124,15 +140,38 @@ func stubElevation(t *testing.T) {
 
 func TestRunWakeBudgetExceededExitsOne(t *testing.T) {
 	stubElevation(t)
+	// A 503 response is a transient failure (cold start), so Connect retries
+	// until the 150ms wake budget is exhausted (shorter than the first 500ms
+	// backoff, so it returns after one attempt).
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "cold start", http.StatusServiceUnavailable)
+	}))
+	t.Cleanup(srv.Close)
 	var stdout, stderr bytes.Buffer
-	// Port 1 on loopback refuses immediately; the 150ms wake budget is shorter
-	// than the first 500ms backoff, so Connect returns after one attempt.
-	code := run([]string{"--server", "http://127.0.0.1:1", "--wake-budget", "150ms"}, &stdout, &stderr)
+	code := run([]string{"--server", srv.URL, "--wake-budget", "150ms"}, &stdout, &stderr)
 	if code != 1 {
 		t.Fatalf("exit code = %d, want 1 (stderr_len=%d)", code, stderr.Len())
 	}
 	if !strings.Contains(stderr.String(), "未唤醒") {
 		t.Fatalf("stderr missing wake-budget message")
+	}
+}
+
+// TestRunRefusedConnectionFailsFast covers the permanent-error path at the CLI
+// level: a refused connection exits 1 with the Chinese refusal hint instead of
+// waiting out the wake budget.
+func TestRunRefusedConnectionFailsFast(t *testing.T) {
+	stubElevation(t)
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"--server", "http://127.0.0.1:1", "--wake-budget", "10s"}, &stdout, &stderr)
+	if code != 1 {
+		t.Fatalf("exit code = %d, want 1 (stderr_len=%d)", code, stderr.Len())
+	}
+	if !strings.Contains(stderr.String(), "拒绝连接") {
+		t.Fatalf("stderr missing the refusal hint: %q", stderr.String())
+	}
+	if strings.Contains(stderr.String(), "未唤醒") {
+		t.Fatalf("refused connection reported a wake-budget timeout: %q", stderr.String())
 	}
 }
 

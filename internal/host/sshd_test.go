@@ -698,6 +698,65 @@ func TestSSHPersistentOutputIsBatched(t *testing.T) {
 	}
 }
 
+// TestPersistentShellOutputStripsSentinelFraming pins P3: the wrapper's
+// leading newline before the sentinel is framing, not command output. `echo
+// hello` must yield "hello\n", a command without a trailing newline must
+// yield its bytes unchanged (no invented newline), and a trailing blank line
+// that belongs to the output must survive.
+func TestPersistentShellOutputStripsSentinelFraming(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell assertions")
+	}
+	rig := newSecureRig(t)
+	shell := dialShell(t, rig)
+
+	cases := []struct {
+		name    string
+		command string
+		want    string
+	}{
+		{"echo newline", "echo hello", "hello\n"},
+		{"no trailing newline", "printf abc", "abc"},
+		{"trailing blank line kept", `printf 'a\n\n'`, "a\n\n"},
+		{"multiple lines", `printf 'a\nb\n'`, "a\nb\n"},
+		{"empty output", "true", ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			reply := shell.run(t, tc.command, false)
+			if reply.exit != 0 {
+				t.Fatalf("%q exit = %d, want 0", tc.command, reply.exit)
+			}
+			if reply.stdout != tc.want {
+				t.Fatalf("%q stdout = %q, want %q", tc.command, reply.stdout, tc.want)
+			}
+		})
+	}
+}
+
+// TestPersistentShellLargeOutputKeepsFinalNewline covers the same framing
+// rule across a batch flush: the last newline is held back until the sentinel
+// arrives even when earlier output already crossed the batch threshold.
+func TestPersistentShellLargeOutputKeepsFinalNewline(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell assertions")
+	}
+	rig := newSecureRig(t)
+	shell := dialShell(t, rig)
+
+	var want strings.Builder
+	for i := 1; i <= 5000; i++ {
+		fmt.Fprintf(&want, "%d\n", i)
+	}
+	out, _, exit := shell.collect(t, "seq 1 5000", false)
+	if exit != 0 {
+		t.Fatalf("seq 1 5000 exit = %d, want 0", exit)
+	}
+	if out != want.String() {
+		t.Fatalf("seq 1 5000 output differs from expected (len %d vs %d, tail %q)", len(out), want.Len(), tail(out, 16))
+	}
+}
+
 // TestSSHFreshLongOutputCompletes covers the pipe-order bug: cmd.Wait closes
 // the stdout/stderr pipes, so waiting before the readers reach EOF truncates
 // a large output while still reporting exit 0.

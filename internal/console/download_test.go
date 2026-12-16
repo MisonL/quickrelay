@@ -54,7 +54,7 @@ func TestDownloadPageLabelsChecksumAndHumanSize(t *testing.T) {
 		t.Fatalf("GET download page: %v", err)
 	}
 	page := body(t, resp)
-	for _, want := range []string{"校验文件", "1.5 KiB", "/dl/&lt;文件名&gt;"} {
+	for _, want := range []string{"校验文件", "1.5 KiB", "/dl/&lt;文件名&gt;", "下载页清单只在启动时扫描，替换二进制后要重启服务"} {
 		if !strings.Contains(page, want) {
 			t.Fatalf("download page missing %q", want)
 		}

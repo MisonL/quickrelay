@@ -1114,3 +1114,95 @@ func TestReleaseCodeLockedChecksOwner(t *testing.T) {
 		t.Fatal("the owning session's release did not delete its code")
 	}
 }
+
+// TestWaitCloseSubscribersWaitsForSessionEvents pins the drain coverage for
+// the registered and approved session events: like Close and lazy expiry,
+// they reserve a drain slot under the store lock, so shutdown's
+// WaitCloseSubscribers cannot return (and let the audit file close) while the
+// event callback is still in flight.
+func TestWaitCloseSubscribersWaitsForSessionEvents(t *testing.T) {
+	for _, event := range []string{"registered", "approved"} {
+		t.Run(event, func(t *testing.T) {
+			entered := make(chan struct{})
+			release := make(chan struct{})
+			var enterOnce sync.Once
+			cfg := testConfig()
+			cfg.OnSessionEvent = func(_ Session, ev string) {
+				if ev != event {
+					return
+				}
+				enterOnce.Do(func() { close(entered) })
+				<-release
+			}
+			st := NewStore(cfg)
+			defer st.Stop()
+
+			var err error
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				sess, regErr := st.Register((&infoBuilder{}).next())
+				if regErr != nil {
+					err = regErr
+					return
+				}
+				if event == "approved" {
+					_, err = st.Approve(sess.ID, sess.Code)
+				}
+			}()
+			select {
+			case <-entered:
+			case <-time.After(2 * time.Second):
+				t.Fatal("session event never fired")
+			}
+
+			waitDone := make(chan struct{})
+			go func() {
+				st.WaitCloseSubscribers()
+				close(waitDone)
+			}()
+			select {
+			case <-waitDone:
+				t.Fatal("WaitCloseSubscribers returned while the session event was still running")
+			case <-time.After(50 * time.Millisecond):
+			}
+			close(release)
+			select {
+			case <-waitDone:
+			case <-time.After(2 * time.Second):
+				t.Fatal("WaitCloseSubscribers did not return after the session event finished")
+			}
+			<-done
+			if err != nil {
+				t.Fatalf("%s failed: %v", event, err)
+			}
+		})
+	}
+}
+
+// TestLinkTTLCappedBySessionTTL pins the effective link lifetime: the token
+// TTL capped by the session TTL, matching Approve/IssueNewLink's
+// earliest(now+TokenTTL, deadline).
+func TestLinkTTLCappedBySessionTTL(t *testing.T) {
+	cases := []struct {
+		name       string
+		sessionTTL time.Duration
+		tokenTTL   time.Duration
+		want       time.Duration
+	}{
+		{"token shorter", 10 * time.Minute, 5 * time.Minute, 5 * time.Minute},
+		{"session shorter", 3 * time.Minute, 7 * time.Minute, 3 * time.Minute},
+		{"equal", 5 * time.Minute, 5 * time.Minute, 5 * time.Minute},
+		{"no token ttl", time.Minute, 0, 0},
+		{"no session ttl", 0, 5 * time.Minute, 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			st := NewStore(Config{SessionTTL: tc.sessionTTL, TokenTTL: tc.tokenTTL})
+			defer st.Stop()
+			if got := st.LinkTTL(); got != tc.want {
+				t.Fatalf("LinkTTL() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}

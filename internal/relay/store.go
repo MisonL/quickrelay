@@ -223,6 +223,25 @@ func (s *Store) ClosedRetention() time.Duration {
 	return s.cfg.ClosedRetention
 }
 
+// LinkTTL returns the effective lifetime of a one-time remote link issued
+// now: the token TTL capped by the session TTL, because a token never outlives
+// its session (Approve and IssueNewLink use earliest(now+TokenTTL, deadline)).
+// The console renders this instead of the raw TokenTTL.
+func (s *Store) LinkTTL() time.Duration {
+	tokenTTL := s.cfg.TokenTTL
+	if tokenTTL <= 0 {
+		return tokenTTL
+	}
+	sessionTTL := s.cfg.SessionTTL
+	if sessionTTL <= 0 {
+		return 0
+	}
+	if sessionTTL < tokenTTL {
+		return sessionTTL
+	}
+	return tokenTTL
+}
+
 // Stop ends the expiry janitor. The store remains readable.
 func (s *Store) Stop() {
 	s.mu.Lock()
@@ -408,10 +427,26 @@ func (s *Store) Register(info HostInfo) (*Session, error) {
 	s.sessions[sess.ID] = sess
 	s.codes[sess.Code] = sess.ID
 	cp := copySession(sess)
+	cb := s.cfg.OnSessionEvent
+	cbAsync := false
+	if cb != nil {
+		// Reserve a drain slot under the store lock, like Close and lazy
+		// expiry: a concurrent WaitCloseSubscribers must wait for this event
+		// too, so the registered record cannot outlive the audit file.
+		cbAsync = s.closeDrain.begin()
+	}
 	s.mu.Unlock()
 	s.notifyClosed(expired)
-	if cb := s.cfg.OnSessionEvent; cb != nil {
-		go cb(*cp, "registered")
+	if cb != nil {
+		if cbAsync {
+			go func() {
+				defer s.closeDrain.done()
+				cb(*cp, "registered")
+			}()
+		} else {
+			cb(*cp, "registered")
+			s.closeDrain.done()
+		}
 	}
 	return cp, nil
 }
@@ -512,10 +547,10 @@ func (s *Store) notifyClosed(list []pendingClose) {
 // starts at the approval instant.
 func (s *Store) Approve(id, code string) (string, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 
 	sess, ok := s.sessions[id]
 	if !ok {
+		s.mu.Unlock()
 		return "", ErrSessionNotFound
 	}
 	if sess.State != StatePending {
@@ -523,18 +558,23 @@ func (s *Store) Approve(id, code string) (string, error) {
 		// reaped is reported as an expired code, not as a state conflict:
 		// the operator's retry must not read as "already approved or closed".
 		if sess.State == StateClosed && sess.CloseReason == closeReasonCodeExpired {
+			s.mu.Unlock()
 			return "", ErrCodeExpired
 		}
+		s.mu.Unlock()
 		return "", ErrInvalidState
 	}
 	if !sess.CodeExpiresAt.IsZero() && !s.now().Before(sess.CodeExpiresAt) {
+		s.mu.Unlock()
 		return "", ErrCodeExpired
 	}
 	if subtle.ConstantTimeCompare([]byte(sess.Code), []byte(code)) != 1 {
+		s.mu.Unlock()
 		return "", ErrCodeMismatch
 	}
 	token, err := newToken()
 	if err != nil {
+		s.mu.Unlock()
 		return "", err
 	}
 	now := s.now()
@@ -545,11 +585,24 @@ func (s *Store) Approve(id, code string) (string, error) {
 	s.sessToken[id] = token
 	cp := copySession(sess)
 	cb := s.cfg.OnSessionEvent
-	go func() {
-		if cb != nil {
+	cbAsync := false
+	if cb != nil {
+		// Same drain reservation as Register and Close: the approved record
+		// is part of shutdown's audit settlement.
+		cbAsync = s.closeDrain.begin()
+	}
+	s.mu.Unlock()
+	if cb != nil {
+		if cbAsync {
+			go func() {
+				defer s.closeDrain.done()
+				cb(*cp, "approved")
+			}()
+		} else {
 			cb(*cp, "approved")
+			s.closeDrain.done()
 		}
-	}()
+	}
 	return token, nil
 }
 

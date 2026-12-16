@@ -684,14 +684,20 @@ func (s *sshService) handleShellRequest(enc *jsonLineWriter, req shellRequest, s
 			}
 		}
 	}
-	s.completeRequest(rec, exit, errText)
 	// A command aborted because the shell channel closed (agent interrupt or
 	// disconnect) has no trustworthy outcome: leave the audit result to the
 	// relay, which records it as unknown when the session ends, instead of
 	// reporting a completed exit code for a command that was killed mid-run.
+	// Otherwise register the pending result before releasing the in-flight
+	// slot: a new command admitted by the freed slot must wait for this
+	// result's ack instead of sending its start ahead of it.
 	if !aborted && s.ctx.Err() == nil && !s.isDead() {
-		s.audit.result(s.ctx, req.ID, exit)
+		s.audit.resultAfterRelease(s.ctx, req.ID, exit, func() {
+			s.completeRequest(rec, exit, errText)
+		})
+		return
 	}
+	s.completeRequest(rec, exit, errText)
 }
 
 // pumpStderr streams the persistent shell's stderr in batches owned by the
@@ -755,13 +761,38 @@ func (s *sshService) runPersistent(req shellRequest, sh *persistentShell, enc *j
 		return 127, false, false
 	}
 	var out bytes.Buffer
+	// The wrapper writes a framing newline before the sentinel so a command
+	// whose output lacks a trailing newline still ends on its own line. Hold
+	// back the last newline of the output until we know whether the sentinel
+	// follows: when it does, that newline is the wrapper's framing and is
+	// dropped (so `echo hello` stays "hello\n" and `printf abc` stays "abc");
+	// when more output or EOF arrives, it is genuine output and is emitted
+	// before the next bytes (so a command that ends with a blank line keeps
+	// it).
+	heldNewline := false
 	flush := func() { flushOutput(enc, req.ID, false, &out) }
+	flushHeld := func() {
+		if heldNewline {
+			out.WriteByte('\n')
+			heldNewline = false
+		}
+	}
+	writeData := func(data []byte) {
+		flushHeld()
+		if len(data) > 0 && data[len(data)-1] == '\n' {
+			out.Write(data[:len(data)-1])
+			heldNewline = true
+			return
+		}
+		out.Write(data)
+	}
 	ticker := time.NewTicker(hostOutputFlushInterval)
 	defer ticker.Stop()
 	for {
 		select {
 		case res, ok := <-sh.stdoutLines.ch:
 			if !ok {
+				flushHeld()
 				flush()
 				// A command such as "exit 3" terminates the shell itself. Report
 				// the shell's own exit status; the next request starts a new one.
@@ -771,16 +802,20 @@ func (s *sshService) runPersistent(req shellRequest, sh *persistentShell, enc *j
 			}
 			if len(res.data) > 0 {
 				if seq, code, sentinel := parseSentinelLine(string(res.data), s.uuid); sentinel && seq == req.ID {
+					// Drop the wrapper's framing newline (heldNewline) and flush
+					// the command output as-is.
+					heldNewline = false
 					flush()
 					_ = enc.encode(shellResponse{ID: req.ID, Done: true, Exit: code})
 					return code, true, false
 				}
-				out.Write(res.data)
+				writeData(res.data)
 				if out.Len() >= hostOutputBatchBytes {
 					flush()
 				}
 			}
 			if res.err != nil {
+				flushHeld()
 				flush()
 				code := exitCode(sh.cmd.Wait())
 				_ = enc.encode(shellResponse{ID: req.ID, Done: true, Exit: code})

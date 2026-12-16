@@ -5,11 +5,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"flag"
+	"io"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/MisonL/quickrelay/internal/agent"
 	"github.com/MisonL/quickrelay/internal/host"
 	"github.com/MisonL/quickrelay/internal/relay"
 )
@@ -146,5 +149,190 @@ func TestAgentErrorMessageAddsPrefixOnce(t *testing.T) {
 	}
 	if got := agentError(errors.New("agent: invalid remote link")); got != "agent: invalid remote link" {
 		t.Fatalf("agentError(prefixed) = %q", got)
+	}
+}
+
+// TestParseConnectArgs pins the connect argument parser: --fresh is accepted
+// before or after the link, duplicate --fresh is idempotent, "--" ends flag
+// parsing, and extra positional arguments are an error instead of silently
+// ignored.
+func TestParseConnectArgs(t *testing.T) {
+	const link = "https://relay.example.test/#token=synthetic"
+	cases := []struct {
+		name       string
+		args       []string
+		wantLink   string
+		wantFresh  bool
+		wantErr    error
+		wantAnyErr bool
+	}{
+		{name: "link only", args: []string{link}, wantLink: link},
+		{name: "fresh before link", args: []string{"--fresh", link}, wantLink: link, wantFresh: true},
+		{name: "fresh after link", args: []string{link, "--fresh"}, wantLink: link, wantFresh: true},
+		{name: "duplicate fresh", args: []string{"--fresh", link, "--fresh"}, wantLink: link, wantFresh: true},
+		{name: "fresh false after link", args: []string{link, "--fresh=false"}, wantLink: link},
+		{name: "fresh then dash dash", args: []string{"--fresh", "--", link}, wantLink: link, wantFresh: true},
+		{name: "dash dash then link", args: []string{"--", link}, wantLink: link},
+		{name: "dash dash then fresh is positional", args: []string{"--", link, "--fresh"}, wantErr: errExtraArgs},
+		{name: "extra positional", args: []string{link, "extra"}, wantErr: errExtraArgs},
+		{name: "missing link", args: nil, wantErr: errMissingLink},
+		{name: "empty link argument", args: []string{""}, wantErr: errMissingLink},
+		{name: "whitespace link argument", args: []string{"   "}, wantErr: errMissingLink},
+		{name: "unknown flag", args: []string{"--bogus", link}, wantAnyErr: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fs := flag.NewFlagSet("connect", flag.ContinueOnError)
+			fs.SetOutput(io.Discard)
+			fresh := fs.Bool("fresh", false, "")
+			gotLink, err := parseConnectArgs(fs, tc.args)
+			if tc.wantAnyErr {
+				if err == nil {
+					t.Fatalf("parseConnectArgs(%v) accepted an unknown flag", tc.args)
+				}
+				return
+			}
+			if tc.wantErr != nil {
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("parseConnectArgs(%v) err = %v, want %v", tc.args, err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("parseConnectArgs(%v) err = %v", tc.args, err)
+			}
+			if gotLink != tc.wantLink {
+				t.Fatalf("parseConnectArgs(%v) link = %q, want %q", tc.args, gotLink, tc.wantLink)
+			}
+			if *fresh != tc.wantFresh {
+				t.Fatalf("parseConnectArgs(%v) fresh = %v, want %v", tc.args, *fresh, tc.wantFresh)
+			}
+		})
+	}
+}
+
+// TestConnectFreshAfterLinkSetsSessionFresh is the end-to-end half of the
+// P2 fix: `agent connect <link> --fresh` must apply --fresh to the session
+// (before the fix the flag was dropped as a stray positional argument).
+func TestConnectFreshAfterLinkSetsSessionFresh(t *testing.T) {
+	srv, st := startRelayStub(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+
+	hostConn, err := host.Connect(ctx, host.Config{ServerURL: srv.URL, WakeBudget: 3 * time.Second})
+	if err != nil {
+		t.Fatalf("host.Connect: %v", err)
+	}
+	t.Cleanup(hostConn.Close)
+	sess, _ := st.Get(hostConn.SessionID())
+	token, err := st.Approve(hostConn.SessionID(), sess.Code)
+	if err != nil {
+		t.Fatalf("Approve: %v", err)
+	}
+	go func() {
+		_ = host.Serve(ctx, hostConn, host.Options{SFTP: host.SFTPSubsystem, AuditTimeout: 2 * time.Second})
+	}()
+
+	gotFresh := false
+	prev := agentRunSession
+	agentRunSession = func(s *agent.Session, _ io.Reader, _ io.Writer) error {
+		gotFresh = s.Fresh
+		return nil
+	}
+	t.Cleanup(func() { agentRunSession = prev })
+
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"connect", srv.URL + "/#token=" + token, "--fresh"}, strings.NewReader(""), &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("exit code = %d, want 0 (stderr_len=%d)", code, stderr.Len())
+	}
+	if !gotFresh {
+		t.Fatal("--fresh after the link was not applied to the session")
+	}
+}
+
+// TestConnectRejectsExtraArguments covers the other half of the P2 fix: a
+// second positional argument is rejected with exit code 2 instead of being
+// ignored, and the diagnostic does not echo the argument (which may carry a
+// one-time link).
+func TestConnectRejectsExtraArguments(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"connect", "https://relay.example.test/#token=synthetic", "extra"}, strings.NewReader(""), &stdout, &stderr)
+	if code != 2 {
+		t.Fatalf("exit code = %d, want 2", code)
+	}
+	if !strings.Contains(stderr.String(), "多余的参数") {
+		t.Fatalf("stderr lacks the extra-argument diagnostic: %q", stderr.String())
+	}
+	if strings.Contains(stderr.String(), "synthetic") {
+		t.Fatal("error echoed the link argument")
+	}
+}
+
+// TestConnectFlagParseErrorDoesNotEchoValue covers P3: a malformed flag such
+// as --fresh=<link> must not echo the argument value (which can carry the
+// one-time token) to stderr; only a generic parse error and usage are shown.
+func TestConnectFlagParseErrorDoesNotEchoValue(t *testing.T) {
+	const secret = "SYNTHETICTOKENVALUE"
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"connect", "--fresh=https://relay.example.test/#token=" + secret}, strings.NewReader(""), &stdout, &stderr)
+	if code != 2 {
+		t.Fatalf("exit code = %d, want 2", code)
+	}
+	if strings.Contains(stderr.String(), secret) {
+		t.Fatal("flag parse error echoed the argument value")
+	}
+	if !strings.Contains(stderr.String(), "参数解析失败") {
+		t.Fatalf("stderr lacks the generic parse diagnostic: %q", stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "用法: agent connect") {
+		t.Fatalf("stderr lacks usage after a parse error: %q", stderr.String())
+	}
+}
+
+// TestConnectHelpPrintsUsage pins that `connect -h/--help` still prints usage
+// after the flag set output was silenced, that the usage explains --fresh (the
+// flag package's own defaults are no longer printed), and that help never
+// echoes the link argument.
+func TestConnectHelpPrintsUsage(t *testing.T) {
+	const secret = "SYNTHETICTOKENVALUE"
+	for _, help := range []string{"-h", "--help"} {
+		t.Run(help, func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			link := "https://relay.example.test/#token=" + secret
+			code := run([]string{"connect", help, link}, strings.NewReader(""), &stdout, &stderr)
+			if code != 2 {
+				t.Fatalf("exit code = %d, want 2", code)
+			}
+			out := stderr.String()
+			for _, want := range []string{"用法: agent connect", "--fresh", "所有 exec 使用一次性进程", "持久 shell"} {
+				if !strings.Contains(out, want) {
+					t.Fatalf("connect %s usage missing %q: %q", help, want, out)
+				}
+			}
+			if strings.Contains(out, secret) || strings.Contains(out, "relay.example.test") {
+				t.Fatalf("connect %s echoed the link argument: %q", help, out)
+			}
+		})
+	}
+}
+
+// TestConnectEmptyLinkReportsMissing covers P3: an empty positional argument
+// is reported as a missing remote link with usage, not as an English invalid
+// link error.
+func TestConnectEmptyLinkReportsMissing(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"connect", ""}, strings.NewReader(""), &stdout, &stderr)
+	if code != 2 {
+		t.Fatalf("exit code = %d, want 2", code)
+	}
+	if !strings.Contains(stderr.String(), "agent: 缺少远程链接") {
+		t.Fatalf("stderr lacks the missing-link diagnostic: %q", stderr.String())
+	}
+	if strings.Contains(stderr.String(), "invalid remote link") {
+		t.Fatalf("empty link fell through to the invalid-link error: %q", stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "用法: agent connect") {
+		t.Fatalf("stderr lacks usage after a missing link: %q", stderr.String())
 	}
 }

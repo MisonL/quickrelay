@@ -33,6 +33,11 @@ func TestCloseNoticeMapsKnownReasons(t *testing.T) {
 			want: "运维端已断开，会话结束。",
 		},
 		{
+			name: "host lost",
+			err:  &RelayCloseError{Reason: "host-lost"},
+			want: "用户端已断开，会话结束。",
+		},
+		{
 			// The agent's orderly quit must not read like an abnormal
 			// disconnect (agent-lost) or an unexplained close.
 			name: "agent quit",
@@ -99,8 +104,8 @@ func TestCloseNoticeKeepsOtherReasons(t *testing.T) {
 	}{
 		{
 			name: "unknown relay reason keeps the wire text",
-			err:  &RelayCloseError{Reason: "host-lost"},
-			want: "host: relay closed the session: host-lost",
+			err:  &RelayCloseError{Reason: "some-unknown-reason"},
+			want: "host: relay closed the session: some-unknown-reason",
 		},
 		{
 			name: "wrapped known reason is still mapped",
@@ -109,8 +114,8 @@ func TestCloseNoticeKeepsOtherReasons(t *testing.T) {
 		},
 		{
 			name: "wrapped unknown reason keeps the wire text",
-			err:  fmt.Errorf("host: serve: %w", &RelayCloseError{Reason: "host-lost"}),
-			want: "host: serve: host: relay closed the session: host-lost",
+			err:  fmt.Errorf("host: serve: %w", &RelayCloseError{Reason: "some-unknown-reason"}),
+			want: "host: serve: host: relay closed the session: some-unknown-reason",
 		},
 		{
 			name: "non relay error is unchanged",

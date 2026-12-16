@@ -718,9 +718,12 @@ func (h *Handler) persistAudit(phase auditPhase, kind, sessionID string, raw jso
 // Per-session caps on started-but-unfinished records, so a misbehaving host
 // cannot grow relay bookkeeping without bound. Both caps match the host's own
 // admission bounds: maxInflightRequests (64) for commands and
-// MaxOpenFileTransfers (64) for file transfers. A compliant host that opens
-// several shell channels at once can therefore never be refused by the relay;
-// a misbehaving one is still bounded.
+// MaxOpenFileTransfers (64) for file transfers. The host registers a pending
+// result before releasing its in-flight count or transfer slot, so a new
+// start cannot overtake the previous result in the gap between completion and
+// result; a compliant host that opens several shell channels at once can
+// therefore never be refused by the relay, while a misbehaving one is still
+// bounded.
 const (
 	maxPendingFilesPerSession    = 64
 	maxPendingCommandsPerSession = 64

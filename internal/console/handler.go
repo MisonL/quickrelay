@@ -6,6 +6,7 @@ package console
 import (
 	"embed"
 	"errors"
+	"fmt"
 	"html/template"
 	"io"
 	"log"
@@ -206,6 +207,53 @@ func utcTime(t time.Time) string {
 	return t.UTC().Format("2006-01-02 15:04:05 UTC")
 }
 
+// tokenTTLText renders the effective one-time link lifetime for the console
+// page: the token TTL capped by the session TTL. It says "最长" because a
+// reissued link near the session deadline expires even sooner.
+func tokenTTLText(d time.Duration) string {
+	if d <= 0 {
+		return "有效期以服务端配置为准"
+	}
+	if d%time.Minute == 0 {
+		return fmt.Sprintf("有效期最长 %d 分钟", int(d/time.Minute))
+	}
+	if d%time.Second == 0 {
+		return fmt.Sprintf("有效期最长 %d 秒", int(d/time.Second))
+	}
+	return "有效期最长 " + d.String()
+}
+
+// platformLabel renders a host's GOOS/GOARCH pair in a readable platform
+// label (Windows x64 / Linux x86_64 / macOS arm64) instead of the raw Go
+// values. Unknown pairs keep the raw "os/arch" form.
+func platformLabel(goos, goarch string) string {
+	var osLabel string
+	switch goos {
+	case "windows":
+		osLabel = "Windows"
+	case "linux":
+		osLabel = "Linux"
+	case "darwin":
+		osLabel = "macOS"
+	default:
+		return goos + "/" + goarch
+	}
+	var archLabel string
+	switch goarch {
+	case "amd64":
+		if goos == "windows" {
+			archLabel = "x64"
+		} else {
+			archLabel = "x86_64"
+		}
+	case "arm64":
+		archLabel = "arm64"
+	default:
+		return goos + "/" + goarch
+	}
+	return osLabel + " " + archLabel
+}
+
 // auditTime renders an RFC3339 string from the audit log in the same UTC
 // form. Unparsable legacy values stay as-is with a marker: appending "UTC"
 // would present an unknown timestamp as if its zone were known.
@@ -227,17 +275,18 @@ func CloseReasonLabel(reason string) string {
 		return ""
 	}
 	labels := map[string]string{
-		"agent-quit":          "运维端正常结束",
-		"agent-lost":          "运维端断开",
-		"host-lost":           "用户端断开",
-		"ttl":                 "到时限",
-		"code-expired":        "配对码过期",
-		"relay-shutdown":      "服务端关闭",
-		"relay-restart":       "服务端重启结算",
-		"heartbeat-timeout":   "心跳超时",
-		"stream-backpressure": "输出限流",
-		"control-overflow":    "控制消息积压",
-		"read-failed":         "连接断开",
+		"agent-quit":            "运维端正常结束",
+		"agent-lost":            "运维端断开",
+		"host-lost":             "用户端断开",
+		"ttl":                   "到时限",
+		"code-expired":          "配对码过期",
+		"relay-shutdown":        "服务端关闭",
+		"relay-restart":         "服务端重启结算",
+		"heartbeat-timeout":     "心跳超时",
+		"stream-backpressure":   "输出限流",
+		"control-overflow":      "控制消息积压",
+		"control-send-overflow": "控制消息积压",
+		"read-failed":           "连接断开",
 	}
 	if label, ok := labels[reason]; ok {
 		return label + "（" + reason + "）"
@@ -263,6 +312,7 @@ var templateFuncs = template.FuncMap{
 	"auditTime":        auditTime,
 	"stateLabel":       stateLabel,
 	"closeReasonLabel": CloseReasonLabel,
+	"platformLabel":    platformLabel,
 }
 
 // Mux is the console's HTTP handler. Use SetLogger to route the redacted
@@ -432,6 +482,7 @@ type consolePage struct {
 	Approved         []*relay.Session
 	Active           []*relay.Session
 	RemoteURL        string
+	TokenTTL         string
 	Error            string
 	DownloadsEnabled bool
 }
@@ -635,6 +686,7 @@ func (m *Mux) page(errMsg string) consolePage {
 		Pending:          m.store.Pending(),
 		Approved:         m.store.Approved(),
 		Active:           m.store.Active(),
+		TokenTTL:         tokenTTLText(m.store.LinkTTL()),
 		Error:            errMsg,
 		DownloadsEnabled: m.DownloadsEnabled(),
 	}

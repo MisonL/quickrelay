@@ -58,11 +58,11 @@ func run(args []string, stdout, stderr io.Writer) int {
 func runWithSession(args []string, stdout, stderr io.Writer) (int, bool) {
 	fs := flag.NewFlagSet("host", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	server := fs.String("server", os.Getenv("QUICKRELAY_SERVER"), "debug-only relay override; release builds bake the URL with -ldflags")
-	printServer := fs.Bool("print-server", false, "print the resolved relay URL and exit")
-	sessionTTL := fs.Duration("session-ttl", 30*time.Minute, "fallback session lifetime when the relay supplies no deadline")
-	auditTimeout := fs.Duration("audit-timeout", 10*time.Second, "how long to wait for a relay audit ack; a start waiting this long for the previous result's ack is refused without pausing the session, but a start/result ack timeout pauses commands and file transfers")
-	wakeBudget := fs.Duration("wake-budget", 0, "how long to retry the initial registration while the relay wakes (0 uses the built-in default)")
+	server := fs.String("server", os.Getenv("QUICKRELAY_SERVER"), "仅调试用：覆盖构建时烧录的服务端地址（发布构建用 -ldflags 烧录）")
+	printServer := fs.Bool("print-server", false, "打印解析后的服务端地址后退出")
+	sessionTTL := fs.Duration("session-ttl", 30*time.Minute, "relay 未提供截止时间时的会话寿命兜底")
+	auditTimeout := fs.Duration("audit-timeout", 10*time.Second, "等待 relay 审计确认的超时：新命令/传输最多等这么久让前一条结果落盘确认（超时只拒绝本次、不暂停）；start/result 确认超时则暂停命令与文件传输")
+	wakeBudget := fs.Duration("wake-budget", 0, "初始注册退避重试的总预算（0 表示使用内置默认 90s）")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0, false
