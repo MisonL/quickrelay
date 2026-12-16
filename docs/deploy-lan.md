@@ -149,7 +149,8 @@ chmod 600 /etc/systemd/system/quickrelay.service.d/override.conf   # 路径以 s
 `EnvironmentFile=`。
 
 服务监听所有接口（Linux 上通常 IPv4/IPv6 双栈）；需要限制来源时在主机防火墙上放行
-内网网段。`ufw` 只匹配 IPv4，有 IPv6 还要另加规则：
+内网网段。下面的示例只匹配 IPv4 网段；`ufw` 本身支持 IPv6（`IPV6=yes` 时同时维护
+ip6tables），内网有 IPv6 时再按 IPv6 网段另加一条放行规则：
 
 ```sh
 ufw allow from 192.0.2.0/24 to any port 18080 proto tcp     # 示例，按实际网段替换
