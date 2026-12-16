@@ -51,6 +51,7 @@ var controlFrameTypes = []string{
 	FrameAck,
 	FrameClose,
 	FramePing,
+	FramePong,
 }
 
 func TestControlFrameRoundTrip(t *testing.T) {

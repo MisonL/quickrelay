@@ -726,9 +726,17 @@ func (s *sshService) pumpStderr(enc *jsonLineWriter, lines *linePump, currentID 
 				id = cur
 			}
 			if len(res.data) > 0 && id != 0 {
-				buf.Write(res.data)
-				if buf.Len() >= hostOutputBatchBytes {
-					flush()
+				// The host-owned sentinel must never reach the agent. It
+				// normally travels on fd 9 (a duplicate of the original
+				// stdout), so this only catches a shell that routed it to
+				// stderr anyway.
+				if _, _, sentinel := parseSentinelLine(string(res.data), s.uuid); sentinel {
+					// Drop the marker line instead of forwarding it.
+				} else {
+					buf.Write(res.data)
+					if buf.Len() >= hostOutputBatchBytes {
+						flush()
+					}
 				}
 			}
 			if res.err != nil {
@@ -762,7 +770,7 @@ func (s *sshService) runPersistent(req shellRequest, sh *persistentShell, enc *j
 				return code, false, false
 			}
 			if len(res.data) > 0 {
-				if seq, code, sentinel := parseSentinelLine(string(res.data)); sentinel && seq == req.ID {
+				if seq, code, sentinel := parseSentinelLine(string(res.data), s.uuid); sentinel && seq == req.ID {
 					flush()
 					_ = enc.encode(shellResponse{ID: req.ID, Done: true, Exit: code})
 					return code, true, false

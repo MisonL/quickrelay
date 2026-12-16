@@ -131,7 +131,7 @@ func main() {
 	defer st.Stop()
 	defer audit.Close()
 
-	wsHandler := relay.NewHandlerConfig(st, handlerConfig(audit, opts.trustedProxy, limits))
+	wsMux, wsHandler := relay.NewHandlerConfigWithHandler(st, handlerConfig(audit, opts.trustedProxy, limits))
 	webConsole := console.NewMux(st, audit, console.AuthConfig{
 		Password:           opts.adminPassword,
 		TrustedProxyHeader: opts.trustedProxy,
@@ -144,7 +144,7 @@ func main() {
 		}
 	}
 
-	root := console.SecurityHeaders(newRootHandler(wsHandler, webConsole), webConsole.Secure())
+	root := console.SecurityHeaders(newRootHandler(wsMux, webConsole), webConsole.Secure())
 
 	server := newHTTPServer(net.JoinHostPort("", strconv.Itoa(opts.port)), root)
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -159,15 +159,22 @@ func main() {
 	}()
 
 	<-ctx.Done()
-	shutdown(context.Background(), server, st, "relay-shutdown")
+	shutdown(context.Background(), server, st, wsHandler, logger, "relay-shutdown")
 }
+
+// handlerDrainTimeout bounds how long shutdown waits for WebSocket handler
+// goroutines and bridge copies after every session and handshake was told to
+// stop. A handler can still be settling an audit record that raced the close;
+// main closes the audit file only after this drain, and a timeout is logged
+// instead of silently dropping late records.
+var handlerDrainTimeout = 5 * time.Second
 
 // shutdown settles live sessions before the HTTP server stops: every open
 // session is closed with the shutdown reason, which makes the relay record
 // unfinished commands and transfers as unknown and closes both peers. Without
 // this, a SIGTERM would leave "running" records for the next process to guess
 // about. The store stays readable until Stop.
-func shutdown(ctx context.Context, server *http.Server, st *relay.Store, reason string) {
+func shutdown(ctx context.Context, server *http.Server, st *relay.Store, ws *relay.Handler, logger *log.Logger, reason string) {
 	// First sweep: closing peers first lets Shutdown finish instead of
 	// waiting out its deadline on long-lived WebSocket handlers. This is
 	// where the peer-close budget is spent, and the 5s deadline below does
@@ -180,6 +187,10 @@ func shutdown(ctx context.Context, server *http.Server, st *relay.Store, reason 
 	// Stop the janitor before the final sweep: a lazily reaped session would
 	// otherwise spawn a close subscriber after the last wait.
 	st.Stop()
+	// Abort WebSocket connections still waiting for their first frame: they
+	// have no session to close and would otherwise hold a handler goroutine
+	// until the handshake timeout.
+	ws.Shutdown()
 	// The 5s deadline bounds only the HTTP server's wait for handler
 	// goroutines. Every known peer is already closed, so a handler only needs
 	// to notice the closed stream; it does not cover either sweep.
@@ -191,6 +202,16 @@ func shutdown(ctx context.Context, server *http.Server, st *relay.Store, reason 
 	// Its teardown gets the same peer-close budget as the first sweep, again
 	// outside the 5s deadline.
 	closeSessions(st, reason)
+	// Wait for every WebSocket handler goroutine and bridge copy to return
+	// before main closes the audit file: a handler can still be settling an
+	// audit record (a start that raced the close, or a late unknown sweep)
+	// after its session teardown returned. When the drain does not complete in
+	// time the remaining count is logged so the loss is visible.
+	drainCtx, cancelDrain := context.WithTimeout(ctx, handlerDrainTimeout)
+	defer cancelDrain()
+	if !ws.WaitHandlers(drainCtx) && logger != nil {
+		logger.Printf("shutdown: %d WebSocket handler(s) still running after %s; audit records written later may be lost", ws.ActiveHandlers(), handlerDrainTimeout)
+	}
 }
 
 // closeSessions closes every session that is not already closed and waits for

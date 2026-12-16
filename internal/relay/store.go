@@ -292,12 +292,24 @@ func (s *Store) reapClosedLocked(now time.Time) {
 			continue
 		}
 		delete(s.sessions, id)
-		delete(s.codes, sess.Code)
+		s.releaseCodeLocked(sess)
 		delete(s.hostLive, id)
 		if tok, ok := s.sessToken[id]; ok {
 			delete(s.tokens, tok)
 			delete(s.sessToken, id)
 		}
+	}
+}
+
+// releaseCodeLocked frees a session's pairing-code reservation only when the
+// code table still points at this session. A pending session releases its
+// code when it expires, and the same code can be handed to a new session
+// while the closed one is retained for the console; deleting by code alone
+// would then drop the new session's reservation and let a third session reuse
+// a code that is still live.
+func (s *Store) releaseCodeLocked(sess *Session) {
+	if s.codes[sess.Code] == sess.ID {
+		delete(s.codes, sess.Code)
 	}
 }
 
@@ -307,17 +319,7 @@ func (s *Store) reapNow() {
 	now := s.now()
 	s.mu.Lock()
 	s.reapClosedLocked(now)
-	var closed []Session
-	for id, sess := range s.sessions {
-		if sess.State == StatePending && !sess.CodeExpiresAt.IsZero() && !now.Before(sess.CodeExpiresAt) {
-			sess.State = StateClosed
-			sess.ClosedAt = now
-			sess.CloseReason = closeReasonCodeExpired
-			delete(s.codes, sess.Code)
-			delete(s.hostLive, id)
-			closed = append(closed, *copySession(sess))
-		}
-	}
+	expired := s.expirePendingLocked(now)
 	var due []string
 	for id, sess := range s.sessions {
 		if (sess.State == StateApproved || sess.State == StateActive) && !sess.Deadline.IsZero() && !now.Before(sess.Deadline) {
@@ -327,7 +329,7 @@ func (s *Store) reapNow() {
 	s.mu.Unlock()
 	s.limiter.Prune(DefaultLimiterIdle)
 	s.runJanitors(now)
-	s.notifyClosed(closed)
+	s.notifyClosed(expired)
 	for _, id := range due {
 		_ = s.Close(id, "ttl")
 	}
@@ -414,11 +416,41 @@ func (s *Store) Register(info HostInfo) (*Session, error) {
 	return cp, nil
 }
 
+// pendingClose is one lazily expired pending session plus the close
+// notifications owed for it: the session-event callback and every close
+// subscriber, each with a closeDrain slot reserved while the store lock was
+// held (the same way Close reserves them). Reserving at expiry time keeps a
+// concurrent WaitCloseSubscribers from sealing the drain and returning before
+// this session's teardown and its unknown-record settlement ran.
+type pendingClose struct {
+	sess     Session
+	subs     []func(id, reason string)
+	cbAsync  bool
+	subAsync []bool
+}
+
+// reserveCloseLocked snapshots the close subscribers and reserves one drain
+// slot per notification for a session that just closed. The caller holds the
+// store lock so a concurrent WaitCloseSubscribers cannot seal the drain and
+// return before these notifications ran.
+func (s *Store) reserveCloseLocked(sess Session) pendingClose {
+	pc := pendingClose{sess: sess}
+	if s.cfg.OnSessionEvent != nil {
+		pc.cbAsync = s.closeDrain.begin()
+	}
+	pc.subs = append([]func(string, string){}, s.closeSub...)
+	pc.subAsync = make([]bool, len(pc.subs))
+	for i := range pc.subs {
+		pc.subAsync[i] = s.closeDrain.begin()
+	}
+	return pc
+}
+
 // expirePendingLocked closes pending sessions whose pairing code expired so
 // they neither count against the pending cap nor appear in listings. The
 // caller emits the returned records after releasing the lock.
-func (s *Store) expirePendingLocked(now time.Time) []Session {
-	var expired []Session
+func (s *Store) expirePendingLocked(now time.Time) []pendingClose {
+	var expired []pendingClose
 	for id, sess := range s.sessions {
 		if sess.State != StatePending {
 			continue
@@ -429,31 +461,48 @@ func (s *Store) expirePendingLocked(now time.Time) []Session {
 		sess.State = StateClosed
 		sess.ClosedAt = now
 		sess.CloseReason = closeReasonCodeExpired
-		delete(s.codes, sess.Code)
+		s.releaseCodeLocked(sess)
 		delete(s.hostLive, id)
-		expired = append(expired, *copySession(sess))
+		expired = append(expired, s.reserveCloseLocked(*copySession(sess)))
 	}
 	return expired
 }
 
 // notifyClosed emits close events and close subscribers for lazily reaped
-// sessions. It must be called without the store lock held.
-func (s *Store) notifyClosed(list []Session) {
+// sessions. The drain slots were reserved under the store lock at expiry time
+// (see reserveCloseLocked); when the drain is sealed the notifications run
+// inline here so they cannot outlive the caller, and otherwise they run
+// asynchronously and WaitCloseSubscribers waits for them. It must be called
+// without the store lock held.
+func (s *Store) notifyClosed(list []pendingClose) {
 	if len(list) == 0 {
 		return
 	}
 	cb := s.cfg.OnSessionEvent
-	s.mu.Lock()
-	subs := append([]func(string, string){}, s.closeSub...)
-	s.mu.Unlock()
-	for _, sess := range list {
-		cp := sess
+	for _, pc := range list {
+		cp := pc.sess
 		if cb != nil {
-			go cb(cp, "closed")
+			if pc.cbAsync {
+				go func() {
+					defer s.closeDrain.done()
+					cb(cp, "closed")
+				}()
+			} else {
+				cb(cp, "closed")
+				s.closeDrain.done()
+			}
 		}
-		for _, fn := range subs {
+		for i, fn := range pc.subs {
 			fn := fn
-			go fn(cp.ID, closeReasonCodeExpired)
+			if pc.subAsync[i] {
+				go func() {
+					defer s.closeDrain.done()
+					fn(cp.ID, closeReasonCodeExpired)
+				}()
+				continue
+			}
+			fn(cp.ID, closeReasonCodeExpired)
+			s.closeDrain.done()
 		}
 	}
 }
@@ -626,16 +675,19 @@ func (s *Store) Close(id, reason string) error {
 		delete(s.tokens, tok)
 		delete(s.sessToken, id)
 	}
-	delete(s.codes, sess.Code)
+	s.releaseCodeLocked(sess)
 	delete(s.hostLive, id)
 	cp := copySession(sess)
 	cb := s.cfg.OnSessionEvent
 	subs := append([]func(string, string){}, s.closeSub...)
-	// Reserve a drain slot for every subscriber while the session state change
-	// is still under the store lock. A concurrent WaitCloseSubscribers that
-	// seals the drain after this point must count this Close even though it is
-	// still stuck in the synchronous OnSessionEvent below, so its teardown
-	// cannot land after the audit file closes.
+	// Reserve a drain slot for every notification while the session state
+	// change is still under the store lock. A concurrent WaitCloseSubscribers
+	// that seals the drain after this point must count this Close even though
+	// it is still stuck in the synchronous OnSessionEvent below, so its
+	// teardown cannot land after the audit file closes.
+	if cb != nil {
+		s.closeDrain.begin()
+	}
 	async := make([]bool, len(subs))
 	for i := range subs {
 		async[i] = s.closeDrain.begin()
@@ -645,8 +697,10 @@ func (s *Store) Close(id, reason string) error {
 	if cb != nil {
 		// Synchronous: the durable close record is part of the close, so a
 		// shutdown that closes sessions before closing the audit file cannot
-		// lose the reason to scheduling.
+		// lose the reason to scheduling. The slot reserved above stays active
+		// until the record is written.
 		cb(*cp, "closed")
+		s.closeDrain.done()
 	}
 	for i, fn := range subs {
 		if async[i] {

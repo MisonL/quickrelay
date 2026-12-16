@@ -1029,3 +1029,175 @@ func TestInflightRequestsAreBounded(t *testing.T) {
 		t.Fatalf("inflight after refill = %d, want %d", svc.inflight, maxInflightRequests)
 	}
 }
+
+// runWithin sends one command and waits at most timeout for its final
+// response, reporting ok=false instead of hanging when the host never
+// completes the command.
+func (c *shellClient) runWithin(t *testing.T, timeout time.Duration, command string, fresh bool) (shellReply, bool) {
+	t.Helper()
+	c.seq++
+	raw, _ := json.Marshal(shellRequest{ID: c.seq, Cmd: command, Fresh: fresh})
+	if _, err := c.in.Write(append(raw, '\n')); err != nil {
+		t.Fatalf("write command: %v", err)
+	}
+	type outcome struct {
+		reply shellReply
+		err   error
+	}
+	done := make(chan outcome, 1)
+	go func() {
+		var reply shellReply
+		for {
+			line, err := c.reader.ReadBytes('\n')
+			if len(line) > 0 {
+				var resp shellResponse
+				if jerr := json.Unmarshal(line, &resp); jerr != nil {
+					done <- outcome{err: fmt.Errorf("non-JSON line %q", line)}
+					return
+				}
+				if resp.Error != "" {
+					done <- outcome{err: fmt.Errorf("host rejected %q: %s", command, resp.Error)}
+					return
+				}
+				reply.stdout += resp.Stdout
+				reply.stderr += resp.Stderr
+				if resp.Done {
+					reply.exit = resp.Exit
+					done <- outcome{reply: reply}
+					return
+				}
+			}
+			if err != nil {
+				done <- outcome{reply: reply, err: err}
+				return
+			}
+		}
+	}()
+	select {
+	case out := <-done:
+		if out.err != nil {
+			t.Fatalf("read shell output for %q: %v", command, out.err)
+		}
+		return out.reply, true
+	case <-time.After(timeout):
+		return shellReply{}, false
+	}
+}
+
+// TestPersistentShellRedirectedStdoutDoesNotLeakSentinel covers P3-6: after a
+// command redirects the persistent shell's fd 1 to stderr, the sentinel used to
+// land on stderr (leaking the session marker into stderr_tail) and the command
+// never completed because the host reads the sentinel from stdout. The
+// sentinel now travels on fd 9, so the command completes, stderr_tail stays
+// clean and the next command works.
+func TestPersistentShellRedirectedStdoutDoesNotLeakSentinel(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell assertions")
+	}
+	rig := newSecureRig(t)
+	shell := dialShell(t, rig)
+
+	reply, ok := shell.runWithin(t, 5*time.Second, "exec 1>&2; true", false)
+	if !ok {
+		t.Fatal("exec 1>&2; true did not complete; the sentinel left the host stdout reader")
+	}
+	if reply.exit != 0 {
+		t.Fatalf("exec 1>&2; true exit = %d, want 0", reply.exit)
+	}
+	if strings.Contains(reply.stdout, sentinelPrefix) || strings.Contains(reply.stderr, sentinelPrefix) {
+		t.Fatalf("sentinel leaked to the agent: stdout=%q stderr=%q", reply.stdout, reply.stderr)
+	}
+
+	// The sleep keeps the command open past one stderr flush tick so the
+	// stderr batch arrives before the done response.
+	reply, ok = shell.runWithin(t, 5*time.Second, "echo after-redirect >&2; sleep 0.1", false)
+	if !ok {
+		t.Fatal("command after stdout redirect did not complete")
+	}
+	if reply.exit != 0 {
+		t.Fatalf("echo after-redirect exit = %d, want 0", reply.exit)
+	}
+	if !strings.Contains(reply.stdout+reply.stderr, "after-redirect") {
+		t.Fatalf("output after redirect lost: stdout=%q stderr=%q", reply.stdout, reply.stderr)
+	}
+	if strings.Contains(reply.stdout, sentinelPrefix) || strings.Contains(reply.stderr, sentinelPrefix) {
+		t.Fatalf("sentinel leaked to the agent: stdout=%q stderr=%q", reply.stdout, reply.stderr)
+	}
+
+	// Fresh exec is independent of the persistent shell's fd state.
+	reply, ok = shell.runWithin(t, 5*time.Second, "echo fresh-after-redirect", true)
+	if !ok || reply.exit != 0 || !strings.Contains(reply.stdout, "fresh-after-redirect") {
+		t.Fatalf("fresh exec after redirect: ok=%v reply=%+v", ok, reply)
+	}
+}
+
+// TestForgedSentinelLineDoesNotCompleteCommand covers the marker check in
+// parseSentinelLine: a command that prints a marker-shaped line with the right
+// sequence number but the wrong session marker is ordinary output and must not
+// complete the command early.
+func TestForgedSentinelLineDoesNotCompleteCommand(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell assertions")
+	}
+	rig := newSecureRig(t)
+	shell := dialShell(t, rig)
+
+	reply, ok := shell.runWithin(t, 5*time.Second, "printf '__QR_forged_1__0\\n'; echo real-output", false)
+	if !ok {
+		t.Fatal("command with a forged sentinel line did not complete")
+	}
+	if reply.exit != 0 {
+		t.Fatalf("forged sentinel command exit = %d, want 0", reply.exit)
+	}
+	if !strings.Contains(reply.stdout, "real-output") {
+		t.Fatalf("forged sentinel line completed the command early: stdout=%q", reply.stdout)
+	}
+}
+
+// TestStderrPumpSwallowsHostSentinel is defense in depth: even if the sentinel
+// line reaches stderr (for example a shell that routed fd 9 output there), the
+// stderr pump drops the line carrying the session's own marker while forwarding
+// ordinary stderr and marker-shaped lines from command output.
+func TestStderrPumpSwallowsHostSentinel(t *testing.T) {
+	svc := &sshService{uuid: "session-uuid"}
+	var out bytes.Buffer
+	enc := &jsonLineWriter{w: &out}
+	input := "normal line\n" +
+		sentinelLine("session-uuid", 4, 0) + "\n" +
+		sentinelLine("other-marker", 4, 0) + "\n" +
+		"after\n"
+	lines := startLinePump(bufio.NewReader(strings.NewReader(input)))
+	var currentID atomic.Uint64
+	currentID.Store(7)
+	done := make(chan struct{})
+	go func() {
+		svc.pumpStderr(enc, lines, &currentID)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("pumpStderr did not finish at EOF")
+	}
+	var stderr strings.Builder
+	for _, raw := range strings.Split(strings.TrimSpace(out.String()), "\n") {
+		if raw == "" {
+			continue
+		}
+		var resp shellResponse
+		if err := json.Unmarshal([]byte(raw), &resp); err != nil {
+			t.Fatalf("non-JSON response %q: %v", raw, err)
+		}
+		stderr.WriteString(resp.Stderr)
+	}
+	got := stderr.String()
+	if strings.Contains(got, sentinelLine("session-uuid", 4, 0)) {
+		t.Fatalf("pumpStderr forwarded the host sentinel: %q", got)
+	}
+	if !strings.Contains(got, "normal line") || !strings.Contains(got, "after") {
+		t.Fatalf("pumpStderr dropped ordinary stderr: %q", got)
+	}
+	if !strings.Contains(got, sentinelLine("other-marker", 4, 0)) {
+		t.Fatalf("pumpStderr swallowed a marker-shaped line from command output: %q", got)
+	}
+}

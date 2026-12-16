@@ -3,6 +3,7 @@ package relay
 import (
 	"context"
 	"io"
+	"sync"
 	"time"
 
 	"github.com/MisonL/quickrelay/internal/proto"
@@ -10,18 +11,20 @@ import (
 
 // bridge copies SSH bytes in both directions between the two Dispatch
 // streams. A finished copy tears the session down: there is no reconnect and
-// no half-open tunnel.
+// no half-open tunnel. Both directions are waited for so a copy that is still
+// settling its close record is covered by Handler.WaitHandlers.
 func (h *Handler) bridge(sessionID string, host, agent *peer) {
-	done := make(chan struct{}, 2)
+	var wg sync.WaitGroup
+	wg.Add(2)
 	go func() {
+		defer wg.Done()
 		h.copyDirection(sessionID, host, agent)
-		done <- struct{}{}
 	}()
 	go func() {
+		defer wg.Done()
 		h.copyDirection(sessionID, agent, host)
-		done <- struct{}{}
 	}()
-	<-done
+	wg.Wait()
 }
 
 // copyDirection forwards SSH bytes from one peer to the other and reports the

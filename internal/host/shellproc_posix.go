@@ -5,6 +5,7 @@ package host
 import (
 	"bufio"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"strconv"
@@ -37,6 +38,15 @@ func startPersistentShell() (*persistentShell, error) {
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("host: start shell: %w", err)
 	}
+	// Duplicate the shell's stdout onto fd 9 before any command runs: the
+	// wrapper writes the end-of-command sentinel there, so a command that
+	// redirects fd 1 (for example "exec 1>&2") cannot move the sentinel to
+	// stderr (leaking the session marker to the agent) or away from the host's
+	// stdout reader (hanging the command and every command after it).
+	if _, err := io.WriteString(stdin, "exec 9>&1\n"); err != nil {
+		killProcessTree(cmd)
+		return nil, fmt.Errorf("host: shell sentinel fd preamble: %w", err)
+	}
 	return &persistentShell{
 		cmd:    cmd,
 		stdin:  stdin,
@@ -53,11 +63,13 @@ func freshExecCmd(command string) *exec.Cmd {
 }
 
 // wrapShellCommand appends the host-owned sentinel line carrying the exit
-// status.
+// status. The sentinel goes to fd 9, the duplicate of the original stdout that
+// startPersistentShell took before any command ran, so redirecting fd 1 cannot
+// leak it to stderr or hide it from the host.
 func wrapShellCommand(command, uuid string, seq uint64) string {
 	return command +
 		"\nprintf '\\n" + sentinelPrefix + "%s_%d__%s\\n' '" + uuid + "' '" +
-		strconv.FormatUint(seq, 10) + "' \"$?\"\n"
+		strconv.FormatUint(seq, 10) + "' \"$?\" >&9\n"
 }
 
 // killProcessTree kills the shell and every child in its process group.

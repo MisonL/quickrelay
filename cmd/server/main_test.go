@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"flag"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -14,6 +15,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -392,9 +394,8 @@ func TestShutdownClosesSessionsAndStopsServer(t *testing.T) {
 	if err != nil {
 		t.Fatalf("listen: %v", err)
 	}
-	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-	})}
+	wsMux, wsHandler := relay.NewHandlerConfigWithHandler(st, relay.HandlerConfig{Audit: audit})
+	srv := &http.Server{Handler: wsMux}
 	go func() { _ = srv.Serve(ln) }()
 	addr := ln.Addr().String()
 
@@ -412,7 +413,7 @@ func TestShutdownClosesSessionsAndStopsServer(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 
-	shutdown(context.Background(), srv, st, "relay-shutdown")
+	shutdown(context.Background(), srv, st, wsHandler, nil, "relay-shutdown")
 
 	got, ok := st.Get(sess.ID)
 	if !ok || got.State != relay.StateClosed {
@@ -441,7 +442,7 @@ func TestShutdownClosesSessionsAndStopsServer(t *testing.T) {
 	}
 
 	// A second call is harmless and does not change the recorded reason.
-	shutdown(context.Background(), srv, st, "relay-shutdown")
+	shutdown(context.Background(), srv, st, wsHandler, nil, "relay-shutdown")
 }
 
 // TestShutdownSettlesPendingAuditBeforeClosingFile covers the shutdown race
@@ -477,7 +478,7 @@ func TestShutdownSettlesPendingAuditBeforeClosingFile(t *testing.T) {
 		time.Sleep(100 * time.Millisecond)
 		close(slowDone)
 	})
-	mux := relay.NewHandlerConfig(st, relay.HandlerConfig{Audit: audit})
+	mux, wsHandler := relay.NewHandlerConfigWithHandler(st, relay.HandlerConfig{Audit: audit})
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -563,7 +564,7 @@ func TestShutdownSettlesPendingAuditBeforeClosingFile(t *testing.T) {
 		}
 	}
 
-	shutdown(context.Background(), srv, st, "relay-shutdown")
+	shutdown(context.Background(), srv, st, wsHandler, nil, "relay-shutdown")
 	select {
 	case <-slowDone:
 	default:
@@ -862,5 +863,246 @@ func TestStartupLoggerPrintsNotice(t *testing.T) {
 	}
 	if !strings.Contains(buf.String(), "info:") || !strings.Contains(buf.String(), "X-Forwarded-For") {
 		t.Fatalf("configured trusted header logged %q, want the info note", buf.String())
+	}
+}
+
+// shutdownGate wraps the real audit log and holds a handler inside selected
+// audit writes, so a test can observe shutdown waiting for the handler before
+// the audit file closes.
+type shutdownGate struct {
+	relay.AuditWriter
+	startEntered   chan struct{}
+	startRelease   chan struct{}
+	unknownEntered chan struct{}
+	unknownRelease chan struct{}
+	startOnce      sync.Once
+	unknownOnce    sync.Once
+}
+
+func (g *shutdownGate) RecordCommandStart(sessionID string, payload json.RawMessage) error {
+	g.startOnce.Do(func() { close(g.startEntered) })
+	<-g.startRelease
+	return g.AuditWriter.RecordCommandStart(sessionID, payload)
+}
+
+func (g *shutdownGate) RecordCommandUnknown(sessionID string, commandID uint64) error {
+	g.unknownOnce.Do(func() { close(g.unknownEntered) })
+	<-g.unknownRelease
+	return g.AuditWriter.RecordCommandUnknown(sessionID, commandID)
+}
+
+// newShutdownAuditRig starts a relay server with a real audit log behind a
+// shutdownGate, registers a pending host and sends one command start. It
+// returns once the handler is blocked inside the start audit write.
+func newShutdownAuditRig(t *testing.T) (*shutdownGate, *console.AuditLog, string, *relay.Store, *http.Server, *relay.Handler) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "audit.jsonl")
+	audit, err := console.OpenAuditLog(path, nil)
+	if err != nil {
+		t.Fatalf("open audit: %v", err)
+	}
+	t.Cleanup(func() { _ = audit.Close() })
+	st := relay.NewStore(relay.Config{
+		SessionTTL:     time.Minute,
+		TokenTTL:       time.Minute,
+		ExternalURL:    "https://relay.example.test",
+		OnSessionEvent: audit.OnSessionEvent,
+	})
+	t.Cleanup(st.Stop)
+	audit.SetStore(st)
+	gate := &shutdownGate{
+		AuditWriter:    audit,
+		startEntered:   make(chan struct{}),
+		startRelease:   make(chan struct{}),
+		unknownEntered: make(chan struct{}),
+		unknownRelease: make(chan struct{}),
+	}
+	mux, wsHandler := relay.NewHandlerConfigWithHandler(st, relay.HandlerConfig{Audit: gate})
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	srv := &http.Server{Handler: mux}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Close() })
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	ws, _, err := websocket.Dial(ctx, "ws://"+ln.Addr().String()+"/ws/host", nil)
+	if err != nil {
+		t.Fatalf("dial host: %v", err)
+	}
+	t.Cleanup(func() { _ = ws.Close(websocket.StatusNormalClosure, "") })
+	fc := proto.NewFrameConn(ws)
+	write := func(typ string, v any) {
+		raw, err := json.Marshal(v)
+		if err != nil {
+			t.Fatalf("marshal %s: %v", typ, err)
+		}
+		if err := fc.WriteFrame(context.Background(), proto.Frame{Type: typ, JSON: raw}); err != nil {
+			t.Fatalf("write %s: %v", typ, err)
+		}
+	}
+	write(proto.FrameHello, map[string]string{
+		"hostname": "PC-TEST", "os": "windows", "arch": "amd64", "version": "test",
+		"host_pubkey": "ssh-ed25519 AAAA host",
+	})
+	write(proto.FrameCmd, map[string]any{"phase": "start", "id": 1, "text": "echo hi"})
+	select {
+	case <-gate.startEntered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("handler never reached the start audit write")
+	}
+	return gate, audit, path, st, srv, wsHandler
+}
+
+// TestShutdownWaitsForInFlightHandlerAudit covers the audit.Close race: a
+// handler that is still settling an audit record (here a start that raced the
+// close, followed by its unknown settlement) must finish before shutdown
+// returns, because main closes the audit file immediately afterwards.
+func TestShutdownWaitsForInFlightHandlerAudit(t *testing.T) {
+	gate, audit, path, st, srv, wsHandler := newShutdownAuditRig(t)
+
+	shutdownDone := make(chan struct{})
+	go func() {
+		shutdown(context.Background(), srv, st, wsHandler, nil, "relay-shutdown")
+		close(shutdownDone)
+	}()
+	select {
+	case <-shutdownDone:
+		t.Fatal("shutdown returned while the handler's start audit write was blocked")
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	// Let the start finish: the session is already closed, so the handler
+	// settles it as unknown. That write is blocked too.
+	close(gate.startRelease)
+	select {
+	case <-gate.unknownEntered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("handler never entered the unknown settlement")
+	}
+	select {
+	case <-shutdownDone:
+		t.Fatal("shutdown returned while the handler was still settling the unknown record")
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	close(gate.unknownRelease)
+	select {
+	case <-shutdownDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("shutdown did not return after the handler finished")
+	}
+	if err := audit.Close(); err != nil {
+		t.Fatalf("close audit: %v", err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read audit: %v", err)
+	}
+	if !strings.Contains(string(raw), `"kind":"command-result"`) || !strings.Contains(string(raw), `"status":"unknown"`) {
+		t.Fatalf("handler's unknown settlement was not written before the audit file closed:\n%s", raw)
+	}
+}
+
+// TestShutdownLogsHandlersThatDoNotDrain covers the timeout side: when a
+// handler is still running after the drain budget, shutdown says so instead of
+// closing the audit file silently.
+func TestShutdownLogsHandlersThatDoNotDrain(t *testing.T) {
+	old := handlerDrainTimeout
+	handlerDrainTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { handlerDrainTimeout = old })
+
+	gate, _, _, st, srv, wsHandler := newShutdownAuditRig(t)
+	var logs bytes.Buffer
+	logger := log.New(&logs, "", 0)
+
+	shutdownDone := make(chan struct{})
+	go func() {
+		shutdown(context.Background(), srv, st, wsHandler, logger, "relay-shutdown")
+		close(shutdownDone)
+	}()
+	// The start write is still blocked: release it so the handler moves on to
+	// the blocked unknown settlement, which is the state that outlives the
+	// drain budget.
+	close(gate.startRelease)
+	select {
+	case <-gate.unknownEntered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("handler never entered the unknown settlement")
+	}
+	select {
+	case <-shutdownDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("shutdown did not return after the handler drain timed out")
+	}
+	if !strings.Contains(logs.String(), "still running") {
+		t.Fatalf("shutdown did not log the unfinished handler: %q", logs.String())
+	}
+	close(gate.unknownRelease)
+}
+
+// TestShutdownAbortsIdleHandshake covers pre-session connections: an upgraded
+// WebSocket that never sends its first frame must not hold a handler goroutine
+// until the handshake timeout, so shutdown aborts it and the handler drain
+// completes promptly.
+func TestShutdownAbortsIdleHandshake(t *testing.T) {
+	st := relay.NewStore(relay.Config{
+		SessionTTL: time.Minute, TokenTTL: time.Minute, ExternalURL: "https://relay.example.test",
+	})
+	t.Cleanup(st.Stop)
+	mux, wsHandler := relay.NewHandlerConfigWithHandler(st, relay.HandlerConfig{HandshakeTimeout: time.Hour})
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	srv := &http.Server{Handler: mux}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Close() })
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	ws, _, err := websocket.Dial(ctx, "ws://"+ln.Addr().String()+"/ws/host", nil)
+	if err != nil {
+		t.Fatalf("dial host: %v", err)
+	}
+	defer ws.Close(websocket.StatusNormalClosure, "")
+
+	deadline := time.Now().Add(2 * time.Second)
+	for wsHandler.ActiveHandlers() == 0 && time.Now().Before(deadline) {
+		time.Sleep(2 * time.Millisecond)
+	}
+	if got := wsHandler.ActiveHandlers(); got != 1 {
+		t.Fatalf("active handlers = %d, want 1 while the handshake is idle", got)
+	}
+
+	shutdownDone := make(chan struct{})
+	go func() {
+		shutdown(context.Background(), srv, st, wsHandler, nil, "relay-shutdown")
+		close(shutdownDone)
+	}()
+	select {
+	case <-shutdownDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("shutdown waited for the handshake timeout instead of aborting the idle connection")
+	}
+	if got := wsHandler.ActiveHandlers(); got != 0 {
+		t.Fatalf("active handlers after shutdown = %d, want 0", got)
+	}
+	// The idle connection was closed by the relay (a close frame or EOF).
+	readCtx, cancelRead := context.WithTimeout(context.Background(), time.Second)
+	defer cancelRead()
+	for {
+		_, data, err := ws.Read(readCtx)
+		if err != nil {
+			break
+		}
+		var wf struct {
+			Type string `json:"type"`
+		}
+		if json.Unmarshal(data, &wf) == nil && wf.Type == proto.FrameClose {
+			break
+		}
 	}
 }

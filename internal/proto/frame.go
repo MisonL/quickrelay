@@ -24,6 +24,9 @@ const (
 	FrameCmdError    = "cmd-error"
 	FrameClose       = "close"
 	FramePing        = "ping"
+	// FramePong answers a FramePing. Dispatch replies automatically so the
+	// relay's heartbeat can tell a live connection from a half-dead one.
+	FramePong = "pong"
 	// FrameBye marks an orderly agent exit so the relay records the session
 	// close reason as agent-quit instead of agent-lost.
 	FrameBye = "bye"

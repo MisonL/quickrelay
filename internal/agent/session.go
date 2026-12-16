@@ -349,9 +349,10 @@ func (s *Session) consumeControl() {
 		if s.recordControlClose(f) {
 			return
 		}
-		// Any other control frame (including FramePing) is drained: the relay's
-		// heartbeat needs no action, and a long session must not overflow the
-		// bounded queue.
+		// Any other control frame (including FramePing) is drained: Dispatch
+		// answers pings with FramePong in its read loop, so the session loop
+		// only has to keep the bounded queue from overflowing on a long
+		// session.
 	}
 }
 

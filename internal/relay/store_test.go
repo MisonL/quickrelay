@@ -899,3 +899,209 @@ func TestWaitCloseSubscribersCoversCloseBeforeSubscriberSpawn(t *testing.T) {
 		t.Fatal("WaitCloseSubscribers returned before the teardown subscriber ran")
 	}
 }
+
+// TestLazyExpiryCloseSubscribersHoldDrainSlot covers the shutdown drain for
+// lazily reaped pending sessions: notifyClosed reserves drain slots at expiry
+// time, so WaitCloseSubscribers waits for their teardown (including its
+// unknown-record settlement) instead of returning while it is still running.
+func TestLazyExpiryCloseSubscribersHoldDrainSlot(t *testing.T) {
+	clock := newFakeClock()
+	cfg := testConfig()
+	cfg.Now = clock.Now
+	cfg.CodeTTL = time.Minute
+	cfg.JanitorInterval = time.Hour
+	st := NewStore(cfg)
+	defer st.Stop()
+
+	sess := mustRegister(t, st, (&infoBuilder{}).next())
+	started := make(chan struct{})
+	release := make(chan struct{})
+	finished := make(chan struct{})
+	var startOnce sync.Once
+	st.SubscribeClose(func(id, reason string) {
+		if id != sess.ID || reason != closeReasonCodeExpired {
+			t.Errorf("close subscriber = (%s, %s), want (%s, %s)", id, reason, sess.ID, closeReasonCodeExpired)
+		}
+		startOnce.Do(func() { close(started) })
+		<-release
+		close(finished)
+	})
+
+	clock.Advance(2 * time.Minute)
+	if pending := st.Pending(); len(pending) != 0 {
+		t.Fatalf("Pending still lists %d expired sessions", len(pending))
+	}
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("close subscriber for the expired pending session never started")
+	}
+
+	waitDone := make(chan struct{})
+	go func() {
+		st.WaitCloseSubscribers()
+		close(waitDone)
+	}()
+	select {
+	case <-waitDone:
+		t.Fatal("WaitCloseSubscribers returned while the lazy-expiry teardown was still running")
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(release)
+	select {
+	case <-waitDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("WaitCloseSubscribers did not return after the teardown finished")
+	}
+	select {
+	case <-finished:
+	default:
+		t.Fatal("teardown had not finished when WaitCloseSubscribers returned")
+	}
+}
+
+// TestLazyExpiryAfterDrainSealRunsInline pins the sealed half of the drain
+// contract for lazy expiry: once shutdown has sealed the drain, a late handler
+// triggering pending expiry runs the teardown inline before Pending returns,
+// so it cannot outlive the caller into the audit close.
+func TestLazyExpiryAfterDrainSealRunsInline(t *testing.T) {
+	clock := newFakeClock()
+	cfg := testConfig()
+	cfg.Now = clock.Now
+	cfg.CodeTTL = time.Minute
+	cfg.JanitorInterval = time.Hour
+	st := NewStore(cfg)
+	defer st.Stop()
+
+	mustRegister(t, st, (&infoBuilder{}).next())
+	st.WaitCloseSubscribers() // seal the drain like shutdown's final sweep
+
+	var ran atomic.Bool
+	st.SubscribeClose(func(string, string) {
+		time.Sleep(20 * time.Millisecond)
+		ran.Store(true)
+	})
+	clock.Advance(2 * time.Minute)
+	st.Pending() // lazy expiry of the sealed store
+	if !ran.Load() {
+		t.Fatal("sealed drain did not run the lazy-expiry teardown inline before Pending returned")
+	}
+}
+
+// TestLazyExpirySessionEventIsDrained pins that the durable session-close
+// callback is part of the same drain as the teardown subscribers: a lazy
+// expiry's OnSessionEvent record cannot still be in flight after
+// WaitCloseSubscribers returns.
+func TestLazyExpirySessionEventIsDrained(t *testing.T) {
+	clock := newFakeClock()
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	cfg := testConfig()
+	cfg.Now = clock.Now
+	cfg.CodeTTL = time.Minute
+	cfg.JanitorInterval = time.Hour
+	cfg.OnSessionEvent = func(_ Session, event string) {
+		if event != "closed" {
+			return
+		}
+		close(entered)
+		<-release
+	}
+	st := NewStore(cfg)
+	defer st.Stop()
+	mustRegister(t, st, (&infoBuilder{}).next())
+
+	clock.Advance(2 * time.Minute)
+	st.Pending()
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("closed session event never fired")
+	}
+
+	waitDone := make(chan struct{})
+	go func() {
+		st.WaitCloseSubscribers()
+		close(waitDone)
+	}()
+	select {
+	case <-waitDone:
+		t.Fatal("WaitCloseSubscribers returned while the lazy-expiry session event was still running")
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(release)
+	select {
+	case <-waitDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("WaitCloseSubscribers did not return after the session event finished")
+	}
+}
+
+// TestReapClosedSessionKeepsReusedPairingCode pins the code-table ownership
+// check: an expired pending session releases its code, the same code can be
+// handed to a new session, and reaping the old closed session later must not
+// delete the new session's reservation.
+func TestReapClosedSessionKeepsReusedPairingCode(t *testing.T) {
+	clock := newFakeClock()
+	cfg := testConfig()
+	cfg.Now = clock.Now
+	cfg.CodeTTL = 5 * time.Minute
+	cfg.ClosedRetention = time.Minute
+	cfg.JanitorInterval = time.Hour
+	st := NewStore(cfg)
+	defer st.Stop()
+
+	old := mustRegister(t, st, (&infoBuilder{}).next())
+	clock.Advance(6 * time.Minute)
+	st.Pending() // expires old and releases its code
+	if got, _ := st.Get(old.ID); got.State != StateClosed || got.CloseReason != closeReasonCodeExpired {
+		t.Fatalf("old session state=%q reason=%q, want closed/code-expired", got.State, got.CloseReason)
+	}
+
+	// The code generator is random, so hand the released code to a new pending
+	// session directly: this is the state a collision would produce.
+	fresh := mustRegister(t, st, (&infoBuilder{}).next())
+	st.mu.Lock()
+	st.sessions[fresh.ID].Code = old.Code
+	st.codes[old.Code] = fresh.ID
+	st.mu.Unlock()
+
+	// Reap the old closed session past the retention window; the new session's
+	// code is still valid.
+	clock.Advance(2 * time.Minute)
+	st.reapNow()
+	if _, ok := st.Get(old.ID); ok {
+		t.Fatal("old closed session was not reaped")
+	}
+
+	st.mu.Lock()
+	owner := st.codes[old.Code]
+	st.mu.Unlock()
+	if owner != fresh.ID {
+		t.Fatalf("code reservation after reaping the old session = %q, want %q", owner, fresh.ID)
+	}
+	got, ok := st.Get(fresh.ID)
+	if !ok || got.State != StatePending || got.Code != old.Code {
+		t.Fatalf("fresh session = %+v (found %v), want pending with the reused code", got, ok)
+	}
+}
+
+// TestReleaseCodeLockedChecksOwner covers the ownership check directly: only
+// the session the code table points at may release the reservation.
+func TestReleaseCodeLockedChecksOwner(t *testing.T) {
+	st := NewStore(testConfig())
+	defer st.Stop()
+	st.mu.Lock()
+	st.codes["ABCD-EF"] = "new-session"
+	st.releaseCodeLocked(&Session{ID: "old-session", Code: "ABCD-EF"})
+	kept := st.codes["ABCD-EF"]
+	st.releaseCodeLocked(&Session{ID: "new-session", Code: "ABCD-EF"})
+	_, still := st.codes["ABCD-EF"]
+	st.mu.Unlock()
+	if kept != "new-session" {
+		t.Fatalf("code owner after a stale release = %q, want new-session", kept)
+	}
+	if still {
+		t.Fatal("the owning session's release did not delete its code")
+	}
+}
