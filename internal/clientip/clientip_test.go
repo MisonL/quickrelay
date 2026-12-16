@@ -30,3 +30,15 @@ func TestClientIPFallsBackToRemoteAddr(t *testing.T) {
 		t.Fatalf("ClientIP without port = %q, want RemoteAddr unchanged", got)
 	}
 }
+
+// TestEmptyTrustedHeaderDisablesForwarding pins the "empty means disabled"
+// contract: an explicitly empty trusted-header setting (for example a compose
+// variable set to "") must let a client-supplied X-Forwarded-For be ignored.
+func TestEmptyTrustedHeaderDisablesForwarding(t *testing.T) {
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req.RemoteAddr = "127.0.0.1:1234"
+	req.Header.Set("X-Forwarded-For", "203.0.113.99")
+	if got := ClientIP(req, ""); got != "127.0.0.1" {
+		t.Fatalf("ClientIP with an empty trusted header = %q, want RemoteAddr (forwarded value must be ignored)", got)
+	}
+}

@@ -24,9 +24,11 @@ const (
 	// DefaultAuthRefill is the time to regain one auth failure token.
 	DefaultAuthRefill = time.Minute
 	// DefaultMaxInflightHandshakes caps WebSocket upgrades that have not
-	// completed their first authentication frame yet.
+	// completed their first authentication frame yet, per endpoint.
 	DefaultMaxInflightHandshakes = 128
-	// DefaultMaxHandshakesPerSource caps in-flight handshakes per source.
+	// DefaultMaxHandshakesPerSource caps in-flight handshakes per source,
+	// per endpoint: the host and agent entry points count separately so a
+	// flood of half-open host upgrades cannot refuse agent connections.
 	DefaultMaxHandshakesPerSource = 16
 	// DefaultClosedRetention is how long closed sessions stay in memory for
 	// the console's audit view before the janitor drops them.

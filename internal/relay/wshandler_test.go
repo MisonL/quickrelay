@@ -4,11 +4,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -700,6 +703,254 @@ func badAgentAuth(t *testing.T, srv *httptest.Server, header, ip string) error {
 	return nil
 }
 
+// dialPairWithHeader upgrades with an optional forwarded-IP header and wraps
+// the connection in the pair helpers used by the relay tests.
+func dialPairWithHeader(t *testing.T, srv *httptest.Server, path, header, ip string) wsPair {
+	t.Helper()
+	ws, _, err := dialWithHeader(t, srv, path, header, ip)
+	if err != nil {
+		t.Fatalf("dial %s: %v", path, err)
+	}
+	fc := proto.NewFrameConn(ws)
+	return wsPair{ws: ws, fc: fc, dispatch: proto.NewDispatch(fc)}
+}
+
+// openHalfHandshake completes the upgrade and leaves the first frame unsent,
+// so the connection keeps one in-flight handshake slot until it is closed.
+func openHalfHandshake(t *testing.T, srv *httptest.Server, path, header, ip string) *websocket.Conn {
+	t.Helper()
+	ws, _, err := dialWithHeader(t, srv, path, header, ip)
+	if err != nil {
+		t.Fatalf("half-open upgrade %s: %v", path, err)
+	}
+	return ws
+}
+
+// upgradeStatus attempts an upgrade and reports the HTTP status of a refusal,
+// or 0 when the upgrade was admitted (an admitted connection is closed again).
+func upgradeStatus(t *testing.T, srv *httptest.Server, path, header, ip string) int {
+	t.Helper()
+	ws, resp, err := dialWithHeader(t, srv, path, header, ip)
+	if err == nil {
+		_ = ws.Close(websocket.StatusNormalClosure, "")
+		return 0
+	}
+	if resp == nil {
+		t.Fatalf("upgrade %s failed without a response: %v", path, err)
+	}
+	return resp.StatusCode
+}
+
+// newLimitRig builds a relay with explicit handler limits. The store keeps a
+// wide registration bucket so handshake assertions are not shadowed by
+// registration rate limiting.
+func newLimitRig(t *testing.T, cfg HandlerConfig) *testRig {
+	t.Helper()
+	st := NewStore(Config{
+		SessionTTL:    time.Minute,
+		TokenTTL:      time.Minute,
+		ExternalURL:   "https://relay.example.test",
+		RegisterBurst: 100,
+	})
+	audit := &fakeAudit{}
+	cfg.Audit = audit
+	handler, mux := newHandler(st, cfg)
+	srv := httptest.NewServer(mux)
+	t.Cleanup(func() { srv.Close(); st.Stop() })
+	return &testRig{store: st, srv: srv, audit: audit, handler: handler, maxAuth: DefaultAuthBurst}
+}
+
+// TestHandshakeBudgetsAreIndependentPerEndpoint pins that the two entry points
+// keep separate in-flight budgets. The probe behind the fix opened half-open
+// /ws/host upgrades and then got 429 on /ws/agent as well, because both
+// endpoints shared one counter.
+func TestHandshakeBudgetsAreIndependentPerEndpoint(t *testing.T) {
+	for _, tc := range []struct{ name, saturated, other string }{
+		{"host saturated keeps agent open", "/ws/host", "/ws/agent"},
+		{"agent saturated keeps host open", "/ws/agent", "/ws/host"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rig := newLimitRig(t, HandlerConfig{
+				HandshakeTimeout:       30 * time.Second,
+				MaxInflightHandshakes:  2,
+				MaxHandshakesPerSource: 2,
+			})
+			var held []*websocket.Conn
+			for i := 0; i < 2; i++ {
+				held = append(held, openHalfHandshake(t, rig.srv, tc.saturated, "", ""))
+			}
+			t.Cleanup(func() {
+				for _, ws := range held {
+					_ = ws.Close(websocket.StatusNormalClosure, "")
+				}
+			})
+			if code := upgradeStatus(t, rig.srv, tc.saturated, "", ""); code != http.StatusTooManyRequests {
+				t.Fatalf("saturated endpoint admitted another upgrade (status %d), want 429", code)
+			}
+			if code := upgradeStatus(t, rig.srv, tc.other, "", ""); code != 0 {
+				t.Fatalf("other endpoint refused the upgrade (status %d) while the first endpoint was saturated", code)
+			}
+		})
+	}
+}
+
+// TestGlobalInflightHandshakeCapIsPerEndpoint proves the global cap is
+// enforced at the upgrade boundary, not merely tracked: two half-open
+// upgrades fill it while the per-source budget is far from exhausted, a third
+// is refused, and the other endpoint keeps its own global allowance.
+func TestGlobalInflightHandshakeCapIsPerEndpoint(t *testing.T) {
+	rig := newLimitRig(t, HandlerConfig{
+		HandshakeTimeout:       30 * time.Second,
+		MaxInflightHandshakes:  2,
+		MaxHandshakesPerSource: 10,
+	})
+	var held []*websocket.Conn
+	for i := 0; i < 2; i++ {
+		held = append(held, openHalfHandshake(t, rig.srv, "/ws/host", "", ""))
+	}
+	t.Cleanup(func() {
+		for _, ws := range held {
+			_ = ws.Close(websocket.StatusNormalClosure, "")
+		}
+	})
+	if code := upgradeStatus(t, rig.srv, "/ws/host", "", ""); code != http.StatusTooManyRequests {
+		t.Fatalf("third host upgrade returned %d, want 429 from the global cap", code)
+	}
+	if code := upgradeStatus(t, rig.srv, "/ws/agent", "", ""); code != 0 {
+		t.Fatalf("agent endpoint hit the host endpoint's global cap (status %d)", code)
+	}
+}
+
+// TestAgentAuthFailureBudgetDoesNotBlockHost exercises the two budget maps
+// with real upgrades: exhausting the agent auth-failure budget returns 429 on
+// agent upgrades while host upgrades and registration still work.
+func TestAgentAuthFailureBudgetDoesNotBlockHost(t *testing.T) {
+	rig := newLimitRig(t, HandlerConfig{
+		HandshakeTimeout:       5 * time.Second,
+		MaxAuthFailures:        2,
+		MaxInflightHandshakes:  16,
+		MaxHandshakesPerSource: 8,
+	})
+	for i := 0; i < 2; i++ {
+		if err := badAgentAuth(t, rig.srv, "", ""); err != nil {
+			t.Fatalf("bad agent auth %d: %v", i, err)
+		}
+	}
+	if code := upgradeStatus(t, rig.srv, "/ws/agent", "", ""); code != http.StatusTooManyRequests {
+		t.Fatalf("agent upgrade after the failure budget returned %d, want 429", code)
+	}
+	host := dialPairWithHeader(t, rig.srv, "/ws/host", "", "")
+	defer host.close()
+	writeJSON(t, host.fc, proto.FrameHello, helloPayload{Hostname: "PC", HostPubkey: wsHostPubkey})
+	if f := readFrame(t, host); f.Type != proto.FrameRegistered {
+		t.Fatalf("host registration got %q while the agent failure budget was exhausted, want registered", f.Type)
+	}
+}
+
+// TestForwardedAddressesStayCollapsedWithoutTrustedHeader keeps the intended
+// default: without a trusted proxy header the rate-limit key is RemoteAddr, so
+// spoofed X-Forwarded-For values cannot buy extra handshake slots.
+func TestForwardedAddressesStayCollapsedWithoutTrustedHeader(t *testing.T) {
+	rig := newLimitRig(t, HandlerConfig{
+		HandshakeTimeout:       30 * time.Second,
+		MaxInflightHandshakes:  8,
+		MaxHandshakesPerSource: 2,
+	})
+	var held []*websocket.Conn
+	for _, ip := range []string{"203.0.113.1", "203.0.113.2"} {
+		held = append(held, openHalfHandshake(t, rig.srv, "/ws/host", "X-Forwarded-For", ip))
+	}
+	t.Cleanup(func() {
+		for _, ws := range held {
+			_ = ws.Close(websocket.StatusNormalClosure, "")
+		}
+	})
+	if code := upgradeStatus(t, rig.srv, "/ws/host", "X-Forwarded-For", "203.0.113.3"); code != http.StatusTooManyRequests {
+		t.Fatalf("a third forwarded address bypassed the default single-key budget (status %d, want 429)", code)
+	}
+}
+
+// TestRegistrationBucketCollapsesForwardedAddressesByDefault pins the default
+// registration budget end to end: five registrations from one relay-visible
+// source exhaust it, and a fresh X-Forwarded-For does not reset it.
+func TestRegistrationBucketCollapsesForwardedAddressesByDefault(t *testing.T) {
+	st := NewStore(Config{SessionTTL: time.Minute, TokenTTL: time.Minute, ExternalURL: "https://relay.example.test"})
+	defer st.Stop()
+	srv := httptest.NewServer(NewHandlerConfig(st, HandlerConfig{
+		HandshakeTimeout:       5 * time.Second,
+		MaxInflightHandshakes:  64,
+		MaxHandshakesPerSource: 16,
+	}))
+	defer srv.Close()
+
+	var hosts []wsPair
+	defer func() {
+		for _, p := range hosts {
+			p.close()
+		}
+	}()
+	for i := 0; i < DefaultRegisterBurst; i++ {
+		pair := dialPairWithHeader(t, srv, "/ws/host", "X-Forwarded-For", fmt.Sprintf("198.51.100.%d", i+1))
+		hosts = append(hosts, pair)
+		writeJSON(t, pair.fc, proto.FrameHello, helloPayload{Hostname: "PC", HostPubkey: wsHostPubkey})
+		if f := readFrame(t, pair); f.Type != proto.FrameRegistered {
+			t.Fatalf("registration %d got %q, want registered", i, f.Type)
+		}
+	}
+	last := dialPairWithHeader(t, srv, "/ws/host", "X-Forwarded-For", "198.51.100.200")
+	hosts = append(hosts, last)
+	writeJSON(t, last.fc, proto.FrameHello, helloPayload{Hostname: "PC", HostPubkey: wsHostPubkey})
+	f := readFrame(t, last)
+	var cp closePayload
+	if f.Type != proto.FrameClose || json.Unmarshal(f.JSON, &cp) != nil || cp.Reason != "rate-limited" {
+		t.Fatalf("fresh forwarded address got %q/%s after the shared bucket drained, want close/rate-limited", f.Type, f.JSON)
+	}
+}
+
+// TestAbuseLimitsAreConfigurable proves the budgets are operators' to widen:
+// the same shape of traffic passes once a larger budget is configured.
+func TestAbuseLimitsAreConfigurable(t *testing.T) {
+	t.Run("register bucket", func(t *testing.T) {
+		st := NewStore(Config{
+			SessionTTL:     time.Minute,
+			TokenTTL:       time.Minute,
+			ExternalURL:    "https://relay.example.test",
+			RegisterBurst:  20,
+			RegisterRefill: time.Minute,
+			MaxPending:     100,
+		})
+		defer st.Stop()
+		info := HostInfo{Hostname: "PC", HostPubkey: wsHostPubkey, RemoteIP: "203.0.113.9"}
+		for i := 0; i < 20; i++ {
+			if _, err := st.Register(info); err != nil {
+				t.Fatalf("registration %d under a configured burst of 20: %v", i, err)
+			}
+		}
+		if _, err := st.Register(info); !errors.Is(err, ErrRateLimited) {
+			t.Fatalf("registration 21 = %v, want ErrRateLimited", err)
+		}
+	})
+	t.Run("handshake budget", func(t *testing.T) {
+		rig := newLimitRig(t, HandlerConfig{
+			HandshakeTimeout:       30 * time.Second,
+			MaxInflightHandshakes:  8,
+			MaxHandshakesPerSource: 4,
+		})
+		var held []*websocket.Conn
+		for i := 0; i < 4; i++ {
+			held = append(held, openHalfHandshake(t, rig.srv, "/ws/host", "", ""))
+		}
+		t.Cleanup(func() {
+			for _, ws := range held {
+				_ = ws.Close(websocket.StatusNormalClosure, "")
+			}
+		})
+		if code := upgradeStatus(t, rig.srv, "/ws/host", "", ""); code != http.StatusTooManyRequests {
+			t.Fatalf("upgrade past a configured per-source budget of 4 returned %d, want 429", code)
+		}
+	})
+}
+
 func TestTrustedProxyHeaderKeysAuthLimits(t *testing.T) {
 	st := NewStore(Config{SessionTTL: time.Minute, TokenTTL: time.Minute, ExternalURL: "https://relay.example.test", RegisterBurst: 100})
 	defer st.Stop()
@@ -862,6 +1113,100 @@ func TestDeployProxyTemplatesOverwriteForwardedFor(t *testing.T) {
 	}
 	if !strings.Contains(string(caddy), "header_up X-Forwarded-For {remote_host}") {
 		t.Fatal("Caddy template does not overwrite X-Forwarded-For")
+	}
+	// The edge templates only help when the relay itself trusts the header.
+	// Both must say so, and the compose example must enable it by default:
+	// otherwise every client behind the proxy collapses into one key and a
+	// single anonymous client can exhaust the budgets for everyone.
+	for name, body := range map[string]string{"nginx": string(nginx), "caddy": string(caddy)} {
+		if !strings.Contains(body, "trusted-proxy-header") {
+			t.Fatalf("%s template does not tell the operator to enable the trusted proxy header", name)
+		}
+	}
+	compose, err := os.ReadFile("../../deploy/docker-compose.yml")
+	if err != nil {
+		t.Fatalf("read compose file: %v", err)
+	}
+	// Single-dash interpolation only defaults when the variable is unset. The
+	// ":-" form would replace an explicit empty value with the default again,
+	// making "disable trust" impossible for direct or XFF-rewriting setups.
+	if !strings.Contains(string(compose), "QUICKRELAY_TRUSTED_PROXY_HEADER: ${QUICKRELAY_TRUSTED_PROXY_HEADER-X-Forwarded-For}") {
+		t.Fatal("compose example does not default QUICKRELAY_TRUSTED_PROXY_HEADER with single-dash interpolation")
+	}
+	if strings.Contains(string(compose), "${QUICKRELAY_TRUSTED_PROXY_HEADER:-") {
+		t.Fatal("compose example uses ':-', which makes an explicit empty trusted header impossible")
+	}
+}
+
+// runComposeConfig renders the bundled compose file with the given extra
+// environment and returns the relay service's environment map. It passes an
+// empty --env-file so a developer's deploy/.env (which the compose file's own
+// instructions tell them to create) cannot leak into the probe. It skips when
+// docker compose is unavailable, so the suite stays runnable without it.
+func runComposeConfig(t *testing.T, extraEnv []string) map[string]string {
+	t.Helper()
+	if _, err := exec.LookPath("docker"); err != nil {
+		t.Skip("docker not installed; the compose interpolation probe needs it")
+	}
+	if err := exec.Command("docker", "compose", "version").Run(); err != nil {
+		t.Skip("docker compose plugin unavailable")
+	}
+	emptyEnv := filepath.Join(t.TempDir(), "empty.env")
+	if err := os.WriteFile(emptyEnv, nil, 0o600); err != nil {
+		t.Fatalf("write empty env file: %v", err)
+	}
+	env := []string{}
+	for _, kv := range os.Environ() {
+		if strings.HasPrefix(kv, "QUICKRELAY_EXTERNAL_URL=") || strings.HasPrefix(kv, "ADMIN_PASSWORD=") ||
+			strings.HasPrefix(kv, "QUICKRELAY_TRUSTED_PROXY_HEADER=") || strings.HasPrefix(kv, "QUICKRELAY_DOWNLOADS_DIR=") {
+			continue
+		}
+		env = append(env, kv)
+	}
+	env = append(env, "QUICKRELAY_EXTERNAL_URL=https://relay.example.com", "ADMIN_PASSWORD=test-password")
+	env = append(env, extraEnv...)
+	cmd := exec.Command("docker", "compose", "--env-file", emptyEnv,
+		"-f", "../../deploy/docker-compose.yml", "config", "--format", "json")
+	cmd.Env = env
+	out, err := cmd.Output()
+	if err != nil {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			t.Fatalf("docker compose config: %v: %s", err, exitErr.Stderr)
+		}
+		t.Fatalf("docker compose config: %v", err)
+	}
+	var doc struct {
+		Services map[string]struct {
+			Environment map[string]string `json:"environment"`
+		} `json:"services"`
+	}
+	if err := json.Unmarshal(out, &doc); err != nil {
+		t.Fatalf("decode compose config: %v", err)
+	}
+	svc, ok := doc.Services["quickrelay"]
+	if !ok {
+		t.Fatalf("compose config has no quickrelay service: %s", out)
+	}
+	return svc.Environment
+}
+
+// TestComposeTrustedHeaderEmptyStringDisablesTrust pins the full interpolation
+// contract of the bundled compose file: unset gets the edge default, an
+// explicit empty value reaches the relay as an empty trusted header (which
+// disables trust), and a custom value passes through.
+func TestComposeTrustedHeaderEmptyStringDisablesTrust(t *testing.T) {
+	env := runComposeConfig(t, []string{"QUICKRELAY_TRUSTED_PROXY_HEADER="})
+	if got, ok := env["QUICKRELAY_TRUSTED_PROXY_HEADER"]; !ok || got != "" {
+		t.Fatalf("empty trusted header rendered as %q (present=%v), want an empty value", got, ok)
+	}
+	env = runComposeConfig(t, nil)
+	if got := env["QUICKRELAY_TRUSTED_PROXY_HEADER"]; got != "X-Forwarded-For" {
+		t.Fatalf("unset trusted header rendered as %q, want the X-Forwarded-For default", got)
+	}
+	env = runComposeConfig(t, []string{"QUICKRELAY_TRUSTED_PROXY_HEADER=X-Real-IP"})
+	if got := env["QUICKRELAY_TRUSTED_PROXY_HEADER"]; got != "X-Real-IP" {
+		t.Fatalf("custom trusted header rendered as %q, want X-Real-IP", got)
 	}
 }
 

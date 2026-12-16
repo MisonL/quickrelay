@@ -35,12 +35,34 @@ WebSocket 请求转发到 relay，套餐即可工作。
 
 ## 可信代理头与来源 IP
 
-只有在「唯一一层、由自己管控、会覆盖该头」的反向代理后面，才给 server 加
-`--trusted-proxy-header X-Forwarded-For`。relay 与 console 只把该头的**最右一跳**
-当作来源地址：随附 nginx 模板用 `$remote_addr` 覆盖，Caddy 模板用
-`header_up X-Forwarded-For {remote_host}` 覆盖，客户端自带的伪造首项不会生效。
-不要在多级 CDN/反代链上直接开启；当前实现不支持从可信端解析多级链。PaaS 平台默认
-不要开启，除非确认平台只设置一层且会覆盖客户端输入。
+只有在「唯一一层、由自己管控、会覆盖该头」的反向代理后面，才给 relay 配
+`--trusted-proxy-header X-Forwarded-For`（或 `QUICKRELAY_TRUSTED_PROXY_HEADER=X-Forwarded-For`）。
+relay 与 console 只把该头的**最右一跳**当作来源地址：随附 nginx 模板用
+`$remote_addr` 覆盖，Caddy 模板用 `header_up X-Forwarded-For {remote_host}`
+覆盖，客户端自带的伪造首项不会生效。不要在多级 CDN/反代链上直接开启；当前实现
+不支持从可信端解析多级链。PaaS 平台默认不要开启，除非确认平台只设置一层且会覆盖
+客户端输入。
+
+`deploy/docker-compose.yml` 已经把这个变量默认设为 `X-Forwarded-For`，并用单横线
+插值 `${QUICKRELAY_TRUSTED_PROXY_HEADER-X-Forwarded-For}`：变量**未设置**时取默认；
+显式设为**空串**则配置为空，关闭信任（直连、或边缘不改写 XFF 的部署必须这样关，
+否则伪造 XFF 可绕过每来源限速）。不用 compose、自己起进程时，按上面的 flag/env
+补上。只把 nginx/Caddy 配好、却不给 relay 开这个头，所有客户端在 relay 眼里就是
+反代的一个地址：一个人用 5 次注册、16 个半开 upgrade 或 10 个垃圾 agent-hello 就能
+让对应入口（注册、host 或 agent 接入）对所有用户不可用。host 与 agent 的在途握手
+预算已各自计数（各自的 128 全局 / 16 per-source）：一端被打满不会让另一端 429，
+要两端都停需分别打满；待批准会话上限（100）仍是全局共用。
+
+relay 无法判断自己前面有没有反代，因此启动时会给出对应的提示：未配置该头时打一条
+「单 key 限速」warning（直连部署可忽略，反代部署看到它就应该补配置）；配置了该头时
+打一条 info，说明 relay 已按该头计来源，**边缘必须覆盖它、不能追加或透传客户端值**。
+多级 CDN/反代链和 PaaS 透传路由器都属于「客户端值可能到达 relay」的形态：要么在
+最内层边缘用 `$remote_addr` 覆盖后再开启，要么保持为空、接受共享单 key 限速。
+
+预算本身可用 `--max-inflight-handshakes`、`--max-handshakes-per-source`、
+`--register-burst`、`--register-refill`、`--max-pending`、`--max-auth-failures`、
+`--handshake-timeout` 调整，各自的环境变量与默认值见 README「配置」表；host 与
+agent 的在途握手各自计数。
 
 ## 反代要点
 

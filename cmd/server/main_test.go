@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"net"
@@ -347,5 +348,265 @@ func TestShutdownSettlesPendingAuditBeforeClosingFile(t *testing.T) {
 	}
 	if n := strings.Count(string(raw), `"status":"unknown"`); n != 1 {
 		t.Fatalf("unknown records after reopen = %d, want 1", n)
+	}
+}
+
+// TestDefaultLimitsReadsEnv pins that the abuse limits are deployment-tunable
+// through the documented variables: if the environment read is dropped, the
+// widened values below fall back to defaults and the assertions fail.
+func TestDefaultLimitsReadsEnv(t *testing.T) {
+	env := map[string]string{
+		"QUICKRELAY_HANDSHAKE_TIMEOUT":         "45s",
+		"QUICKRELAY_MAX_INFLIGHT_HANDSHAKES":   "256",
+		"QUICKRELAY_MAX_HANDSHAKES_PER_SOURCE": "40",
+		"QUICKRELAY_REGISTER_BURST":            "20",
+		"QUICKRELAY_REGISTER_REFILL":           "2s",
+		"QUICKRELAY_MAX_PENDING":               "300",
+		"QUICKRELAY_MAX_AUTH_FAILURES":         "50",
+	}
+	got, err := defaultLimits(func(key string) string { return env[key] })
+	if err != nil {
+		t.Fatalf("defaultLimits: %v", err)
+	}
+	want := serverLimits{
+		handshakeTimeout:       45 * time.Second,
+		maxInflightHandshakes:  256,
+		maxHandshakesPerSource: 40,
+		registerBurst:          20,
+		registerRefill:         2 * time.Second,
+		maxPending:             300,
+		maxAuthFailures:        50,
+	}
+	if got != want {
+		t.Fatalf("limits from env = %+v, want %+v", got, want)
+	}
+
+	// An unset environment keeps the documented defaults.
+	base, err := defaultLimits(func(string) string { return "" })
+	if err != nil {
+		t.Fatalf("defaultLimits with empty env: %v", err)
+	}
+	wantBase := serverLimits{
+		handshakeTimeout:       relay.DefaultHandshakeTimeout,
+		maxInflightHandshakes:  relay.DefaultMaxInflightHandshakes,
+		maxHandshakesPerSource: relay.DefaultMaxHandshakesPerSource,
+		registerBurst:          relay.DefaultRegisterBurst,
+		registerRefill:         relay.DefaultRegisterRefill,
+		maxPending:             relay.DefaultMaxPendingSessions,
+		maxAuthFailures:        relay.DefaultAuthBurst,
+	}
+	if base != wantBase {
+		t.Fatalf("limits with empty env = %+v, want the defaults %+v", base, wantBase)
+	}
+}
+
+// TestDefaultLimitsRejectsMalformedValues keeps a typo from silently clamping
+// a budget: startup must fail instead.
+func TestDefaultLimitsRejectsMalformedValues(t *testing.T) {
+	for key, value := range map[string]string{
+		"QUICKRELAY_HANDSHAKE_TIMEOUT":         "soon",
+		"QUICKRELAY_MAX_INFLIGHT_HANDSHAKES":   "lots",
+		"QUICKRELAY_MAX_HANDSHAKES_PER_SOURCE": "0",
+		"QUICKRELAY_REGISTER_BURST":            "-1",
+		"QUICKRELAY_REGISTER_REFILL":           "10",
+		"QUICKRELAY_MAX_PENDING":               "1.5",
+		"QUICKRELAY_MAX_AUTH_FAILURES":         "ten",
+	} {
+		if _, err := defaultLimits(func(k string) string {
+			if k == key {
+				return value
+			}
+			return ""
+		}); err == nil {
+			t.Fatalf("%s=%q was accepted", key, value)
+		}
+	}
+}
+
+// TestRateLimitWarning pins the startup disclosure of the collapsed-key risk:
+// an empty trusted header must warn, a configured one must stay quiet.
+func TestRateLimitWarning(t *testing.T) {
+	w := rateLimitWarning("")
+	if w == "" {
+		t.Fatal("empty trusted-proxy header produced no warning")
+	}
+	if !strings.Contains(w, "trusted-proxy-header") {
+		t.Fatalf("warning does not name the setting to change: %q", w)
+	}
+	if got := rateLimitWarning("X-Forwarded-For"); got != "" {
+		t.Fatalf("configured trusted header still warned: %q", got)
+	}
+}
+
+// TestServerLimitsValidate pins the flag-side guard: an explicit zero or
+// negative flag must fail startup instead of silently selecting the default.
+func TestServerLimitsValidate(t *testing.T) {
+	base := serverLimits{
+		handshakeTimeout:       time.Second,
+		maxInflightHandshakes:  1,
+		maxHandshakesPerSource: 1,
+		registerBurst:          1,
+		registerRefill:         time.Second,
+		maxPending:             1,
+		maxAuthFailures:        1,
+	}
+	if err := base.validate(); err != nil {
+		t.Fatalf("positive limits rejected: %v", err)
+	}
+	for i, zero := range []func(*serverLimits){
+		func(l *serverLimits) { l.handshakeTimeout = 0 },
+		func(l *serverLimits) { l.maxInflightHandshakes = 0 },
+		func(l *serverLimits) { l.maxHandshakesPerSource = -1 },
+		func(l *serverLimits) { l.registerBurst = 0 },
+		func(l *serverLimits) { l.registerRefill = 0 },
+		func(l *serverLimits) { l.maxPending = 0 },
+		func(l *serverLimits) { l.maxAuthFailures = 0 },
+	} {
+		l := base
+		zero(&l)
+		if err := l.validate(); err == nil {
+			t.Fatalf("limit variant %d was accepted at zero/negative", i)
+		}
+	}
+}
+
+// TestResolveLimitsExplicitFlagBeatsMalformedEnv pins the configuration
+// precedence: an explicitly given flag wins outright and its environment
+// variable is not even parsed, while non-explicit fields take the environment
+// and a malformed variable still fails startup when it is actually used.
+func TestResolveLimitsExplicitFlagBeatsMalformedEnv(t *testing.T) {
+	flagValues := serverLimits{
+		handshakeTimeout:       time.Minute,
+		maxInflightHandshakes:  7,
+		maxHandshakesPerSource: 8,
+		registerBurst:          9,
+		registerRefill:         time.Minute,
+		maxPending:             11,
+		maxAuthFailures:        12,
+	}
+	env := func(key string) string {
+		switch key {
+		case "QUICKRELAY_MAX_PENDING":
+			return "not-a-number"
+		case "QUICKRELAY_REGISTER_BURST":
+			return "40"
+		}
+		return ""
+	}
+
+	got, err := resolveLimits(flagValues, map[string]bool{"max-pending": true}, env)
+	if err != nil {
+		t.Fatalf("explicit flag was blocked by a malformed env: %v", err)
+	}
+	if got.maxPending != 11 {
+		t.Fatalf("explicit --max-pending resolved to %d, want the flag value 11", got.maxPending)
+	}
+	if got.registerBurst != 40 {
+		t.Fatalf("non-explicit register burst resolved to %d, want the env value 40", got.registerBurst)
+	}
+
+	// A valid env is still overridden by the explicit flag.
+	got, err = resolveLimits(flagValues, map[string]bool{"max-pending": true}, func(key string) string {
+		if key == "QUICKRELAY_MAX_PENDING" {
+			return "50"
+		}
+		return ""
+	})
+	if err != nil {
+		t.Fatalf("resolveLimits: %v", err)
+	}
+	if got.maxPending != 11 {
+		t.Fatalf("explicit flag resolved to %d, want 11 even with env=50", got.maxPending)
+	}
+
+	// Without the explicit flag, the malformed variable must fail startup.
+	if _, err := resolveLimits(flagValues, nil, env); err == nil {
+		t.Fatal("malformed environment value was accepted when no flag was given")
+	}
+}
+
+// TestTrustedProxyNotice pins the second startup disclosure: a configured
+// trusted header gets an info line that the edge must overwrite it.
+func TestTrustedProxyNotice(t *testing.T) {
+	n := trustedProxyNotice("X-Forwarded-For")
+	if n == "" {
+		t.Fatal("configured trusted header produced no notice")
+	}
+	for _, want := range []string{"X-Forwarded-For", "overwrite"} {
+		if !strings.Contains(n, want) {
+			t.Fatalf("notice does not mention %q: %q", want, n)
+		}
+	}
+	if got := trustedProxyNotice(""); got != "" {
+		t.Fatalf("empty trusted header produced the info notice: %q", got)
+	}
+}
+
+// TestLimitsWiring checks the resolved values reach the store and handler
+// configurations; dropping a field here is otherwise invisible until a live
+// deployment behaves differently from its configuration.
+func TestLimitsWiring(t *testing.T) {
+	env := map[string]string{
+		"QUICKRELAY_HANDSHAKE_TIMEOUT":         "45s",
+		"QUICKRELAY_MAX_INFLIGHT_HANDSHAKES":   "21",
+		"QUICKRELAY_MAX_HANDSHAKES_PER_SOURCE": "4",
+		"QUICKRELAY_REGISTER_BURST":            "6",
+		"QUICKRELAY_REGISTER_REFILL":           "7s",
+		"QUICKRELAY_MAX_PENDING":               "31",
+		"QUICKRELAY_MAX_AUTH_FAILURES":         "5",
+	}
+	limits, err := defaultLimits(func(key string) string { return env[key] })
+	if err != nil {
+		t.Fatalf("defaultLimits: %v", err)
+	}
+	cfg := newRelayConfig(time.Minute, 2*time.Minute, 3*time.Minute, "https://relay.example.test", limits, nil)
+	if cfg.SessionTTL != time.Minute || cfg.TokenTTL != 2*time.Minute || cfg.CodeTTL != 3*time.Minute {
+		t.Fatalf("TTLs not wired through: %+v", cfg)
+	}
+	if cfg.MaxPending != 31 || cfg.RegisterBurst != 6 || cfg.RegisterRefill != 7*time.Second {
+		t.Fatalf("store limits not wired through: %+v", cfg)
+	}
+	ws := handlerConfig(nil, "X-Forwarded-For", limits)
+	if ws.TrustedProxyHeader != "X-Forwarded-For" {
+		t.Fatalf("trusted header not wired through: %q", ws.TrustedProxyHeader)
+	}
+	if ws.HandshakeTimeout != 45*time.Second || ws.MaxInflightHandshakes != 21 ||
+		ws.MaxHandshakesPerSource != 4 || ws.MaxAuthFailures != 5 {
+		t.Fatalf("handler limits not wired through: %+v", ws)
+	}
+}
+
+// TestStartupRateLimitNotice pins which startup disclosure is selected: the
+// collapsed-key warning for an empty header, the must-overwrite info note for
+// a configured one.
+func TestStartupRateLimitNotice(t *testing.T) {
+	w := startupRateLimitNotice("")
+	if !strings.Contains(w, "warning:") || !strings.Contains(w, "trusted-proxy-header") {
+		t.Fatalf("empty header notice = %q, want the collapsed-key warning naming the setting", w)
+	}
+	n := startupRateLimitNotice("X-Forwarded-For")
+	if !strings.Contains(n, "info:") || !strings.Contains(n, "X-Forwarded-For") || !strings.Contains(n, "overwrite") {
+		t.Fatalf("configured header notice = %q, want the info note about edge overwrite", n)
+	}
+}
+
+// TestStartupLoggerPrintsNotice pins the constructor main() uses: it builds
+// the logger and writes the startup disclosure, so dropping the notice from
+// the startup path turns the suite red even though the helpers still work.
+func TestStartupLoggerPrintsNotice(t *testing.T) {
+	var buf bytes.Buffer
+	logger := startupLogger("", &buf)
+	if logger == nil {
+		t.Fatal("startupLogger returned nil")
+	}
+	if !strings.Contains(buf.String(), "warning:") {
+		t.Fatalf("empty trusted header logged %q, want the warning", buf.String())
+	}
+	buf.Reset()
+	if logger := startupLogger("X-Forwarded-For", &buf); logger == nil {
+		t.Fatal("startupLogger returned nil for a configured header")
+	}
+	if !strings.Contains(buf.String(), "info:") || !strings.Contains(buf.String(), "X-Forwarded-For") {
+		t.Fatalf("configured trusted header logged %q, want the info note", buf.String())
 	}
 }

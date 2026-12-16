@@ -42,7 +42,9 @@ type HandlerConfig struct {
 	// (for example "X-Forwarded-For"). Empty ignores forwarded headers.
 	TrustedProxyHeader string
 	// MaxInflightHandshakes caps upgrades that have not completed their
-	// first frame. MaxHandshakesPerSource caps the same per source.
+	// first frame. MaxHandshakesPerSource caps the same per source. Both are
+	// counted per endpoint (/ws/host and /ws/agent each have their own
+	// budget), so saturating one endpoint never refuses the other.
 	MaxInflightHandshakes  int
 	MaxHandshakesPerSource int
 }
@@ -83,13 +85,15 @@ func newHandler(st *Store, cfg HandlerConfig) (*Handler, *http.ServeMux) {
 		cfg.MaxHandshakesPerSource = DefaultMaxHandshakesPerSource
 	}
 	h := &Handler{
-		st:          st,
-		cfg:         cfg,
-		peers:       make(map[string]*sessionPeers),
-		pending:     make(map[string]map[pendingKey]struct{}),
-		failures:    make(map[string][]time.Time),
-		handshakeIP: make(map[string]int),
-		logger:      log.Default(),
+		st:       st,
+		cfg:      cfg,
+		peers:    make(map[string]*sessionPeers),
+		pending:  make(map[string]map[pendingKey]struct{}),
+		failures: make(map[string][]time.Time),
+		logger:   log.Default(),
+	}
+	for i := range h.handshakes {
+		h.handshakes[i].perSource = make(map[string]int)
 	}
 	h.lastFailurePrune = cfg.Now()
 	st.SubscribeClose(h.teardown)
@@ -110,12 +114,14 @@ type Handler struct {
 	// finishSession taking its snapshot, so a start record that is being
 	// persisted when the session closes cannot be missed by the unknown
 	// sweep. Network acks are sent outside it.
-	auditMu          sync.Mutex
-	peers            map[string]*sessionPeers
-	pending          map[string]map[pendingKey]struct{}
-	failures         map[string][]time.Time
-	handshakes       int
-	handshakeIP      map[string]int
+	auditMu  sync.Mutex
+	peers    map[string]*sessionPeers
+	pending  map[string]map[pendingKey]struct{}
+	failures map[string][]time.Time
+	// handshakes holds one in-flight budget per handshakeKind, indexed by the
+	// kind constant. Host and agent count into separate budgets so a flood of
+	// half-open upgrades on one endpoint never refuses the other.
+	handshakes       [2]handshakeBudget
 	lastFailurePrune time.Time
 	logger           *log.Logger
 }
@@ -247,11 +253,11 @@ func defaultUpgrader(w http.ResponseWriter, r *http.Request) (*websocket.Conn, e
 
 func (h *Handler) handleHost(w http.ResponseWriter, r *http.Request) {
 	ip := clientip.ClientIP(r, h.cfg.TrustedProxyHeader)
-	if !h.acquireHandshake(ip) {
+	if !h.acquireHandshake(handshakeHost, ip) {
 		http.Error(w, "too many pending handshakes", http.StatusTooManyRequests)
 		return
 	}
-	release := h.handshakeReleaser(ip)
+	release := h.handshakeReleaser(handshakeHost, ip)
 	defer release()
 
 	ws, err := defaultUpgrader(w, r)
@@ -342,11 +348,11 @@ func (h *Handler) handleAgent(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "too many failed authentications", http.StatusTooManyRequests)
 		return
 	}
-	if !h.acquireHandshake(ip) {
+	if !h.acquireHandshake(handshakeAgent, ip) {
 		http.Error(w, "too many pending handshakes", http.StatusTooManyRequests)
 		return
 	}
-	release := h.handshakeReleaser(ip)
+	release := h.handshakeReleaser(handshakeAgent, ip)
 	defer release()
 
 	ws, err := defaultUpgrader(w, r)
@@ -835,33 +841,53 @@ func tokenErrorReason(err error) string {
 	}
 }
 
-// acquireHandshake reserves one pre-upgrade slot. The slot is converted to
-// the pending budget by Store.Register/ConsumeToken; every exit path must
-// call the returned releaser exactly once.
-func (h *Handler) acquireHandshake(ip string) bool {
+// handshakeKind names one WebSocket entry point. The in-flight handshake
+// budget is kept per kind: the two endpoints are independent entry paths, and
+// exhausting one must not refuse the other. The constants are the indexes
+// into Handler.handshakes.
+type handshakeKind uint8
+
+const (
+	handshakeHost handshakeKind = iota
+	handshakeAgent
+)
+
+// handshakeBudget is one entry point's allowance of upgrades that have not
+// completed their first frame yet.
+type handshakeBudget struct {
+	inflight  int
+	perSource map[string]int
+}
+
+// acquireHandshake reserves one pre-upgrade slot for the endpoint kind. The
+// slot is converted to the pending budget by Store.Register/ConsumeToken;
+// every exit path must call the returned releaser exactly once.
+func (h *Handler) acquireHandshake(kind handshakeKind, ip string) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if h.handshakes >= h.cfg.MaxInflightHandshakes {
+	b := &h.handshakes[kind]
+	if b.inflight >= h.cfg.MaxInflightHandshakes {
 		return false
 	}
-	if h.handshakeIP[ip] >= h.cfg.MaxHandshakesPerSource {
+	if b.perSource[ip] >= h.cfg.MaxHandshakesPerSource {
 		return false
 	}
-	h.handshakes++
-	h.handshakeIP[ip]++
+	b.inflight++
+	b.perSource[ip]++
 	return true
 }
 
-func (h *Handler) handshakeReleaser(ip string) func() {
+func (h *Handler) handshakeReleaser(kind handshakeKind, ip string) func() {
 	var once sync.Once
 	return func() {
 		once.Do(func() {
 			h.mu.Lock()
-			h.handshakes--
-			if h.handshakeIP[ip] <= 1 {
-				delete(h.handshakeIP, ip)
+			b := &h.handshakes[kind]
+			b.inflight--
+			if b.perSource[ip] <= 1 {
+				delete(b.perSource, ip)
 			} else {
-				h.handshakeIP[ip]--
+				b.perSource[ip]--
 			}
 			h.mu.Unlock()
 		})

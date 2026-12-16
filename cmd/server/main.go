@@ -5,8 +5,10 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -30,7 +32,6 @@ func main() {
 			defaultPort = p
 		}
 	}
-
 	port := flag.Int("port", defaultPort, "plain HTTP/WS listen port (TLS is terminated by the edge)")
 	externalURL := flag.String("external-url", os.Getenv("QUICKRELAY_EXTERNAL_URL"), "public base URL used in remote links, e.g. https://relay.example.com")
 	adminPassword := flag.String("admin-password", os.Getenv("ADMIN_PASSWORD"), "console administrator password (or ADMIN_PASSWORD)")
@@ -39,8 +40,40 @@ func main() {
 	sessionTTL := flag.Duration("session-ttl", 30*time.Minute, "session lifetime before automatic teardown")
 	tokenTTL := flag.Duration("token-ttl", 5*time.Minute, "one-time remote link token lifetime")
 	codeTTL := flag.Duration("code-ttl", 10*time.Minute, "pairing-code validity before a pending session expires")
+	// The trusted header keeps its plain environment default: an empty value
+	// there means "do not trust any forwarded header", which must stay
+	// distinguishable from "unset".
 	trustedProxy := flag.String("trusted-proxy-header", os.Getenv("QUICKRELAY_TRUSTED_PROXY_HEADER"), "optional header carrying the real client IP behind a trusted proxy; empty ignores forwarded headers")
+	handshakeTimeout := flag.Duration("handshake-timeout", relay.DefaultHandshakeTimeout, "first-frame handshake timeout for host/agent registrations (QUICKRELAY_HANDSHAKE_TIMEOUT)")
+	maxInflightHandshakes := flag.Int("max-inflight-handshakes", relay.DefaultMaxInflightHandshakes, "global cap on upgrades awaiting their first frame, counted per endpoint (QUICKRELAY_MAX_INFLIGHT_HANDSHAKES)")
+	maxHandshakesPerSource := flag.Int("max-handshakes-per-source", relay.DefaultMaxHandshakesPerSource, "per-source cap on upgrades awaiting their first frame, counted per endpoint (QUICKRELAY_MAX_HANDSHAKES_PER_SOURCE)")
+	registerBurst := flag.Int("register-burst", relay.DefaultRegisterBurst, "per-source registration token bucket size (QUICKRELAY_REGISTER_BURST)")
+	registerRefill := flag.Duration("register-refill", relay.DefaultRegisterRefill, "time to regain one registration token (QUICKRELAY_REGISTER_REFILL)")
+	maxPending := flag.Int("max-pending", relay.DefaultMaxPendingSessions, "cap on sessions waiting for approval (QUICKRELAY_MAX_PENDING)")
+	maxAuthFailures := flag.Int("max-auth-failures", relay.DefaultAuthBurst, "per-source agent authentication failures allowed per minute (QUICKRELAY_MAX_AUTH_FAILURES)")
 	flag.Parse()
+
+	// An explicitly given flag wins outright: its environment variable is not
+	// even parsed, so a stale malformed variable cannot block a valid command
+	// line. Otherwise env applies, then the flag default (the documented
+	// value).
+	explicit := make(map[string]bool)
+	flag.Visit(func(f *flag.Flag) { explicit[f.Name] = true })
+	limits, err := resolveLimits(serverLimits{
+		handshakeTimeout:       *handshakeTimeout,
+		maxInflightHandshakes:  *maxInflightHandshakes,
+		maxHandshakesPerSource: *maxHandshakesPerSource,
+		registerBurst:          *registerBurst,
+		registerRefill:         *registerRefill,
+		maxPending:             *maxPending,
+		maxAuthFailures:        *maxAuthFailures,
+	}, explicit, os.Getenv)
+	if err != nil {
+		fatal("server: " + err.Error())
+	}
+	if err := limits.validate(); err != nil {
+		fatal("server: " + err.Error())
+	}
 
 	if *externalURL == "" {
 		fatal("server: --external-url or QUICKRELAY_EXTERNAL_URL is required")
@@ -55,18 +88,13 @@ func main() {
 		fatal("server: create data directory: " + err.Error())
 	}
 
-	logger := log.New(os.Stdout, "quickrelay: ", log.LstdFlags|log.LUTC)
+	logger := startupLogger(*trustedProxy, os.Stdout)
 	audit, err := console.OpenAuditLog(filepath.Join(*dataDir, "audit.jsonl"), nil)
 	if err != nil {
 		fatal("server: " + err.Error())
 	}
-	st := relay.NewStore(relay.Config{
-		SessionTTL:     *sessionTTL,
-		TokenTTL:       *tokenTTL,
-		ExternalURL:    strings.TrimRight(*externalURL, "/"),
-		CodeTTL:        *codeTTL,
-		OnSessionEvent: audit.OnSessionEvent,
-	})
+	st := relay.NewStore(newRelayConfig(*sessionTTL, *tokenTTL, *codeTTL,
+		strings.TrimRight(*externalURL, "/"), limits, audit.OnSessionEvent))
 	audit.SetStore(st)
 	// The store's janitor also drives the audit retention sweep, so per-session
 	// command and transfer tables stop growing with closed sessions.
@@ -74,10 +102,7 @@ func main() {
 	defer st.Stop()
 	defer audit.Close()
 
-	wsHandler := relay.NewHandlerConfig(st, relay.HandlerConfig{
-		Audit:              audit,
-		TrustedProxyHeader: *trustedProxy,
-	})
+	wsHandler := relay.NewHandlerConfig(st, handlerConfig(audit, *trustedProxy, limits))
 	webConsole := console.NewMux(st, audit, console.AuthConfig{
 		Password:           *adminPassword,
 		TrustedProxyHeader: *trustedProxy,
@@ -161,6 +186,209 @@ func envOr(key, fallback string) string {
 		return v
 	}
 	return fallback
+}
+
+// serverLimits are the abuse limits that used to be compile-time constants.
+// Each one has a flag and an environment variable; the flag default is read
+// from the environment so an explicit flag still wins.
+type serverLimits struct {
+	handshakeTimeout       time.Duration
+	maxInflightHandshakes  int
+	maxHandshakesPerSource int
+	registerBurst          int
+	registerRefill         time.Duration
+	maxPending             int
+	maxAuthFailures        int
+}
+
+// defaultLimits reads the documented environment overrides on top of the
+// documented defaults. Main resolves flags first through resolveLimits; this
+// helper keeps the env/default half of the precedence in one testable place.
+func defaultLimits(getenv func(string) string) (serverLimits, error) {
+	return resolveLimits(serverLimits{
+		handshakeTimeout:       relay.DefaultHandshakeTimeout,
+		maxInflightHandshakes:  relay.DefaultMaxInflightHandshakes,
+		maxHandshakesPerSource: relay.DefaultMaxHandshakesPerSource,
+		registerBurst:          relay.DefaultRegisterBurst,
+		registerRefill:         relay.DefaultRegisterRefill,
+		maxPending:             relay.DefaultMaxPendingSessions,
+		maxAuthFailures:        relay.DefaultAuthBurst,
+	}, nil, getenv)
+}
+
+// resolveLimits applies the configuration precedence: an explicitly given flag
+// wins outright (its environment variable is not parsed at all, so a stale
+// malformed variable cannot block an otherwise valid command line); a flag
+// left at its default takes the environment value, and an unset variable
+// keeps the flag default (the documented value).
+func resolveLimits(flagValues serverLimits, explicit map[string]bool, getenv func(string) string) (serverLimits, error) {
+	out := flagValues
+	var err error
+	if !explicit["handshake-timeout"] {
+		if out.handshakeTimeout, err = envDuration(getenv, "QUICKRELAY_HANDSHAKE_TIMEOUT", out.handshakeTimeout); err != nil {
+			return out, err
+		}
+	}
+	if !explicit["max-inflight-handshakes"] {
+		if out.maxInflightHandshakes, err = envInt(getenv, "QUICKRELAY_MAX_INFLIGHT_HANDSHAKES", out.maxInflightHandshakes); err != nil {
+			return out, err
+		}
+	}
+	if !explicit["max-handshakes-per-source"] {
+		if out.maxHandshakesPerSource, err = envInt(getenv, "QUICKRELAY_MAX_HANDSHAKES_PER_SOURCE", out.maxHandshakesPerSource); err != nil {
+			return out, err
+		}
+	}
+	if !explicit["register-burst"] {
+		if out.registerBurst, err = envInt(getenv, "QUICKRELAY_REGISTER_BURST", out.registerBurst); err != nil {
+			return out, err
+		}
+	}
+	if !explicit["register-refill"] {
+		if out.registerRefill, err = envDuration(getenv, "QUICKRELAY_REGISTER_REFILL", out.registerRefill); err != nil {
+			return out, err
+		}
+	}
+	if !explicit["max-pending"] {
+		if out.maxPending, err = envInt(getenv, "QUICKRELAY_MAX_PENDING", out.maxPending); err != nil {
+			return out, err
+		}
+	}
+	if !explicit["max-auth-failures"] {
+		if out.maxAuthFailures, err = envInt(getenv, "QUICKRELAY_MAX_AUTH_FAILURES", out.maxAuthFailures); err != nil {
+			return out, err
+		}
+	}
+	return out, nil
+}
+
+// newRelayConfig wires the resolved limits into the store configuration.
+func newRelayConfig(sessionTTL, tokenTTL, codeTTL time.Duration, externalURL string, limits serverLimits, onSessionEvent func(relay.Session, string)) relay.Config {
+	return relay.Config{
+		SessionTTL:     sessionTTL,
+		TokenTTL:       tokenTTL,
+		ExternalURL:    externalURL,
+		CodeTTL:        codeTTL,
+		MaxPending:     limits.maxPending,
+		RegisterBurst:  limits.registerBurst,
+		RegisterRefill: limits.registerRefill,
+		OnSessionEvent: onSessionEvent,
+	}
+}
+
+// handlerConfig wires the resolved limits and the trusted header into the
+// WebSocket handler.
+func handlerConfig(audit relay.AuditWriter, trustedHeader string, limits serverLimits) relay.HandlerConfig {
+	return relay.HandlerConfig{
+		Audit:                  audit,
+		TrustedProxyHeader:     trustedHeader,
+		HandshakeTimeout:       limits.handshakeTimeout,
+		MaxInflightHandshakes:  limits.maxInflightHandshakes,
+		MaxHandshakesPerSource: limits.maxHandshakesPerSource,
+		MaxAuthFailures:        limits.maxAuthFailures,
+	}
+}
+
+// validate rejects flag values that would otherwise fall back to defaults
+// silently; an explicit flag must be positive, matching the environment rules.
+func (l serverLimits) validate() error {
+	checks := []struct {
+		ok  bool
+		msg string
+	}{
+		{l.handshakeTimeout > 0, "--handshake-timeout must be positive"},
+		{l.maxInflightHandshakes > 0, "--max-inflight-handshakes must be positive"},
+		{l.maxHandshakesPerSource > 0, "--max-handshakes-per-source must be positive"},
+		{l.registerBurst > 0, "--register-burst must be positive"},
+		{l.registerRefill > 0, "--register-refill must be positive"},
+		{l.maxPending > 0, "--max-pending must be positive"},
+		{l.maxAuthFailures > 0, "--max-auth-failures must be positive"},
+	}
+	for _, c := range checks {
+		if !c.ok {
+			return errors.New(c.msg)
+		}
+	}
+	return nil
+}
+
+func envInt(getenv func(string) string, key string, fallback int) (int, error) {
+	raw := getenv(key)
+	if raw == "" {
+		return fallback, nil
+	}
+	v, err := strconv.Atoi(raw)
+	if err != nil {
+		return 0, fmt.Errorf("%s must be an integer: %w", key, err)
+	}
+	if v <= 0 {
+		return 0, fmt.Errorf("%s must be positive, got %d", key, v)
+	}
+	return v, nil
+}
+
+func envDuration(getenv func(string) string, key string, fallback time.Duration) (time.Duration, error) {
+	raw := getenv(key)
+	if raw == "" {
+		return fallback, nil
+	}
+	v, err := time.ParseDuration(raw)
+	if err != nil {
+		return 0, fmt.Errorf("%s must be a duration: %w", key, err)
+	}
+	if v <= 0 {
+		return 0, fmt.Errorf("%s must be positive, got %s", key, v)
+	}
+	return v, nil
+}
+
+// rateLimitWarning explains the single-key rate limiting that an empty
+// trusted-proxy header produces. The listener always binds the wildcard
+// address, so without a trusted forwarded header every client behind a
+// reverse proxy shares the proxy's address as its rate-limit key: one
+// anonymous client can exhaust the registration bucket, the in-flight
+// handshake budgets and the agent auth failure budget for all users. The
+// relay cannot tell whether a proxy is in front, so the check warns
+// conservatively; a direct same-origin deployment can ignore it.
+func rateLimitWarning(trustedHeader string) string {
+	if trustedHeader != "" {
+		return ""
+	}
+	return "warning: QUICKRELAY_TRUSTED_PROXY_HEADER is empty; clients behind a reverse proxy all share one rate-limit key, so a single anonymous client can exhaust registration and handshake budgets for everyone. Set --trusted-proxy-header X-Forwarded-For (or QUICKRELAY_TRUSTED_PROXY_HEADER) when a single trusted proxy overwrites that header."
+}
+
+// trustedProxyNotice is the startup note for a configured trusted header.
+// Trust now keys per-source budgets on that header, so the single edge must
+// overwrite it; an appending or multi-hop edge lets clients pick their own
+// rate-limit key. Empty input produces no notice (the collapsed-key warning
+// covers that case).
+func trustedProxyNotice(trustedHeader string) string {
+	if trustedHeader == "" {
+		return ""
+	}
+	return "info: trusting " + trustedHeader + " for the client source address; the edge in front must overwrite that header, never append client-supplied values. Do not enable it behind a multi-hop proxy or a PaaS router that passes client values through."
+}
+
+// startupRateLimitNotice picks the startup disclosure: the collapsed-key
+// warning when no trusted header is configured, or the info note that the
+// configured header must be edge-overwritten. Exactly one of them is printed
+// so every deployment reads how its per-source budgets are keyed.
+func startupRateLimitNotice(trustedHeader string) string {
+	if w := rateLimitWarning(trustedHeader); w != "" {
+		return w
+	}
+	return trustedProxyNotice(trustedHeader)
+}
+
+// startupLogger builds the server logger and prints the startup disclosure
+// for the resolved trusted header. Main goes through this constructor so the
+// notice wiring is exercised by tests, not only the notice helpers.
+func startupLogger(trustedHeader string, out io.Writer) *log.Logger {
+	logger := log.New(out, "quickrelay: ", log.LstdFlags|log.LUTC)
+	if n := startupRateLimitNotice(trustedHeader); n != "" {
+		logger.Print(n)
+	}
+	return logger
 }
 
 // validateExternalURL rejects a base URL the server cannot use: the scheme

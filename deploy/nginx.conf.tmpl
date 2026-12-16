@@ -1,6 +1,12 @@
 # QuickRelay behind a shared nginx that routes 443 by SNI/Host.
 # Replace relay.example.com, certificate paths and the upstream port.
 #
+# Start the relay with --trusted-proxy-header X-Forwarded-For (or
+# QUICKRELAY_TRUSTED_PROXY_HEADER=X-Forwarded-For). This template overwrites
+# the header with $remote_addr, so the relay would otherwise collapse every
+# client into the proxy's address and a single anonymous client could
+# exhaust the registration and handshake budgets for everyone.
+#
 # For nginx < 1.25.1 use `listen 443 ssl http2;` instead of `http2 on;`.
 upstream quickrelay {
     server 127.0.0.1:8080;

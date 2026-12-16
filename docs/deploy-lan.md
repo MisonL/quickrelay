@@ -135,7 +135,17 @@ quickrelay: <UTC 时间> listening on :18080 external URL http://192.0.2.10:1808
 ```
 
 不写时用默认值：`--session-ttl 30m`、`--token-ttl 5m`、
-`--code-ttl 10m`，都可用同名的 flag 覆盖。
+`--code-ttl 10m`，都可用同名的 flag 覆盖。限速与握手预算同样可调：
+`--register-burst`、`--register-refill`、`--max-pending`、
+`--max-inflight-handshakes`、`--max-handshakes-per-source`、
+`--max-auth-failures`、`--handshake-timeout`，各自的环境变量与默认值见
+[`README`「配置」表](../README.md#配置)。
+
+直连部署没有反向代理：relay 看到的 `RemoteAddr` 就是真实客户端地址，**保持
+`--trusted-proxy-header` 为空**。此时启动日志会多出一条「单 key 限速」warning，
+属于预期提示（监听通配地址且未配置信任头时固定出现），直连形态可以忽略。将来若把
+服务挪到反代后面，按 [`deploy-domain.md`](deploy-domain.md) 开启该头，并确保边缘
+覆盖它；不要一边有反代、一边让 relay 按反代地址计数。
 
 **替代写法（drop-in）**：不想建环境文件时，用 `systemctl edit quickrelay` 建
 override，写入 `[Service]` 段的 `Environment="ADMIN_PASSWORD=<占位口令>"`。它同样

@@ -71,7 +71,7 @@
 - **relay + Web 控制台**（同一服务端进程，边缘无关）：只听一个明文 HTTP/WS 端口（容器内或 PaaS `$PORT`），TLS 交给边缘。职责：
   - 控制台（浏览器访问，管理员口令登录，部署时配置）：客户端下载页（按部署烧录版本列三平台二进制 + SHA-256）、待接入会话列表（配对码、机器名、IP、时间）、**输码批准**配对并签发远程链接、approved/active 会话管理与**重新签发链接**（原子撤销旧令牌）、会话状态与审计查看。
   - relay：host/agent WSS 连接撮合、两条连接间的字节桥接、会话元数据与审计落盘（含控制台操作与会话事件）。不解析 SSH 载荷。
-  - 资源边界：全局/按来源连接与 pending 上限、握手超时 30s、控制帧大小上限、慢对端背压。
+  - 资源边界：全局/按来源连接与 pending 上限（host 与 agent 的在途握手预算各自计数）、握手超时 30s、控制帧大小上限、慢对端背压。
   - 仓库提供 Dockerfile、compose 示例、nginx/Caddy 反代配置模板、Fly.io/Railway/Render/Koyeb 部署说明（通用模板，不含真实域名/拓扑）。
 - **host**（用户机器，Go 单文件，免安装，服务端地址构建期烧录）：双击启动 →（Windows）requireAdministrator manifest 弹 UAC（唯一提权机制，无运行时兜底）→ 出站 WSS 连服务端（注册失败按可见退避重试，总预算覆盖 PaaS 冷启动约 60–90s，期间窗口显示「服务端唤醒中」）→ 窗口显示配对码与「等待运维接入」→ 运维输码批准后，临时 host key 与 agent 临时公钥完成双向绑定，内嵌 SSH server（`golang.org/x/crypto/ssh`）暴露 exec 与 sftp → TTL 倒计时 → agent 断开或超时后进程自动退出。Windows 上以管理员 PowerShell 作为 exec 后端；macOS/Linux 上以 root shell（sudo 启动）为 exec 后端。
 - **agent**（运维侧 CLI，同一仓库产出）：`agent connect <远程链接>` 解析链接取令牌 → WSS 连服务端 → **首个认证帧**提交令牌（不进 URI）→ 本地生成临时 ed25519 keypair，公钥经握手交服务端 → 服务端在 `ready` 帧**携带该会话绑定的 host 临时公钥**回给 agent → agent 以 HostKeyCallback 钉住该公钥建立 SSH client（核验通过前不打开命令通道）→ REPL 接受 JSON 行请求（`{"op":"exec","id":1,"cmd":"多行脚本..."}` / `push` / `pull` / `quit`，单行裸 `exec <命令>` 为糖）→ CLI 本身零密钥。REPL schema 与 SSH shell 请求是两层：`exec` 映射为 SSH shell JSON 请求（id 关联），`push/pull` 走本地 SFTP 客户端路径（不走 shell 通道），失败以 `{id, error}` 回到 REPL。
@@ -131,7 +131,7 @@ Go 编译的未签名二进制常被 Defender/360 等误报。**不做代码签�
 - 控制台实现（Go html/template 嵌入式页面；管理员口令 argon2id + HMAC 会话 cookie；Origin 校验）。
 - FrameConn 读取循环、桥接心跳与背压参数。
 - host 的 Windows manifest 构建细节（goversioninfo，选定它而非 rsrc——维护更新）。
-- 资源边界常数：握手超时、注册限速等部署可调，在配置中可见；**单条 Binary 消息 1MB / 流缓冲 4MB / 控制帧 64KB 为协议安全固定上限，不开放配置**（防止部署方误配导致内存/DoS 防线失效）。
+- 资源边界常数：握手超时、注册限速等部署可调（显式 flag > 同名环境变量 > 默认，生效值非法则启动失败），在配置中可见；**单条 Binary 消息 1MB / 流缓冲 4MB / 控制帧 64KB 为协议安全固定上限，不开放配置**（防止部署方误配导致内存/DoS 防线失效）。
 - 审计 JSONL 落盘的具体 schema（含开始/结果/会话事件三类记录）。
 
 ## 已确认的部署与环境事实（2026-12-15 主人确认）
