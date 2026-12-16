@@ -305,6 +305,7 @@ func NewMux(st *relay.Store, audit AuditReader, cfg AuthConfig) *Mux {
 	m.mux.HandleFunc("GET /console", m.requireAuth(m.handleConsole))
 	m.mux.HandleFunc("POST /console/approve", m.requireAuth(m.requireOrigin(m.handleApprove)))
 	m.mux.HandleFunc("POST /console/reissue", m.requireAuth(m.requireOrigin(m.handleReissue)))
+	m.mux.HandleFunc("POST /console/reissue/confirm", m.requireAuth(m.requireOrigin(m.handleReissueConfirm)))
 	m.mux.HandleFunc("GET /console/audit", m.requireAuth(m.handleAudit))
 	m.mux.HandleFunc("GET /console/download", m.requireAuth(m.handleDownload))
 	m.mux.HandleFunc("POST /console/logout", m.requireAuth(m.requireOrigin(m.handleLogout)))
@@ -439,6 +440,15 @@ type loginPage struct {
 	Error string
 }
 
+// reissuePage is the no-script confirmation step for revoking the current
+// link. CSP forbids inline handlers, so the warning is a page of its own
+// instead of an onsubmit confirm.
+type reissuePage struct {
+	SessionID string
+	Hostname  string
+	Deadline  time.Time
+}
+
 type auditPage struct {
 	Records           []AuditRecord
 	Commands          map[string][]CmdRecord
@@ -550,7 +560,40 @@ func (m *Mux) handleApprove(w http.ResponseWriter, r *http.Request) {
 	m.writePage(w, http.StatusOK, "console.tmpl", page)
 }
 
+// handleReissue is the first step of the two-step reissue: it validates that
+// the session can be reissued and renders the confirmation page without
+// touching the current link. The browser's CSP forbids inline scripts, so the
+// warning cannot be an onsubmit confirm; the second POST to
+// /console/reissue/confirm performs the change.
 func (m *Mux) handleReissue(w http.ResponseWriter, r *http.Request) {
+	if err := r.ParseForm(); err != nil {
+		writeFormError(w, err)
+		return
+	}
+	id := r.PostFormValue("session_id")
+	if id == "" {
+		http.Error(w, "缺少 session_id", http.StatusBadRequest)
+		return
+	}
+	if err := m.store.ReissueCheck(id); err != nil {
+		m.reissueFailure(w, id, err)
+		return
+	}
+	sess, ok := m.store.Get(id)
+	if !ok {
+		http.Error(w, "会话不存在", http.StatusNotFound)
+		return
+	}
+	m.writePage(w, http.StatusOK, "reissue.tmpl", reissuePage{
+		SessionID: sess.ID,
+		Hostname:  sess.Hostname,
+		Deadline:  sess.Deadline,
+	})
+}
+
+// handleReissueConfirm is the second step: it revokes the current link and
+// issues a new one.
+func (m *Mux) handleReissueConfirm(w http.ResponseWriter, r *http.Request) {
 	if err := r.ParseForm(); err != nil {
 		writeFormError(w, err)
 		return
@@ -562,16 +605,7 @@ func (m *Mux) handleReissue(w http.ResponseWriter, r *http.Request) {
 	}
 	token, err := m.store.IssueNewLink(id)
 	if err != nil {
-		m.log.Printf("console: reissue failed for session %s: %v", relay.Fingerprint(id), err)
-		m.emit("reissue-failed")
-		switch {
-		case errors.Is(err, relay.ErrSessionNotFound):
-			http.Error(w, "会话不存在", http.StatusNotFound)
-		case errors.Is(err, relay.ErrInvalidState):
-			m.writePage(w, http.StatusConflict, "console.tmpl", m.page("只有待接入（已批准、尚未接入）的会话可以重签链接；进行中或已结束的会话不能重签。"))
-		default:
-			http.Error(w, "重签失败", http.StatusInternalServerError)
-		}
+		m.reissueFailure(w, id, err)
 		return
 	}
 	m.log.Printf("console: reissued session %s token-fp %s", relay.Fingerprint(id), relay.Fingerprint(token))
@@ -579,6 +613,21 @@ func (m *Mux) handleReissue(w http.ResponseWriter, r *http.Request) {
 	page := m.page("")
 	page.RemoteURL = linkFor(m.store.ExternalURL(), token)
 	m.writePage(w, http.StatusOK, "console.tmpl", page)
+}
+
+// reissueFailure maps a failed reissue admission to the console response and
+// records the redacted audit event.
+func (m *Mux) reissueFailure(w http.ResponseWriter, id string, err error) {
+	m.log.Printf("console: reissue failed for session %s: %v", relay.Fingerprint(id), err)
+	m.emit("reissue-failed")
+	switch {
+	case errors.Is(err, relay.ErrSessionNotFound):
+		http.Error(w, "会话不存在", http.StatusNotFound)
+	case errors.Is(err, relay.ErrInvalidState):
+		m.writePage(w, http.StatusConflict, "console.tmpl", m.page("只有待接入（已批准、尚未接入）的会话可以重签链接；进行中或已结束的会话不能重签。"))
+	default:
+		http.Error(w, "重签失败", http.StatusInternalServerError)
+	}
 }
 
 func (m *Mux) page(errMsg string) consolePage {

@@ -510,20 +510,11 @@ func (s *Store) IssueNewLink(id string) (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	sess, ok := s.sessions[id]
-	if !ok {
-		return "", ErrSessionNotFound
+	if err := s.reissueErrLocked(id); err != nil {
+		return "", err
 	}
-	if sess.State != StateApproved {
-		return "", ErrInvalidState
-	}
+	sess := s.sessions[id]
 	now := s.now()
-	if !sess.Deadline.IsZero() && !now.Before(sess.Deadline) {
-		return "", ErrInvalidState
-	}
-	if !s.hostLive[id] {
-		return "", ErrInvalidState
-	}
 	if old, ok := s.sessToken[id]; ok {
 		delete(s.tokens, old)
 		delete(s.sessToken, id)
@@ -535,6 +526,35 @@ func (s *Store) IssueNewLink(id string) (string, error) {
 	s.tokens[token] = &tokenEntry{sessionID: id, expiresAt: earliest(now.Add(s.cfg.TokenTTL), sess.Deadline)}
 	s.sessToken[id] = token
 	return token, nil
+}
+
+// ReissueCheck reports whether id can be reissued right now without changing
+// the session or its token. The console calls it before rendering the
+// confirmation step so the operator does not confirm an action that cannot
+// succeed.
+func (s *Store) ReissueCheck(id string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.reissueErrLocked(id)
+}
+
+// reissueErrLocked is the shared admission check for IssueNewLink and
+// ReissueCheck. The caller must hold s.mu.
+func (s *Store) reissueErrLocked(id string) error {
+	sess, ok := s.sessions[id]
+	if !ok {
+		return ErrSessionNotFound
+	}
+	if sess.State != StateApproved {
+		return ErrInvalidState
+	}
+	if !sess.Deadline.IsZero() && !s.now().Before(sess.Deadline) {
+		return ErrInvalidState
+	}
+	if !s.hostLive[id] {
+		return ErrInvalidState
+	}
+	return nil
 }
 
 // ConsumeToken atomically redeems a one-time token, binds the agent public
