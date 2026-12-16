@@ -10,6 +10,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -41,10 +42,105 @@ type CmdRecord struct {
 	At        string
 }
 
+// FileRecord is one audited file transfer as exposed to the audit view. Dir
+// is "push" (upload) or "pull" (download); Status is "completed", "failed"
+// or "unknown" when the session ended before the result was reported.
+type FileRecord struct {
+	SessionID     string
+	ID            uint64
+	Dir           string
+	Path          string
+	Target        string
+	Bytes         int64
+	BytesSet      bool
+	SHA256        string
+	SHA256Skipped string
+	Status        string
+	At            string
+}
+
+// DirLabel renders the transfer direction for the console.
+func (f FileRecord) DirLabel() string {
+	switch f.Dir {
+	case "push":
+		return "上传"
+	case "pull":
+		return "下载"
+	case "rw":
+		return "读写"
+	case "remove":
+		return "删除"
+	case "rmdir":
+		return "删除目录"
+	case "rename":
+		return "改名"
+	case "truncate":
+		return "截断"
+	case "symlink":
+		return "符号链接"
+	case "link":
+		return "硬链接"
+	default:
+		return f.Dir
+	}
+}
+
+// BytesLabel renders the transferred byte count; an interrupted transfer has
+// no known count, so it must not read as zero.
+func (f FileRecord) BytesLabel() string {
+	// Destructive FileCmd records carry no byte count; only moves do.
+	if f.Status == "unknown" || !f.BytesSet {
+		return "-"
+	}
+	return strconv.FormatInt(f.Bytes, 10)
+}
+
+// PathLabel renders the remote path, adding the rename/link target when the
+// operation has one.
+func (f FileRecord) PathLabel() string {
+	if f.Target == "" {
+		return f.Path
+	}
+	return f.Path + " → " + f.Target
+}
+
+// SHA256Short renders the first 16 hex characters, or the skip reason when
+// no checksum was computed. Unknown outcomes show "-".
+func (f FileRecord) SHA256Short() string {
+	if f.Status == "unknown" {
+		return "-"
+	}
+	if f.SHA256Skipped != "" {
+		return "未计算（" + f.SHA256Skipped + "）"
+	}
+	if f.SHA256 == "" {
+		return "-"
+	}
+	if len(f.SHA256) > 16 {
+		return f.SHA256[:16]
+	}
+	return f.SHA256
+}
+
+// StatusLabel translates the transfer outcome for the console.
+func (f FileRecord) StatusLabel() string {
+	switch f.Status {
+	case "completed":
+		return "完成"
+	case "failed":
+		return "失败"
+	case "unknown":
+		return "结果未知"
+	default:
+		return f.Status
+	}
+}
+
 // AuditReader supplies persisted audit data to the console.
 type AuditReader interface {
 	Sessions() []AuditRecord
 	Commands(sessionID string) []CmdRecord
+	Files(sessionID string) []FileRecord
 }
 
 // EventSink receives redacted console operations for the audit log.
@@ -188,6 +284,7 @@ type loginPage struct {
 type auditPage struct {
 	Records          []AuditRecord
 	Commands         map[string][]CmdRecord
+	Files            map[string][]FileRecord
 	Unavailable      bool
 	DownloadsEnabled bool
 }
@@ -341,7 +438,11 @@ func (m *Mux) renderLink(w http.ResponseWriter, page consolePage) {
 }
 
 func (m *Mux) handleAudit(w http.ResponseWriter, r *http.Request) {
-	data := auditPage{Commands: make(map[string][]CmdRecord), DownloadsEnabled: m.DownloadsEnabled()}
+	data := auditPage{
+		Commands:         make(map[string][]CmdRecord),
+		Files:            make(map[string][]FileRecord),
+		DownloadsEnabled: m.DownloadsEnabled(),
+	}
 	if m.audit != nil {
 		if checker, ok := m.audit.(interface{ AuditUnavailable() bool }); ok {
 			data.Unavailable = checker.AuditUnavailable()
@@ -349,6 +450,7 @@ func (m *Mux) handleAudit(w http.ResponseWriter, r *http.Request) {
 		data.Records = m.audit.Sessions()
 		for _, rec := range data.Records {
 			data.Commands[rec.SessionID] = m.audit.Commands(rec.SessionID)
+			data.Files[rec.SessionID] = m.audit.Files(rec.SessionID)
 		}
 	}
 	m.render(w, "audit.tmpl", data)

@@ -1,9 +1,22 @@
 package main
 
 import (
+	"context"
+	"encoding/json"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
+	"time"
+
+	"github.com/coder/websocket"
+
+	"github.com/MisonL/quickrelay/internal/console"
+	"github.com/MisonL/quickrelay/internal/proto"
+	"github.com/MisonL/quickrelay/internal/relay"
 )
 
 func TestRootRejectsRawDownloadTraversal(t *testing.T) {
@@ -92,5 +105,247 @@ func TestRootRoutesValidPaths(t *testing.T) {
 	resp.Body.Close()
 	if !wsHit {
 		t.Fatal("ws route did not reach the websocket handler")
+	}
+}
+
+// TestShutdownClosesSessionsAndStopsServer covers the SIGTERM path without
+// starting a real process: shutdown must close every live session with the
+// shutdown reason (which settles in-flight audit records) before the HTTP
+// server stops accepting.
+func TestShutdownClosesSessionsAndStopsServer(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.jsonl")
+	audit, err := console.OpenAuditLog(path, nil)
+	if err != nil {
+		t.Fatalf("open audit: %v", err)
+	}
+	defer audit.Close()
+	st := relay.NewStore(relay.Config{
+		SessionTTL:     time.Minute,
+		TokenTTL:       time.Minute,
+		ExternalURL:    "https://relay.example.test",
+		OnSessionEvent: audit.OnSessionEvent,
+	})
+	defer st.Stop()
+	audit.SetStore(st)
+
+	sess, err := st.Register(relay.HostInfo{Hostname: "PC-TEST", OS: "windows", Arch: "amd64", Version: "test", HostPubkey: "ssh-ed25519 AAAA host"})
+	if err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})}
+	go func() { _ = srv.Serve(ln) }()
+	addr := ln.Addr().String()
+
+	client := &http.Client{Timeout: time.Second}
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		resp, err := client.Get("http://" + addr)
+		if err == nil {
+			resp.Body.Close()
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("test server never served: %v", err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	shutdown(context.Background(), srv, st, "relay-shutdown")
+
+	got, ok := st.Get(sess.ID)
+	if !ok || got.State != relay.StateClosed {
+		t.Fatalf("session after shutdown = %+v (found %v), want closed", got, ok)
+	}
+	if got.CloseReason != "relay-shutdown" {
+		t.Fatalf("close reason = %q, want relay-shutdown", got.CloseReason)
+	}
+	if _, err := client.Get("http://" + addr); err == nil {
+		t.Fatal("HTTP server still accepts connections after shutdown")
+	}
+	// Tolerate a lazily reaped session's close event racing the read.
+	deadline = time.Now().Add(2 * time.Second)
+	for {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("read audit: %v", err)
+		}
+		if strings.Contains(string(raw), `"reason":"relay-shutdown"`) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("audit log lacks the relay-shutdown close record")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// A second call is harmless and does not change the recorded reason.
+	shutdown(context.Background(), srv, st, "relay-shutdown")
+}
+
+// TestShutdownSettlesPendingAuditBeforeClosingFile covers the shutdown race
+// the r4 review probed: a session with an in-flight audit start must have its
+// unknown result written before the audit file closes, and reopening the log
+// must not need another settlement pass.
+func TestShutdownSettlesPendingAuditBeforeClosingFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.jsonl")
+	audit, err := console.OpenAuditLog(path, nil)
+	if err != nil {
+		t.Fatalf("open audit: %v", err)
+	}
+	closedAudit := false
+	t.Cleanup(func() {
+		if !closedAudit {
+			_ = audit.Close()
+		}
+	})
+
+	st := relay.NewStore(relay.Config{
+		SessionTTL:     time.Minute,
+		TokenTTL:       time.Minute,
+		ExternalURL:    "https://relay.example.test",
+		OnSessionEvent: audit.OnSessionEvent,
+	})
+	defer st.Stop()
+	audit.SetStore(st)
+	// A deliberately slow subscriber makes the guarantee observable: shutdown
+	// must not return (and the audit file must not close) before every close
+	// subscriber, including teardown's unknown settlement, has finished.
+	slowDone := make(chan struct{})
+	st.SubscribeClose(func(string, string) {
+		time.Sleep(100 * time.Millisecond)
+		close(slowDone)
+	})
+	mux := relay.NewHandlerConfig(st, relay.HandlerConfig{Audit: audit})
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	srv := &http.Server{Handler: mux}
+	go func() { _ = srv.Serve(ln) }()
+	addr := ln.Addr().String()
+
+	dialCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	hostWS, _, err := websocket.Dial(dialCtx, "ws://"+addr+"/ws/host", nil)
+	if err != nil {
+		t.Fatalf("dial host: %v", err)
+	}
+	defer hostWS.Close(websocket.StatusNormalClosure, "")
+	hostFC := proto.NewFrameConn(hostWS)
+	hostDispatch := proto.NewDispatch(hostFC)
+
+	writeJSON := func(fc proto.FrameConn, typ string, v any) {
+		t.Helper()
+		raw, err := json.Marshal(v)
+		if err != nil {
+			t.Fatalf("marshal %s: %v", typ, err)
+		}
+		if err := fc.WriteFrame(context.Background(), proto.Frame{Type: typ, JSON: raw}); err != nil {
+			t.Fatalf("write %s: %v", typ, err)
+		}
+	}
+	readControl := func(d *proto.Dispatch) proto.Frame {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		f, err := d.ReadControl(ctx)
+		if err != nil {
+			t.Fatalf("read control: %v", err)
+		}
+		return f
+	}
+
+	writeJSON(hostFC, proto.FrameHello, map[string]string{
+		"hostname": "PC-TEST", "os": "windows", "arch": "amd64", "version": "test",
+		"host_pubkey": "ssh-ed25519 AAAA host",
+	})
+	registered := readControl(hostDispatch)
+	if registered.Type != proto.FrameRegistered {
+		t.Fatalf("host got %q, want registered", registered.Type)
+	}
+	var reg struct {
+		Code      string `json:"code"`
+		SessionID string `json:"session_id"`
+	}
+	if err := json.Unmarshal(registered.JSON, &reg); err != nil {
+		t.Fatalf("decode registered: %v", err)
+	}
+	token, err := st.Approve(reg.SessionID, reg.Code)
+	if err != nil {
+		t.Fatalf("Approve: %v", err)
+	}
+
+	agentWS, _, err := websocket.Dial(dialCtx, "ws://"+addr+"/ws/agent", nil)
+	if err != nil {
+		t.Fatalf("dial agent: %v", err)
+	}
+	defer agentWS.Close(websocket.StatusNormalClosure, "")
+	agentFC := proto.NewFrameConn(agentWS)
+	agentDispatch := proto.NewDispatch(agentFC)
+	writeJSON(agentFC, proto.FrameAgentHello, map[string]string{
+		"token": token, "pubkey": "ssh-ed25519 AAAA agent",
+	})
+	if ready := readControl(agentDispatch); ready.Type != proto.FrameReady {
+		t.Fatalf("agent got %q, want ready", ready.Type)
+	}
+
+	// Leave one audited FileCmd start in flight: the relay tracks it as pending.
+	writeJSON(hostFC, proto.FrameCmd, map[string]any{
+		"kind": "file", "phase": "start", "id": 1, "dir": "remove", "path": "/srv/pending.bin",
+	})
+	for {
+		f := readControl(hostDispatch)
+		if f.Type == proto.FrameAck {
+			break
+		}
+	}
+
+	shutdown(context.Background(), srv, st, "relay-shutdown")
+	select {
+	case <-slowDone:
+	default:
+		t.Fatal("shutdown returned before its close subscribers finished")
+	}
+	// Mirror production: the audit file closes immediately after shutdown.
+	if err := audit.Close(); err != nil {
+		t.Fatalf("close audit: %v", err)
+	}
+	closedAudit = true
+
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read audit: %v", err)
+	}
+	if !strings.Contains(string(raw), `"kind":"file-result"`) || !strings.Contains(string(raw), `"status":"unknown"`) {
+		t.Fatalf("pending record was not settled before the audit file closed:\n%s", raw)
+	}
+	if n := strings.Count(string(raw), `"status":"unknown"`); n != 1 {
+		t.Fatalf("unknown records = %d, want 1", n)
+	}
+
+	// Reopening must not add a second settlement for the same record.
+	reopened, err := console.OpenAuditLog(path, nil)
+	if err != nil {
+		t.Fatalf("reopen audit: %v", err)
+	}
+	defer reopened.Close()
+	files := reopened.Files(reg.SessionID)
+	if len(files) != 1 || files[0].Status != "unknown" || files[0].Dir != "remove" || files[0].Path != "/srv/pending.bin" {
+		t.Fatalf("reopened file records = %+v, want one unknown remove record", files)
+	}
+	raw, err = os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read audit after reopen: %v", err)
+	}
+	if n := strings.Count(string(raw), `"status":"unknown"`); n != 1 {
+		t.Fatalf("unknown records after reopen = %d, want 1", n)
 	}
 }

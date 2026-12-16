@@ -47,8 +47,9 @@ func (s *Session) Run(in io.Reader, out io.Writer) error {
 			continue
 		}
 		if quit {
-			// A transport failure earlier in the session must survive an
-			// explicit quit, exactly like EOF.
+			// Name the close reason for the relay; a transport failure
+			// earlier in the session must survive an explicit quit.
+			s.sendBye()
 			return s.takeSessionErr()
 		}
 		s.dispatch(req, out)
@@ -56,6 +57,10 @@ func (s *Session) Run(in io.Reader, out io.Writer) error {
 	if err := scanner.Err(); err != nil {
 		return err
 	}
+	// EOF is an orderly end of input (for example a closed stdin pipe), so it
+	// names the close reason the same way quit does; a dropped connection is
+	// reported by the session error path instead.
+	s.sendBye()
 	return s.takeSessionErr()
 }
 

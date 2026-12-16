@@ -200,7 +200,7 @@ func TestSimultaneousDropKeepsTeardownIdempotent(t *testing.T) {
 	rig, host, agent, reg := bridgedPair(t)
 	bridgeRoundTrip(t, host, agent)
 
-	writeJSON(t, host.fc, proto.FrameCmd, cmdAuditPayload{Phase: "start", ID: 42, Text: "sleep 60"})
+	writeJSON(t, host.fc, proto.FrameCmd, auditPayload{Phase: "start", ID: 42, Text: "sleep 60"})
 	if f := readFrame(t, host); f.Type != proto.FrameAck {
 		t.Fatalf("host got %q, want ack", f.Type)
 	}

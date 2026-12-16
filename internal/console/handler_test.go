@@ -48,10 +48,12 @@ func (c *fakeClock) Advance(d time.Duration) {
 type emptyAudit struct {
 	sessions []AuditRecord
 	commands map[string][]CmdRecord
+	files    map[string][]FileRecord
 }
 
 func (a *emptyAudit) Sessions() []AuditRecord               { return a.sessions }
 func (a *emptyAudit) Commands(sessionID string) []CmdRecord { return a.commands[sessionID] }
+func (a *emptyAudit) Files(sessionID string) []FileRecord   { return a.files[sessionID] }
 
 const consoleExternalURL = "https://relay.example.test"
 
@@ -812,5 +814,33 @@ func TestRedactedPageHidesCredentials(t *testing.T) {
 	out := redactedPage(page)
 	if strings.Contains(out, "ABCD-12") || strings.Contains(out, "SYNTHETICTOKENVALUE") {
 		t.Fatalf("redacted page leaks credential-shaped values: %s", out)
+	}
+}
+
+func TestAuditPageRendersFileTransfers(t *testing.T) {
+	rig := newConsoleRig(t)
+	rig.audit.sessions = []AuditRecord{{SessionID: "s1", Hostname: "PC", State: relay.StateClosed, CreatedAt: "2026-12-15T12:00:00Z"}}
+	rig.audit.files = map[string][]FileRecord{"s1": {
+		{
+			SessionID: "s1", ID: 1, Dir: "push", Path: "/srv/data.bin", Bytes: 4096,
+			SHA256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+			Status: "completed", At: "2026-12-15T12:00:01Z",
+		},
+		{SessionID: "s1", ID: 2, Dir: "pull", Path: "/srv/secret.txt", Status: "unknown", At: "2026-12-15T12:00:02Z"},
+	}}
+	client := rig.client(t)
+	login(t, rig, client)
+	resp, err := client.Get(rig.srv.URL + "/console/audit")
+	if err != nil {
+		t.Fatalf("GET audit: %v", err)
+	}
+	page := body(t, resp)
+	for _, want := range []string{"文件传输", "/srv/data.bin", "上传", "0123456789abcdef", "完成", "/srv/secret.txt", "下载", "结果未知"} {
+		if !strings.Contains(page, want) {
+			t.Fatalf("audit page missing %q (len=%d)", want, len(page))
+		}
+	}
+	if strings.Contains(page, "0123456789abcdef0123456789abcdef") {
+		t.Fatal("audit page shows the full sha256 instead of its 16-character prefix")
 	}
 }

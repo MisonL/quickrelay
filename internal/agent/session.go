@@ -335,6 +335,18 @@ func (s *Session) takeSessionErr() error {
 	return s.sessErr
 }
 
+// sendBye tells the relay the operator exited the REPL normally, so the
+// session close reason is agent-quit rather than agent-lost. It is best
+// effort: a dead transport must not block the exit path.
+func (s *Session) sendBye() {
+	if s.streams == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	_ = s.streams.SendControlSync(ctx, proto.Frame{Type: proto.FrameBye})
+}
+
 // Close tears down the SSH client, sftp client and relay connection.
 func (s *Session) Close() {
 	s.stop.Do(func() {

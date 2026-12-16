@@ -111,6 +111,60 @@ type Store struct {
 	limiter    *Limiter
 	closeSub   []func(id, reason string)
 	janitorFns []func(time.Time)
+	// closeDrain lets shutdown wait for close subscribers (teardown and its
+	// audit settlement) without racing concurrent Close calls.
+	closeDrain *closeDrain
+}
+
+// closeDrain tracks close subscribers. wait seals the drain: while it waits
+// for the active count to reach zero, no new subscriber can be spawned
+// asynchronously; a subscriber requested after the seal runs inline in its
+// Close caller (never dropped). Slots are reserved before the seal decision
+// and released only when the subscriber returns, so "wait returned" means no
+// subscriber of any Close that began before it is still running, and none can
+// be spawned asynchronously afterwards.
+type closeDrain struct {
+	mu     sync.Mutex
+	cond   *sync.Cond
+	active int
+	sealed bool
+}
+
+func newCloseDrain() *closeDrain {
+	d := &closeDrain{}
+	d.cond = sync.NewCond(&d.mu)
+	return d
+}
+
+// begin reserves a subscriber slot for one Close call: the caller runs the
+// subscriber asynchronously when it returns true, inline when it returns
+// false (the drain is sealed). Either way the slot stays active until done,
+// so a Close that started before wait sealed the drain is always waited for.
+func (d *closeDrain) begin() bool {
+	d.mu.Lock()
+	d.active++
+	async := !d.sealed
+	d.mu.Unlock()
+	return async
+}
+
+func (d *closeDrain) done() {
+	d.mu.Lock()
+	d.active--
+	if d.active == 0 {
+		d.cond.Broadcast()
+	}
+	d.mu.Unlock()
+}
+
+// wait seals the drain and blocks until every reserved subscriber finished.
+func (d *closeDrain) wait() {
+	d.mu.Lock()
+	d.sealed = true
+	for d.active > 0 {
+		d.cond.Wait()
+	}
+	d.mu.Unlock()
 }
 
 // NewStore creates a store and starts per-session TTL timers when a session
@@ -136,15 +190,16 @@ func NewStore(cfg Config) *Store {
 		cfg.ClosedRetention = DefaultClosedRetention
 	}
 	st := &Store{
-		cfg:       cfg,
-		sessions:  make(map[string]*Session),
-		codes:     make(map[string]string),
-		tokens:    make(map[string]*tokenEntry),
-		sessToken: make(map[string]string),
-		stop:      make(chan struct{}),
-		hostLive:  make(map[string]bool),
-		now:       now,
-		limiter:   NewLimiter(now, cfg.RegisterBurst, cfg.RegisterRefill),
+		cfg:        cfg,
+		sessions:   make(map[string]*Session),
+		codes:      make(map[string]string),
+		tokens:     make(map[string]*tokenEntry),
+		sessToken:  make(map[string]string),
+		stop:       make(chan struct{}),
+		hostLive:   make(map[string]bool),
+		now:        now,
+		limiter:    NewLimiter(now, cfg.RegisterBurst, cfg.RegisterRefill),
+		closeDrain: newCloseDrain(),
 	}
 	go st.janitor(cfg.JanitorInterval)
 	return st
@@ -153,6 +208,13 @@ func NewStore(cfg Config) *Store {
 // ExternalURL returns the configured public base URL used in remote links.
 func (s *Store) ExternalURL() string {
 	return s.cfg.ExternalURL
+}
+
+// ClosedRetention returns the configured window during which closed sessions
+// stay visible. The console audit view uses the same value for its memory
+// reclamation so both sides drop a session at the same time.
+func (s *Store) ClosedRetention() time.Duration {
+	return s.cfg.ClosedRetention
 }
 
 // Stop ends the expiry janitor. The store remains readable.
@@ -537,15 +599,45 @@ func (s *Store) Close(id, reason string) error {
 	cp := copySession(sess)
 	cb := s.cfg.OnSessionEvent
 	subs := append([]func(string, string){}, s.closeSub...)
+	// Reserve a drain slot for every subscriber while the session state change
+	// is still under the store lock. A concurrent WaitCloseSubscribers that
+	// seals the drain after this point must count this Close even though it is
+	// still stuck in the synchronous OnSessionEvent below, so its teardown
+	// cannot land after the audit file closes.
+	async := make([]bool, len(subs))
+	for i := range subs {
+		async[i] = s.closeDrain.begin()
+	}
 	s.mu.Unlock()
 
 	if cb != nil {
-		go cb(*cp, "closed")
+		// Synchronous: the durable close record is part of the close, so a
+		// shutdown that closes sessions before closing the audit file cannot
+		// lose the reason to scheduling.
+		cb(*cp, "closed")
 	}
-	for _, fn := range subs {
-		go fn(id, reason)
+	for i, fn := range subs {
+		if async[i] {
+			go func(fn func(string, string)) {
+				defer s.closeDrain.done()
+				fn(id, reason)
+			}(fn)
+			continue
+		}
+		// The shutdown drain is sealed: run teardown inline so it is never
+		// dropped and this Close does not return before it finishes.
+		fn(id, reason)
+		s.closeDrain.done()
 	}
 	return nil
+}
+
+// WaitCloseSubscribers seals the subscriber drain and blocks until every
+// subscriber spawned by Close has returned. The shutdown path uses it so a
+// teardown's unknown records are durable before the audit file is closed.
+// After it returns, later Close calls run their subscribers inline.
+func (s *Store) WaitCloseSubscribers() {
+	s.closeDrain.wait()
 }
 
 // Get returns a copy of the session with the given ID.

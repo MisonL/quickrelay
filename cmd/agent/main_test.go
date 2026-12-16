@@ -19,6 +19,9 @@ type stubAudit struct{}
 func (stubAudit) RecordCommandStart(string, json.RawMessage) error  { return nil }
 func (stubAudit) RecordCommandResult(string, json.RawMessage) error { return nil }
 func (stubAudit) RecordCommandUnknown(string, uint64) error         { return nil }
+func (stubAudit) RecordFileStart(string, json.RawMessage) error     { return nil }
+func (stubAudit) RecordFileResult(string, json.RawMessage) error    { return nil }
+func (stubAudit) RecordFileUnknown(string, uint64) error            { return nil }
 
 func startRelayStub(t *testing.T) (*httptest.Server, *relay.Store) {
 	t.Helper()
