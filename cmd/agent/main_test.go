@@ -290,16 +290,30 @@ func TestConnectFlagParseErrorDoesNotEchoValue(t *testing.T) {
 	}
 }
 
-// TestConnectHelpPrintsUsage pins that `connect -h` still prints the usage
-// text after the flag set output was silenced.
+// TestConnectHelpPrintsUsage pins that `connect -h/--help` still prints usage
+// after the flag set output was silenced, that the usage explains --fresh (the
+// flag package's own defaults are no longer printed), and that help never
+// echoes the link argument.
 func TestConnectHelpPrintsUsage(t *testing.T) {
-	var stdout, stderr bytes.Buffer
-	code := run([]string{"connect", "-h"}, strings.NewReader(""), &stdout, &stderr)
-	if code != 2 {
-		t.Fatalf("exit code = %d, want 2", code)
-	}
-	if !strings.Contains(stderr.String(), "用法: agent connect") {
-		t.Fatalf("connect -h did not print usage: %q", stderr.String())
+	const secret = "SYNTHETICTOKENVALUE"
+	for _, help := range []string{"-h", "--help"} {
+		t.Run(help, func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			link := "https://relay.example.test/#token=" + secret
+			code := run([]string{"connect", help, link}, strings.NewReader(""), &stdout, &stderr)
+			if code != 2 {
+				t.Fatalf("exit code = %d, want 2", code)
+			}
+			out := stderr.String()
+			for _, want := range []string{"用法: agent connect", "--fresh", "所有 exec 使用一次性进程", "持久 shell"} {
+				if !strings.Contains(out, want) {
+					t.Fatalf("connect %s usage missing %q: %q", help, want, out)
+				}
+			}
+			if strings.Contains(out, secret) || strings.Contains(out, "relay.example.test") {
+				t.Fatalf("connect %s echoed the link argument: %q", help, out)
+			}
+		})
 	}
 }
 

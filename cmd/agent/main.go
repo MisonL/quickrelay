@@ -20,7 +20,8 @@ import (
 const usage = `用法: agent connect [--fresh] <远程链接>
 
 子命令:
-  connect   使用控制台签发的一次性远程链接接入用户机；--fresh 可写在链接前或后
+  connect   使用控制台签发的一次性远程链接接入用户机
+            --fresh：所有 exec 使用一次性进程，而不是持久 shell（可写在链接前或后）
 
 会话内命令:
   裸行 exec <命令>（单行糖） | push <本地> <远程> | pull <远程> <本地> | quit
