@@ -1018,19 +1018,28 @@ func beginFileWithAck(t *testing.T, gate *auditGate, fc *fakeFC, path string) ui
 		id  uint64
 		err error
 	}
+	// Take the frame baseline before the goroutine starts: nothing else writes
+	// to fc, so the count is stable, while a baseline sampled after the launch
+	// can already include the start frame the goroutine just wrote and then
+	// wait forever for one more.
+	before := len(fc.snapshot())
 	done := make(chan result, 1)
 	go func() {
 		id, err := gate.BeginFile(context.Background(), "push", path)
 		done <- result{id, err}
 	}()
-	before := len(fc.snapshot())
 	deadline := time.Now().Add(time.Second)
 	for len(fc.snapshot()) == before && time.Now().Before(deadline) {
 		time.Sleep(time.Millisecond)
 	}
 	frames := fc.snapshot()
 	if len(frames) == before {
-		t.Fatal("file start frame was not sent")
+		select {
+		case res := <-done:
+			t.Fatalf("BeginFile returned %v without sending a start frame", res.err)
+		default:
+			t.Fatal("file start frame was not sent")
+		}
 	}
 	start := decodeAudit(t, frames[len(frames)-1])
 	gate.ack(auditKindFile, start.ID, "start")
