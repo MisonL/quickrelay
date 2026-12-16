@@ -114,22 +114,39 @@ type serveEnd struct {
 }
 
 // classifyServeEnd maps Serve's return and the caller's context to the final
-// line. A local session deadline is a normal end; a signal (Ctrl-C) keeps the
-// generic line and skips the wait, so the process never stalls on exit. Only
-// when the context is still alive does it wait (bounded) for the read loop to
-// settle, because Serve can return before the relay's close reason lands.
+// line. A session that ran out of time (local deadline or the relay's "ttl")
+// is a normal end whatever route reported it; a failure keeps the diagnostic
+// on stderr with exit 1. A signal (Ctrl-C) keeps the generic line and skips
+// the wait, so the process never stalls on exit. Only when the context is
+// still alive does it wait (bounded) for the read loop to settle, because
+// Serve can return before the relay's close reason lands.
 func classifyServeEnd(ctxErr, serveErr error, settled func(time.Duration) error) serveEnd {
-	if ctxErr == nil && errors.Is(serveErr, host.ErrSessionExpired) {
+	if ctxErr == nil && host.IsSessionExpired(serveErr) {
 		return serveEnd{line: endLine(serveErr)}
 	}
 	if ctxErr == nil && serveErr != nil {
-		return serveEnd{line: "host: " + host.Diagnose(serveErr), stderr: true, code: 1}
+		return serveEnd{line: diagnosticLine(serveErr), stderr: true, code: 1}
 	}
 	var reason error
 	if ctxErr == nil {
 		reason = settled(closeNoticeWait)
 	}
+	// A signal can land inside the settle window; the read loop then stores
+	// context.Canceled, which must not leak into the user-facing line.
+	if errors.Is(reason, context.Canceled) {
+		reason = nil
+	}
 	return serveEnd{line: endLine(reason)}
+}
+
+// diagnosticLine puts exactly one "host: " prefix on a failure line; errors
+// from the host package already carry it.
+func diagnosticLine(err error) string {
+	text := host.Diagnose(err)
+	if strings.HasPrefix(text, "host: ") {
+		return text
+	}
+	return "host: " + text
 }
 
 // endLine renders the final stdout line. An explained relay reason is a

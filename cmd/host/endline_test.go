@@ -62,6 +62,31 @@ func TestClassifyServeEndSessionExpiry(t *testing.T) {
 	}
 }
 
+// TestClassifyServeEndRelayTTL covers the approved-but-not-connected path:
+// the relay reports its own "ttl" reason instead of the local deadline, and
+// the report must match the connected case (stdout, exit 0).
+func TestClassifyServeEndRelayTTL(t *testing.T) {
+	end := classifyServeEnd(nil, &host.RelayCloseError{Reason: "ttl"}, noWait(t))
+	if end.line != errSessionExpiredLine {
+		t.Fatalf("line = %q, want %q", end.line, errSessionExpiredLine)
+	}
+	if end.stderr || end.code != 0 {
+		t.Fatalf("relay ttl reported as stderr=%v code=%d, want stdout/0", end.stderr, end.code)
+	}
+}
+
+// TestClassifyServeEndCodeExpiryStaysAFailure keeps the unapproved pairing
+// code expiry on its failure path: stderr and exit 1.
+func TestClassifyServeEndCodeExpiryStaysAFailure(t *testing.T) {
+	end := classifyServeEnd(nil, &host.RelayCloseError{Reason: "code-expired"}, noWait(t))
+	if !end.stderr || end.code != 1 {
+		t.Fatalf("code expiry reported as stderr=%v code=%d, want stderr/1", end.stderr, end.code)
+	}
+	if end.line != "host: 配对码已过期，请重新运行本程序获取新配对码。" {
+		t.Fatalf("line = %q", end.line)
+	}
+}
+
 // TestClassifyServeEndCtrlC covers the user-interrupt path: the context is
 // already cancelled, so the generic line is printed without waiting.
 func TestClassifyServeEndCtrlC(t *testing.T) {
@@ -95,14 +120,41 @@ func TestClassifyServeEndWaitsForRelayReason(t *testing.T) {
 	}
 }
 
+// TestClassifyServeEndSignalDuringWait covers a signal that lands inside the
+// settle window: the read loop stores context.Canceled, and the report must
+// stay on the generic line instead of echoing the English error.
+func TestClassifyServeEndSignalDuringWait(t *testing.T) {
+	settled := func(time.Duration) error { return context.Canceled }
+	end := classifyServeEnd(nil, nil, settled)
+	if end.line != "会话已结束，本程序退出。" {
+		t.Fatalf("line = %q, want the generic line", end.line)
+	}
+	if end.stderr || end.code != 0 {
+		t.Fatalf("signal reported as stderr=%v code=%d, want stdout/0", end.stderr, end.code)
+	}
+}
+
 // TestClassifyServeEndFailuresStayOnStderr keeps the hard-error path: a
-// failure while the user is still connected prints the diagnostic and exits 1.
+// failure while the user is still connected prints one "host: " prefix and
+// exits 1.
 func TestClassifyServeEndFailuresStayOnStderr(t *testing.T) {
 	end := classifyServeEnd(nil, errors.New("host: ssh handshake: broken"), noWait(t))
 	if !end.stderr || end.code != 1 {
 		t.Fatalf("failure reported as stderr=%v code=%d, want stderr/1", end.stderr, end.code)
 	}
-	if end.line != "host: host: ssh handshake: broken" {
-		t.Fatalf("line = %q, want the diagnostic with the host prefix", end.line)
+	if end.line != "host: ssh handshake: broken" {
+		t.Fatalf("line = %q, want a single host prefix", end.line)
+	}
+}
+
+// TestClassifyServeEndAddsPrefixToForeignErrors keeps the prefix for errors
+// that do not carry one yet, so the diagnostic still names the program.
+func TestClassifyServeEndAddsPrefixToForeignErrors(t *testing.T) {
+	end := classifyServeEnd(nil, errors.New("injected connect failure"), noWait(t))
+	if end.line != "host: injected connect failure" {
+		t.Fatalf("line = %q", end.line)
+	}
+	if !end.stderr || end.code != 1 {
+		t.Fatalf("failure reported as stderr=%v code=%d, want stderr/1", end.stderr, end.code)
 	}
 }

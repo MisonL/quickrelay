@@ -92,6 +92,16 @@ func CloseNotice(err error) (text string, known bool) {
 	return err.Error(), false
 }
 
+// IsSessionExpired reports whether err means the session ran out of time,
+// whether the host noticed its own deadline or the relay reported "ttl".
+func IsSessionExpired(err error) bool {
+	if errors.Is(err, ErrSessionExpired) {
+		return true
+	}
+	var closed *RelayCloseError
+	return errors.As(err, &closed) && closed.Reason == "ttl"
+}
+
 // Diagnose renders an end or error for the diagnostic stderr line. A
 // recognized relay reason becomes the same user-facing sentence when it
 // already states the outcome, so "host: 运维端已断开，会话结束。" stays

@@ -232,3 +232,28 @@ func TestCallerCancelIsNotSessionExpiry(t *testing.T) {
 		t.Fatal("Serve did not return after the caller cancelled")
 	}
 }
+
+// TestIsSessionExpired covers both routes that mean "ran out of time":
+// the local deadline sentinel and the relay's own "ttl" reason.
+func TestIsSessionExpired(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"local sentinel", ErrSessionExpired, true},
+		{"wrapped local sentinel", fmt.Errorf("host: serve: %w", ErrSessionExpired), true},
+		{"relay ttl", &RelayCloseError{Reason: "ttl"}, true},
+		{"relay code expired is a failure", &RelayCloseError{Reason: "code-expired"}, false},
+		{"relay agent lost is not expiry", &RelayCloseError{Reason: "agent-lost"}, false},
+		{"unknown error", ErrConnClosed, false},
+		{"nil", nil, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := IsSessionExpired(tc.err); got != tc.want {
+				t.Fatalf("IsSessionExpired(%v) = %v, want %v", tc.err, got, tc.want)
+			}
+		})
+	}
+}
