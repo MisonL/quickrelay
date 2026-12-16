@@ -407,6 +407,7 @@ func TestApproveFlowWithPairingCode(t *testing.T) {
 	if strings.Contains(badPage, "一次性远程链接") || strings.Contains(badPage, "/#token=") {
 		t.Fatalf("wrong code page shows a one-time link")
 	}
+	assertNoStoreHeaders(t, "wrong code page", resp)
 	if got, _ := rig.store.Get(sess.ID); got.State != relay.StatePending {
 		t.Fatalf("state after wrong code = %q", got.State)
 	}
@@ -416,12 +417,7 @@ func TestApproveFlowWithPairingCode(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("approve status = %d", resp.StatusCode)
 	}
-	if cd := resp.Header.Get("Cache-Control"); cd != "no-store" {
-		t.Fatalf("Cache-Control = %q, want no-store", cd)
-	}
-	if rp := resp.Header.Get("Referrer-Policy"); rp != "no-referrer" {
-		t.Fatalf("Referrer-Policy = %q", rp)
-	}
+	assertNoStoreHeaders(t, "approve page", resp)
 	re := regexp.MustCompile(regexp.QuoteMeta(consoleExternalURL) + `/#token=([A-Za-z0-9_-]+)`)
 	m := re.FindStringSubmatch(goodPage)
 	if m == nil {
@@ -450,12 +446,7 @@ func TestApproveFlowWithPairingCode(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("reissue status = %d", resp.StatusCode)
 	}
-	if cd := resp.Header.Get("Cache-Control"); cd != "no-store" {
-		t.Fatalf("reissue Cache-Control = %q, want no-store", cd)
-	}
-	if rp := resp.Header.Get("Referrer-Policy"); rp != "no-referrer" {
-		t.Fatalf("reissue Referrer-Policy = %q", rp)
-	}
+	assertNoStoreHeaders(t, "reissue page", resp)
 	m2 := re.FindStringSubmatch(reissuePage)
 	if m2 == nil || m2[1] == token {
 		t.Fatalf("reissue did not produce a new link")
@@ -785,9 +776,122 @@ func TestExpiredPairingCodeIsClientError(t *testing.T) {
 	}
 	rig.clock.Advance(11 * time.Minute)
 	resp := postForm(t, client, rig.srv.URL, "/console/approve", url.Values{"session_id": {sess.ID}, "code": {sess.Code}}, rig.srv.URL)
-	body(t, resp)
+	page := body(t, resp)
 	if resp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("expired code status = %d, want 400", resp.StatusCode)
+	}
+	// Either the code is still pending-past-expiry or the janitor already
+	// reaped it; both must report the expired code, never a state conflict.
+	if !strings.Contains(page, "配对码已过期") {
+		t.Fatalf("expired code page lacks the expired hint (len=%d)", len(page))
+	}
+	if strings.Contains(page, "已批准或已关闭") {
+		t.Fatal("expired code reports a state conflict")
+	}
+}
+
+// TestExpiredCodeAfterReapShowsExpiredHint reproduces the field report: once a
+// listing (or the janitor) has closed the expired pending session, a late
+// approve still has to say the code expired instead of a state conflict.
+func TestExpiredCodeAfterReapShowsExpiredHint(t *testing.T) {
+	rig := newConsoleRig(t)
+	client := rig.client(t)
+	login(t, rig, client)
+
+	sess, err := rig.store.Register(relay.HostInfo{Hostname: "expired-late", HostPubkey: "ssh-ed25519 AAAA expired", RemoteIP: "10.0.0.21"})
+	if err != nil {
+		t.Fatalf("register: %v", err)
+	}
+	rig.clock.Advance(relay.DefaultCodeTTL + time.Minute)
+	// Listing reaps the expired pending session on the fake clock; relying on
+	// the real-time janitor would make the request race the reap.
+	rig.store.Pending()
+	if got, _ := rig.store.Get(sess.ID); got.State != relay.StateClosed || got.CloseReason != "code-expired" {
+		t.Fatalf("reaped state=%q reason=%q, want closed/code-expired", got.State, got.CloseReason)
+	}
+
+	resp := postForm(t, client, rig.srv.URL, "/console/approve", url.Values{"session_id": {sess.ID}, "code": {sess.Code}}, rig.srv.URL)
+	page := body(t, resp)
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("approve after reap status = %d, want 400", resp.StatusCode)
+	}
+	if !strings.Contains(page, "配对码已过期") {
+		t.Fatalf("approve after reap page lacks the expired hint (len=%d)", len(page))
+	}
+	if strings.Contains(page, "已批准或已关闭") {
+		t.Fatal("approve after reap reports a state conflict instead of an expired code")
+	}
+	assertNoStoreHeaders(t, "expired-code page", resp)
+}
+
+// TestApproveAlreadyApprovedIsConflict keeps the real conflict distinct from
+// the expired-code hint: approving twice must still answer 409.
+func TestApproveAlreadyApprovedIsConflict(t *testing.T) {
+	rig := newConsoleRig(t)
+	sess, err := rig.store.Register(relay.HostInfo{Hostname: "twice", HostPubkey: "ssh-ed25519 AAAA twice", RemoteIP: "10.0.0.22"})
+	if err != nil {
+		t.Fatalf("register: %v", err)
+	}
+	_ = rig.store.SetHostConnected(sess.ID, true)
+	if _, err := rig.store.Approve(sess.ID, sess.Code); err != nil {
+		t.Fatalf("first approve: %v", err)
+	}
+	client := rig.client(t)
+	login(t, rig, client)
+
+	resp := postForm(t, client, rig.srv.URL, "/console/approve", url.Values{"session_id": {sess.ID}, "code": {sess.Code}}, rig.srv.URL)
+	page := body(t, resp)
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("second approve status = %d, want 409", resp.StatusCode)
+	}
+	if !strings.Contains(page, "会话已批准或已关闭") {
+		t.Fatal("second approve does not report the state conflict")
+	}
+	if strings.Contains(page, "配对码已过期") {
+		t.Fatal("second approve misreports the state conflict as an expired code")
+	}
+}
+
+// TestConsolePagesAreNotCacheable pins the cache and referrer headers on every
+// page the console renders, the pending-code page included.
+func TestConsolePagesAreNotCacheable(t *testing.T) {
+	rig := newConsoleRig(t)
+	if _, err := rig.store.Register(relay.HostInfo{Hostname: "PC-HDR", HostPubkey: "ssh-ed25519 AAAA hdr", RemoteIP: "10.0.0.23"}); err != nil {
+		t.Fatalf("register: %v", err)
+	}
+	client := rig.client(t)
+
+	resp, err := client.Get(rig.srv.URL + "/login")
+	if err != nil {
+		t.Fatalf("GET /login: %v", err)
+	}
+	body(t, resp)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /login = %d, want 200", resp.StatusCode)
+	}
+	assertNoStoreHeaders(t, "login page", resp)
+
+	login(t, rig, client)
+	for _, path := range []string{"/console", "/console/audit", "/console/download"} {
+		resp, err := client.Get(rig.srv.URL + path)
+		if err != nil {
+			t.Fatalf("GET %s: %v", path, err)
+		}
+		body(t, resp)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET %s = %d, want 200", path, resp.StatusCode)
+		}
+		assertNoStoreHeaders(t, path, resp)
+	}
+}
+
+func assertNoStoreHeaders(t *testing.T, label string, resp *http.Response) {
+	t.Helper()
+	if cd := resp.Header.Get("Cache-Control"); cd != "no-store" {
+		t.Fatalf("%s Cache-Control = %q, want no-store", label, cd)
+	}
+	if rp := resp.Header.Get("Referrer-Policy"); rp != "no-referrer" {
+		t.Fatalf("%s Referrer-Policy = %q, want no-referrer", label, rp)
 	}
 }
 

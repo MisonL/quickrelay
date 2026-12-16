@@ -290,7 +290,7 @@ type auditPage struct {
 }
 
 func (m *Mux) handleLoginGet(w http.ResponseWriter, r *http.Request) {
-	m.render(w, "login.tmpl", loginPage{})
+	m.writePage(w, http.StatusOK, "login.tmpl", loginPage{})
 }
 
 func (m *Mux) handleLoginPost(w http.ResponseWriter, r *http.Request) {
@@ -317,8 +317,7 @@ func (m *Mux) handleLoginPost(w http.ResponseWriter, r *http.Request) {
 		m.auth.guard.failure(ip)
 		m.log.Printf("console: login rejected")
 		m.emit("login-failed")
-		w.WriteHeader(http.StatusUnauthorized)
-		m.render(w, "login.tmpl", loginPage{Error: "口令错误"})
+		m.writePage(w, http.StatusUnauthorized, "login.tmpl", loginPage{Error: "口令错误"})
 		return
 	}
 	m.auth.guard.success(ip)
@@ -329,7 +328,7 @@ func (m *Mux) handleLoginPost(w http.ResponseWriter, r *http.Request) {
 }
 
 func (m *Mux) handleConsole(w http.ResponseWriter, r *http.Request) {
-	m.render(w, "console.tmpl", m.page(""))
+	m.writePage(w, http.StatusOK, "console.tmpl", m.page(""))
 }
 
 // handleLogout clears the console cookie so the browser session ends before
@@ -369,11 +368,9 @@ func (m *Mux) handleApprove(w http.ResponseWriter, r *http.Request) {
 		case errors.Is(err, relay.ErrSessionNotFound):
 			http.Error(w, "会话不存在", http.StatusNotFound)
 		case errors.Is(err, relay.ErrCodeMismatch):
-			w.WriteHeader(http.StatusBadRequest)
-			m.render(w, "console.tmpl", m.page("配对码错误，请与用户核对后重试"))
+			m.writePage(w, http.StatusBadRequest, "console.tmpl", m.page("配对码错误，请与用户核对后重试"))
 		case errors.Is(err, relay.ErrCodeExpired):
-			w.WriteHeader(http.StatusBadRequest)
-			m.render(w, "console.tmpl", m.page("配对码已过期，请让用户重新启动客户端获取新码"))
+			m.writePage(w, http.StatusBadRequest, "console.tmpl", m.page("配对码已过期，请让用户重新启动客户端获取新码"))
 		case errors.Is(err, relay.ErrInvalidState):
 			http.Error(w, "会话已批准或已关闭", http.StatusConflict)
 		default:
@@ -385,7 +382,7 @@ func (m *Mux) handleApprove(w http.ResponseWriter, r *http.Request) {
 	m.emit("approve session " + relay.Fingerprint(id))
 	page := m.page("")
 	page.RemoteURL = linkFor(m.store.ExternalURL(), token)
-	m.renderLink(w, page)
+	m.writePage(w, http.StatusOK, "console.tmpl", page)
 }
 
 func (m *Mux) handleReissue(w http.ResponseWriter, r *http.Request) {
@@ -416,7 +413,7 @@ func (m *Mux) handleReissue(w http.ResponseWriter, r *http.Request) {
 	m.emit("reissue session " + relay.Fingerprint(id))
 	page := m.page("")
 	page.RemoteURL = linkFor(m.store.ExternalURL(), token)
-	m.renderLink(w, page)
+	m.writePage(w, http.StatusOK, "console.tmpl", page)
 }
 
 func (m *Mux) page(errMsg string) consolePage {
@@ -435,10 +432,19 @@ func linkFor(external, token string) string {
 	return strings.TrimRight(external, "/") + "/#token=" + token
 }
 
-func (m *Mux) renderLink(w http.ResponseWriter, page consolePage) {
+// writePage sends a console page with the admin headers in place before the
+// status line, so failure pages written with a non-200 status carry them too.
+// Every console page can show a pending pairing code, an audited command or a
+// one-time link, so none of them may be cached or leak a Referer to a third
+// party the page links or redirects to.
+func (m *Mux) writePage(w http.ResponseWriter, status int, name string, data any) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Referrer-Policy", "no-referrer")
-	m.render(w, "console.tmpl", page)
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(status)
+	if err := m.tmpl.ExecuteTemplate(w, name, data); err != nil {
+		m.log.Printf("console: render %s failed: %v", name, err)
+	}
 }
 
 func (m *Mux) handleAudit(w http.ResponseWriter, r *http.Request) {
@@ -457,12 +463,5 @@ func (m *Mux) handleAudit(w http.ResponseWriter, r *http.Request) {
 			data.Files[rec.SessionID] = m.audit.Files(rec.SessionID)
 		}
 	}
-	m.render(w, "audit.tmpl", data)
-}
-
-func (m *Mux) render(w http.ResponseWriter, name string, data any) {
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	if err := m.tmpl.ExecuteTemplate(w, name, data); err != nil {
-		m.log.Printf("console: render %s failed: %v", name, err)
-	}
+	m.writePage(w, http.StatusOK, "audit.tmpl", data)
 }

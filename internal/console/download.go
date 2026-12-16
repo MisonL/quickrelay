@@ -144,7 +144,7 @@ func (m *Mux) handleDownload(w http.ResponseWriter, r *http.Request) {
 	if !enabled {
 		page.Error = "未配置客户端下载目录，本页面不提供下载。"
 	}
-	m.render(w, "download.tmpl", page)
+	m.writePage(w, http.StatusOK, "download.tmpl", page)
 }
 
 func (m *Mux) handleDownloadFile(w http.ResponseWriter, r *http.Request) {
