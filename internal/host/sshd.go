@@ -448,6 +448,28 @@ func (s *sshService) runShell(ch ssh.Channel) {
 	enc := &jsonLineWriter{w: ch}
 	reader := bufio.NewReader(ch)
 
+	// A dedicated reader owns reads from the channel so an in-flight command can
+	// notice the peer closing it (agent interrupt) without racing reads. readDone
+	// closes once the channel reaches EOF or fails.
+	input := make(chan []byte)
+	readDone := make(chan struct{})
+	go func() {
+		defer close(readDone)
+		for {
+			line, err := reader.ReadBytes('\n')
+			if len(line) > 0 {
+				select {
+				case input <- line:
+				case <-s.ctx.Done():
+					return
+				}
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+
 	var sh *persistentShell
 	var currentID atomic.Uint64
 	startShell := func() error {
@@ -479,8 +501,10 @@ func (s *sshService) runShell(ch ssh.Channel) {
 		if s.ctx.Err() != nil || s.isDead() {
 			return
 		}
-		line, err := reader.ReadBytes('\n')
-		if len(line) > 0 {
+		select {
+		case <-readDone:
+			return
+		case line := <-input:
 			trimmed := string(line)
 			if len(trimmed) > 0 {
 				var req shellRequest
@@ -489,12 +513,9 @@ func (s *sshService) runShell(ch ssh.Channel) {
 				} else if req.ID == 0 || req.Cmd == "" {
 					_ = enc.encode(shellResponse{ID: req.ID, Error: "request needs id and cmd"})
 				} else {
-					s.handleShellRequest(enc, req, &sh, startShell, &currentID)
+					s.handleShellRequest(enc, req, &sh, startShell, &currentID, readDone)
 				}
 			}
-		}
-		if err != nil {
-			return
 		}
 	}
 }
@@ -602,7 +623,7 @@ func (s *sshService) completeRequest(rec *requestRecord, exit int, errText strin
 	s.reqMu.Unlock()
 }
 
-func (s *sshService) handleShellRequest(enc *jsonLineWriter, req shellRequest, sh **persistentShell, startShell func() error, currentID *atomic.Uint64) {
+func (s *sshService) handleShellRequest(enc *jsonLineWriter, req shellRequest, sh **persistentShell, startShell func() error, currentID *atomic.Uint64, readDone <-chan struct{}) {
 	if s.ctx.Err() != nil || s.isDead() {
 		return
 	}
@@ -624,6 +645,8 @@ func (s *sshService) handleShellRequest(enc *jsonLineWriter, req shellRequest, s
 		case <-rec.done:
 		case <-s.ctx.Done():
 			return
+		case <-readDone:
+			return
 		}
 		s.reqMu.Lock()
 		exit, errText := rec.exit, rec.errText
@@ -640,8 +663,9 @@ func (s *sshService) handleShellRequest(enc *jsonLineWriter, req shellRequest, s
 	}
 	exit := -1
 	errText := ""
+	aborted := false
 	if req.Fresh {
-		exit = s.runFresh(req, enc)
+		exit, aborted = s.runFresh(req, enc, readDone)
 	} else {
 		if err := startShell(); err != nil {
 			_ = enc.encode(shellResponse{ID: req.ID, Done: true, Exit: 127, Error: err.Error()})
@@ -650,7 +674,7 @@ func (s *sshService) handleShellRequest(enc *jsonLineWriter, req shellRequest, s
 		} else {
 			currentID.Store(req.ID)
 			var alive bool
-			exit, alive = s.runPersistent(req, *sh, enc)
+			exit, alive, aborted = s.runPersistent(req, *sh, enc, readDone)
 			currentID.Store(0)
 			if !alive {
 				(*sh).stdoutLines.close()
@@ -661,7 +685,11 @@ func (s *sshService) handleShellRequest(enc *jsonLineWriter, req shellRequest, s
 		}
 	}
 	s.completeRequest(rec, exit, errText)
-	if s.ctx.Err() == nil && !s.isDead() {
+	// A command aborted because the shell channel closed (agent interrupt or
+	// disconnect) has no trustworthy outcome: leave the audit result to the
+	// relay, which records it as unknown when the session ends, instead of
+	// reporting a completed exit code for a command that was killed mid-run.
+	if !aborted && s.ctx.Err() == nil && !s.isDead() {
 		s.audit.result(s.ctx, req.ID, exit)
 	}
 }
@@ -713,10 +741,10 @@ func (s *sshService) pumpStderr(enc *jsonLineWriter, lines *linePump, currentID 
 	}
 }
 
-func (s *sshService) runPersistent(req shellRequest, sh *persistentShell, enc *jsonLineWriter) (exit int, alive bool) {
+func (s *sshService) runPersistent(req shellRequest, sh *persistentShell, enc *jsonLineWriter, readDone <-chan struct{}) (exit int, alive, aborted bool) {
 	if _, err := io.WriteString(sh.stdin, wrapShellCommand(req.Cmd, s.uuid, req.ID)+"\n"); err != nil {
 		_ = enc.encode(shellResponse{ID: req.ID, Done: true, Exit: 127, Error: fmt.Sprintf("write shell: %v", err)})
-		return 127, false
+		return 127, false, false
 	}
 	var out bytes.Buffer
 	flush := func() { flushOutput(enc, req.ID, false, &out) }
@@ -731,13 +759,13 @@ func (s *sshService) runPersistent(req shellRequest, sh *persistentShell, enc *j
 				// the shell's own exit status; the next request starts a new one.
 				code := exitCode(sh.cmd.Wait())
 				_ = enc.encode(shellResponse{ID: req.ID, Done: true, Exit: code})
-				return code, false
+				return code, false, false
 			}
 			if len(res.data) > 0 {
 				if seq, code, sentinel := parseSentinelLine(string(res.data)); sentinel && seq == req.ID {
 					flush()
 					_ = enc.encode(shellResponse{ID: req.ID, Done: true, Exit: code})
-					return code, true
+					return code, true, false
 				}
 				out.Write(res.data)
 				if out.Len() >= hostOutputBatchBytes {
@@ -748,33 +776,43 @@ func (s *sshService) runPersistent(req shellRequest, sh *persistentShell, enc *j
 				flush()
 				code := exitCode(sh.cmd.Wait())
 				_ = enc.encode(shellResponse{ID: req.ID, Done: true, Exit: code})
-				return code, false
+				return code, false, false
 			}
+		case <-readDone:
+			// The peer closed the shell channel while the command was still
+			// running (agent Ctrl-C or disconnect). Kill the command tree now
+			// rather than waiting for the shell to reach the sentinel; the
+			// channel is gone, so there is nobody left to answer.
+			killProcessTree(sh.cmd)
+			return -1, false, true
 		case <-ticker.C:
 			flush()
 		}
 	}
 }
 
-func (s *sshService) runFresh(req shellRequest, enc *jsonLineWriter) int {
+func (s *sshService) runFresh(req shellRequest, enc *jsonLineWriter, readDone <-chan struct{}) (exit int, aborted bool) {
 	cmd := freshExecCmd(req.Cmd)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		_ = enc.encode(shellResponse{ID: req.ID, Done: true, Exit: 127, Error: err.Error()})
-		return 127
+		return 127, false
 	}
 	stderr, err := cmd.StderrPipe()
 	if err != nil {
 		_ = enc.encode(shellResponse{ID: req.ID, Done: true, Exit: 127, Error: err.Error()})
-		return 127
+		return 127, false
 	}
 	if err := cmd.Start(); err != nil {
 		_ = enc.encode(shellResponse{ID: req.ID, Done: true, Exit: 127, Error: err.Error()})
-		return 127
+		return 127, false
 	}
 	s.trackActive(cmd)
 	defer s.clearActive(cmd)
 	var wg sync.WaitGroup
+	var killOnce sync.Once
+	var abortedFlag atomic.Bool
+	kill := func() { killOnce.Do(func() { killProcessTree(cmd) }) }
 	copyLines := func(r *bufio.Reader, stderr bool) {
 		defer wg.Done()
 		lines := startLinePump(r)
@@ -800,6 +838,12 @@ func (s *sshService) runFresh(req shellRequest, enc *jsonLineWriter) int {
 					flush()
 					return
 				}
+			case <-readDone:
+				// Peer closed the shell channel mid-command: kill the command
+				// tree so its pipes close and both pumps exit.
+				abortedFlag.Store(true)
+				kill()
+				return
 			case <-ticker.C:
 				flush()
 			}
@@ -812,10 +856,14 @@ func (s *sshService) runFresh(req shellRequest, enc *jsonLineWriter) int {
 	// first; waiting before them silently truncates a large output while the
 	// process still reports exit 0.
 	wg.Wait()
+	if abortedFlag.Load() {
+		_ = cmd.Wait()
+		return -1, true
+	}
 	err = cmd.Wait()
-	exit := exitCode(err)
+	exit = exitCode(err)
 	_ = enc.encode(shellResponse{ID: req.ID, Done: true, Exit: exit})
-	return exit
+	return exit, false
 }
 
 func exitCode(err error) int {

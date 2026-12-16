@@ -768,7 +768,7 @@ func TestShellCommandNamesBackpressureTimeout(t *testing.T) {
 		func() error {
 			t.Fatal("the shell started despite the audit refusal")
 			return nil
-		}, new(atomic.Uint64))
+		}, new(atomic.Uint64), make(chan struct{}))
 
 	var reply shellResponse
 	if err := json.Unmarshal(out.Bytes(), &reply); err != nil {
