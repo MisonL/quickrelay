@@ -148,6 +148,21 @@ func body(t *testing.T, resp *http.Response) string {
 	return string(raw)
 }
 
+// assertLinkBlock checks that a successful approve/reissue response renders the
+// one-time link in the link section, not as an error paragraph.
+func assertLinkBlock(t *testing.T, page, link string) {
+	t.Helper()
+	if !strings.Contains(page, "一次性远程链接") {
+		t.Fatalf("page missing one-time link section:\n%s", redactedPage(page))
+	}
+	if !strings.Contains(page, "<code>"+link+"</code>") {
+		t.Fatalf("page missing link inside <code> block")
+	}
+	if strings.Contains(page, `class="error"`) {
+		t.Fatalf("one-time link rendered as an error paragraph")
+	}
+}
+
 func login(t *testing.T, r *consoleRig, client *http.Client) {
 	t.Helper()
 	resp := postForm(t, client, r.srv.URL, "/login", url.Values{"password": {testConsolePassword}}, r.srv.URL)
@@ -386,6 +401,12 @@ func TestApproveFlowWithPairingCode(t *testing.T) {
 	if resp.StatusCode != http.StatusBadRequest || !strings.Contains(badPage, "配对码错误") {
 		t.Fatalf("wrong code approve status=%d", resp.StatusCode)
 	}
+	if !strings.Contains(badPage, `class="error"`) {
+		t.Fatalf("wrong code page does not style the message as an error")
+	}
+	if strings.Contains(badPage, "一次性远程链接") || strings.Contains(badPage, "/#token=") {
+		t.Fatalf("wrong code page shows a one-time link")
+	}
 	if got, _ := rig.store.Get(sess.ID); got.State != relay.StatePending {
 		t.Fatalf("state after wrong code = %q", got.State)
 	}
@@ -407,6 +428,7 @@ func TestApproveFlowWithPairingCode(t *testing.T) {
 		t.Fatalf("approve page has no display link")
 	}
 	token := m[1]
+	assertLinkBlock(t, goodPage, consoleExternalURL+"/#token="+token)
 	if strings.Contains(rig.logs.String(), token) {
 		t.Fatalf("console log leaks the token")
 	}
@@ -438,6 +460,7 @@ func TestApproveFlowWithPairingCode(t *testing.T) {
 	if m2 == nil || m2[1] == token {
 		t.Fatalf("reissue did not produce a new link")
 	}
+	assertLinkBlock(t, reissuePage, consoleExternalURL+"/#token="+m2[1])
 	afterReissue, _ := rig.store.Get(sess.ID)
 	if !afterReissue.Deadline.Equal(beforeReissue.Deadline) {
 		t.Fatalf("reissue moved the session deadline %v -> %v", beforeReissue.Deadline, afterReissue.Deadline)

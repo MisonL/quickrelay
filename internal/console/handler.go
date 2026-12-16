@@ -383,7 +383,9 @@ func (m *Mux) handleApprove(w http.ResponseWriter, r *http.Request) {
 	}
 	m.log.Printf("console: approved session %s token-fp %s", relay.Fingerprint(id), relay.Fingerprint(token))
 	m.emit("approve session " + relay.Fingerprint(id))
-	m.renderLink(w, m.page(linkFor(m.store.ExternalURL(), token)))
+	page := m.page("")
+	page.RemoteURL = linkFor(m.store.ExternalURL(), token)
+	m.renderLink(w, page)
 }
 
 func (m *Mux) handleReissue(w http.ResponseWriter, r *http.Request) {
@@ -412,7 +414,9 @@ func (m *Mux) handleReissue(w http.ResponseWriter, r *http.Request) {
 	}
 	m.log.Printf("console: reissued session %s token-fp %s", relay.Fingerprint(id), relay.Fingerprint(token))
 	m.emit("reissue session " + relay.Fingerprint(id))
-	m.renderLink(w, m.page(linkFor(m.store.ExternalURL(), token)))
+	page := m.page("")
+	page.RemoteURL = linkFor(m.store.ExternalURL(), token)
+	m.renderLink(w, page)
 }
 
 func (m *Mux) page(errMsg string) consolePage {
