@@ -289,6 +289,20 @@ func waitServeErr(t *testing.T, rig *secureRig) error {
 	}
 }
 
+// waitApproved blocks until the host's read loop has processed the relay's
+// agent-pubkey frame. The relay writes the agent's ready frame before it
+// forwards agent-pubkey to the host, so the rig is not yet approved when
+// newSecureRig returns; a test that injects a close must wait for this signal
+// or the close frame can reach the host first.
+func waitApproved(t *testing.T, rig *secureRig) {
+	t.Helper()
+	select {
+	case <-rig.conn.approved:
+	case <-time.After(5 * time.Second):
+		t.Fatal("host did not receive agent-pubkey")
+	}
+}
+
 // TestHandshakeAbortedByAgentLoss covers the window between the agent using
 // its token and the SSH handshake: the relay closes the session with
 // "agent-lost" and the host must report a normal end, not a handshake
@@ -296,6 +310,11 @@ func waitServeErr(t *testing.T, rig *secureRig) error {
 // "the agent went away"; it produces the same close frame the relay sends.
 func TestHandshakeAbortedByAgentLoss(t *testing.T) {
 	rig := newSecureRig(t)
+	// Wait for the approval so the close lands while the SSH handshake is
+	// running. Closing straight after newSecureRig can deliver the close
+	// frame before agent-pubkey, which is the pre-approval ordering covered
+	// by TestSessionClosedBeforeApproval, not the handshake abort here.
+	waitApproved(t, rig)
 	if err := rig.store.Close(rig.conn.SessionID(), "agent-lost"); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
@@ -309,6 +328,57 @@ func TestHandshakeAbortedByAgentLoss(t *testing.T) {
 	}
 	if !IsSessionEnd(err) {
 		t.Fatalf("agent loss not reported as a session end: %v", err)
+	}
+	text, known := CloseNotice(err)
+	if !known || text != "运维端已断开，会话结束。" {
+		t.Fatalf("CloseNotice = %q (known %v)", text, known)
+	}
+}
+
+// TestSessionClosedBeforeApproval covers the other close ordering: the
+// relay's close frame reaches the host before agent-pubkey does. The host is
+// still inside WaitApproved, so Serve returns the relay's close error
+// directly instead of the ErrHandshakeEnded wrapper; the user-facing notice
+// is the same, and the two paths stay distinct.
+func TestSessionClosedBeforeApproval(t *testing.T) {
+	st, srv := startRelay(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	conn, err := Connect(ctx, Config{ServerURL: srv.URL})
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	t.Cleanup(conn.Close)
+	sess, ok := st.Get(conn.SessionID())
+	if !ok {
+		t.Fatal("session missing after registration")
+	}
+	if _, err := st.Approve(conn.SessionID(), sess.Code); err != nil {
+		t.Fatalf("Approve: %v", err)
+	}
+	// Close before the agent connects, so no agent-pubkey frame can precede
+	// the close frame on the host connection.
+	if err := st.Close(conn.SessionID(), "agent-lost"); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	serveErr := make(chan error, 1)
+	go func() {
+		serveErr <- Serve(ctx, conn, Options{SFTP: SFTPSubsystem, AuditTimeout: time.Second})
+	}()
+	select {
+	case err = <-serveErr:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Serve did not return after the pre-approval close")
+	}
+	var closed *RelayCloseError
+	if !errors.As(err, &closed) || closed.Reason != "agent-lost" {
+		t.Fatalf("Serve = %v, want RelayCloseError{agent-lost}", err)
+	}
+	if errors.Is(err, ErrHandshakeEnded) || IsSessionEnd(err) {
+		t.Fatalf("pre-approval close classified as a handshake abort: %v", err)
+	}
+	if IsSessionExpired(err) {
+		t.Fatalf("agent loss reported as expiry: %v", err)
 	}
 	text, known := CloseNotice(err)
 	if !known || text != "运维端已断开，会话结束。" {
