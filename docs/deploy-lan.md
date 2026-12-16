@@ -222,7 +222,15 @@ sudo ss -ltnp | grep ':8080'          # 看 8080 被谁占用
    `"done":true` 的 JSON。
 6. 打开 `/console/audit`：会话记录下应出现每条命令的时间、命令文本、退出码；服务端
    `data/audit.jsonl` 里对应 `command-start` 与 `command-result` 两条记录，
-   `command-result` 的 `exit` 与第 5 步最后一行 JSON 的 `"exit"` 一致。
+   `command-result` 的 `exit` 与第 5 步最后一行 JSON 的 `"exit"` 一致。同一页的
+   「文件传输」表格应出现第 5 步的 push/pull 记录：时间、操作/方向、远端路径、字节、
+   sha256 前 16 位和状态，`audit.jsonl` 里对应 `file-start` 与 `file-result`；
+   超过 256 MiB 的传输在 JSON 里记 `sha256_skipped`，页面 sha256 列显示
+   「未计算（原因）」。删除/改名等破坏性操作同样走这张表（`dir` 为
+   `remove`/`rmdir`/`rename` 等，改名与链接带 `target`）；当前 agent REPL 只有
+   `exec`/`push`/`pull`，没有删除、改名命令，这一项由 `internal/host/sftp_test.go`
+   的自动化用例覆盖，手工验证需要能向同一会话发 SFTP 请求的客户端。审计页只保留
+   最近 5 分钟关闭的会话，更早的记录查 `audit.jsonl`。
 7. 断开验证，分两种情况：
    - 运维端主动 `quit`：relay 以 `agent-lost` 结束会话，host 窗口打印
      `运维端已断开，会话结束。`，随后 host 进程退出

@@ -159,9 +159,10 @@ type Conn struct {
 	auditFail bool
 }
 
-// Ack is one relay acknowledgement: ID identifies the command, Phase is
-// "start" or "result".
+// Ack is one relay acknowledgement: Kind is "command" or "file", ID
+// identifies the record within that kind, Phase is "start" or "result".
 type Ack struct {
+	Kind  string
 	ID    uint64
 	Phase string
 }
@@ -180,6 +181,7 @@ type registeredPayload struct {
 }
 
 type ackPayload struct {
+	Kind  string `json:"kind,omitempty"`
 	ID    uint64 `json:"id"`
 	Phase string `json:"phase,omitempty"`
 }
@@ -414,10 +416,7 @@ func (c *Conn) readLoop() {
 		case proto.FrameAck:
 			var ack ackPayload
 			if err := json.Unmarshal(f.JSON, &ack); err == nil {
-				select {
-				case c.acks <- Ack{ID: ack.ID, Phase: ack.Phase}:
-				default:
-				}
+				c.queueAck(Ack{Kind: ack.Kind, ID: ack.ID, Phase: ack.Phase})
 			}
 		case proto.FrameCmdError:
 			var cp closePayload
@@ -430,7 +429,8 @@ func (c *Conn) readLoop() {
 			}
 			select {
 			case c.auditSeen <- cp.Reason:
-			default:
+			case <-c.ctx.Done():
+				return
 			}
 		case proto.FrameClose:
 			var cp closePayload
@@ -504,6 +504,23 @@ func (c *Conn) ErrAfter(timeout time.Duration) error {
 		default:
 			return nil
 		}
+	}
+}
+
+// queueAck hands one relay acknowledgement to the audit gate. It blocks
+// instead of dropping when the buffer is full: a dropped start ack would
+// soft-pause the session and a dropped result ack would hard-pause it, both
+// for reasons the relay never caused. Backpressure through the frame reader
+// is the correct response, and the connection context unblocks a session that
+// is already ending.
+func (c *Conn) queueAck(a Ack) {
+	if c.ctx == nil {
+		c.acks <- a
+		return
+	}
+	select {
+	case c.acks <- a:
+	case <-c.ctx.Done():
 	}
 }
 

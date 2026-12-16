@@ -27,11 +27,16 @@ import (
 )
 
 type testAuditSink struct {
-	mu       sync.Mutex
-	fail     bool
-	starts   []json.RawMessage
-	results  []json.RawMessage
-	unknowns []uint64
+	mu             sync.Mutex
+	fail           bool
+	failFileStart  bool
+	failFileResult bool
+	starts         []json.RawMessage
+	results        []json.RawMessage
+	unknowns       []uint64
+	fileStarts     []auditFrame
+	fileResults    []auditFrame
+	fileUnknowns   []uint64
 }
 
 func (s *testAuditSink) RecordCommandStart(_ string, payload json.RawMessage) error {
@@ -65,6 +70,66 @@ func (s *testAuditSink) setFail(fail bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.fail = fail
+}
+
+func (s *testAuditSink) setFileFailures(start, result bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.failFileStart = start
+	s.failFileResult = result
+}
+
+func (s *testAuditSink) RecordFileStart(_ string, payload json.RawMessage) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.fail || s.failFileStart {
+		return io.ErrClosedPipe
+	}
+	var f auditFrame
+	if err := json.Unmarshal(payload, &f); err != nil {
+		return err
+	}
+	s.fileStarts = append(s.fileStarts, f)
+	return nil
+}
+
+func (s *testAuditSink) RecordFileResult(_ string, payload json.RawMessage) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.fail || s.failFileResult {
+		return io.ErrClosedPipe
+	}
+	var f auditFrame
+	if err := json.Unmarshal(payload, &f); err != nil {
+		return err
+	}
+	s.fileResults = append(s.fileResults, f)
+	return nil
+}
+
+func (s *testAuditSink) RecordFileUnknown(_ string, id uint64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.fileUnknowns = append(s.fileUnknowns, id)
+	return nil
+}
+
+func (s *testAuditSink) fileCounts() (starts, results, unknowns int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.fileStarts), len(s.fileResults), len(s.fileUnknowns)
+}
+
+func (s *testAuditSink) fileTransferRecords() (starts, results []auditFrame) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]auditFrame(nil), s.fileStarts...), append([]auditFrame(nil), s.fileResults...)
+}
+
+func (s *testAuditSink) unknownFileIDs() []uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]uint64(nil), s.fileUnknowns...)
 }
 
 func (s *testAuditSink) counts() (starts, results, unknowns int) {

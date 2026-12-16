@@ -16,13 +16,18 @@ import (
 	"github.com/MisonL/quickrelay/internal/proto"
 )
 
-// AuditWriter receives two-phase command audit reports from hosts. Start
+// AuditWriter receives two-phase audit reports from hosts. Start
 // must return nil only after the record is durable; the relay then acks the
 // host. A start that cannot be persisted produces a cmd-error control frame.
+// Command and file transfer records share the protocol but keep separate
+// (kind, id) identity spaces.
 type AuditWriter interface {
 	RecordCommandStart(sessionID string, payload json.RawMessage) error
 	RecordCommandResult(sessionID string, payload json.RawMessage) error
 	RecordCommandUnknown(sessionID string, commandID uint64) error
+	RecordFileStart(sessionID string, payload json.RawMessage) error
+	RecordFileResult(sessionID string, payload json.RawMessage) error
+	RecordFileUnknown(sessionID string, fileID uint64) error
 }
 
 // HandlerConfig tunes handshake timeouts, audit delivery and auth failure
@@ -80,9 +85,8 @@ func newHandler(st *Store, cfg HandlerConfig) (*Handler, *http.ServeMux) {
 	h := &Handler{
 		st:          st,
 		cfg:         cfg,
-		hosts:       make(map[string]*peer),
-		agents:      make(map[string]*peer),
-		pending:     make(map[string]map[uint64]struct{}),
+		peers:       make(map[string]*sessionPeers),
+		pending:     make(map[string]map[pendingKey]struct{}),
 		failures:    make(map[string][]time.Time),
 		handshakeIP: make(map[string]int),
 		logger:      log.Default(),
@@ -101,10 +105,14 @@ type Handler struct {
 	st  *Store
 	cfg HandlerConfig
 
-	mu               sync.Mutex
-	hosts            map[string]*peer
-	agents           map[string]*peer
-	pending          map[string]map[uint64]struct{}
+	mu sync.Mutex
+	// auditMu serializes durable audit writes and pending tracking against
+	// finishSession taking its snapshot, so a start record that is being
+	// persisted when the session closes cannot be missed by the unknown
+	// sweep. Network acks are sent outside it.
+	auditMu          sync.Mutex
+	peers            map[string]*sessionPeers
+	pending          map[string]map[pendingKey]struct{}
 	failures         map[string][]time.Time
 	handshakes       int
 	handshakeIP      map[string]int
@@ -112,28 +120,53 @@ type Handler struct {
 	logger           *log.Logger
 }
 
+// sessionPeers holds the live connections of one session. Entries survive a
+// peer's own disconnect so teardown can still close the other side; teardown
+// is the only close point, and an entry that both sides left (dropPeer) is
+// removed once it holds no connection.
+type sessionPeers struct {
+	host     *peer
+	agent    *peer
+	hostGone bool
+}
+
+// peerRole tells which side of the session a peer is, so a broken copy can
+// report the side that actually dropped.
+type peerRole uint8
+
+const (
+	peerHost peerRole = iota
+	peerAgent
+)
+
 // peer is one live WebSocket connection (host or agent). Its Dispatch is the
 // only reader; control frames come from Control() and SSH bytes from
 // Stream().
 type peer struct {
-	id       string
-	fc       proto.FrameConn
-	dispatch *proto.Dispatch
+	id        string
+	role      peerRole
+	fc        proto.FrameConn
+	dispatch  *proto.Dispatch
+	closeOnce sync.Once
 }
 
-func newPeer(id string, fc proto.FrameConn, dispatch *proto.Dispatch) *peer {
-	return &peer{id: id, fc: fc, dispatch: dispatch}
+func newPeer(id string, role peerRole, fc proto.FrameConn, dispatch *proto.Dispatch) *peer {
+	return &peer{id: id, role: role, fc: fc, dispatch: dispatch}
 }
 
 func (p *peer) stream() net.Conn { return p.dispatch.Stream() }
 
 // close tells the peer why the session ended and then shuts the stream down.
+// The first reason wins; later calls are no-ops so a peer that dropped on its
+// own never overwrites the reason recorded for the session.
 func (p *peer) close(reason string) {
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	raw, _ := json.Marshal(closeInfo{Reason: reason})
-	_ = p.dispatch.SendControlSync(ctx, proto.Frame{Type: proto.FrameClose, JSON: raw})
-	cancel()
-	_ = p.dispatch.Close()
+	p.closeOnce.Do(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		raw, _ := json.Marshal(closeInfo{Reason: reason})
+		_ = p.dispatch.SendControlSync(ctx, proto.Frame{Type: proto.FrameClose, JSON: raw})
+		cancel()
+		_ = p.dispatch.Close()
+	})
 }
 
 type hostHello struct {
@@ -166,15 +199,39 @@ type pubkeyPayload struct {
 }
 
 type ackPayload struct {
+	Kind  string `json:"kind,omitempty"`
 	ID    uint64 `json:"id"`
 	Phase string `json:"phase,omitempty"`
 }
 
-type cmdAuditPayload struct {
-	Phase string `json:"phase"`
-	ID    uint64 `json:"id"`
-	Text  string `json:"text,omitempty"`
-	Exit  int    `json:"exit,omitempty"`
+// auditKinds are the two record families carried by frame type FrameCmd.
+const (
+	auditKindCommand = "command"
+	auditKindFile    = "file"
+)
+
+// auditPayload is one host audit report. Command frames carry text/exit;
+// file frames carry dir/path/bytes/sha256/status. A frame without a kind is a
+// command for backward compatibility.
+type auditPayload struct {
+	Kind          string `json:"kind,omitempty"`
+	Phase         string `json:"phase"`
+	ID            uint64 `json:"id"`
+	Dir           string `json:"dir,omitempty"`
+	Path          string `json:"path,omitempty"`
+	Text          string `json:"text,omitempty"`
+	TextSHA256    string `json:"text_sha256,omitempty"`
+	Exit          int    `json:"exit,omitempty"`
+	Bytes         int64  `json:"bytes,omitempty"`
+	SHA256        string `json:"sha256,omitempty"`
+	SHA256Skipped string `json:"sha256_skipped,omitempty"`
+	Status        string `json:"status,omitempty"`
+}
+
+// pendingKey identifies an in-flight audit record within a session.
+type pendingKey struct {
+	kind string
+	id   uint64
 }
 
 type closeInfo struct {
@@ -204,9 +261,13 @@ func (h *Handler) handleHost(w http.ResponseWriter, r *http.Request) {
 	fc := proto.NewFrameConn(ws)
 	runCtx, cancel := context.WithCancel(context.Background())
 	dispatch := proto.NewDispatch(fc)
-	p := newPeer("", fc, dispatch)
+	p := newPeer("", peerHost, fc, dispatch)
 	defer cancel()
-	defer p.close("host-closed")
+	// Every exit path closes the peer. Until the session exists the generic
+	// reason is the only one there is; afterwards closeOnExit uses the close
+	// reason recorded for the session so the wire and the record agree.
+	var sessionID string
+	defer func() { h.closeOnExit(sessionID, "host-closed", p) }()
 
 	hsCtx, cancelHS := context.WithTimeout(runCtx, h.cfg.HandshakeTimeout)
 	f, err := dispatch.ReadControl(hsCtx)
@@ -238,10 +299,11 @@ func (h *Handler) handleHost(w http.ResponseWriter, r *http.Request) {
 	}
 	release()
 	p.id = sess.ID
-
-	h.mu.Lock()
-	h.hosts[sess.ID] = p
-	h.mu.Unlock()
+	sessionID = sess.ID
+	if !h.addPeer(sess.ID, p) {
+		return
+	}
+	defer h.dropPeer(sess.ID, p)
 	if err := h.st.SetHostConnected(sess.ID, true); err != nil {
 		h.finishSession(sess.ID)
 		return
@@ -252,7 +314,7 @@ func (h *Handler) handleHost(w http.ResponseWriter, r *http.Request) {
 	err = dispatch.SendControl(writeCtx, proto.Frame{Type: proto.FrameRegistered, JSON: regRaw})
 	cancelWrite()
 	if err != nil {
-		h.hostGone(sess.ID, p)
+		h.hostGone(sess.ID)
 		return
 	}
 
@@ -261,14 +323,14 @@ func (h *Handler) handleHost(w http.ResponseWriter, r *http.Request) {
 	for {
 		f, err := dispatch.ReadControl(runCtx)
 		if err != nil {
-			h.hostGone(sess.ID, p)
+			h.hostGone(sess.ID)
 			return
 		}
 		switch f.Type {
 		case proto.FrameCmd:
 			h.handleAuditFrame(sess.ID, p, runCtx, f.JSON)
 		case proto.FrameClose:
-			h.hostGone(sess.ID, p)
+			h.hostGone(sess.ID)
 			return
 		}
 	}
@@ -294,9 +356,12 @@ func (h *Handler) handleAgent(w http.ResponseWriter, r *http.Request) {
 	fc := proto.NewFrameConn(ws)
 	runCtx, cancel := context.WithCancel(context.Background())
 	dispatch := proto.NewDispatch(fc)
-	p := newPeer("", fc, dispatch)
+	p := newPeer("", peerAgent, fc, dispatch)
 	defer cancel()
-	defer p.close("agent-closed")
+	// See handleHost: the generic reason is only for connections that never
+	// reached a session; afterwards the session record decides.
+	var sessionID string
+	defer func() { h.closeOnExit(sessionID, "agent-closed", p) }()
 
 	hsCtx, cancelHS := context.WithTimeout(runCtx, h.cfg.HandshakeTimeout)
 	f, err := dispatch.ReadControl(hsCtx)
@@ -324,10 +389,11 @@ func (h *Handler) handleAgent(w http.ResponseWriter, r *http.Request) {
 	release()
 	h.clearAuthFailures(ip)
 	p.id = sess.ID
-
-	h.mu.Lock()
-	h.agents[sess.ID] = p
-	h.mu.Unlock()
+	sessionID = sess.ID
+	if !h.addPeer(sess.ID, p) {
+		return
+	}
+	defer h.dropPeer(sess.ID, p)
 
 	readyRaw, _ := json.Marshal(readyPayload{
 		SessionID:  sess.ID,
@@ -338,26 +404,24 @@ func (h *Handler) handleAgent(w http.ResponseWriter, r *http.Request) {
 	err = dispatch.SendControl(writeCtx, proto.Frame{Type: proto.FrameReady, JSON: readyRaw})
 	cancelWrite()
 	if err != nil {
-		h.agentGone(sess.ID, p)
+		h.agentGone(sess.ID)
 		return
 	}
 
-	h.mu.Lock()
-	host := h.hosts[sess.ID]
-	h.mu.Unlock()
+	host := h.liveHost(sess.ID)
 	pubRaw, _ := json.Marshal(pubkeyPayload{
 		Pubkey:   hello.Pubkey,
 		Deadline: sess.Deadline.UTC().Format(time.RFC3339),
 	})
 	if host != nil {
 		if err := writePeer(runCtx, host, proto.Frame{Type: proto.FrameAgentPubkey, JSON: pubRaw}); err != nil {
-			h.hostGone(sess.ID, host)
+			h.hostGone(sess.ID)
 			return
 		}
 	}
 
 	if host == nil {
-		h.agentGone(sess.ID, p)
+		h.agentGone(sess.ID)
 		return
 	}
 	go h.bridge(sess.ID, host, p)
@@ -366,80 +430,223 @@ func (h *Handler) handleAgent(w http.ResponseWriter, r *http.Request) {
 	for {
 		f, err := dispatch.ReadControl(runCtx)
 		if err != nil {
-			h.agentGone(sess.ID, p)
+			h.agentGone(sess.ID)
 			return
 		}
-		if f.Type == proto.FrameClose {
-			h.agentGone(sess.ID, p)
+		switch f.Type {
+		case proto.FrameBye:
+			// An orderly agent shutdown names the close reason; teardown still
+			// removes both peers immediately.
+			_ = h.st.Close(sess.ID, "agent-quit")
+			return
+		case proto.FrameClose:
+			h.agentGone(sess.ID)
 			return
 		}
 	}
 }
 
 // handleAuditFrame implements the relay side of the two-phase audit: a start
-// record is written durably before the host receives its ack.
+// record is written durably before the host receives its ack. Command frames
+// and file transfer frames share the path but keep separate id spaces.
 func (h *Handler) handleAuditFrame(sessionID string, p *peer, ctx context.Context, raw json.RawMessage) {
-	var cmd cmdAuditPayload
-	if err := json.Unmarshal(raw, &cmd); err != nil {
+	var rec auditPayload
+	if err := json.Unmarshal(raw, &rec); err != nil {
 		return
 	}
-	switch cmd.Phase {
+	kind := rec.Kind
+	if kind == "" {
+		kind = auditKindCommand
+	}
+	if kind != auditKindCommand && kind != auditKindFile {
+		return
+	}
+	switch rec.Phase {
 	case "start":
-		if h.cfg.Audit != nil {
-			if err := h.cfg.Audit.RecordCommandStart(sessionID, raw); err != nil {
-				h.logger.Printf("relay: audit start failed for session %s: %v", Fingerprint(sessionID), err)
-				reason, _ := json.Marshal(map[string]string{"reason": "audit-unavailable"})
-				_ = writePeer(ctx, p, proto.Frame{Type: proto.FrameCmdError, JSON: reason})
-				return
-			}
+		closed, err := h.beginAuditRecord(sessionID, kind, rec.ID, raw)
+		if err != nil {
+			h.logger.Printf("relay: audit start failed for session %s kind %s: %v", Fingerprint(sessionID), kind, err)
+			h.refuseAudit(p, ctx)
+			return
 		}
-		h.mu.Lock()
-		if h.pending[sessionID] == nil {
-			h.pending[sessionID] = make(map[uint64]struct{})
+		if closed {
+			return
 		}
-		h.pending[sessionID][cmd.ID] = struct{}{}
-		h.mu.Unlock()
-		ackRaw, _ := json.Marshal(ackPayload{ID: cmd.ID, Phase: "start"})
-		_ = writePeer(ctx, p, proto.Frame{Type: proto.FrameAck, JSON: ackRaw})
+		if err := h.ackAudit(p, ctx, kind, rec.ID, "start"); err != nil {
+			h.logger.Printf("relay: audit start ack failed for session %s kind %s id %d: %v", Fingerprint(sessionID), kind, rec.ID, err)
+		}
 	case "result":
-		if h.cfg.Audit != nil {
-			if err := h.cfg.Audit.RecordCommandResult(sessionID, raw); err != nil {
-				h.logger.Printf("relay: audit result failed for session %s: %v", Fingerprint(sessionID), err)
-				reason, _ := json.Marshal(map[string]string{"reason": "audit-unavailable"})
-				_ = writePeer(ctx, p, proto.Frame{Type: proto.FrameCmdError, JSON: reason})
-				return
-			}
+		if err := h.finishAuditRecord(sessionID, kind, rec.ID, raw); err != nil {
+			h.logger.Printf("relay: audit result failed for session %s kind %s: %v", Fingerprint(sessionID), kind, err)
+			h.refuseAudit(p, ctx)
+			return
 		}
-		h.mu.Lock()
-		if m := h.pending[sessionID]; m != nil {
-			delete(m, cmd.ID)
+		if err := h.ackAudit(p, ctx, kind, rec.ID, "result"); err != nil {
+			h.logger.Printf("relay: audit result ack failed for session %s kind %s id %d: %v", Fingerprint(sessionID), kind, rec.ID, err)
 		}
-		h.mu.Unlock()
-		ackRaw, _ := json.Marshal(ackPayload{ID: cmd.ID, Phase: "result"})
-		_ = writePeer(ctx, p, proto.Frame{Type: proto.FrameAck, JSON: ackRaw})
 	}
 }
 
-// finishSession records interrupted commands as unknown and drops pending
-// bookkeeping. Safe to call more than once.
-func (h *Handler) finishSession(sessionID string) {
+type auditPhase int
+
+const (
+	auditStart auditPhase = iota
+	auditResult
+)
+
+// persistAudit writes one record through the configured sink. It has no
+// internal locking; callers hold auditMu when ordering against finishSession
+// matters.
+func (h *Handler) persistAudit(phase auditPhase, kind, sessionID string, raw json.RawMessage) error {
+	if h.cfg.Audit == nil {
+		return nil
+	}
+	switch {
+	case kind == auditKindFile && phase == auditStart:
+		return h.cfg.Audit.RecordFileStart(sessionID, raw)
+	case kind == auditKindFile:
+		return h.cfg.Audit.RecordFileResult(sessionID, raw)
+	case phase == auditStart:
+		return h.cfg.Audit.RecordCommandStart(sessionID, raw)
+	default:
+		return h.cfg.Audit.RecordCommandResult(sessionID, raw)
+	}
+}
+
+// Per-session caps on started-but-unfinished records, so a misbehaving host
+// cannot grow relay bookkeeping without bound. The host enforces the same
+// open-transfer cap before it sends a start, and commands execute serially, so
+// a compliant session never reaches either limit.
+const (
+	maxPendingFilesPerSession    = 64
+	maxPendingCommandsPerSession = 8
+)
+
+// errTooManyPendingRecords refuses a start record once the session has the
+// maximum number of unfinished records.
+var errTooManyPendingRecords = errors.New("在途审计记录过多")
+
+// beginAuditRecord persists a start record and tracks the pending id as one
+// step under auditMu. If the session ended before the record became durable,
+// the start is immediately followed by an unknown result and no ack is sent.
+func (h *Handler) beginAuditRecord(sessionID, kind string, id uint64, raw json.RawMessage) (closed bool, err error) {
+	h.auditMu.Lock()
 	h.mu.Lock()
-	ids := h.pending[sessionID]
+	pending := 0
+	for key := range h.pending[sessionID] {
+		if key.kind == kind {
+			pending++
+		}
+	}
+	h.mu.Unlock()
+	limit := maxPendingCommandsPerSession
+	if kind == auditKindFile {
+		limit = maxPendingFilesPerSession
+	}
+	if pending >= limit {
+		h.auditMu.Unlock()
+		return false, errTooManyPendingRecords
+	}
+	if err := h.persistAudit(auditStart, kind, sessionID, raw); err != nil {
+		h.auditMu.Unlock()
+		return false, err
+	}
+	closed = h.sessionClosed(sessionID)
+	if !closed {
+		h.trackPending(sessionID, kind, id, true)
+	}
+	h.auditMu.Unlock()
+	if closed {
+		h.recordUnknown(kind, sessionID, id)
+	}
+	return closed, nil
+}
+
+// finishAuditRecord persists a result and clears the pending id under the
+// same lock. A failed write keeps the pending entry so the close sweep still
+// records it as unknown.
+func (h *Handler) finishAuditRecord(sessionID, kind string, id uint64, raw json.RawMessage) error {
+	h.auditMu.Lock()
+	defer h.auditMu.Unlock()
+	if err := h.persistAudit(auditResult, kind, sessionID, raw); err != nil {
+		return err
+	}
+	h.trackPending(sessionID, kind, id, false)
+	return nil
+}
+
+// sessionClosed reports whether the store has already closed the session.
+func (h *Handler) sessionClosed(sessionID string) bool {
+	sess, ok := h.st.Get(sessionID)
+	return !ok || sess.State == StateClosed
+}
+
+func (h *Handler) trackPending(sessionID, kind string, id uint64, add bool) {
+	key := pendingKey{kind, id}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if add {
+		if h.pending[sessionID] == nil {
+			h.pending[sessionID] = make(map[pendingKey]struct{})
+		}
+		h.pending[sessionID][key] = struct{}{}
+		return
+	}
+	if m := h.pending[sessionID]; m != nil {
+		delete(m, key)
+	}
+}
+
+func (h *Handler) recordUnknown(kind, sessionID string, id uint64) {
+	if h.cfg.Audit == nil {
+		return
+	}
+	var err error
+	if kind == auditKindFile {
+		err = h.cfg.Audit.RecordFileUnknown(sessionID, id)
+	} else {
+		err = h.cfg.Audit.RecordCommandUnknown(sessionID, id)
+	}
+	if err != nil {
+		h.logger.Printf("relay: audit unknown record failed for session %s: %v", Fingerprint(sessionID), err)
+	}
+}
+
+// ackAudit reports a failed ack write so a full urgent send queue (which ends
+// the connection) is visible in the relay log instead of looking like a
+// silent disconnect. Audit frames are handled serially per session, so at most
+// one ack per session is in flight; the overflow that closes a peer comes from
+// stream or teardown traffic, and the close reason names it.
+func (h *Handler) ackAudit(p *peer, ctx context.Context, kind string, id uint64, phase string) error {
+	ackRaw, _ := json.Marshal(ackPayload{Kind: kind, ID: id, Phase: phase})
+	return writePeer(ctx, p, proto.Frame{Type: proto.FrameAck, JSON: ackRaw})
+}
+
+func (h *Handler) refuseAudit(p *peer, ctx context.Context) {
+	reason, _ := json.Marshal(map[string]string{"reason": "audit-unavailable"})
+	_ = writePeer(ctx, p, proto.Frame{Type: proto.FrameCmdError, JSON: reason})
+}
+
+// finishSession records interrupted commands and file transfers as unknown
+// and drops pending bookkeeping. The snapshot is taken under auditMu so a
+// record that was durable before the close is always included. Safe to call
+// more than once.
+func (h *Handler) finishSession(sessionID string) {
+	h.auditMu.Lock()
+	h.mu.Lock()
+	keys := h.pending[sessionID]
 	delete(h.pending, sessionID)
 	h.mu.Unlock()
-	if h.cfg.Audit != nil {
-		for id := range ids {
-			if err := h.cfg.Audit.RecordCommandUnknown(sessionID, id); err != nil {
-				h.logger.Printf("relay: audit unknown record failed for session %s: %v", Fingerprint(sessionID), err)
-			}
-		}
+	h.auditMu.Unlock()
+	for key := range keys {
+		h.recordUnknown(key.kind, sessionID, key.id)
 	}
 }
 
-func (h *Handler) hostGone(sessionID string, p *peer) {
+func (h *Handler) hostGone(sessionID string) {
 	h.mu.Lock()
-	if h.hosts[sessionID] == p {
-		delete(h.hosts, sessionID)
+	if sp := h.peers[sessionID]; sp != nil {
+		sp.hostGone = true
 	}
 	h.mu.Unlock()
 	_ = h.st.SetHostConnected(sessionID, false)
@@ -447,32 +654,138 @@ func (h *Handler) hostGone(sessionID string, p *peer) {
 	_ = h.st.Close(sessionID, "host-lost")
 }
 
-func (h *Handler) agentGone(sessionID string, p *peer) {
-	h.mu.Lock()
-	if h.agents[sessionID] == p {
-		delete(h.agents, sessionID)
-	}
-	h.mu.Unlock()
+func (h *Handler) agentGone(sessionID string) {
 	h.finishSession(sessionID)
 	_ = h.st.Close(sessionID, "agent-lost")
 }
 
+// addPeer records a live connection for the session and reports whether the
+// session was still open. The entry is kept until teardown so a later close
+// still reaches both sides.
+//
+// A connection that arrives after the session closed is not retained: the
+// close notification may have fanned out already, so nothing would ever close
+// it. It is closed here with the recorded session reason instead.
+//
+// Replacing another connection of the same role is a protocol violation
+// (sessions have one host and one agent); the old connection is closed rather
+// than left live and unreachable.
+func (h *Handler) addPeer(sessionID string, p *peer) bool {
+	h.mu.Lock()
+	sp := h.peers[sessionID]
+	if sp == nil {
+		sp = &sessionPeers{}
+		h.peers[sessionID] = sp
+	}
+	var replaced *peer
+	if p.role == peerHost {
+		replaced = sp.host
+		sp.host = p
+	} else {
+		replaced = sp.agent
+		sp.agent = p
+	}
+	if replaced == p {
+		replaced = nil
+	}
+	h.mu.Unlock()
+	if replaced != nil {
+		replaced.close("replaced")
+	}
+
+	sess, ok := h.st.Get(sessionID)
+	if ok && sess.State != StateClosed {
+		return true
+	}
+	h.dropPeer(sessionID, p)
+	reason := "session-closed"
+	if ok && sess.CloseReason != "" {
+		reason = sess.CloseReason
+	}
+	p.close(reason)
+	return false
+}
+
+// dropPeer forgets one connection without closing anything; it runs when the
+// owning handler returns so a session that never reaches Close cannot leave
+// the peer behind.
+func (h *Handler) dropPeer(sessionID string, p *peer) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	sp := h.peers[sessionID]
+	if sp == nil {
+		return
+	}
+	if sp.host == p {
+		sp.host = nil
+	}
+	if sp.agent == p {
+		sp.agent = nil
+	}
+	if sp.host == nil && sp.agent == nil {
+		delete(h.peers, sessionID)
+	}
+}
+
+// closeOnExit closes a peer when its handler returns. The session record is
+// authoritative: if the session already closed (the other side dropped, the
+// bridge failed, or the store expired it) the peer must see that reason on the
+// wire instead of the handler's generic fallback. The fallback is only for
+// connections that never joined a session.
+func (h *Handler) closeOnExit(sessionID, fallback string, p *peer) {
+	if sessionID != "" {
+		if sess, ok := h.st.Get(sessionID); ok && sess.State == StateClosed && sess.CloseReason != "" {
+			p.close(sess.CloseReason)
+			return
+		}
+	}
+	p.close(fallback)
+}
+
+// liveHost reports the host connection of a session, or nil once the host has
+// dropped.
+func (h *Handler) liveHost(sessionID string) *peer {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if sp := h.peers[sessionID]; sp != nil && !sp.hostGone {
+		return sp.host
+	}
+	return nil
+}
+
 // teardown is the store close subscriber: it closes both peers with the
-// session's close reason and records interrupted commands as unknown.
+// session's close reason and records interrupted commands as unknown. The
+// peers are taken out of the map only here, after the close, so a peer that
+// reported its own disconnect first cannot hide the other side.
+//
+// teardown waits for both closes because callers rely on it being settled,
+// such as shutdown draining the store's close subscribers before the audit
+// file closes. The closes run concurrently so the budget stays at one peer:
+// peer.close allows 2s for the close frame plus Dispatch.Close's 2s reader and
+// 2s writer waits, roughly 6s per peer.
 func (h *Handler) teardown(sessionID, reason string) {
 	h.mu.Lock()
-	host := h.hosts[sessionID]
-	agent := h.agents[sessionID]
-	delete(h.hosts, sessionID)
-	delete(h.agents, sessionID)
+	sp := h.peers[sessionID]
+	delete(h.peers, sessionID)
 	h.mu.Unlock()
+
+	var wg sync.WaitGroup
+	closePeer := func(p *peer) {
+		if p == nil {
+			return
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			p.close(reason)
+		}()
+	}
+	if sp != nil {
+		closePeer(sp.host)
+		closePeer(sp.agent)
+	}
 	h.finishSession(sessionID)
-	if host != nil {
-		host.close(reason)
-	}
-	if agent != nil {
-		agent.close(reason)
-	}
+	wg.Wait()
 }
 
 // heartbeat sends an application-level ping every 30 seconds so idle

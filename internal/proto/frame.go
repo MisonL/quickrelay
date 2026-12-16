@@ -24,6 +24,9 @@ const (
 	FrameCmdError    = "cmd-error"
 	FrameClose       = "close"
 	FramePing        = "ping"
+	// FrameBye marks an orderly agent exit so the relay records the session
+	// close reason as agent-quit instead of agent-lost.
+	FrameBye = "bye"
 )
 
 // FrameData is the implicit type reported for binary (byte stream) frames.

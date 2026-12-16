@@ -68,6 +68,9 @@ func main() {
 		OnSessionEvent: audit.OnSessionEvent,
 	})
 	audit.SetStore(st)
+	// The store's janitor also drives the audit retention sweep, so per-session
+	// command and transfer tables stop growing with closed sessions.
+	st.AddJanitor(audit.Reclaim)
 	defer st.Stop()
 	defer audit.Close()
 
@@ -106,9 +109,51 @@ func main() {
 	}()
 
 	<-ctx.Done()
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	shutdown(context.Background(), server, st, "relay-shutdown")
+}
+
+// shutdown settles live sessions before the HTTP server stops: every open
+// session is closed with the shutdown reason, which makes the relay record
+// unfinished commands and transfers as unknown and closes both peers. Without
+// this, a SIGTERM would leave "running" records for the next process to guess
+// about. The store stays readable until Stop.
+func shutdown(ctx context.Context, server *http.Server, st *relay.Store, reason string) {
+	// First sweep: closing peers first lets Shutdown finish instead of
+	// waiting out its deadline on long-lived WebSocket handlers. This is
+	// where the peer-close budget is spent, and the 5s deadline below does
+	// not cover it: each session's teardown closes host and agent
+	// concurrently, and each peer close allows 2s for the close frame plus
+	// Dispatch.Close's 2s reader and 2s writer waits (about 6s). The sweep
+	// also waits for the store's asynchronous teardown subscribers, so their
+	// unknown records are durable before the audit file is closed by main.
+	closeSessions(st, reason)
+	// Stop the janitor before the final sweep: a lazily reaped session would
+	// otherwise spawn a close subscriber after the last wait.
+	st.Stop()
+	// The 5s deadline bounds only the HTTP server's wait for handler
+	// goroutines. Every known peer is already closed, so a handler only needs
+	// to notice the closed stream; it does not cover either sweep.
+	shutdownCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	_ = server.Shutdown(shutdownCtx)
+	// A host may have re-registered between the first sweep and the listener
+	// closing; sweep again so nothing is left running for the next process.
+	// Its teardown gets the same peer-close budget as the first sweep, again
+	// outside the 5s deadline.
+	closeSessions(st, reason)
+}
+
+// closeSessions closes every session that is not already closed and waits for
+// each close's teardown to finish. Closing is idempotent, so already-closed
+// sessions are skipped but harmless.
+func closeSessions(st *relay.Store, reason string) {
+	for _, sess := range st.All() {
+		if sess.State == relay.StateClosed {
+			continue
+		}
+		_ = st.Close(sess.ID, reason)
+	}
+	st.WaitCloseSubscribers()
 }
 
 func envOr(key, fallback string) string {

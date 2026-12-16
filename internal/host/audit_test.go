@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"sync"
 	"testing"
 	"time"
@@ -94,7 +95,7 @@ func TestAuditGateWaitsForAckBeforeExecution(t *testing.T) {
 		}
 	}
 	resultDone := make(chan bool, 1)
-	go func() { resultDone <- gate.result(7, 0) }()
+	go func() { resultDone <- gate.result(context.Background(), 7, 0) }()
 	deadline = time.Now().Add(time.Second)
 	for len(fc.snapshot()) < 2 && time.Now().Before(deadline) {
 		time.Sleep(time.Millisecond)
@@ -171,7 +172,7 @@ func TestAuditResultRetriesOnce(t *testing.T) {
 	gate := newAuditGate(conn, time.Second)
 
 	done := make(chan bool, 1)
-	go func() { done <- gate.result(9, 4) }()
+	go func() { done <- gate.result(context.Background(), 9, 4) }()
 	deadline := time.Now().Add(time.Second)
 	for len(fc.snapshot()) == 0 && time.Now().Before(deadline) {
 		time.Sleep(time.Millisecond)
@@ -272,7 +273,7 @@ func TestAuditResultBackpressure(t *testing.T) {
 	}
 
 	resultDone := make(chan bool, 1)
-	go func() { resultDone <- gate.result(1, 0) }()
+	go func() { resultDone <- gate.result(context.Background(), 1, 0) }()
 	deadline = time.Now().Add(time.Second)
 	for len(fc.snapshot()) < 2 && time.Now().Before(deadline) {
 		time.Sleep(time.Millisecond)
@@ -301,7 +302,7 @@ func TestAuditResultWriteFailurePauses(t *testing.T) {
 	fc.failWrites = 2 // both result write attempts fail
 	gate := newAuditGate(conn, time.Second)
 
-	if gate.result(9, 0) {
+	if gate.result(context.Background(), 9, 0) {
 		t.Fatal("result reported success although every write failed")
 	}
 	if !gate.paused || !gate.hardPaused {
@@ -338,7 +339,7 @@ func TestAuditGateSurfacesTimeouts(t *testing.T) {
 		notices = append(notices, reason)
 		mu.Unlock()
 	}
-	if gate2.result(2, 0) {
+	if gate2.result(context.Background(), 2, 0) {
 		t.Fatal("result succeeded without a relay ack")
 	}
 	mu.Lock()
@@ -347,4 +348,275 @@ func TestAuditGateSurfacesTimeouts(t *testing.T) {
 	if got < 2 {
 		t.Fatal("result ack timeout produced no hard-pause notice")
 	}
+}
+
+type fileBegin struct {
+	id  uint64
+	err error
+}
+
+func TestAuditFileGateWaitsForAck(t *testing.T) {
+	conn, fc := newAuditTestConn()
+	gate := newAuditGate(conn, time.Second)
+
+	begun := make(chan fileBegin, 1)
+	go func() {
+		id, err := gate.BeginFile(context.Background(), "push", "/srv/data.bin")
+		begun <- fileBegin{id: id, err: err}
+	}()
+	deadline := time.Now().Add(time.Second)
+	for len(fc.snapshot()) == 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	frames := fc.snapshot()
+	if len(frames) != 1 || frames[0].Type != proto.FrameCmd {
+		t.Fatalf("file start frame not sent: %+v", frames)
+	}
+	start := decodeAudit(t, frames[0])
+	if start.Kind != auditKindFile || start.Phase != "start" || start.ID == 0 || start.Dir != "push" || start.Path != "/srv/data.bin" {
+		t.Fatalf("file start frame = %+v", start)
+	}
+	if start.Text != "" || start.Bytes != 0 {
+		t.Fatalf("file start frame carries command fields: %+v", start)
+	}
+	select {
+	case res := <-begun:
+		t.Fatalf("BeginFile returned %+v before the relay ack", res)
+	case <-time.After(30 * time.Millisecond):
+	}
+	gate.ack(auditKindFile, start.ID, "start")
+	res := <-begun
+	if res.err != nil || res.id != start.ID {
+		t.Fatalf("BeginFile = %+v after ack, want id %d and no error", res, start.ID)
+	}
+
+	finished := make(chan bool, 1)
+	go func() {
+		finished <- gate.FinishFile(context.Background(), res.id, "push", "/srv/data.bin", 42, "abc123", "", "completed")
+	}()
+	deadline = time.Now().Add(time.Second)
+	for len(fc.snapshot()) < 2 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	frames = fc.snapshot()
+	if len(frames) != 2 {
+		t.Fatalf("frames after file result = %d, want 2", len(frames))
+	}
+	result := decodeAudit(t, frames[1])
+	if result.Kind != auditKindFile || result.Phase != "result" || result.ID != res.id ||
+		result.Bytes != 42 || result.SHA256 != "abc123" || result.Status != "completed" || result.Dir != "push" || result.Path != "/srv/data.bin" {
+		t.Fatalf("file result frame = %+v", result)
+	}
+	select {
+	case ok := <-finished:
+		t.Fatalf("FinishFile returned %v before the relay acked the result", ok)
+	default:
+	}
+	gate.ack(auditKindFile, res.id, "result")
+	if ok := <-finished; !ok {
+		t.Fatal("FinishFile reported failure after its ack")
+	}
+}
+
+func TestAuditFileGateNoAckPausesTransfersAndCommands(t *testing.T) {
+	conn, _ := newAuditTestConn()
+	gate := newAuditGate(conn, 30*time.Millisecond)
+	if id, err := gate.BeginFile(context.Background(), "pull", "/srv/blocked"); err == nil || id != 0 {
+		t.Fatalf("BeginFile = %d,%v without an ack, want refusal", id, err)
+	} else if !errors.Is(err, errAuditUnavailable) {
+		t.Fatalf("BeginFile error = %v, want errAuditUnavailable", err)
+	}
+	if !gate.paused {
+		t.Fatal("gate should pause after a file start ack timeout")
+	}
+	if _, err := gate.BeginFile(context.Background(), "pull", "/srv/again"); err == nil {
+		t.Fatal("paused gate admitted another file transfer")
+	}
+	if gate.begin(context.Background(), 1, "echo blocked") {
+		t.Fatal("paused gate admitted a command")
+	}
+	if gate.FinishFile(context.Background(), 1, "pull", "/srv/blocked", 0, "", "", "completed") {
+		t.Fatal("FinishFile succeeded without an ack")
+	}
+	if !gate.hardPaused {
+		t.Fatal("failed file result should hard-pause the gate")
+	}
+}
+
+func TestAuditGateDistinguishesBackpressureFromUnavailable(t *testing.T) {
+	conn, fc := newAuditTestConn()
+	gate := newAuditGate(conn, time.Second)
+
+	// Block a result to hold the gate in the "previous result unconfirmed"
+	// state, then both commands and transfers must name backpressure.
+	resultDone := make(chan bool, 1)
+	go func() { resultDone <- gate.result(context.Background(), 1, 0) }()
+	deadline := time.Now().Add(time.Second)
+	for len(fc.snapshot()) == 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if _, err := gate.BeginFile(context.Background(), "push", "/srv/x"); !errors.Is(err, errAuditBackpressure) {
+		t.Fatalf("BeginFile error = %v, want errAuditBackpressure", err)
+	}
+	if err := gate.startCommand(context.Background(), 2, "echo hi"); !errors.Is(err, errAuditBackpressure) {
+		t.Fatalf("startCommand error = %v, want errAuditBackpressure", err)
+	}
+	gate.ack(auditKindCommand, 1, "result")
+	if ok := <-resultDone; !ok {
+		t.Fatal("result was not acknowledged")
+	}
+
+	// A hard pause or failed ack is an outage, not backpressure.
+	conn2, _ := newAuditTestConn()
+	conn2.mu.Lock()
+	conn2.auditFail = true
+	conn2.mu.Unlock()
+	gate2 := newAuditGate(conn2, time.Second)
+	if _, err := gate2.BeginFile(context.Background(), "push", "/srv/x"); !errors.Is(err, errAuditUnavailable) {
+		t.Fatalf("BeginFile after audit failure error = %v, want errAuditUnavailable", err)
+	}
+}
+
+func TestAuditFileAckIsNotReleasedByCommandAck(t *testing.T) {
+	conn, fc := newAuditTestConn()
+	gate := newAuditGate(conn, time.Second)
+
+	finished := make(chan bool, 1)
+	go func() {
+		finished <- gate.FinishFile(context.Background(), 1, "push", "/srv/x", 3, "", "", "completed")
+	}()
+	deadline := time.Now().Add(time.Second)
+	for len(fc.snapshot()) == 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if len(fc.snapshot()) == 0 {
+		t.Fatal("file result frame was never sent")
+	}
+	// A command ack with the same numeric id must not release the file wait.
+	gate.Ack(1, "result")
+	select {
+	case ok := <-finished:
+		t.Fatalf("command ack released a file result wait: %v", ok)
+	case <-time.After(30 * time.Millisecond):
+	}
+	gate.ack(auditKindFile, 1, "result")
+	if ok := <-finished; !ok {
+		t.Fatal("file result was not acknowledged by its own ack")
+	}
+}
+
+// TestAuditResultReturnsPromptlyWhenSessionEnds checks that a result wait
+// gives up as soon as the session context ends instead of sitting out the
+// full ack timeout, so Serve can finish.
+func TestAuditResultReturnsPromptlyWhenSessionEnds(t *testing.T) {
+	conn, fc := newAuditTestConn()
+	gate := newAuditGate(conn, 30*time.Second)
+	ctx, cancel := context.WithCancel(context.Background())
+
+	done := make(chan bool, 1)
+	go func() { done <- gate.result(ctx, 3, 0) }()
+
+	deadline := time.Now().Add(time.Second)
+	for len(fc.snapshot()) == 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if len(fc.snapshot()) == 0 {
+		t.Fatal("result frame was not sent")
+	}
+	cancel()
+	select {
+	case ok := <-done:
+		if ok {
+			t.Fatal("result reported success without an ack")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("result waited for the ack timeout after the session context ended")
+	}
+}
+
+// TestAuditGateLimitsOpenFileTransfers pins the per-session cap that stops one
+// approved operator from exhausting audit bookkeeping and host file
+// descriptors.
+func TestAuditGateLimitsOpenFileTransfers(t *testing.T) {
+	old := MaxOpenFileTransfers
+	MaxOpenFileTransfers = 2
+	t.Cleanup(func() { MaxOpenFileTransfers = old })
+
+	conn, _ := newAuditTestConn()
+	gate := newAuditGate(conn, time.Second)
+	if !gate.acquireTransferSlot() || !gate.acquireTransferSlot() {
+		t.Fatal("slots under the limit were refused")
+	}
+	if gate.acquireTransferSlot() {
+		t.Fatal("a slot above the limit was granted")
+	}
+	if got := gate.openTransfers.Load(); got != 2 {
+		t.Fatalf("open transfers = %d, want 2 after the refused attempt", got)
+	}
+	gate.releaseTransferSlot()
+	if !gate.acquireTransferSlot() {
+		t.Fatal("released slot was not reusable")
+	}
+}
+
+// beginFileWithAck starts an audited transfer and acknowledges its start so
+// the test can drive the gate without a live relay.
+func beginFileWithAck(t *testing.T, gate *auditGate, fc *fakeFC, path string) uint64 {
+	t.Helper()
+	type result struct {
+		id  uint64
+		err error
+	}
+	done := make(chan result, 1)
+	go func() {
+		id, err := gate.BeginFile(context.Background(), "push", path)
+		done <- result{id, err}
+	}()
+	before := len(fc.snapshot())
+	deadline := time.Now().Add(time.Second)
+	for len(fc.snapshot()) == before && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	frames := fc.snapshot()
+	if len(frames) == before {
+		t.Fatal("file start frame was not sent")
+	}
+	start := decodeAudit(t, frames[len(frames)-1])
+	gate.ack(auditKindFile, start.ID, "start")
+	select {
+	case res := <-done:
+		if res.err != nil {
+			t.Fatalf("BeginFile: %v", res.err)
+		}
+		return res.id
+	case <-time.After(time.Second):
+		t.Fatal("BeginFile did not return after the ack")
+		return 0
+	}
+}
+
+// TestInterruptedTransfersReleaseOpenSlots covers dropped transfers: each one
+// releases its per-session slot, so repeated disconnects do not permanently
+// exhaust the open-transfer limit.
+func TestInterruptedTransfersReleaseOpenSlots(t *testing.T) {
+	old := MaxOpenFileTransfers
+	MaxOpenFileTransfers = 2
+	t.Cleanup(func() { MaxOpenFileTransfers = old })
+
+	conn, fc := newAuditTestConn()
+	gate := newAuditGate(conn, time.Second)
+
+	for i := 0; i < 2; i++ {
+		id := beginFileWithAck(t, gate, fc, fmt.Sprintf("/srv/drop-%d.bin", i))
+		tr := newFileTransfer(context.Background(), gate, "push", true, "/srv/remote", "/srv/local", id, nil, nil)
+		tr.TransferError(errors.New("connection dropped"))
+		if err := tr.Close(); err != nil {
+			t.Fatalf("Close interrupted transfer: %v", err)
+		}
+	}
+	if got := gate.openTransfers.Load(); got != 0 {
+		t.Fatalf("open transfers = %d, want 0 after two dropped transfers", got)
+	}
+	// A new transfer must fit again; with the leak it would exceed the limit.
+	_ = beginFileWithAck(t, gate, fc, "/srv/next.bin")
 }

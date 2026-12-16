@@ -2,8 +2,11 @@ package console
 
 import (
 	"encoding/json"
+	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/MisonL/quickrelay/internal/relay"
 )
@@ -50,5 +53,533 @@ func TestAuditRejectsDuplicatedCommandPairs(t *testing.T) {
 	}
 	if err := audit.RecordCommandResult("s1", resultPayload(t, 1, 3)); err == nil {
 		t.Fatal("conflicting result exit was accepted")
+	}
+}
+
+func fileStartPayload(t *testing.T, id uint64, dir, path string) json.RawMessage {
+	t.Helper()
+	raw, err := json.Marshal(map[string]any{"kind": "file", "phase": "start", "id": id, "dir": dir, "path": path})
+	if err != nil {
+		t.Fatalf("marshal file start: %v", err)
+	}
+	return raw
+}
+
+func fileResultPayload(t *testing.T, id uint64, dir, path string, bytes int64, sha, status string) json.RawMessage {
+	t.Helper()
+	raw, err := json.Marshal(map[string]any{
+		"kind": "file", "phase": "result", "id": id, "dir": dir, "path": path,
+		"bytes": bytes, "sha256": sha, "status": status,
+	})
+	if err != nil {
+		t.Fatalf("marshal file result: %v", err)
+	}
+	return raw
+}
+
+func TestAuditLogFileTransfers(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.jsonl")
+	audit, err := OpenAuditLog(path, nil)
+	if err != nil {
+		t.Fatalf("OpenAuditLog: %v", err)
+	}
+	defer audit.Close()
+
+	const sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	if err := audit.RecordFileStart("s1", fileStartPayload(t, 2, "push", "/srv/data.bin")); err != nil {
+		t.Fatalf("file start: %v", err)
+	}
+	if err := audit.RecordFileStart("s1", fileStartPayload(t, 2, "push", "/srv/data.bin")); err == nil {
+		t.Fatal("duplicate file start was accepted")
+	}
+	if err := audit.RecordFileResult("s1", fileResultPayload(t, 2, "push", "/srv/data.bin", 4096, sha, "completed")); err != nil {
+		t.Fatalf("file result: %v", err)
+	}
+	// An identical result replay is idempotent; a different outcome conflicts.
+	if err := audit.RecordFileResult("s1", fileResultPayload(t, 2, "push", "/srv/data.bin", 4096, sha, "completed")); err != nil {
+		t.Fatalf("identical file result replay: %v", err)
+	}
+	if err := audit.RecordFileResult("s1", fileResultPayload(t, 2, "push", "/srv/data.bin", 1, sha, "completed")); err == nil {
+		t.Fatal("conflicting file result bytes were accepted")
+	}
+	if err := audit.RecordFileUnknown("s1", 3); err != nil {
+		t.Fatalf("file unknown: %v", err)
+	}
+
+	files := audit.Files("s1")
+	if len(files) != 2 {
+		t.Fatalf("files = %+v, want 2 records", files)
+	}
+	first := files[0]
+	if first.ID != 2 || first.Dir != "push" || first.Path != "/srv/data.bin" || first.Bytes != 4096 || first.SHA256 != sha || first.Status != "completed" {
+		t.Fatalf("first file record = %+v", first)
+	}
+	if got := first.SHA256Short(); got != sha[:16] {
+		t.Fatalf("sha256 short = %q, want %q", got, sha[:16])
+	}
+	if second := files[1]; second.ID != 3 || second.Status != "unknown" {
+		t.Fatalf("unknown file record = %+v", second)
+	}
+
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read audit: %v", err)
+	}
+	for _, want := range []string{`"kind":"file-start"`, `"kind":"file-result"`, `"path":"/srv/data.bin"`, `"sha256":"` + sha + `"`} {
+		if !strings.Contains(string(raw), want) {
+			t.Fatalf("audit JSONL missing %q", want)
+		}
+	}
+
+	reopened, err := OpenAuditLog(path, nil)
+	if err != nil {
+		t.Fatalf("reopen audit: %v", err)
+	}
+	defer reopened.Close()
+	if files := reopened.Files("s1"); len(files) != 2 || files[0].SHA256 != sha {
+		t.Fatalf("reloaded file records = %+v", files)
+	}
+}
+
+func TestAuditLogFileTransferLargeFileSkippedHash(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.jsonl")
+	audit, err := OpenAuditLog(path, nil)
+	if err != nil {
+		t.Fatalf("OpenAuditLog: %v", err)
+	}
+	defer audit.Close()
+
+	if err := audit.RecordFileStart("s1", fileStartPayload(t, 1, "pull", "/srv/big.img")); err != nil {
+		t.Fatalf("file start: %v", err)
+	}
+	raw, _ := json.Marshal(map[string]any{
+		"kind": "file", "phase": "result", "id": 1, "dir": "pull", "path": "/srv/big.img",
+		"bytes": int64(512 << 20), "sha256_skipped": "超过 256 MiB", "status": "completed",
+	})
+	if err := audit.RecordFileResult("s1", raw); err != nil {
+		t.Fatalf("file result: %v", err)
+	}
+	files := audit.Files("s1")
+	if len(files) != 1 || files[0].SHA256Skipped != "超过 256 MiB" || files[0].Status != "completed" {
+		t.Fatalf("file record = %+v", files)
+	}
+	if got := files[0].SHA256Short(); !strings.Contains(got, "未计算") || !strings.Contains(got, "256 MiB") {
+		t.Fatalf("sha256 short for skipped hash = %q", got)
+	}
+}
+
+func TestAuditLogZeroByteResultAndUnknownLine(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.jsonl")
+	audit, err := OpenAuditLog(path, nil)
+	if err != nil {
+		t.Fatalf("OpenAuditLog: %v", err)
+	}
+	defer audit.Close()
+
+	// An empty file's successful result must still carry a bytes field.
+	if err := audit.RecordFileStart("s1", fileStartPayload(t, 1, "push", "/srv/empty.bin")); err != nil {
+		t.Fatalf("file start: %v", err)
+	}
+	if err := audit.RecordFileResult("s1", fileResultPayload(t, 1, "push", "/srv/empty.bin", 0, "", "completed")); err != nil {
+		t.Fatalf("file result: %v", err)
+	}
+	if err := audit.RecordFileStart("s1", fileStartPayload(t, 2, "pull", "/srv/interrupted.bin")); err != nil {
+		t.Fatalf("file start: %v", err)
+	}
+	if err := audit.RecordFileUnknown("s1", 2); err != nil {
+		t.Fatalf("file unknown: %v", err)
+	}
+
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read audit: %v", err)
+	}
+	var zeroLine, unknownLine map[string]any
+	for _, line := range strings.Split(string(raw), "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		var rec map[string]any
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			t.Fatalf("decode line: %v", err)
+		}
+		if rec["kind"] != "file-result" {
+			continue
+		}
+		switch rec["id"] {
+		case float64(1):
+			zeroLine = rec
+		case float64(2):
+			unknownLine = rec
+		}
+	}
+	if zeroLine == nil {
+		t.Fatal("zero-byte result line missing")
+	}
+	if bytes, ok := zeroLine["bytes"]; !ok || bytes != float64(0) {
+		t.Fatalf("zero-byte result bytes = %v (present %v), want an explicit 0", bytes, ok)
+	}
+	if zeroLine["status"] != "completed" {
+		t.Fatalf("zero-byte result status = %v", zeroLine["status"])
+	}
+	if unknownLine == nil {
+		t.Fatal("unknown result line missing")
+	}
+	if unknownLine["status"] != "unknown" || unknownLine["dir"] != "pull" || unknownLine["path"] != "/srv/interrupted.bin" {
+		t.Fatalf("unknown result line = %v, want dir/path copied from the start", unknownLine)
+	}
+}
+
+func TestAuditLogFileStartReplayWritesNoSecondLine(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.jsonl")
+	audit, err := OpenAuditLog(path, nil)
+	if err != nil {
+		t.Fatalf("OpenAuditLog: %v", err)
+	}
+	defer audit.Close()
+
+	if err := audit.RecordFileStart("s1", fileStartPayload(t, 1, "push", "/srv/x")); err != nil {
+		t.Fatalf("file start: %v", err)
+	}
+	if err := audit.RecordFileStart("s1", fileStartPayload(t, 1, "push", "/srv/x")); err == nil {
+		t.Fatal("duplicate file start was accepted")
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read audit: %v", err)
+	}
+	if n := strings.Count(string(raw), `"kind":"file-start"`); n != 1 {
+		t.Fatalf("file-start lines = %d, want 1", n)
+	}
+}
+
+func TestFileRecordLabels(t *testing.T) {
+	unknown := FileRecord{Dir: "pull", Status: "unknown"}
+	if got := unknown.BytesLabel(); got != "-" {
+		t.Fatalf("unknown bytes label = %q, want -", got)
+	}
+	if got := unknown.SHA256Short(); got != "-" {
+		t.Fatalf("unknown sha label = %q, want -", got)
+	}
+	if got := unknown.StatusLabel(); got != "结果未知" {
+		t.Fatalf("unknown status label = %q", got)
+	}
+	empty := FileRecord{Dir: "push", Status: "completed", BytesSet: true}
+	if got := empty.BytesLabel(); got != "0" {
+		t.Fatalf("zero-byte label = %q, want 0", got)
+	}
+	cmd := FileRecord{Dir: "remove", Status: "completed"}
+	if got := cmd.BytesLabel(); got != "-" {
+		t.Fatalf("file command bytes label = %q, want -", got)
+	}
+	if got := cmd.SHA256Short(); got != "-" {
+		t.Fatalf("file command sha label = %q, want -", got)
+	}
+	if got := (FileRecord{Dir: "rw"}).DirLabel(); got != "读写" {
+		t.Fatalf("rw label = %q", got)
+	}
+	for dir, want := range map[string]string{
+		"remove":   "删除",
+		"rmdir":    "删除目录",
+		"rename":   "改名",
+		"truncate": "截断",
+		"symlink":  "符号链接",
+		"link":     "硬链接",
+	} {
+		if got := (FileRecord{Dir: dir}).DirLabel(); got != want {
+			t.Errorf("dir %q label = %q, want %q", dir, got, want)
+		}
+	}
+	renamed := FileRecord{Path: "/srv/a.bin", Target: "/srv/b.bin"}
+	if got := renamed.PathLabel(); got != "/srv/a.bin → /srv/b.bin" {
+		t.Fatalf("rename path label = %q", got)
+	}
+	if got := (FileRecord{Path: "/srv/a.bin"}).PathLabel(); got != "/srv/a.bin" {
+		t.Fatalf("plain path label = %q", got)
+	}
+}
+
+// TestAuditOpenSettlesRunningRecords covers a relay that died (or was killed)
+// with commands or transfers in flight: reopening the log must append an
+// unknown result for each and close the session, so no record stays running
+// forever.
+func TestAuditOpenSettlesRunningRecords(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.jsonl")
+	first, err := OpenAuditLog(path, nil)
+	if err != nil {
+		t.Fatalf("OpenAuditLog: %v", err)
+	}
+	if err := first.RecordCommandStart("s1", startPayload(t, 1, "echo hi")); err != nil {
+		t.Fatalf("command start: %v", err)
+	}
+	renameStart, err := json.Marshal(map[string]any{"kind": "file", "phase": "start", "id": 2, "dir": "rename", "path": "/srv/data.bin", "target": "/srv/data-moved.bin"})
+	if err != nil {
+		t.Fatalf("marshal rename start: %v", err)
+	}
+	if err := first.RecordFileStart("s1", renameStart); err != nil {
+		t.Fatalf("file start: %v", err)
+	}
+	first.OnSessionEvent(relay.Session{ID: "s1", Hostname: "PC-TEST", State: relay.StateActive}, "created")
+	if err := first.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+
+	reopened, err := OpenAuditLog(path, nil)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read audit: %v", err)
+	}
+	if n := strings.Count(string(raw), `"status":"unknown"`); n != 2 {
+		t.Fatalf("unknown result lines = %d, want 2", n)
+	}
+	if n := strings.Count(string(raw), `"reason":"relay-restart"`); n != 3 {
+		t.Fatalf("relay-restart lines = %d, want 3 (two unknowns and one session close)", n)
+	}
+	// The settlement line itself must carry the rename target: asserting only
+	// the in-memory record stays green if settleRunning forgets to copy Target
+	// onto the result it appends, and the raw JSONL is what later readers and
+	// log shipping see.
+	var settled map[string]any
+	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+		if line == "" {
+			continue
+		}
+		var rec map[string]any
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			t.Fatalf("unmarshal audit line %q: %v", line, err)
+		}
+		if rec["kind"] == "file-result" && rec["id"] == float64(2) && rec["status"] == "unknown" {
+			settled = rec
+		}
+	}
+	if settled == nil {
+		t.Fatalf("no file-result unknown line for id 2 in %s", raw)
+	}
+	for field, want := range map[string]string{"dir": "rename", "path": "/srv/data.bin", "target": "/srv/data-moved.bin"} {
+		if got, _ := settled[field].(string); got != want {
+			t.Fatalf("settled unknown %s = %q, want %q (line %v)", field, got, want, settled)
+		}
+	}
+	if got, _ := settled["session_id"].(string); got != "s1" {
+		t.Fatalf("settled unknown session_id = %q, want s1", got)
+	}
+
+	cmds := reopened.Commands("s1")
+	if len(cmds) != 1 || cmds[0].Status != "unknown" {
+		t.Fatalf("command after restart = %+v, want one unknown record", cmds)
+	}
+	files := reopened.Files("s1")
+	if len(files) != 1 || files[0].Status != "unknown" || files[0].Dir != "rename" || files[0].Path != "/srv/data.bin" || files[0].Target != "/srv/data-moved.bin" {
+		t.Fatalf("file after restart = %+v, want one unknown record with dir/path/target", files)
+	}
+	var closed AuditRecord
+	found := false
+	for _, sess := range reopened.Sessions() {
+		if sess.SessionID == "s1" {
+			closed, found = sess, true
+		}
+	}
+	if !found || closed.State != relay.StateClosed || closed.CloseReason != "relay-restart" {
+		t.Fatalf("session after restart = %+v, want closed/relay-restart", closed)
+	}
+
+	// A second open must not append duplicate settlements.
+	again, err := OpenAuditLog(path, nil)
+	if err != nil {
+		t.Fatalf("second reopen: %v", err)
+	}
+	again.Close()
+	raw, err = os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read audit again: %v", err)
+	}
+	if n := strings.Count(string(raw), `"status":"unknown"`); n != 2 {
+		t.Fatalf("unknown result lines after second open = %d, want 2", n)
+	}
+}
+
+// TestAuditLoadKeepsDirPathFromEarlyFileResult covers JSONL where a result is
+// loaded before its start (for example an out-of-order merge): the record must
+// still show the direction and path carried by the result line.
+func TestAuditLoadKeepsDirPathFromEarlyFileResult(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.jsonl")
+	line := `{"kind":"file-result","session_id":"s9","id":4,"dir":"push","path":"/srv/out.bin","bytes":5,"status":"completed","ts":"2026-12-16T00:00:00Z"}` + "\n"
+	if err := os.WriteFile(path, []byte(line), 0o600); err != nil {
+		t.Fatalf("write audit: %v", err)
+	}
+	audit, err := OpenAuditLog(path, nil)
+	if err != nil {
+		t.Fatalf("OpenAuditLog: %v", err)
+	}
+	defer audit.Close()
+	files := audit.Files("s9")
+	if len(files) != 1 {
+		t.Fatalf("files = %+v", files)
+	}
+	if files[0].Dir != "push" || files[0].Path != "/srv/out.bin" || files[0].Bytes != 5 || files[0].Status != "completed" {
+		t.Fatalf("early result record = %+v, want dir/path/bytes/status preserved", files[0])
+	}
+}
+
+// TestReclaimDropsClosedSessionTables covers memory reclamation: once a
+// session has been closed for the retention window, its command and transfer
+// tables are dropped instead of growing without bound.
+func TestReclaimDropsClosedSessionTables(t *testing.T) {
+	audit, err := OpenAuditLog(filepath.Join(t.TempDir(), "audit.jsonl"), nil)
+	if err != nil {
+		t.Fatalf("OpenAuditLog: %v", err)
+	}
+	defer audit.Close()
+
+	base := time.Date(2026, 12, 16, 0, 0, 0, 0, time.UTC)
+	audit.now = func() time.Time { return base }
+	if err := audit.RecordCommandStart("s1", startPayload(t, 1, "echo hi")); err != nil {
+		t.Fatalf("command start: %v", err)
+	}
+	if err := audit.RecordFileStart("s1", fileStartPayload(t, 2, "pull", "/srv/old.bin")); err != nil {
+		t.Fatalf("file start: %v", err)
+	}
+	audit.OnSessionEvent(relay.Session{ID: "s1", Hostname: "PC-TEST", State: relay.StateClosed, CloseReason: "agent-quit"}, "closed")
+
+	audit.Reclaim(base.Add(relay.DefaultClosedRetention - time.Second))
+	if len(audit.Commands("s1")) != 1 || len(audit.Files("s1")) != 1 {
+		t.Fatal("reclaim dropped records before the retention window elapsed")
+	}
+	audit.Reclaim(base.Add(relay.DefaultClosedRetention))
+	if len(audit.Commands("s1")) != 0 || len(audit.Files("s1")) != 0 {
+		t.Fatal("reclaim kept command/transfer tables past the retention window")
+	}
+	for _, sess := range audit.Sessions() {
+		if sess.SessionID == "s1" {
+			t.Fatal("reclaim kept the closed session row")
+		}
+	}
+}
+
+// TestAuditLogFileCommandRecords covers destructive FileCmd records: a rename
+// keeps its target, the result has no byte count, and an interrupted operation
+// becomes unknown with dir/path still attached.
+func TestAuditLogFileCommandRecords(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.jsonl")
+	audit, err := OpenAuditLog(path, nil)
+	if err != nil {
+		t.Fatalf("OpenAuditLog: %v", err)
+	}
+	defer audit.Close()
+
+	cmdStart := func(id uint64, dir, p, target string) json.RawMessage {
+		raw, err := json.Marshal(map[string]any{"kind": "file", "phase": "start", "id": id, "dir": dir, "path": p, "target": target})
+		if err != nil {
+			t.Fatalf("marshal start: %v", err)
+		}
+		return raw
+	}
+	cmdResult := func(id uint64, dir, p, target, status string) json.RawMessage {
+		raw, err := json.Marshal(map[string]any{"kind": "file", "phase": "result", "id": id, "dir": dir, "path": p, "target": target, "status": status})
+		if err != nil {
+			t.Fatalf("marshal result: %v", err)
+		}
+		return raw
+	}
+
+	if err := audit.RecordFileStart("s1", cmdStart(5, "rename", "/srv/a.bin", "/srv/b.bin")); err != nil {
+		t.Fatalf("rename start: %v", err)
+	}
+	if err := audit.RecordFileResult("s1", cmdResult(5, "rename", "/srv/a.bin", "/srv/b.bin", "completed")); err != nil {
+		t.Fatalf("rename result: %v", err)
+	}
+	if err := audit.RecordFileStart("s2", cmdStart(1, "remove", "/srv/x.bin", "")); err != nil {
+		t.Fatalf("remove start: %v", err)
+	}
+	if err := audit.RecordFileUnknown("s2", 1); err != nil {
+		t.Fatalf("remove unknown: %v", err)
+	}
+
+	files := audit.Files("s1")
+	if len(files) != 1 {
+		t.Fatalf("s1 files = %+v", files)
+	}
+	renamed := files[0]
+	if renamed.Dir != "rename" || renamed.Path != "/srv/a.bin" || renamed.Target != "/srv/b.bin" || renamed.Status != "completed" {
+		t.Fatalf("rename record = %+v", renamed)
+	}
+	if renamed.BytesSet || renamed.BytesLabel() != "-" || renamed.SHA256Short() != "-" {
+		t.Fatalf("rename byte/checksum labels = %q/%q (set %v), want -/-", renamed.BytesLabel(), renamed.SHA256Short(), renamed.BytesSet)
+	}
+	if got := renamed.PathLabel(); got != "/srv/a.bin → /srv/b.bin" {
+		t.Fatalf("rename path label = %q", got)
+	}
+	interrupted := audit.Files("s2")
+	if len(interrupted) != 1 || interrupted[0].Dir != "remove" || interrupted[0].Path != "/srv/x.bin" || interrupted[0].Status != "unknown" {
+		t.Fatalf("interrupted remove record = %+v", interrupted)
+	}
+
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read audit: %v", err)
+	}
+	for _, line := range strings.Split(string(raw), "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		var rec map[string]any
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			t.Fatalf("decode line: %v", err)
+		}
+		if rec["kind"] != "file-result" {
+			continue
+		}
+		if _, present := rec["bytes"]; present {
+			t.Fatalf("file command result carries bytes: %v", rec)
+		}
+	}
+}
+
+// TestAuditRetentionFollowsStoreConfig pins the retention alignment: the
+// console reclamation window comes from the store's configurable
+// ClosedRetention, not from a hard-coded default.
+func TestAuditRetentionFollowsStoreConfig(t *testing.T) {
+	st := relay.NewStore(relay.Config{
+		SessionTTL:      time.Minute,
+		TokenTTL:        time.Minute,
+		ExternalURL:     "https://relay.example.test",
+		ClosedRetention: 2 * time.Hour,
+	})
+	defer st.Stop()
+
+	audit, err := OpenAuditLog(filepath.Join(t.TempDir(), "audit.jsonl"), st)
+	if err != nil {
+		t.Fatalf("OpenAuditLog: %v", err)
+	}
+	defer audit.Close()
+	if audit.retention != 2*time.Hour {
+		t.Fatalf("retention from OpenAuditLog = %v, want 2h", audit.retention)
+	}
+
+	// The SetStore path (used by cmd/server after opening the log) aligns too.
+	later, err := OpenAuditLog(filepath.Join(t.TempDir(), "later.jsonl"), nil)
+	if err != nil {
+		t.Fatalf("OpenAuditLog later: %v", err)
+	}
+	defer later.Close()
+	later.SetStore(st)
+	if later.retention != 2*time.Hour {
+		t.Fatalf("retention from SetStore = %v, want 2h", later.retention)
+	}
+
+	// Behavioural check: a session closed ten minutes ago survives a sweep
+	// that would have dropped it under the five-minute default.
+	base := time.Date(2026, 12, 16, 0, 0, 0, 0, time.UTC)
+	later.now = func() time.Time { return base }
+	if err := later.RecordCommandStart("s1", startPayload(t, 1, "echo hi")); err != nil {
+		t.Fatalf("command start: %v", err)
+	}
+	later.OnSessionEvent(relay.Session{ID: "s1", State: relay.StateClosed, CloseReason: "agent-quit"}, "closed")
+	later.Reclaim(base.Add(10 * time.Minute))
+	if got := len(later.Commands("s1")); got != 1 {
+		t.Fatalf("records reclaimed under the store's 2h retention: %d left", got)
 	}
 }

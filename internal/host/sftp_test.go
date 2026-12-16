@@ -1,6 +1,14 @@
 package host
 
 import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -8,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/coder/websocket"
 	"github.com/pkg/sftp"
 	"golang.org/x/crypto/ssh"
 
@@ -120,5 +129,980 @@ func TestSFTPOverwriteGuard(t *testing.T) {
 	}
 	if got, _ := os.ReadFile(localExist); string(got) != "new-content" {
 		t.Fatalf("forced pull content = %q", got)
+	}
+}
+
+func waitFileAudit(t *testing.T, sink *testAuditSink, starts, results, unknowns int) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		s, r, u := sink.fileCounts()
+		if s >= starts && r >= results && u >= unknowns {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	s, r, u := sink.fileCounts()
+	t.Fatalf("file audit counts = %d starts / %d results / %d unknowns, want >= %d/%d/%d", s, r, u, starts, results, unknowns)
+}
+
+func TestSFTPFileTransfersAreAudited(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX path assertions; Windows covered on a real machine")
+	}
+	rig := newSecureRig(t)
+	client := dialSFTP(t, rig)
+	root := t.TempDir()
+
+	localSrc := filepath.Join(root, "source.txt")
+	content := []byte("审计内容 first line\nsecond line with bytes\n")
+	if err := os.WriteFile(localSrc, content, 0o644); err != nil {
+		t.Fatalf("write source: %v", err)
+	}
+	remotePath := filepath.Join(root, "remote", "transferred.txt")
+	if err := agent.Push(client, localSrc, remotePath); err != nil {
+		t.Fatalf("Push: %v", err)
+	}
+	pulledPath := filepath.Join(root, "pulled.txt")
+	if err := agent.Pull(client, remotePath, pulledPath); err != nil {
+		t.Fatalf("Pull: %v", err)
+	}
+	waitFileAudit(t, rig.audit, 2, 2, 0)
+
+	sum := sha256.Sum256(content)
+	wantSHA := hex.EncodeToString(sum[:])
+	starts, results := rig.audit.fileTransferRecords()
+	if len(starts) != 2 || len(results) != 2 {
+		t.Fatalf("file records = %d/%d, want 2/2", len(starts), len(results))
+	}
+
+	byID := make(map[uint64]auditFrame, len(results))
+	for _, result := range results {
+		byID[result.ID] = result
+	}
+	seenDir := make(map[string]bool)
+	for _, start := range starts {
+		if start.Kind != auditKindFile || start.Phase != "start" || start.Path != remotePath {
+			t.Fatalf("file start = %+v", start)
+		}
+		if start.Text != "" || start.Bytes != 0 || start.SHA256 != "" {
+			t.Fatalf("file start carries transfer result fields: %+v", start)
+		}
+		seenDir[start.Dir] = true
+		result, ok := byID[start.ID]
+		if !ok {
+			t.Fatalf("no file result for transfer id %d", start.ID)
+		}
+		if result.Kind != auditKindFile || result.Phase != "result" || result.Dir != start.Dir || result.Path != remotePath {
+			t.Fatalf("file result = %+v (start %+v)", result, start)
+		}
+		if result.Bytes != int64(len(content)) {
+			t.Fatalf("%s bytes = %d, want %d", start.Dir, result.Bytes, len(content))
+		}
+		if result.SHA256 != wantSHA {
+			t.Fatalf("%s sha256 = %q, want %q", start.Dir, result.SHA256, wantSHA)
+		}
+		if result.Status != "completed" || result.SHA256Skipped != "" {
+			t.Fatalf("%s result status = %q skipped = %q", start.Dir, result.Status, result.SHA256Skipped)
+		}
+	}
+	if !seenDir["push"] || !seenDir["pull"] {
+		t.Fatalf("transfer directions = %v, want push and pull", seenDir)
+	}
+
+	// The audit records must never carry file content or an agent-local path.
+	raw, _ := json.Marshal(append(starts, results...))
+	for _, secret := range []string{string(content), localSrc, pulledPath} {
+		if strings.Contains(string(raw), secret) {
+			t.Fatalf("file audit payload leaks local data")
+		}
+	}
+}
+
+func TestSFTPTransferRefusedWhenStartAuditFails(t *testing.T) {
+	rig := newSecureRig(t)
+	client := dialSFTP(t, rig)
+	root := t.TempDir()
+	local := filepath.Join(root, "src.txt")
+	if err := os.WriteFile(local, []byte("blocked"), 0o644); err != nil {
+		t.Fatalf("write source: %v", err)
+	}
+	remote := filepath.Join(root, "must-not-exist.txt")
+	rig.audit.setFileFailures(true, false)
+
+	err := agent.Push(client, local, remote)
+	if err == nil || !strings.Contains(err.Error(), "审计通道不可用") {
+		t.Fatalf("Push error = %v, want the audit-unavailable refusal", err)
+	}
+	if _, statErr := os.Stat(remote); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("transfer started without a durable start record: stat err = %v", statErr)
+	}
+
+	// The session stays paused after the audit failure.
+	rig.audit.setFileFailures(false, false)
+	if err := agent.Push(client, local, remote); err == nil || !strings.Contains(err.Error(), "审计") {
+		t.Fatalf("Push after audit failure = %v, want refusal", err)
+	}
+}
+
+func TestSFTPTransferRefusedAfterResultAuditFails(t *testing.T) {
+	rig := newSecureRig(t)
+	client := dialSFTP(t, rig)
+	root := t.TempDir()
+	local := filepath.Join(root, "src.txt")
+	if err := os.WriteFile(local, []byte("data"), 0o644); err != nil {
+		t.Fatalf("write source: %v", err)
+	}
+	remote := filepath.Join(root, "first.txt")
+	rig.audit.setFileFailures(false, true)
+
+	err := agent.Push(client, local, remote)
+	if err == nil || !strings.Contains(err.Error(), "审计记录写入失败") {
+		t.Fatalf("Push error = %v, want the result-audit failure", err)
+	}
+
+	// The next transfer is refused under the same pause semantics.
+	rig.audit.setFileFailures(false, false)
+	second := filepath.Join(root, "second.txt")
+	if err := agent.Push(client, local, second); err == nil || !strings.Contains(err.Error(), "审计通道不可用") {
+		t.Fatalf("second Push = %v, want the audit-unavailable refusal", err)
+	}
+}
+
+func TestSFTPDisconnectLeavesUnknownFileTransfer(t *testing.T) {
+	rig := newSecureRig(t)
+	client := dialSFTP(t, rig)
+	remote := filepath.Join(t.TempDir(), "partial.bin")
+
+	f, err := client.Create(remote)
+	if err != nil {
+		t.Fatalf("create remote: %v", err)
+	}
+	if _, err := f.Write(bytes.Repeat([]byte("x"), 4096)); err != nil {
+		t.Fatalf("write partial data: %v", err)
+	}
+	waitFileAudit(t, rig.audit, 1, 0, 0)
+	starts, _ := rig.audit.fileTransferRecords()
+	if len(starts) != 1 || starts[0].Dir != "push" || starts[0].Path != remote {
+		t.Fatalf("file start = %+v", starts)
+	}
+	id := starts[0].ID
+
+	_ = rig.agentWS.Close(websocket.StatusNormalClosure, "cut transfer")
+	waitServe(t, rig)
+
+	deadline := time.Now().Add(3 * time.Second)
+	var unknown []uint64
+	for time.Now().Before(deadline) {
+		unknown = rig.audit.unknownFileIDs()
+		if len(unknown) > 0 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if len(unknown) != 1 || unknown[0] != id {
+		t.Fatalf("unknown file ids = %v, want [%d]", unknown, id)
+	}
+	if _, results, _ := rig.audit.fileCounts(); results != 0 {
+		t.Fatalf("interrupted transfer produced %d file results, want none", results)
+	}
+}
+
+func TestSFTPAbortedPullIsRecordedAsFailed(t *testing.T) {
+	rig := newSecureRig(t)
+	client := dialSFTP(t, rig)
+	root := t.TempDir()
+
+	remote := filepath.Join(root, "full.txt")
+	if err := os.WriteFile(remote, []byte("0123456789"), 0o644); err != nil {
+		t.Fatalf("write remote: %v", err)
+	}
+	f, err := client.Open(remote)
+	if err != nil {
+		t.Fatalf("open remote: %v", err)
+	}
+	buf := make([]byte, 4)
+	if _, err := f.Read(buf); err != nil {
+		t.Fatalf("partial read: %v", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("close partial download: %v", err)
+	}
+
+	waitFileAudit(t, rig.audit, 1, 1, 0)
+	_, results := rig.audit.fileTransferRecords()
+	if len(results) != 1 {
+		t.Fatalf("file results = %+v", results)
+	}
+	result := results[0]
+	if result.Dir != "pull" || result.Bytes != 4 || result.Status != "failed" {
+		t.Fatalf("partial pull result = %+v, want 4 bytes failed", result)
+	}
+	if result.SHA256 != "" || result.SHA256Skipped != "传输未完成" {
+		t.Fatalf("partial pull checksum = %q skipped = %q", result.SHA256, result.SHA256Skipped)
+	}
+}
+
+type stubAuditor struct {
+	beginErr   error
+	failFinish bool
+	cmdStarts  []auditFrame
+	finished   []auditFrame
+}
+
+func (s *stubAuditor) BeginFile(context.Context, string, string) (uint64, error) {
+	if s.beginErr != nil {
+		return 0, s.beginErr
+	}
+	return 7, nil
+}
+
+func (s *stubAuditor) FinishFile(_ context.Context, id uint64, dir, path string, bytes int64, sha, skipped, status string) bool {
+	s.finished = append(s.finished, auditFrame{
+		Kind: auditKindFile, Phase: "result", ID: id, Dir: dir, Path: path,
+		Bytes: bytes, SHA256: sha, SHA256Skipped: skipped, Status: status,
+	})
+	return !s.failFinish
+}
+
+func (s *stubAuditor) BeginFileCmd(_ context.Context, op, path, target string) (uint64, error) {
+	if s.beginErr != nil {
+		return 0, s.beginErr
+	}
+	s.cmdStarts = append(s.cmdStarts, auditFrame{
+		Kind: auditKindFile, Phase: "start", ID: 9, Dir: op, Path: path, Target: target,
+	})
+	return 9, nil
+}
+
+func (s *stubAuditor) FinishFileCmd(_ context.Context, id uint64, op, path, target, status string) bool {
+	s.finished = append(s.finished, auditFrame{
+		Kind: auditKindFile, Phase: "result", ID: id, Dir: op, Path: path, Target: target, Status: status,
+	})
+	return !s.failFinish
+}
+
+func (s *stubAuditor) AbandonFile(uint64) {}
+
+func TestLocalPath(t *testing.T) {
+	cases := []struct{ in, windows string }{
+		{"/srv/data.bin", "/srv/data.bin"},
+		{"/C:/dir/file.txt", `C:\dir\file.txt`},
+		{`C:\dir\file.txt`, `C:\dir\file.txt`},
+		{"C:/dir/file.txt", `C:\dir\file.txt`},
+		{"//server/share/file.txt", `\\server\share\file.txt`},
+		{"relative/dir/file.txt", `relative\dir\file.txt`},
+		{"/C:", `C:\`},
+	}
+	for _, c := range cases {
+		want := c.in
+		if runtime.GOOS == "windows" {
+			want = c.windows
+		}
+		if got := localPath(c.in); got != want {
+			t.Errorf("localPath(%q) = %q on %s, want %q", c.in, got, runtime.GOOS, want)
+		}
+	}
+}
+
+func TestTransferKeepsRemotePathAndLocalPathSeparate(t *testing.T) {
+	dir := t.TempDir()
+	local := filepath.Join(dir, "data.bin")
+	remote := filepath.ToSlash(local)
+	auditor := &stubAuditor{}
+	h := &transferHandler{ctx: context.Background(), audit: auditor, fs: localFileSystem{}}
+	tr, err := h.begin("push", true, sftp.NewRequest("Put", remote), func() (io.WriterAt, io.ReaderAt, error) {
+		f, err := os.Create(local)
+		if err != nil {
+			return nil, nil, err
+		}
+		return f, nil, nil
+	})
+	if err != nil {
+		t.Fatalf("begin: %v", err)
+	}
+	t.Cleanup(func() { _ = tr.Close() })
+	if tr.remote != remote {
+		t.Fatalf("transfer remote = %q, want %q", tr.remote, remote)
+	}
+	if tr.local != localPath(remote) {
+		t.Fatalf("transfer local = %q, want %q", tr.local, localPath(remote))
+	}
+}
+
+func TestBeginTransferBackpressureMessage(t *testing.T) {
+	h := &transferHandler{ctx: context.Background(), audit: &stubAuditor{beginErr: errAuditBackpressure}}
+	r := sftp.NewRequest("Put", "/srv/x")
+	_, err := h.begin("push", true, r, func() (io.WriterAt, io.ReaderAt, error) { return nil, nil, nil })
+	if err == nil || !strings.Contains(err.Error(), "上一条审计结果尚未落盘确认") || !strings.Contains(err.Error(), "本次传输被拒") {
+		t.Fatalf("backpressure error = %v", err)
+	}
+	cmder := &auditedFileCmder{ctx: context.Background(), audit: &stubAuditor{beginErr: errAuditBackpressure}, fs: localFileSystem{}}
+	if err := cmder.Filecmd(sftp.NewRequest("Remove", "/srv/x")); err == nil || !strings.Contains(err.Error(), "本次操作被拒") {
+		t.Fatalf("file command backpressure error = %v", err)
+	}
+
+	h.audit = &stubAuditor{beginErr: errAuditUnavailable}
+	if _, err := h.begin("push", true, r, func() (io.WriterAt, io.ReaderAt, error) { return nil, nil, nil }); err == nil || !strings.Contains(err.Error(), "审计通道不可用") {
+		t.Fatalf("unavailable error = %v", err)
+	}
+}
+
+func TestSFTPStartTimeoutRefusesTransfer(t *testing.T) {
+	conn, _ := newAuditTestConn()
+	gate := newAuditGate(conn, 40*time.Millisecond)
+	serverSide, clientSide := net.Pipe()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		_ = SFTPSubsystem(ctx, &pipeChannel{Conn: serverSide, stderr: discardReadWriter{}}, gate)
+	}()
+	client, err := sftp.NewClientPipe(clientSide, clientSide)
+	if err != nil {
+		t.Fatalf("sftp client pipe: %v", err)
+	}
+	defer client.Close()
+
+	remote := filepath.Join(t.TempDir(), "blocked.txt")
+	if err := os.WriteFile(remote, []byte("readable"), 0o644); err != nil {
+		t.Fatalf("write remote: %v", err)
+	}
+	if _, err := client.Open(remote); err == nil || !strings.Contains(err.Error(), "审计通道不可用") {
+		t.Fatalf("Open during a start-ack timeout = %v, want the audit-unavailable refusal", err)
+	}
+}
+
+type pipeChannel struct {
+	net.Conn
+	stderr io.ReadWriter
+}
+
+func (c *pipeChannel) CloseWrite() error                              { return c.Conn.Close() }
+func (c *pipeChannel) SendRequest(string, bool, []byte) (bool, error) { return false, nil }
+func (c *pipeChannel) Stderr() io.ReadWriter                          { return c.stderr }
+
+type discardReadWriter struct{}
+
+func (discardReadWriter) Read([]byte) (int, error)    { return 0, io.EOF }
+func (discardReadWriter) Write(p []byte) (int, error) { return len(p), nil }
+
+func TestSFTPLargeTransferSkipsHash(t *testing.T) {
+	old := MaxHashedFileSize
+	MaxHashedFileSize = 4
+	defer func() { MaxHashedFileSize = old }()
+
+	rig := newSecureRig(t)
+	client := dialSFTP(t, rig)
+	dir := t.TempDir()
+	local := filepath.Join(dir, "big.txt")
+	content := []byte("more than four bytes")
+	if err := os.WriteFile(local, content, 0o644); err != nil {
+		t.Fatalf("write source: %v", err)
+	}
+	remote := filepath.Join(dir, "remote-big.txt")
+	if err := agent.Push(client, local, remote); err != nil {
+		t.Fatalf("Push: %v", err)
+	}
+	waitFileAudit(t, rig.audit, 1, 1, 0)
+	_, results := rig.audit.fileTransferRecords()
+	if len(results) != 1 {
+		t.Fatalf("file results = %+v", results)
+	}
+	result := results[0]
+	if result.Status != "completed" || result.Bytes != int64(len(content)) {
+		t.Fatalf("large result = %+v", result)
+	}
+	if result.SHA256 != "" || result.SHA256Skipped != "超过 256 MiB" {
+		t.Fatalf("large checksum = %q skipped %q, want skipped above the limit", result.SHA256, result.SHA256Skipped)
+	}
+}
+
+func TestSFTPOpenFileReadWrite(t *testing.T) {
+	rig := newSecureRig(t)
+	client := dialSFTP(t, rig)
+	remote := filepath.Join(t.TempDir(), "random.bin")
+	if err := os.WriteFile(remote, []byte("abcdefghij"), 0o644); err != nil {
+		t.Fatalf("write remote: %v", err)
+	}
+
+	f, err := client.OpenFile(remote, os.O_RDWR)
+	if err != nil {
+		t.Fatalf("OpenFile O_RDWR: %v", err)
+	}
+	buf := make([]byte, 4)
+	if _, err := f.ReadAt(buf, 0); err != nil && !errors.Is(err, io.EOF) {
+		t.Fatalf("ReadAt: %v", err)
+	}
+	if _, err := f.WriteAt([]byte("XY"), 2); err != nil {
+		t.Fatalf("WriteAt: %v", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	got, err := os.ReadFile(remote)
+	if err != nil {
+		t.Fatalf("read remote: %v", err)
+	}
+	if string(got) != "abXYefghij" {
+		t.Fatalf("read-write content = %q", got)
+	}
+
+	waitFileAudit(t, rig.audit, 1, 1, 0)
+	starts, results := rig.audit.fileTransferRecords()
+	if len(starts) != 1 || starts[0].Dir != "rw" {
+		t.Fatalf("read-write start = %+v", starts)
+	}
+	if len(results) != 1 || results[0].Status != "completed" || results[0].Dir != "rw" {
+		t.Fatalf("read-write result = %+v", results)
+	}
+}
+
+func TestSFTPFileCommands(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX mode assertions; Windows covered on a real machine")
+	}
+	rig := newSecureRig(t)
+	client := dialSFTP(t, rig)
+	dir := t.TempDir()
+	sub := filepath.Join(dir, "sub")
+
+	if err := client.Mkdir(sub); err != nil {
+		t.Fatalf("Mkdir: %v", err)
+	}
+	entries, err := client.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("ReadDir: %v", err)
+	}
+	found := false
+	for _, entry := range entries {
+		if entry.Name() == "sub" && entry.IsDir() {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("ReadDir did not list the new directory")
+	}
+	if info, err := client.Stat(sub); err != nil || !info.IsDir() {
+		t.Fatalf("Stat = %+v, %v", info, err)
+	}
+
+	first := filepath.Join(dir, "first.txt")
+	f, err := client.Create(first)
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if _, err := f.Write([]byte("123456")); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+
+	second := filepath.Join(dir, "second.txt")
+	if err := client.Rename(first, second); err != nil {
+		t.Fatalf("Rename: %v", err)
+	}
+	if err := client.Truncate(second, 3); err != nil {
+		t.Fatalf("Truncate: %v", err)
+	}
+	if err := client.Chmod(second, 0o600); err != nil {
+		t.Fatalf("Chmod: %v", err)
+	}
+	stamp := time.Unix(1700000000, 0)
+	if err := client.Chtimes(second, stamp, stamp); err != nil {
+		t.Fatalf("Chtimes: %v", err)
+	}
+	info, err := os.Stat(second)
+	if err != nil {
+		t.Fatalf("stat renamed: %v", err)
+	}
+	if info.Size() != 3 || info.Mode().Perm() != 0o600 || !info.ModTime().Equal(stamp) {
+		t.Fatalf("setstat result = size %d mode %v mtime %v", info.Size(), info.Mode().Perm(), info.ModTime())
+	}
+	content, _ := os.ReadFile(second)
+	if string(content) != "123" {
+		t.Fatalf("truncated content = %q", content)
+	}
+
+	if err := client.Remove(second); err != nil {
+		t.Fatalf("Remove: %v", err)
+	}
+	if err := client.RemoveDirectory(sub); err != nil {
+		t.Fatalf("RemoveDirectory: %v", err)
+	}
+}
+
+func TestSFTPOpenFailureReportsAuditFailure(t *testing.T) {
+	rig := newSecureRig(t)
+	client := dialSFTP(t, rig)
+	rig.audit.setFileFailures(false, true)
+
+	missing := filepath.Join(t.TempDir(), "missing.txt")
+	_, err := client.Open(missing)
+	if err == nil || !strings.Contains(err.Error(), "审计记录写入失败") {
+		t.Fatalf("open failure with a failed result record = %v, want the audit-result error", err)
+	}
+}
+
+// TestTransferFinishesOnLocalPathNotAuditPath pins the Windows mapping fix:
+// the audit path may be a remote SFTP path ("/C:/...") that does not exist as
+// a local path, while stat/hash must use the mapped local path.
+func TestTransferFinishesOnLocalPathNotAuditPath(t *testing.T) {
+	local := filepath.Join(t.TempDir(), "content.bin")
+	content := []byte("content")
+	if err := os.WriteFile(local, content, 0o644); err != nil {
+		t.Fatalf("write file: %v", err)
+	}
+	f, err := os.OpenFile(local, os.O_RDWR, 0o644)
+	if err != nil {
+		t.Fatalf("open file: %v", err)
+	}
+	const remote = "/C:/definitely/not/a/local/path.bin"
+	auditor := &stubAuditor{}
+	tr := newFileTransfer(context.Background(), auditor, "push", true, remote, local, 1, f, nil)
+	if _, err := tr.WriteAt(content, 0); err != nil {
+		t.Fatalf("WriteAt: %v", err)
+	}
+	if err := tr.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if len(auditor.finished) != 1 {
+		t.Fatalf("finished records = %+v", auditor.finished)
+	}
+	record := auditor.finished[0]
+	if record.Status != "completed" {
+		t.Fatalf("status = %q, want completed (stat/hash must use %q, not the audit path)", record.Status, local)
+	}
+	sum := sha256.Sum256(content)
+	if record.SHA256 != hex.EncodeToString(sum[:]) {
+		t.Fatalf("sha256 = %q", record.SHA256)
+	}
+	if record.Path != remote {
+		t.Fatalf("audit path = %q, want the remote SFTP path %q", record.Path, remote)
+	}
+}
+
+// TestRealPathKeepsPOSIXShape checks the non-Windows half of realPath: an
+// absolute local path is already a valid SFTP path.
+func TestRealPathKeepsPOSIXShape(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows covered by TestWindowsRealPathDrivePrefix")
+	}
+	dir := t.TempDir()
+	got, err := localFileSystem{}.RealPath(dir)
+	if err != nil {
+		t.Fatalf("RealPath: %v", err)
+	}
+	if got != filepath.ToSlash(dir) {
+		t.Fatalf("RealPath(%q) = %q, want %q", dir, got, filepath.ToSlash(dir))
+	}
+}
+
+// TestTransferSizeCheckUsesMaxOffset covers a resumed or sparse upload: the
+// client writes only the tail of an existing file, so cumulative bytes are
+// smaller than the file and a byte-total comparison would report failure.
+func TestTransferSizeCheckUsesMaxOffset(t *testing.T) {
+	local := filepath.Join(t.TempDir(), "resumed.bin")
+	if err := os.WriteFile(local, make([]byte, 100), 0o644); err != nil {
+		t.Fatalf("write file: %v", err)
+	}
+	f, err := os.OpenFile(local, os.O_WRONLY, 0o644)
+	if err != nil {
+		t.Fatalf("open file: %v", err)
+	}
+	auditor := &stubAuditor{}
+	tr := newFileTransfer(context.Background(), auditor, "push", true, filepath.ToSlash(local), local, 1, f, nil)
+	if _, err := tr.WriteAt([]byte("0123456789"), 90); err != nil {
+		t.Fatalf("WriteAt tail: %v", err)
+	}
+	if err := tr.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if len(auditor.finished) != 1 {
+		t.Fatalf("finished records = %+v", auditor.finished)
+	}
+	if got := auditor.finished[0]; got.Status != "completed" || got.Bytes != 10 {
+		t.Fatalf("resumed result = %+v, want completed with 10 bytes", got)
+	}
+}
+
+// TestTransferShortWriteStillFails keeps the short-write guard honest: when
+// the highest offset written is below the file size, the result is failed.
+func TestTransferShortWriteStillFails(t *testing.T) {
+	local := filepath.Join(t.TempDir(), "short.bin")
+	if err := os.WriteFile(local, make([]byte, 100), 0o644); err != nil {
+		t.Fatalf("write file: %v", err)
+	}
+	f, err := os.OpenFile(local, os.O_WRONLY, 0o644)
+	if err != nil {
+		t.Fatalf("open file: %v", err)
+	}
+	auditor := &stubAuditor{}
+	tr := newFileTransfer(context.Background(), auditor, "push", true, filepath.ToSlash(local), local, 1, f, nil)
+	if _, err := tr.WriteAt(make([]byte, 50), 0); err != nil {
+		t.Fatalf("WriteAt: %v", err)
+	}
+	if err := tr.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if got := auditor.finished[0]; got.Status != "failed" {
+		t.Fatalf("short write status = %q, want failed", got.Status)
+	}
+}
+
+// TestSetstatWithoutAttributesReturnsError covers the malformed Setstat path:
+// a request with no attributes must fail with a clear error instead of a
+// silent success.
+func TestSetstatWithoutAttributesReturnsError(t *testing.T) {
+	err := setstat(&sftp.Request{Method: "Setstat", Filepath: filepath.Join(t.TempDir(), "x"), Attrs: []byte{0x01}})
+	if err == nil || !strings.Contains(err.Error(), "without attributes") {
+		t.Fatalf("setstat without attributes = %v, want an explicit attributes error", err)
+	}
+}
+
+// TestBeginTransferSurfacesOpenLimitError checks that the per-session open
+// cap reaches the operator as its own error instead of being flattened into
+// "audit channel unavailable".
+func TestBeginTransferSurfacesOpenLimitError(t *testing.T) {
+	h := &transferHandler{ctx: context.Background(), audit: &stubAuditor{beginErr: errTooManyTransfers}, fs: localFileSystem{}}
+	_, err := h.begin("push", true, sftp.NewRequest("Put", "/srv/nope.bin"), func() (io.WriterAt, io.ReaderAt, error) {
+		t.Fatal("open ran for a refused transfer")
+		return nil, nil, nil
+	})
+	if !errors.Is(err, errTooManyTransfers) {
+		t.Fatalf("begin error = %v, want errTooManyTransfers", err)
+	}
+}
+
+// TestSFTPDestructiveFileCommandsAreAudited covers the FileCmd operations the
+// owner chose to audit: remove, rmdir, rename, truncate, symlink and link.
+func TestSFTPDestructiveFileCommandsAreAudited(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX symlink/link semantics; Windows covered on a real machine")
+	}
+	rig := newSecureRig(t)
+	client := dialSFTP(t, rig)
+	root := t.TempDir()
+
+	victim := filepath.Join(root, "victim.txt")
+	if err := os.WriteFile(victim, []byte("gone"), 0o644); err != nil {
+		t.Fatalf("write victim: %v", err)
+	}
+	if err := client.Remove(victim); err != nil {
+		t.Fatalf("Remove: %v", err)
+	}
+
+	oldDir := filepath.Join(root, "olddir")
+	if err := os.Mkdir(oldDir, 0o755); err != nil {
+		t.Fatalf("mkdir olddir: %v", err)
+	}
+	if err := client.RemoveDirectory(oldDir); err != nil {
+		t.Fatalf("RemoveDirectory: %v", err)
+	}
+
+	src := filepath.Join(root, "a.bin")
+	if err := os.WriteFile(src, []byte("content"), 0o644); err != nil {
+		t.Fatalf("write src: %v", err)
+	}
+	dst := filepath.Join(root, "b.bin")
+	if err := client.Rename(src, dst); err != nil {
+		t.Fatalf("Rename: %v", err)
+	}
+
+	trunc := filepath.Join(root, "trunc.bin")
+	if err := os.WriteFile(trunc, []byte("0123456789"), 0o644); err != nil {
+		t.Fatalf("write trunc: %v", err)
+	}
+	if err := client.Truncate(trunc, 3); err != nil {
+		t.Fatalf("Truncate: %v", err)
+	}
+
+	link := filepath.Join(root, "link.bin")
+	if err := client.Symlink(trunc, link); err != nil {
+		t.Fatalf("Symlink: %v", err)
+	}
+	hard := filepath.Join(root, "hard.bin")
+	if err := client.Link(trunc, hard); err != nil {
+		t.Fatalf("Link: %v", err)
+	}
+
+	waitFileAudit(t, rig.audit, 6, 6, 0)
+	starts, results := rig.audit.fileTransferRecords()
+	if len(starts) != 6 || len(results) != 6 {
+		t.Fatalf("file records = %d starts / %d results, want 6/6", len(starts), len(results))
+	}
+	byStart := make(map[string]auditFrame, len(starts))
+	for _, start := range starts {
+		if start.Kind != auditKindFile || start.Phase != "start" {
+			t.Fatalf("start record = %+v", start)
+		}
+		byStart[start.Dir] = start
+	}
+	want := map[string]struct{ path, target string }{
+		"remove":   {victim, ""},
+		"rmdir":    {oldDir, ""},
+		"rename":   {src, dst},
+		"truncate": {trunc, ""},
+		"symlink":  {link, trunc},
+		"link":     {hard, trunc},
+	}
+	for op, exp := range want {
+		got, ok := byStart[op]
+		if !ok {
+			t.Fatalf("no audit start for %q (starts=%+v)", op, starts)
+		}
+		if got.Path != exp.path || got.Target != exp.target {
+			t.Errorf("%s start path/target = %q/%q, want %q/%q", op, got.Path, got.Target, exp.path, exp.target)
+		}
+		if got.Bytes != 0 || got.SHA256 != "" || got.SHA256Skipped != "" {
+			t.Errorf("%s start carries content fields: %+v", op, got)
+		}
+	}
+	for _, result := range results {
+		if result.Status != "completed" {
+			t.Errorf("%s result status = %q, want completed", result.Dir, result.Status)
+		}
+		if result.Bytes != 0 || result.SHA256 != "" {
+			t.Errorf("%s result carries content fields: %+v", result.Dir, result)
+		}
+	}
+
+	// The operations really ran.
+	if _, err := os.Stat(victim); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("victim still exists: %v", err)
+	}
+	if _, err := os.Stat(oldDir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("rmdir target still exists: %v", err)
+	}
+	if _, err := os.Stat(src); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("rename source still exists: %v", err)
+	}
+	if info, err := os.Stat(dst); err != nil || info.Size() != 7 {
+		t.Fatalf("rename target = %+v, %v", info, err)
+	}
+	if info, err := os.Stat(trunc); err != nil || info.Size() != 3 {
+		t.Fatalf("truncate result = %+v, %v", info, err)
+	}
+	if target, err := os.Readlink(link); err != nil || target != trunc {
+		t.Fatalf("symlink target = %q, %v", target, err)
+	}
+	if info, err := os.Stat(hard); err != nil || info.Size() != 3 {
+		t.Fatalf("hardlink = %+v, %v", info, err)
+	}
+}
+
+// TestSFTPNonDestructiveCommandsStayUnaudited pins the boundary: mkdir,
+// directory listing/stat and non-size Setstat (chmod, times) produce no file
+// audit records.
+func TestSFTPNonDestructiveCommandsStayUnaudited(t *testing.T) {
+	rig := newSecureRig(t)
+	client := dialSFTP(t, rig)
+	root := t.TempDir()
+
+	file := filepath.Join(root, "plain.txt")
+	if err := os.WriteFile(file, []byte("plain"), 0o644); err != nil {
+		t.Fatalf("write file: %v", err)
+	}
+	sub := filepath.Join(root, "sub")
+	if err := client.Mkdir(sub); err != nil {
+		t.Fatalf("Mkdir: %v", err)
+	}
+	if _, err := client.ReadDir(root); err != nil {
+		t.Fatalf("ReadDir: %v", err)
+	}
+	if _, err := client.Stat(file); err != nil {
+		t.Fatalf("Stat: %v", err)
+	}
+	if err := client.Chmod(file, 0o600); err != nil {
+		t.Fatalf("Chmod: %v", err)
+	}
+	stamp := time.Unix(1700000000, 0)
+	if err := client.Chtimes(file, stamp, stamp); err != nil {
+		t.Fatalf("Chtimes: %v", err)
+	}
+
+	// Give the relay goroutines a moment; nothing should ever be recorded.
+	time.Sleep(150 * time.Millisecond)
+	if starts, results, unknowns := rig.audit.fileCounts(); starts != 0 || results != 0 || unknowns != 0 {
+		t.Fatalf("non-destructive commands produced audit records: %d/%d/%d", starts, results, unknowns)
+	}
+}
+
+// TestSFTPDestructiveCommandRefusedWhenStartFails covers the first invariant:
+// a Remove whose start record cannot be persisted must not touch the file.
+func TestSFTPDestructiveCommandRefusedWhenStartFails(t *testing.T) {
+	rig := newSecureRig(t)
+	client := dialSFTP(t, rig)
+	victim := filepath.Join(t.TempDir(), "victim.txt")
+	if err := os.WriteFile(victim, []byte("keep"), 0o644); err != nil {
+		t.Fatalf("write victim: %v", err)
+	}
+	rig.audit.setFileFailures(true, false)
+
+	err := client.Remove(victim)
+	if err == nil || !strings.Contains(err.Error(), "审计通道不可用") {
+		t.Fatalf("Remove with a failed start audit = %v, want the audit-unavailable error", err)
+	}
+	if _, statErr := os.Stat(victim); statErr != nil {
+		t.Fatalf("file was removed before its audit start was confirmed: %v", statErr)
+	}
+}
+
+// TestSFTPDestructiveCommandResultFailurePauses covers the second invariant:
+// the operation runs before the result is persisted, so a failed result means
+// the operation happened and later operations are refused.
+func TestSFTPDestructiveCommandResultFailurePauses(t *testing.T) {
+	rig := newSecureRig(t)
+	client := dialSFTP(t, rig)
+	root := t.TempDir()
+	first := filepath.Join(root, "first.txt")
+	second := filepath.Join(root, "second.txt")
+	targets := []string{
+		filepath.Join(root, "first-moved.txt"),
+		filepath.Join(root, "second-moved.txt"),
+	}
+	for _, p := range []string{first, second} {
+		if err := os.WriteFile(p, []byte("data"), 0o644); err != nil {
+			t.Fatalf("write %s: %v", p, err)
+		}
+	}
+	rig.audit.setFileFailures(false, true)
+
+	// Rename, not Remove: the sftp client retries a failed Remove as rmdir,
+	// which would replace the result-audit error with the pause refusal.
+	err := client.Rename(first, targets[0])
+	if err == nil || !strings.Contains(err.Error(), "操作已执行，但审计确认失败") {
+		t.Fatalf("Rename with a failed result audit = %v, want the executed-but-unconfirmed error", err)
+	}
+	if _, statErr := os.Stat(first); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("operation did not run before its result was recorded: %v", statErr)
+	}
+	if _, statErr := os.Stat(targets[0]); statErr != nil {
+		t.Fatalf("rename target missing after a failed result audit: %v", statErr)
+	}
+
+	err = client.Rename(second, targets[1])
+	if err == nil {
+		t.Fatal("later operation succeeded after a failed result audit")
+	}
+	if _, statErr := os.Stat(second); statErr != nil {
+		t.Fatalf("later operation ran despite the audit pause: %v", statErr)
+	}
+	if starts, _, _ := rig.audit.fileCounts(); starts != 1 {
+		t.Fatalf("audited starts = %d, want 1 (the refused second start must not reach the relay)", starts)
+	}
+}
+
+// TestFileCommandBlocksUntilStartAcked covers the FileCmd path directly: the
+// operation must not touch the filesystem until the start record is durable.
+func TestFileCommandBlocksUntilStartAcked(t *testing.T) {
+	conn, fc := newAuditTestConn()
+	gate := newAuditGate(conn, time.Second)
+	file := filepath.Join(t.TempDir(), "blocked.txt")
+	if err := os.WriteFile(file, []byte("keep"), 0o644); err != nil {
+		t.Fatalf("write file: %v", err)
+	}
+	cmder := &auditedFileCmder{ctx: context.Background(), audit: gate, fs: localFileSystem{}}
+
+	done := make(chan error, 1)
+	go func() { done <- cmder.Filecmd(sftp.NewRequest("Remove", file)) }()
+
+	before := len(fc.snapshot())
+	deadline := time.Now().Add(time.Second)
+	for len(fc.snapshot()) == before && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	frames := fc.snapshot()
+	if len(frames) == before {
+		t.Fatal("file command start frame was not sent")
+	}
+	start := decodeAudit(t, frames[len(frames)-1])
+	if start.Dir != "remove" || start.Path != file {
+		t.Fatalf("start frame = %+v, want dir remove path %q", start, file)
+	}
+
+	select {
+	case err := <-done:
+		t.Fatalf("Filecmd returned %v before its start was acknowledged", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	if _, err := os.Stat(file); err != nil {
+		t.Fatalf("file changed before the start ack: %v", err)
+	}
+
+	gate.ack(auditKindFile, start.ID, "start")
+	afterStart := len(frames)
+	deadline = time.Now().Add(time.Second)
+	for len(fc.snapshot()) <= afterStart && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	frames = fc.snapshot()
+	if len(frames) <= afterStart {
+		t.Fatal("file command result frame was not sent after the start ack")
+	}
+	result := decodeAudit(t, frames[len(frames)-1])
+	if result.Phase != "result" || result.Status != "completed" {
+		t.Fatalf("result frame = %+v", result)
+	}
+	gate.ack(auditKindFile, start.ID, "result")
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Filecmd: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Filecmd did not return after the result ack")
+	}
+	if _, err := os.Stat(file); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("file was not removed after the operation completed: %v", err)
+	}
+}
+
+// TestSFTPFileCommandFailureIsAudited covers a destructive command that fails:
+// it still produces a start/result pair and the result says failed.
+func TestSFTPFileCommandFailureIsAudited(t *testing.T) {
+	rig := newSecureRig(t)
+	client := dialSFTP(t, rig)
+	missing := filepath.Join(t.TempDir(), "missing.txt")
+
+	if err := client.Remove(missing); err == nil {
+		t.Fatal("Remove of a missing path succeeded")
+	}
+	waitFileAudit(t, rig.audit, 1, 1, 0)
+	starts, results := rig.audit.fileTransferRecords()
+	if len(starts) != 1 || starts[0].Dir != "remove" || starts[0].Path != missing {
+		t.Fatalf("starts = %+v, want one remove start for %q", starts, missing)
+	}
+	if len(results) != 1 || results[0].Dir != "remove" || results[0].Status != "failed" {
+		t.Fatalf("results = %+v, want one failed remove result", results)
+	}
+}
+
+// TestSFTPPosixRenameIsAudited covers PosixRename separately from Rename.
+func TestSFTPPosixRenameIsAudited(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX path assertions; Windows covered on a real machine")
+	}
+	rig := newSecureRig(t)
+	client := dialSFTP(t, rig)
+	root := t.TempDir()
+	src := filepath.Join(root, "posix-a.txt")
+	dst := filepath.Join(root, "posix-b.txt")
+	if err := os.WriteFile(src, []byte("data"), 0o644); err != nil {
+		t.Fatalf("write src: %v", err)
+	}
+	if err := client.PosixRename(src, dst); err != nil {
+		t.Fatalf("PosixRename: %v", err)
+	}
+	waitFileAudit(t, rig.audit, 1, 1, 0)
+	starts, results := rig.audit.fileTransferRecords()
+	if len(starts) != 1 || starts[0].Dir != "rename" || starts[0].Path != src || starts[0].Target != dst {
+		t.Fatalf("starts = %+v, want one rename start %q -> %q", starts, src, dst)
+	}
+	if len(results) != 1 || results[0].Status != "completed" {
+		t.Fatalf("results = %+v, want one completed result", results)
+	}
+	if _, err := os.Stat(dst); err != nil {
+		t.Fatalf("PosixRename target missing: %v", err)
 	}
 }
