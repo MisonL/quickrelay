@@ -228,7 +228,11 @@ func (h *Handler) handleHost(w http.ResponseWriter, r *http.Request) {
 	dispatch := proto.NewDispatch(fc)
 	p := newPeer("", peerHost, fc, dispatch)
 	defer cancel()
-	defer p.close("host-closed")
+	// Every exit path closes the peer. Until the session exists the generic
+	// reason is the only one there is; afterwards closeOnExit uses the close
+	// reason recorded for the session so the wire and the record agree.
+	var sessionID string
+	defer func() { h.closeOnExit(sessionID, "host-closed", p) }()
 
 	hsCtx, cancelHS := context.WithTimeout(runCtx, h.cfg.HandshakeTimeout)
 	f, err := dispatch.ReadControl(hsCtx)
@@ -260,7 +264,10 @@ func (h *Handler) handleHost(w http.ResponseWriter, r *http.Request) {
 	}
 	release()
 	p.id = sess.ID
-	h.addPeer(sess.ID, p)
+	sessionID = sess.ID
+	if !h.addPeer(sess.ID, p) {
+		return
+	}
 	defer h.dropPeer(sess.ID, p)
 	if err := h.st.SetHostConnected(sess.ID, true); err != nil {
 		h.finishSession(sess.ID)
@@ -316,7 +323,10 @@ func (h *Handler) handleAgent(w http.ResponseWriter, r *http.Request) {
 	dispatch := proto.NewDispatch(fc)
 	p := newPeer("", peerAgent, fc, dispatch)
 	defer cancel()
-	defer p.close("agent-closed")
+	// See handleHost: the generic reason is only for connections that never
+	// reached a session; afterwards the session record decides.
+	var sessionID string
+	defer func() { h.closeOnExit(sessionID, "agent-closed", p) }()
 
 	hsCtx, cancelHS := context.WithTimeout(runCtx, h.cfg.HandshakeTimeout)
 	f, err := dispatch.ReadControl(hsCtx)
@@ -344,7 +354,10 @@ func (h *Handler) handleAgent(w http.ResponseWriter, r *http.Request) {
 	release()
 	h.clearAuthFailures(ip)
 	p.id = sess.ID
-	h.addPeer(sess.ID, p)
+	sessionID = sess.ID
+	if !h.addPeer(sess.ID, p) {
+		return
+	}
 	defer h.dropPeer(sess.ID, p)
 
 	readyRaw, _ := json.Marshal(readyPayload{
@@ -468,21 +481,51 @@ func (h *Handler) agentGone(sessionID string) {
 	_ = h.st.Close(sessionID, "agent-lost")
 }
 
-// addPeer records a live connection for the session. The entry is kept until
-// teardown so a later close still reaches both sides.
-func (h *Handler) addPeer(sessionID string, p *peer) {
+// addPeer records a live connection for the session and reports whether the
+// session was still open. The entry is kept until teardown so a later close
+// still reaches both sides.
+//
+// A connection that arrives after the session closed is not retained: the
+// close notification may have fanned out already, so nothing would ever close
+// it. It is closed here with the recorded session reason instead.
+//
+// Replacing another connection of the same role is a protocol violation
+// (sessions have one host and one agent); the old connection is closed rather
+// than left live and unreachable.
+func (h *Handler) addPeer(sessionID string, p *peer) bool {
 	h.mu.Lock()
-	defer h.mu.Unlock()
 	sp := h.peers[sessionID]
 	if sp == nil {
 		sp = &sessionPeers{}
 		h.peers[sessionID] = sp
 	}
+	var replaced *peer
 	if p.role == peerHost {
+		replaced = sp.host
 		sp.host = p
 	} else {
+		replaced = sp.agent
 		sp.agent = p
 	}
+	if replaced == p {
+		replaced = nil
+	}
+	h.mu.Unlock()
+	if replaced != nil {
+		replaced.close("replaced")
+	}
+
+	sess, ok := h.st.Get(sessionID)
+	if ok && sess.State != StateClosed {
+		return true
+	}
+	h.dropPeer(sessionID, p)
+	reason := "session-closed"
+	if ok && sess.CloseReason != "" {
+		reason = sess.CloseReason
+	}
+	p.close(reason)
+	return false
 }
 
 // dropPeer forgets one connection without closing anything; it runs when the
@@ -506,6 +549,21 @@ func (h *Handler) dropPeer(sessionID string, p *peer) {
 	}
 }
 
+// closeOnExit closes a peer when its handler returns. The session record is
+// authoritative: if the session already closed (the other side dropped, the
+// bridge failed, or the store expired it) the peer must see that reason on the
+// wire instead of the handler's generic fallback. The fallback is only for
+// connections that never joined a session.
+func (h *Handler) closeOnExit(sessionID, fallback string, p *peer) {
+	if sessionID != "" {
+		if sess, ok := h.st.Get(sessionID); ok && sess.State == StateClosed && sess.CloseReason != "" {
+			p.close(sess.CloseReason)
+			return
+		}
+	}
+	p.close(fallback)
+}
+
 // liveHost reports the host connection of a session, or nil once the host has
 // dropped.
 func (h *Handler) liveHost(sessionID string) *peer {
@@ -521,21 +579,35 @@ func (h *Handler) liveHost(sessionID string) *peer {
 // session's close reason and records interrupted commands as unknown. The
 // peers are taken out of the map only here, after the close, so a peer that
 // reported its own disconnect first cannot hide the other side.
+//
+// teardown waits for both closes because callers rely on it being settled,
+// such as shutdown draining the store's close subscribers before the audit
+// file closes. The closes run concurrently so the budget stays at one peer:
+// peer.close allows 2s for the close frame plus Dispatch.Close's 2s reader and
+// 2s writer waits, roughly 6s per peer.
 func (h *Handler) teardown(sessionID, reason string) {
 	h.mu.Lock()
 	sp := h.peers[sessionID]
 	delete(h.peers, sessionID)
 	h.mu.Unlock()
+
+	var wg sync.WaitGroup
+	closePeer := func(p *peer) {
+		if p == nil {
+			return
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			p.close(reason)
+		}()
+	}
+	if sp != nil {
+		closePeer(sp.host)
+		closePeer(sp.agent)
+	}
 	h.finishSession(sessionID)
-	if sp == nil {
-		return
-	}
-	if sp.host != nil {
-		sp.host.close(reason)
-	}
-	if sp.agent != nil {
-		sp.agent.close(reason)
-	}
+	wg.Wait()
 }
 
 // heartbeat sends an application-level ping every 30 seconds so idle

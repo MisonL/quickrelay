@@ -2,6 +2,7 @@ package relay
 
 import (
 	"context"
+	"io"
 	"time"
 
 	"github.com/MisonL/quickrelay/internal/proto"
@@ -29,11 +30,22 @@ func (h *Handler) bridge(sessionID string, host, agent *peer) {
 // like from here. The close reason must follow the real direction; stopping
 // either copy would otherwise be blamed on the wrong peer.
 func (h *Handler) copyDirection(sessionID string, from, to *peer) {
+	h.copyStream(sessionID, from, to, from.stream(), to.stream())
+}
+
+// copyStream is copyDirection over plain readers and writers, so the failure
+// attribution can be exercised with controlled streams.
+func (h *Handler) copyStream(sessionID string, from, to *peer, src io.Reader, dst io.Writer) {
 	buf := make([]byte, 32*1024)
 	for {
-		n, readErr := from.stream().Read(buf)
+		n, readErr := src.Read(buf)
 		if n > 0 {
-			if _, writeErr := to.stream().Write(buf[:n]); writeErr != nil {
+			nw, writeErr := dst.Write(buf[:n])
+			// net.Conn returns a non-nil error on a short write, but a writer
+			// that quietly accepts fewer bytes than it was given is just as
+			// broken as one that reports an error, so both end the peer that
+			// was supposed to receive the bytes.
+			if writeErr != nil || nw < n {
 				h.peerGone(sessionID, to)
 				return
 			}
