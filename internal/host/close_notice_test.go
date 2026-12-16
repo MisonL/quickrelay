@@ -33,6 +33,13 @@ func TestCloseNoticeMapsKnownReasons(t *testing.T) {
 			want: "运维端已断开，会话结束。",
 		},
 		{
+			// The agent's orderly quit must not read like an abnormal
+			// disconnect (agent-lost) or an unexplained close.
+			name: "agent quit",
+			err:  &RelayCloseError{Reason: "agent-quit"},
+			want: "运维端已结束会话。",
+		},
+		{
 			name: "relay ttl",
 			err:  &RelayCloseError{Reason: "ttl"},
 			want: "会话已到时限，已自动结束。如需继续，请重新运行本程序获取新配对码。",

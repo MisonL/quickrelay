@@ -20,6 +20,7 @@ func TestEndLineWording(t *testing.T) {
 		{"generic", nil, "会话已结束，本程序退出。"},
 		{"code expired", &host.RelayCloseError{Reason: "code-expired"}, "配对码已过期，请重新运行本程序获取新配对码。"},
 		{"agent lost", &host.RelayCloseError{Reason: "agent-lost"}, "运维端已断开，会话结束。"},
+		{"agent quit", &host.RelayCloseError{Reason: "agent-quit"}, "运维端已结束会话。"},
 		{"relay ttl", &host.RelayCloseError{Reason: "ttl"}, expired},
 		{"local session expiry", host.ErrSessionExpired, expired},
 		{"unknown reason keeps prefix", &host.RelayCloseError{Reason: "host-lost"}, "会话已结束：host: relay closed the session: host-lost"},
@@ -73,6 +74,23 @@ func TestClassifyServeEndRelayTTL(t *testing.T) {
 	}
 	if end.stderr || end.code != 0 {
 		t.Fatalf("relay ttl reported as stderr=%v code=%d, want stdout/0", end.stderr, end.code)
+	}
+}
+
+// TestClassifyServeEndAgentQuit covers an orderly operator exit: the agent
+// sends bye, the relay closes with agent-quit, Serve returns nil and the
+// reason comes from the settle window. The host must print a Chinese line on
+// stdout with exit code 0 instead of the relay's wire text.
+func TestClassifyServeEndAgentQuit(t *testing.T) {
+	settled := func(timeout time.Duration) error {
+		return &host.RelayCloseError{Reason: "agent-quit"}
+	}
+	end := classifyServeEnd(nil, nil, settled)
+	if end.line != "运维端已结束会话。" {
+		t.Fatalf("line = %q", end.line)
+	}
+	if end.stderr || end.code != 0 {
+		t.Fatalf("agent quit reported as stderr=%v code=%d, want stdout/0", end.stderr, end.code)
 	}
 }
 

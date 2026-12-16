@@ -66,7 +66,11 @@ func (e *RelayCloseError) Error() string {
 // stdout line. Reasons not listed here keep the relay's own text.
 var closeNotices = map[string]string{
 	"code-expired": "配对码已过期，请重新运行本程序获取新配对码。",
-	"agent-lost":   "运维端已断开，会话结束。",
+	// "agent-quit" is the agent's orderly exit (quit/EOF sends bye); it must
+	// read differently from an abnormal disconnect, which the relay reports
+	// as "agent-lost".
+	"agent-quit": "运维端已结束会话。",
+	"agent-lost": "运维端已断开，会话结束。",
 	// "ttl" is the relay's own deadline teardown; the host normally returns
 	// ErrSessionExpired first, but whichever side fires first must read the
 	// same to the user.
