@@ -384,3 +384,38 @@ func TestTeardownClosesPeersConcurrently(t *testing.T) {
 		t.Fatalf("teardown took %s; the two peer closes ran in series", elapsed)
 	}
 }
+
+// TestTeardownWaitsForBothPeerCloses pins teardown's wait. The peer closes run
+// in goroutines, so when teardown returns both close frames must already be out:
+// callers such as shutdown drain the store's close subscribers before the audit
+// file closes. Without the wait, teardown returns while the slow frame writes
+// are still in flight and this test sees neither frame.
+func TestTeardownWaitsForBothPeerCloses(t *testing.T) {
+	st, h := newUnitRig(t)
+	sess := openSession(t, st)
+
+	const delay = 100 * time.Millisecond
+	hostPeer, hostConn := slowStubPeer(t, sess.ID, peerHost, delay)
+	agentPeer, agentConn := slowStubPeer(t, sess.ID, peerAgent, delay)
+	if !h.addPeer(sess.ID, hostPeer) || !h.addPeer(sess.ID, agentPeer) {
+		t.Fatal("addPeer rejected a live session")
+	}
+
+	// Call the close subscriber directly instead of going through the store's
+	// asynchronous fan-out, so the assertions observe teardown's own return.
+	start := time.Now()
+	h.teardown(sess.ID, "ttl")
+	elapsed := time.Since(start)
+
+	if got := hostConn.closeReasons(); !slices.Equal(got, []string{"ttl"}) {
+		t.Fatalf("host close frames when teardown returned = %v, want [ttl]", got)
+	}
+	if got := agentConn.closeReasons(); !slices.Equal(got, []string{"ttl"}) {
+		t.Fatalf("agent close frames when teardown returned = %v, want [ttl]", got)
+	}
+	// Guards against a stub that writes instantly and makes the frame check
+	// pass without teardown ever waiting for anything.
+	if elapsed < delay {
+		t.Fatalf("teardown returned in %s, faster than one close-frame write (%s)", elapsed, delay)
+	}
+}
