@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"log"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -591,17 +590,22 @@ func TestStartupRateLimitNotice(t *testing.T) {
 	}
 }
 
-// TestLogStartupNotice pins the logging wiring itself, so deleting the info
-// branch turns the suite red even though the notice text would remain.
-func TestLogStartupNotice(t *testing.T) {
+// TestStartupLoggerPrintsNotice pins the constructor main() uses: it builds
+// the logger and writes the startup disclosure, so dropping the notice from
+// the startup path turns the suite red even though the helpers still work.
+func TestStartupLoggerPrintsNotice(t *testing.T) {
 	var buf bytes.Buffer
-	logger := log.New(&buf, "", 0)
-	logStartupNotice(logger, "")
+	logger := startupLogger("", &buf)
+	if logger == nil {
+		t.Fatal("startupLogger returned nil")
+	}
 	if !strings.Contains(buf.String(), "warning:") {
 		t.Fatalf("empty trusted header logged %q, want the warning", buf.String())
 	}
 	buf.Reset()
-	logStartupNotice(logger, "X-Forwarded-For")
+	if logger := startupLogger("X-Forwarded-For", &buf); logger == nil {
+		t.Fatal("startupLogger returned nil for a configured header")
+	}
 	if !strings.Contains(buf.String(), "info:") || !strings.Contains(buf.String(), "X-Forwarded-For") {
 		t.Fatalf("configured trusted header logged %q, want the info note", buf.String())
 	}

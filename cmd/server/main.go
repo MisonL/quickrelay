@@ -8,6 +8,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -87,8 +88,7 @@ func main() {
 		fatal("server: create data directory: " + err.Error())
 	}
 
-	logger := log.New(os.Stdout, "quickrelay: ", log.LstdFlags|log.LUTC)
-	logStartupNotice(logger, *trustedProxy)
+	logger := startupLogger(*trustedProxy, os.Stdout)
 	audit, err := console.OpenAuditLog(filepath.Join(*dataDir, "audit.jsonl"), nil)
 	if err != nil {
 		fatal("server: " + err.Error())
@@ -380,11 +380,15 @@ func startupRateLimitNotice(trustedHeader string) string {
 	return trustedProxyNotice(trustedHeader)
 }
 
-// logStartupNotice writes the startup disclosure when there is one.
-func logStartupNotice(logger *log.Logger, trustedHeader string) {
+// startupLogger builds the server logger and prints the startup disclosure
+// for the resolved trusted header. Main goes through this constructor so the
+// notice wiring is exercised by tests, not only the notice helpers.
+func startupLogger(trustedHeader string, out io.Writer) *log.Logger {
+	logger := log.New(out, "quickrelay: ", log.LstdFlags|log.LUTC)
 	if n := startupRateLimitNotice(trustedHeader); n != "" {
 		logger.Print(n)
 	}
+	return logger
 }
 
 // validateExternalURL rejects a base URL the server cannot use: the scheme

@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -1138,7 +1139,9 @@ func TestDeployProxyTemplatesOverwriteForwardedFor(t *testing.T) {
 }
 
 // runComposeConfig renders the bundled compose file with the given extra
-// environment and returns the relay service's environment map. It skips when
+// environment and returns the relay service's environment map. It passes an
+// empty --env-file so a developer's deploy/.env (which the compose file's own
+// instructions tell them to create) cannot leak into the probe. It skips when
 // docker compose is unavailable, so the suite stays runnable without it.
 func runComposeConfig(t *testing.T, extraEnv []string) map[string]string {
 	t.Helper()
@@ -1147,6 +1150,10 @@ func runComposeConfig(t *testing.T, extraEnv []string) map[string]string {
 	}
 	if err := exec.Command("docker", "compose", "version").Run(); err != nil {
 		t.Skip("docker compose plugin unavailable")
+	}
+	emptyEnv := filepath.Join(t.TempDir(), "empty.env")
+	if err := os.WriteFile(emptyEnv, nil, 0o600); err != nil {
+		t.Fatalf("write empty env file: %v", err)
 	}
 	env := []string{}
 	for _, kv := range os.Environ() {
@@ -1158,7 +1165,8 @@ func runComposeConfig(t *testing.T, extraEnv []string) map[string]string {
 	}
 	env = append(env, "QUICKRELAY_EXTERNAL_URL=https://relay.example.com", "ADMIN_PASSWORD=test-password")
 	env = append(env, extraEnv...)
-	cmd := exec.Command("docker", "compose", "-f", "../../deploy/docker-compose.yml", "config", "--format", "json")
+	cmd := exec.Command("docker", "compose", "--env-file", emptyEnv,
+		"-f", "../../deploy/docker-compose.yml", "config", "--format", "json")
 	cmd.Env = env
 	out, err := cmd.Output()
 	if err != nil {
