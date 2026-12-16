@@ -23,6 +23,43 @@ type stubFrameConn struct {
 	closed     chan struct{}
 	once       sync.Once
 	writeDelay time.Duration
+	// closeBarrier, when set, makes close-frame writes wait until every
+	// connection sharing the barrier is writing at the same time.
+	closeBarrier *closeWriteBarrier
+}
+
+// closeWriteBarrier makes close-frame writes rendezvous: each write blocks
+// until want connections are inside WriteFrame together. A teardown that
+// closes its peers one after the other never releases the first write, so the
+// test fails on a missing close frame instead of on a stopwatch reading that a
+// loaded machine can bend either way.
+type closeWriteBarrier struct {
+	mu    sync.Mutex
+	want  int
+	count int
+	once  sync.Once
+	ready chan struct{}
+}
+
+func newCloseWriteBarrier(want int) *closeWriteBarrier {
+	return &closeWriteBarrier{want: want, ready: make(chan struct{})}
+}
+
+// arrive records one writer at the barrier and blocks until all want writers
+// have arrived or ctx ends.
+func (b *closeWriteBarrier) arrive(ctx context.Context) error {
+	b.mu.Lock()
+	b.count++
+	if b.count >= b.want {
+		b.once.Do(func() { close(b.ready) })
+	}
+	b.mu.Unlock()
+	select {
+	case <-b.ready:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 func newStubFrameConn() *stubFrameConn {
@@ -39,6 +76,11 @@ func (c *stubFrameConn) ReadFrame(ctx context.Context) (proto.Frame, error) {
 }
 
 func (c *stubFrameConn) WriteFrame(ctx context.Context, f proto.Frame) error {
+	if c.closeBarrier != nil && f.Type == proto.FrameClose {
+		if err := c.closeBarrier.arrive(ctx); err != nil {
+			return err
+		}
+	}
 	if c.writeDelay > 0 {
 		select {
 		case <-time.After(c.writeDelay):
@@ -92,6 +134,17 @@ func slowStubPeer(t *testing.T, id string, role peerRole, delay time.Duration) (
 	t.Helper()
 	conn := newStubFrameConn()
 	conn.writeDelay = delay
+	p := newPeer(id, role, conn, proto.NewDispatch(conn))
+	t.Cleanup(func() { _ = p.dispatch.Close() })
+	return p, conn
+}
+
+// barrierStubPeer is stubPeer whose close-frame write waits at barrier, so a
+// teardown's close frames can only be written while the others are too.
+func barrierStubPeer(t *testing.T, id string, role peerRole, barrier *closeWriteBarrier) (*peer, *stubFrameConn) {
+	t.Helper()
+	conn := newStubFrameConn()
+	conn.closeBarrier = barrier
 	p := newPeer(id, role, conn, proto.NewDispatch(conn))
 	t.Cleanup(func() { _ = p.dispatch.Close() })
 	return p, conn
@@ -414,33 +467,42 @@ func TestHostGoneKeepsPeerForTeardown(t *testing.T) {
 	assertCloseReason(t, st, sess.ID, "host-lost")
 }
 
-// TestTeardownClosesPeersConcurrently pins the close budget: both peers are
-// closed in parallel, so a teardown costs one peer's close, not two. With
-// serial closes the two 200ms frame writes would take at least 400ms.
+// TestTeardownClosesPeersConcurrently pins that teardown closes both peers in
+// parallel: a teardown costs one peer's close, not two. The stubs rendezvous on
+// their close-frame writes, so with serial closes the first write never
+// completes and its missing frame fails the test; the deadline is only a
+// backstop for a teardown that never returns, so machine load cannot flip the
+// verdict the way a "faster than 2×delay" stopwatch can.
 func TestTeardownClosesPeersConcurrently(t *testing.T) {
 	st, h := newUnitRig(t)
 	sess := openSession(t, st)
 
-	const delay = 200 * time.Millisecond
-	hostPeer, hostConn := slowStubPeer(t, sess.ID, peerHost, delay)
-	agentPeer, agentConn := slowStubPeer(t, sess.ID, peerAgent, delay)
+	barrier := newCloseWriteBarrier(2)
+	hostPeer, hostConn := barrierStubPeer(t, sess.ID, peerHost, barrier)
+	agentPeer, agentConn := barrierStubPeer(t, sess.ID, peerAgent, barrier)
 	if !h.addPeer(sess.ID, hostPeer) || !h.addPeer(sess.ID, agentPeer) {
 		t.Fatal("addPeer rejected a live session")
 	}
 
-	start := time.Now()
-	if err := st.Close(sess.ID, "ttl"); err != nil {
-		t.Fatalf("Close: %v", err)
+	done := make(chan struct{})
+	go func() {
+		h.teardown(sess.ID, "ttl")
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(30 * time.Second):
+		t.Fatalf("teardown did not return within 30s: host close frames = %v, agent close frames = %v",
+			hostConn.closeReasons(), agentConn.closeReasons())
 	}
-	waitCloseReasons(t, hostConn, "ttl")
-	waitCloseReasons(t, agentConn, "ttl")
-	elapsed := time.Since(start)
 
-	if elapsed < delay {
-		t.Fatalf("teardown finished in %s, before a single close frame was due", elapsed)
+	// Each frame was written while the other peer was writing its own, so both
+	// peers were closing at the same time.
+	if got := hostConn.closeReasons(); !slices.Equal(got, []string{"ttl"}) {
+		t.Fatalf("host close frames = %v, want [ttl]", got)
 	}
-	if elapsed > 2*delay-50*time.Millisecond {
-		t.Fatalf("teardown took %s; the two peer closes ran in series", elapsed)
+	if got := agentConn.closeReasons(); !slices.Equal(got, []string{"ttl"}) {
+		t.Fatalf("agent close frames = %v, want [ttl]", got)
 	}
 }
 

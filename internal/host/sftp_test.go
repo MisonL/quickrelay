@@ -1009,17 +1009,25 @@ func TestFileCommandBlocksUntilStartAcked(t *testing.T) {
 	}
 	cmder := &auditedFileCmder{ctx: context.Background(), audit: gate, fs: localFileSystem{}}
 
+	// Baseline before the goroutine starts: a sample taken after the launch can
+	// already include the start frame, leaving the wait below one frame short
+	// forever.
+	before := len(fc.snapshot())
 	done := make(chan error, 1)
 	go func() { done <- cmder.Filecmd(sftp.NewRequest("Remove", file)) }()
 
-	before := len(fc.snapshot())
 	deadline := time.Now().Add(time.Second)
 	for len(fc.snapshot()) == before && time.Now().Before(deadline) {
 		time.Sleep(time.Millisecond)
 	}
 	frames := fc.snapshot()
 	if len(frames) == before {
-		t.Fatal("file command start frame was not sent")
+		select {
+		case err := <-done:
+			t.Fatalf("Filecmd returned %v without sending a start frame", err)
+		default:
+			t.Fatal("file command start frame was not sent")
+		}
 	}
 	start := decodeAudit(t, frames[len(frames)-1])
 	if start.Dir != "remove" || start.Path != file {
