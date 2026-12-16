@@ -73,7 +73,16 @@ flowchart LR
 | `--session-ttl` | | 30m | 会话寿命，从批准时刻起算，到期自动拆除 |
 | `--token-ttl` | | 5m | 一次性令牌有效期，且不超过会话剩余期限 |
 | `--code-ttl` | | 10m | 配对码有效期；过期后 pending 会话被回收 |
-| `--trusted-proxy-header` | `QUICKRELAY_TRUSTED_PROXY_HEADER` | 空 | 仅单层可信反代可开启；只取该头最右一跳（反代写入值），默认忽略。随附 nginx/Caddy 模板均覆盖该头 |
+| `--handshake-timeout` | `QUICKRELAY_HANDSHAKE_TIMEOUT` | 30s | host/agent 首帧握手超时，超时即断开并释放预算 |
+| `--max-inflight-handshakes` | `QUICKRELAY_MAX_INFLIGHT_HANDSHAKES` | 128 | 在途握手（upgrade 后未发首帧）的全局上限，host 与 agent 各自计数 |
+| `--max-handshakes-per-source` | `QUICKRELAY_MAX_HANDSHAKES_PER_SOURCE` | 16 | 在途握手的每来源上限，host 与 agent 各自计数 |
+| `--register-burst` | `QUICKRELAY_REGISTER_BURST` | 5 | 每来源注册令牌桶容量 |
+| `--register-refill` | `QUICKRELAY_REGISTER_REFILL` | 10s | 每来源补回一个注册令牌的时间 |
+| `--max-pending` | `QUICKRELAY_MAX_PENDING` | 100 | 待批准会话全局上限 |
+| `--max-auth-failures` | `QUICKRELAY_MAX_AUTH_FAILURES` | 10 | 每来源每分钟允许的 agent 认证失败次数，超过后该来源的升级请求直接 429 |
+| `--trusted-proxy-header` | `QUICKRELAY_TRUSTED_PROXY_HEADER` | 空 | 仅单层可信反代可开启；只取该头最右一跳（反代写入值），默认忽略。`deploy/docker-compose.yml` 默认设为 `X-Forwarded-For`，随附 nginx/Caddy 模板均覆盖该头；同源直连（如局域网单机）保持为空。为空且监听通配地址时，启动日志会打出「单 key 限速」告警 |
+
+所有 `QUICKRELAY_*` 环境变量在启动时读取，命令行 flag 覆盖同名环境变量；取值非法（如 `--max-pending 0` 或时长缺单位）会直接启动失败，不会静默退回默认值。
 
 用户机（`cmd/host`）：正式产物用构建期 `-ldflags` 烧录服务端地址；`--print-server` 打印烧录值，`--server` 或 `QUICKRELAY_SERVER` 只用于调试覆盖，两者都没有时退出码 2。`--session-ttl`（默认 30m）是 relay 未给 deadline 时的兜底。`--audit-timeout` 默认 10s：新命令/传输最多等这么久让前一条审计结果落盘确认（连续下发时 ack 可能仍在途中），等待超时只拒绝本次操作、不暂停会话；准入等待与 start ack 两段各约 `--audit-timeout`，控制帧写入本身另有 10s 上限，理论最坏约 2×`--audit-timeout` + 10s（默认约 30s）；只有 ack 超时或审计通道失败才暂停命令与文件传输。`--wake-budget` 控制初始注册退避重试的总预算（默认 0 表示使用内置 90s），PaaS 冷启动较慢时可显式调大，调小则更快失败退出。macOS/Linux 非 root 时通过 `sudo` 重启自身；Windows 发布产物内置 `requireAdministrator` manifest，双击即弹 UAC，没有运行时提权兜底。
 
@@ -82,6 +91,7 @@ Agent（`cmd/agent`）：`agent connect <远程链接> [--fresh]`，链接只在
 ## 安全边界
 
 - 反目标（本项目不做）：加壳、混淆、隐藏进程、注入、写注册表持久化、装系统服务、静默自启动。
+- 限速与握手预算按入口与来源分开计数：`/ws/host` 与 `/ws/agent` 的在途握手预算各自独立，一个入口被半开连接打满不会让另一个入口 429；来源地址默认取连接对端，只有显式开启 `--trusted-proxy-header` 才信任反代写入的转发头（默认部署方式见「配置」与 `docs/deploy-*.md`）。
 - 日志不得出现配对码、token 或远程链接明文，只记 SHA-256 指纹前 8 字节。
 - 配对码与远程链接均一次性；重放、过期、伪造都会被拒绝。未登录无法批准会话或查看下载清单；`/dl` 分享链接按设计公开，只提供清单内的文件名，并做白名单与穿越防护。
 - host 只接受控制台批准的 Agent 公钥，SSH host key 是启动时生成的临时密钥；agent 只认 relay 在 `ready` 帧转发的 host 公钥。

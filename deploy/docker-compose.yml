@@ -12,6 +12,12 @@ services:
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:?set ADMIN_PASSWORD for the console}
       QUICKRELAY_DATA_DIR: /data
       QUICKRELAY_DOWNLOADS_DIR: /srv/downloads
+      # The bundled nginx/Caddy templates overwrite X-Forwarded-For with the
+      # real client address, so per-source limits key on the actual client
+      # instead of collapsing everyone into the proxy's address. Set this to
+      # an empty string only when clients reach the relay with no proxy in
+      # front (same-origin direct), and keep the edge overwriting the header.
+      QUICKRELAY_TRUSTED_PROXY_HEADER: ${QUICKRELAY_TRUSTED_PROXY_HEADER:-X-Forwarded-For}
     ports:
       - "127.0.0.1:8080:8080"
     volumes:

@@ -35,12 +35,26 @@ WebSocket 请求转发到 relay，套餐即可工作。
 
 ## 可信代理头与来源 IP
 
-只有在「唯一一层、由自己管控、会覆盖该头」的反向代理后面，才给 server 加
-`--trusted-proxy-header X-Forwarded-For`。relay 与 console 只把该头的**最右一跳**
-当作来源地址：随附 nginx 模板用 `$remote_addr` 覆盖，Caddy 模板用
-`header_up X-Forwarded-For {remote_host}` 覆盖，客户端自带的伪造首项不会生效。
-不要在多级 CDN/反代链上直接开启；当前实现不支持从可信端解析多级链。PaaS 平台默认
-不要开启，除非确认平台只设置一层且会覆盖客户端输入。
+只有在「唯一一层、由自己管控、会覆盖该头」的反向代理后面，才给 relay 配
+`--trusted-proxy-header X-Forwarded-For`（或 `QUICKRELAY_TRUSTED_PROXY_HEADER=X-Forwarded-For`）。
+relay 与 console 只把该头的**最右一跳**当作来源地址：随附 nginx 模板用
+`$remote_addr` 覆盖，Caddy 模板用 `header_up X-Forwarded-For {remote_host}`
+覆盖，客户端自带的伪造首项不会生效。不要在多级 CDN/反代链上直接开启；当前实现
+不支持从可信端解析多级链。PaaS 平台默认不要开启，除非确认平台只设置一层且会覆盖
+客户端输入。
+
+`deploy/docker-compose.yml` 已经把这个变量默认设为 `X-Forwarded-For`，并按
+`${QUICKRELAY_TRUSTED_PROXY_HEADER:-...}` 允许覆盖；不用 compose、自己起进程时，
+按上面的 flag/env 补上。只把 nginx/Caddy 配好、却不给 relay 开这个头，所有客户端
+在 relay 眼里就是反代的一个地址：一个人用 5 次注册、16 个半开 upgrade 或 10 个垃圾
+agent-hello 就能让注册、接入对所有用户不可用。relay 无法判断自己前面有没有反代，
+因此在未配置该头、监听通配地址时会在启动日志打一条「单 key 限速」warning——直连
+部署（如局域网单机）可以忽略，反代部署看到它就应该补配置。
+
+预算本身可用 `--max-inflight-handshakes`、`--max-handshakes-per-source`、
+`--register-burst`、`--register-refill`、`--max-pending`、`--max-auth-failures`、
+`--handshake-timeout` 调整，各自的环境变量与默认值见 README「配置」表；host 与
+agent 的在途握手各自计数。
 
 ## 反代要点
 

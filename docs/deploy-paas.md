@@ -29,7 +29,12 @@ WebSocket 不需要额外配置：所有平台都支持 HTTP/1.1 Upgrade，relay
   如果平台冷启动更慢，部署文档建议保持实例常驻，而不是无限期延长 host 的等待。
 - **来源 IP 与限速**：PaaS 边缘通常自行设置 `X-Forwarded-For`，但追加/覆盖行为各平台
   不同。默认保持 `--trusted-proxy-header` 为空（按平台边缘地址计数）；只有确认平台
-  是唯一一层并覆盖该头时才开启，否则按来源限速会退化或可被伪造首项绕过。
+  是唯一一层并覆盖该头时才开启，否则按来源限速会退化或可被伪造首项绕过。未开启时
+  启动日志会出现一条「单 key 限速」warning，属预期；预算可用 `--register-burst`、
+  `--max-inflight-handshakes`、`--max-handshakes-per-source`、`--max-auth-failures`
+  等调整（见 README「配置」表）。若平台只给一个出口地址且不覆盖该头，任何人都能
+  用少量匿名连接打满所有人的注册与握手预算——优先选会覆盖该头的平台，或接受这一
+  共享预算的风险。
 - **控制面可见性**：PaaS 平台边缘终结 TLS，因此配对码、机器名、审计文本与公钥对平台
   可见；SSH/SFTP 数据面在正常转发时仍为端到端加密。完整边界见
   [`threat-model.md`](threat-model.md)。

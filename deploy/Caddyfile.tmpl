@@ -1,5 +1,11 @@
 # QuickRelay behind Caddy (TLS is automatic).
 # Replace relay.example.com; the upstream is the plain-HTTP relay container.
+#
+# Start the relay with --trusted-proxy-header X-Forwarded-For (or
+# QUICKRELAY_TRUSTED_PROXY_HEADER=X-Forwarded-For). Without it the relay keys
+# per-source limits on Caddy's address for every client, so a single
+# anonymous client can exhaust the registration and handshake budgets for
+# everyone.
 relay.example.com {
     encode zstd gzip
     reverse_proxy 127.0.0.1:8080 {
