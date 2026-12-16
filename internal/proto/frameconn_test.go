@@ -5,6 +5,8 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -268,4 +270,167 @@ func (c *countWrites) WriteFrame(ctx context.Context, f Frame) error {
 		*c.n++
 	}
 	return c.FrameConn.WriteFrame(ctx, f)
+}
+
+// scriptedFrameConn replays a fixed script of frames and then ends the
+// session. Its last ReadFrame blocks until the test opens release, so a test
+// can first queue stream frames whose writer has finished and then end the
+// connection while the SSH-facing reader has not drained anything yet.
+type scriptedFrameConn struct {
+	frames  []Frame
+	endErr  error
+	release chan struct{}
+	waiting chan struct{}
+	once    sync.Once
+	done    chan struct{}
+	mu      sync.Mutex
+	idx     int
+	ended   bool
+}
+
+func newScriptedFrameConn(frames []Frame, endErr error) *scriptedFrameConn {
+	return &scriptedFrameConn{
+		frames:  frames,
+		endErr:  endErr,
+		release: make(chan struct{}),
+		waiting: make(chan struct{}),
+		done:    make(chan struct{}),
+	}
+}
+
+func (c *scriptedFrameConn) ReadFrame(ctx context.Context) (Frame, error) {
+	c.mu.Lock()
+	if c.idx < len(c.frames) {
+		f := c.frames[c.idx]
+		c.idx++
+		c.mu.Unlock()
+		return f, nil
+	}
+	c.mu.Unlock()
+	c.once.Do(func() { close(c.waiting) })
+	select {
+	case <-c.release:
+		c.mu.Lock()
+		c.ended = true
+		c.mu.Unlock()
+		return Frame{}, c.endErr
+	case <-c.done:
+		return Frame{}, context.Canceled
+	case <-ctx.Done():
+		return Frame{}, ctx.Err()
+	}
+}
+
+func (c *scriptedFrameConn) WriteFrame(ctx context.Context, f Frame) error {
+	return nil
+}
+
+func (c *scriptedFrameConn) Close(reason string) error {
+	c.mu.Lock()
+	ended := c.ended
+	c.mu.Unlock()
+	if ended {
+		return nil
+	}
+	select {
+	case <-c.done:
+	default:
+		close(c.done)
+	}
+	return nil
+}
+
+// awaitingFrames reports when every scripted frame has been handed to the
+// Dispatch read loop, which means all of them are queued for the stream
+// consumer already.
+func (c *scriptedFrameConn) awaitingFrames() <-chan struct{} { return c.waiting }
+
+func (c *scriptedFrameConn) end() { close(c.release) }
+
+// TestStreamDeliversQueuedFramesBeforeEnd pins the stream contract: frames
+// the transport delivered before the connection ended must reach the reader
+// even when the Dispatch finishes first. Dropping them would truncate an SSH
+// stream whose peer closed right after its last write.
+func TestStreamDeliversQueuedFramesBeforeEnd(t *testing.T) {
+	for i := 0; i < 16; i++ {
+		for _, variant := range []struct {
+			name       string
+			frames     []Frame
+			inboundEnd bool
+			endErr     error
+			wantErr    error
+		}{
+			{
+				// The transport dies right after the last queued frame.
+				name:    "transport error",
+				frames:  queuedDataFrames(i),
+				endErr:  io.ErrUnexpectedEOF,
+				wantErr: io.ErrUnexpectedEOF,
+			},
+			{
+				// The peer sends its close frame right after the last
+				// queued frame; the read loop ends the session on it.
+				name:       "peer close frame",
+				frames:     append(queuedDataFrames(i), Frame{Type: FrameClose}),
+				inboundEnd: true,
+				wantErr:    io.EOF,
+			},
+		} {
+			t.Run(variant.name, func(t *testing.T) {
+				payload := concatBinary(variant.frames)
+				fc := newScriptedFrameConn(variant.frames, variant.endErr)
+				d := NewDispatch(fc)
+				defer d.Close()
+				if !variant.inboundEnd {
+					<-fc.awaitingFrames()
+					fc.end()
+				}
+				select {
+				case <-d.Done():
+				case <-time.After(5 * time.Second):
+					t.Fatal("dispatch did not end")
+				}
+
+				got := make([]byte, 0, len(payload))
+				buf := make([]byte, 4096)
+				for len(got) < len(payload) {
+					n, err := d.Stream().Read(buf)
+					got = append(got, buf[:n]...)
+					if err != nil {
+						t.Fatalf("read stopped after %d of %d queued bytes: %v", len(got), len(payload), err)
+					}
+				}
+				if !bytes.Equal(got, payload) {
+					t.Fatalf("queued bytes differ: got %d bytes", len(got))
+				}
+				// The queued bytes are followed by the terminal error, not
+				// by a hang.
+				if n, err := d.Stream().Read(buf); n != 0 || !errors.Is(err, variant.wantErr) {
+					t.Fatalf("read after drain = (%d, %v), want terminal %v", n, err, variant.wantErr)
+				}
+			})
+		}
+	}
+}
+
+// queuedDataFrames builds three small binary frames with deterministic,
+// per-iteration distinct content.
+func queuedDataFrames(iter int) []Frame {
+	frames := make([]Frame, 3)
+	for i := range frames {
+		payload := make([]byte, 64)
+		for j := range payload {
+			payload[j] = byte(iter*31 + i*7 + j)
+		}
+		frames[i] = Frame{Type: FrameData, Binary: payload}
+	}
+	return frames
+}
+
+func concatBinary(frames []Frame) []byte {
+	var out []byte
+	for _, f := range frames {
+		out = append(out, f.Binary...)
+	}
+	return out
 }
