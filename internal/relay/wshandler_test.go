@@ -106,6 +106,7 @@ type testRig struct {
 	store   *Store
 	srv     *httptest.Server
 	audit   *fakeAudit
+	handler *Handler
 	maxAuth int
 }
 
@@ -182,13 +183,13 @@ func newTestRig(t *testing.T) *testRig {
 		RegisterBurst: 100,
 	})
 	audit := &fakeAudit{}
-	mux := NewHandlerConfig(st, HandlerConfig{Audit: audit})
+	handler, mux := newHandler(st, HandlerConfig{Audit: audit})
 	srv := httptest.NewServer(mux)
 	t.Cleanup(func() {
 		srv.Close()
 		st.Stop()
 	})
-	return &testRig{store: st, srv: srv, audit: audit, maxAuth: DefaultAuthBurst}
+	return &testRig{store: st, srv: srv, audit: audit, handler: handler, maxAuth: DefaultAuthBurst}
 }
 
 type helloPayload struct {
