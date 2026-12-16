@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"time"
 )
 
 // Request is one REPL command. JSON lines carry the full form; the sugar
@@ -33,35 +34,117 @@ type response struct {
 // Run reads REPL requests line by line until EOF or quit. Exec output is
 // passed through as the host's raw JSON lines; push/pull/errors are answered
 // with one JSON response line. It works the same over a pipe as a terminal.
+//
+// Reading stdin runs in its own goroutine so Run also returns when the session
+// ends underneath it (a relay FrameClose or a transport failure) while the
+// REPL is idle on a blocked stdin read.
 func (s *Session) Run(in io.Reader, out io.Writer) error {
-	scanner := bufio.NewScanner(in)
-	scanner.Buffer(make([]byte, 0, 64*1024), 4<<20)
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" {
-			continue
+	lines := make(chan string, 1)
+	scanErr := make(chan error, 1)
+	go func() {
+		scanner := bufio.NewScanner(in)
+		scanner.Buffer(make([]byte, 0, 64*1024), 4<<20)
+		for scanner.Scan() {
+			lines <- scanner.Text()
 		}
-		req, quit, err := parseRequest(line)
-		if err != nil {
-			writeResponse(out, response{Error: err.Error()})
-			continue
+		scanErr <- scanner.Err()
+		close(lines)
+	}()
+
+	for {
+		select {
+		case line, ok := <-lines:
+			if !ok {
+				return s.finishEOF(scanErr)
+			}
+			if s.handleLine(line, out) {
+				return s.finishQuit()
+			}
+			if s.terminated.Load() {
+				return ErrTerminated
+			}
+			if sessErr := s.takeSessionErr(); sessErr != nil {
+				return sessErr
+			}
+		case <-s.ended:
+			// Give the stdin reader a bounded moment to hand over a line it
+			// already had (a piped script): those requests arrived before the
+			// end and are answered first. An idle, blocked stdin produces
+			// nothing and the REPL ends with the session.
+			select {
+			case line, ok := <-lines:
+				if !ok {
+					return s.finishEOF(scanErr)
+				}
+				if s.handleLine(line, out) {
+					return s.finishQuit()
+				}
+				if sessErr := s.takeSessionErr(); sessErr != nil {
+					return sessErr
+				}
+			case <-time.After(sessionEndGrace):
+			}
+			return s.sessionEnd()
 		}
-		if quit {
-			// Name the close reason for the relay; a transport failure
-			// earlier in the session must survive an explicit quit.
-			s.sendBye()
-			return s.takeSessionErr()
-		}
-		s.dispatch(req, out)
 	}
-	if err := scanner.Err(); err != nil {
+}
+
+// sessionEndGrace bounds how long an ended session waits for an already-read
+// stdin line before reporting the session end.
+const sessionEndGrace = 50 * time.Millisecond
+
+// handleLine parses and runs one REPL input line, reporting quit/exit.
+func (s *Session) handleLine(line string, out io.Writer) (quit bool) {
+	line = strings.TrimSpace(line)
+	if line == "" {
+		return false
+	}
+	req, quit, err := parseRequest(line)
+	if err != nil {
+		writeResponse(out, response{Error: err.Error()})
+		return false
+	}
+	if quit {
+		return true
+	}
+	s.dispatch(req, out)
+	return false
+}
+
+// finishEOF ends Run on stdin EOF: an orderly end of input, unless the session
+// already ended underneath it (then that failure is reported) or stdin failed.
+func (s *Session) finishEOF(scanErr <-chan error) error {
+	if err := <-scanErr; err != nil {
 		return err
 	}
-	// EOF is an orderly end of input (for example a closed stdin pipe), so it
-	// names the close reason the same way quit does; a dropped connection is
-	// reported by the session error path instead.
+	if s.terminated.Load() {
+		return ErrTerminated
+	}
+	if sessErr := s.takeSessionErr(); sessErr != nil {
+		return sessErr
+	}
+	s.sendBye()
+	return nil
+}
+
+// finishQuit ends Run on quit/exit; a transport failure earlier in the session
+// survives the explicit quit.
+func (s *Session) finishQuit() error {
 	s.sendBye()
 	return s.takeSessionErr()
+}
+
+// sessionEnd renders the reason Run stops when the session ended underneath
+// the REPL. SIGTERM is a normal end (ErrTerminated); a relay close or transport
+// failure is reported as its own error.
+func (s *Session) sessionEnd() error {
+	if s.terminated.Load() {
+		return ErrTerminated
+	}
+	if sessErr := s.takeSessionErr(); sessErr != nil {
+		return sessErr
+	}
+	return nil
 }
 
 // dispatch handles one request. The agent assigns a missing id and refuses
@@ -99,6 +182,15 @@ func (s *Session) dispatch(req Request, out io.Writer) {
 				// A local refusal, not a transport failure: name the limit and
 				// keep the session open.
 				writeResponse(out, response{ID: req.ID, Op: "exec", Done: true, Error: "命令过长，超过 60 KiB 上限，请拆分后再执行"})
+				return
+			}
+			if errors.Is(err, ErrInterrupted) {
+				writeResponse(out, response{ID: req.ID, Op: "exec", Done: true, Error: "当前命令已中断"})
+				return
+			}
+			if errors.Is(err, ErrTerminated) {
+				// SIGTERM ended the session; Run reports it and main exits 0
+				// without a failure line for the command.
 				return
 			}
 			writeResponse(out, response{ID: req.ID, Op: "exec", Done: true, Error: "传输错误: " + err.Error()})
