@@ -57,6 +57,12 @@ func TestCloseNoticeMapsKnownReasons(t *testing.T) {
 			want: "控制通道过载，会话已结束。请重新运行本程序获取新配对码后重试。",
 		},
 		{
+			// Both overflow reasons share the same operator-facing wording.
+			name: "control send overflow",
+			err:  &RelayCloseError{Reason: "control-send-overflow"},
+			want: "控制通道过载，会话已结束。请重新运行本程序获取新配对码后重试。",
+		},
+		{
 			name: "local expiry",
 			err:  ErrSessionExpired,
 			want: "会话已到时限，已自动结束。如需继续，请重新运行本程序获取新配对码。",

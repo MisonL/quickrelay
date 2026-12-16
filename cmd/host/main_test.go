@@ -156,8 +156,8 @@ func TestRunConnectFailureExitsOne(t *testing.T) {
 }
 
 // TestRunPropagatesElevatedChildExitCode covers D3 P2-4 / P2-3: a child that
-// ran and exited non-zero (e.g. code-expired exit 1) makes the parent exit
-// with the same code and print no second "sudo relaunch failed" line.
+// ran and exited non-zero (e.g. a connect failure exit 1) makes the parent
+// exit with the same code and print no second "sudo relaunch failed" line.
 func TestRunPropagatesElevatedChildExitCode(t *testing.T) {
 	t.Setenv("QUICKRELAY_SERVER", "")
 	saved := hostDefaultServerURL()

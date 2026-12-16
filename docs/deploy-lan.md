@@ -310,4 +310,10 @@ sudo ss -ltnp | grep ':18080'         # 换成实际 --port；示例用 18080
   `control-send-overflow`）按正常结束处理，原因打印到标准输出、退出码 0（审计里仍记
   relay 给出的真实 reason）；连接类失败（`read-failed`、`heartbeat-timeout`、底层网络
   断开）打印到标准错误、退出码 1，并给中文下一步提示；握手协议/密钥错误与提权失败同样
-  是标准错误 + 退出码 1。
+  是标准错误 + 退出码 1。relay 关闭会话时先发 `FrameClose` 再断流，连接类原因通常经
+  `ErrAfter` 的 settled 路径落地，分类规则与直接错误路径一致。
+- 被 Ctrl-C 中断的命令在会话仍存活期间，审计页与 `audit.jsonl` 里保持「执行中」（不发
+  result 记录）；会话关闭时由 relay 按既有口径补记 `status: unknown`，不单独发中断结果
+  帧（不改协议）。
+- 重签链接是两步确认：点「重签链接」先进入确认页（不撤销旧链接），确认后才撤销并签发新
+  链接；页面不依赖内联脚本（控制台 CSP 为 `default-src 'none'`，没有 `script-src`）。
