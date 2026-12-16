@@ -85,8 +85,7 @@ func newHandler(st *Store, cfg HandlerConfig) (*Handler, *http.ServeMux) {
 	h := &Handler{
 		st:          st,
 		cfg:         cfg,
-		hosts:       make(map[string]*peer),
-		agents:      make(map[string]*peer),
+		peers:       make(map[string]*sessionPeers),
 		pending:     make(map[string]map[pendingKey]struct{}),
 		failures:    make(map[string][]time.Time),
 		handshakeIP: make(map[string]int),
@@ -112,8 +111,7 @@ type Handler struct {
 	// persisted when the session closes cannot be missed by the unknown
 	// sweep. Network acks are sent outside it.
 	auditMu          sync.Mutex
-	hosts            map[string]*peer
-	agents           map[string]*peer
+	peers            map[string]*sessionPeers
 	pending          map[string]map[pendingKey]struct{}
 	failures         map[string][]time.Time
 	handshakes       int
@@ -122,28 +120,52 @@ type Handler struct {
 	logger           *log.Logger
 }
 
+// sessionPeers holds the live connections of one session. Entries survive a
+// peer's own disconnect so teardown can still close the other side; only
+// teardown removes them.
+type sessionPeers struct {
+	host     *peer
+	agent    *peer
+	hostGone bool
+}
+
+// peerRole tells which side of the session a peer is, so a broken copy can
+// report the side that actually dropped.
+type peerRole uint8
+
+const (
+	peerHost peerRole = iota
+	peerAgent
+)
+
 // peer is one live WebSocket connection (host or agent). Its Dispatch is the
 // only reader; control frames come from Control() and SSH bytes from
 // Stream().
 type peer struct {
-	id       string
-	fc       proto.FrameConn
-	dispatch *proto.Dispatch
+	id        string
+	role      peerRole
+	fc        proto.FrameConn
+	dispatch  *proto.Dispatch
+	closeOnce sync.Once
 }
 
-func newPeer(id string, fc proto.FrameConn, dispatch *proto.Dispatch) *peer {
-	return &peer{id: id, fc: fc, dispatch: dispatch}
+func newPeer(id string, role peerRole, fc proto.FrameConn, dispatch *proto.Dispatch) *peer {
+	return &peer{id: id, role: role, fc: fc, dispatch: dispatch}
 }
 
 func (p *peer) stream() net.Conn { return p.dispatch.Stream() }
 
 // close tells the peer why the session ended and then shuts the stream down.
+// The first reason wins; later calls are no-ops so a peer that dropped on its
+// own never overwrites the reason recorded for the session.
 func (p *peer) close(reason string) {
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	raw, _ := json.Marshal(closeInfo{Reason: reason})
-	_ = p.dispatch.SendControlSync(ctx, proto.Frame{Type: proto.FrameClose, JSON: raw})
-	cancel()
-	_ = p.dispatch.Close()
+	p.closeOnce.Do(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		raw, _ := json.Marshal(closeInfo{Reason: reason})
+		_ = p.dispatch.SendControlSync(ctx, proto.Frame{Type: proto.FrameClose, JSON: raw})
+		cancel()
+		_ = p.dispatch.Close()
+	})
 }
 
 type hostHello struct {
@@ -238,9 +260,13 @@ func (h *Handler) handleHost(w http.ResponseWriter, r *http.Request) {
 	fc := proto.NewFrameConn(ws)
 	runCtx, cancel := context.WithCancel(context.Background())
 	dispatch := proto.NewDispatch(fc)
-	p := newPeer("", fc, dispatch)
+	p := newPeer("", peerHost, fc, dispatch)
 	defer cancel()
-	defer p.close("host-closed")
+	// Every exit path closes the peer. Until the session exists the generic
+	// reason is the only one there is; afterwards closeOnExit uses the close
+	// reason recorded for the session so the wire and the record agree.
+	var sessionID string
+	defer func() { h.closeOnExit(sessionID, "host-closed", p) }()
 
 	hsCtx, cancelHS := context.WithTimeout(runCtx, h.cfg.HandshakeTimeout)
 	f, err := dispatch.ReadControl(hsCtx)
@@ -272,10 +298,11 @@ func (h *Handler) handleHost(w http.ResponseWriter, r *http.Request) {
 	}
 	release()
 	p.id = sess.ID
-
-	h.mu.Lock()
-	h.hosts[sess.ID] = p
-	h.mu.Unlock()
+	sessionID = sess.ID
+	if !h.addPeer(sess.ID, p) {
+		return
+	}
+	defer h.dropPeer(sess.ID, p)
 	if err := h.st.SetHostConnected(sess.ID, true); err != nil {
 		h.finishSession(sess.ID)
 		return
@@ -286,7 +313,7 @@ func (h *Handler) handleHost(w http.ResponseWriter, r *http.Request) {
 	err = dispatch.SendControl(writeCtx, proto.Frame{Type: proto.FrameRegistered, JSON: regRaw})
 	cancelWrite()
 	if err != nil {
-		h.hostGone(sess.ID, p)
+		h.hostGone(sess.ID)
 		return
 	}
 
@@ -295,14 +322,14 @@ func (h *Handler) handleHost(w http.ResponseWriter, r *http.Request) {
 	for {
 		f, err := dispatch.ReadControl(runCtx)
 		if err != nil {
-			h.hostGone(sess.ID, p)
+			h.hostGone(sess.ID)
 			return
 		}
 		switch f.Type {
 		case proto.FrameCmd:
 			h.handleAuditFrame(sess.ID, p, runCtx, f.JSON)
 		case proto.FrameClose:
-			h.hostGone(sess.ID, p)
+			h.hostGone(sess.ID)
 			return
 		}
 	}
@@ -328,9 +355,12 @@ func (h *Handler) handleAgent(w http.ResponseWriter, r *http.Request) {
 	fc := proto.NewFrameConn(ws)
 	runCtx, cancel := context.WithCancel(context.Background())
 	dispatch := proto.NewDispatch(fc)
-	p := newPeer("", fc, dispatch)
+	p := newPeer("", peerAgent, fc, dispatch)
 	defer cancel()
-	defer p.close("agent-closed")
+	// See handleHost: the generic reason is only for connections that never
+	// reached a session; afterwards the session record decides.
+	var sessionID string
+	defer func() { h.closeOnExit(sessionID, "agent-closed", p) }()
 
 	hsCtx, cancelHS := context.WithTimeout(runCtx, h.cfg.HandshakeTimeout)
 	f, err := dispatch.ReadControl(hsCtx)
@@ -358,10 +388,11 @@ func (h *Handler) handleAgent(w http.ResponseWriter, r *http.Request) {
 	release()
 	h.clearAuthFailures(ip)
 	p.id = sess.ID
-
-	h.mu.Lock()
-	h.agents[sess.ID] = p
-	h.mu.Unlock()
+	sessionID = sess.ID
+	if !h.addPeer(sess.ID, p) {
+		return
+	}
+	defer h.dropPeer(sess.ID, p)
 
 	readyRaw, _ := json.Marshal(readyPayload{
 		SessionID:  sess.ID,
@@ -372,26 +403,24 @@ func (h *Handler) handleAgent(w http.ResponseWriter, r *http.Request) {
 	err = dispatch.SendControl(writeCtx, proto.Frame{Type: proto.FrameReady, JSON: readyRaw})
 	cancelWrite()
 	if err != nil {
-		h.agentGone(sess.ID, p)
+		h.agentGone(sess.ID)
 		return
 	}
 
-	h.mu.Lock()
-	host := h.hosts[sess.ID]
-	h.mu.Unlock()
+	host := h.liveHost(sess.ID)
 	pubRaw, _ := json.Marshal(pubkeyPayload{
 		Pubkey:   hello.Pubkey,
 		Deadline: sess.Deadline.UTC().Format(time.RFC3339),
 	})
 	if host != nil {
 		if err := writePeer(runCtx, host, proto.Frame{Type: proto.FrameAgentPubkey, JSON: pubRaw}); err != nil {
-			h.hostGone(sess.ID, host)
+			h.hostGone(sess.ID)
 			return
 		}
 	}
 
 	if host == nil {
-		h.agentGone(sess.ID, p)
+		h.agentGone(sess.ID)
 		return
 	}
 	go h.bridge(sess.ID, host, p)
@@ -400,7 +429,7 @@ func (h *Handler) handleAgent(w http.ResponseWriter, r *http.Request) {
 	for {
 		f, err := dispatch.ReadControl(runCtx)
 		if err != nil {
-			h.agentGone(sess.ID, p)
+			h.agentGone(sess.ID)
 			return
 		}
 		switch f.Type {
@@ -410,7 +439,7 @@ func (h *Handler) handleAgent(w http.ResponseWriter, r *http.Request) {
 			_ = h.st.Close(sess.ID, "agent-quit")
 			return
 		case proto.FrameClose:
-			h.agentGone(sess.ID, p)
+			h.agentGone(sess.ID)
 			return
 		}
 	}
@@ -613,10 +642,10 @@ func (h *Handler) finishSession(sessionID string) {
 	}
 }
 
-func (h *Handler) hostGone(sessionID string, p *peer) {
+func (h *Handler) hostGone(sessionID string) {
 	h.mu.Lock()
-	if h.hosts[sessionID] == p {
-		delete(h.hosts, sessionID)
+	if sp := h.peers[sessionID]; sp != nil {
+		sp.hostGone = true
 	}
 	h.mu.Unlock()
 	_ = h.st.SetHostConnected(sessionID, false)
@@ -624,32 +653,138 @@ func (h *Handler) hostGone(sessionID string, p *peer) {
 	_ = h.st.Close(sessionID, "host-lost")
 }
 
-func (h *Handler) agentGone(sessionID string, p *peer) {
-	h.mu.Lock()
-	if h.agents[sessionID] == p {
-		delete(h.agents, sessionID)
-	}
-	h.mu.Unlock()
+func (h *Handler) agentGone(sessionID string) {
 	h.finishSession(sessionID)
 	_ = h.st.Close(sessionID, "agent-lost")
 }
 
+// addPeer records a live connection for the session and reports whether the
+// session was still open. The entry is kept until teardown so a later close
+// still reaches both sides.
+//
+// A connection that arrives after the session closed is not retained: the
+// close notification may have fanned out already, so nothing would ever close
+// it. It is closed here with the recorded session reason instead.
+//
+// Replacing another connection of the same role is a protocol violation
+// (sessions have one host and one agent); the old connection is closed rather
+// than left live and unreachable.
+func (h *Handler) addPeer(sessionID string, p *peer) bool {
+	h.mu.Lock()
+	sp := h.peers[sessionID]
+	if sp == nil {
+		sp = &sessionPeers{}
+		h.peers[sessionID] = sp
+	}
+	var replaced *peer
+	if p.role == peerHost {
+		replaced = sp.host
+		sp.host = p
+	} else {
+		replaced = sp.agent
+		sp.agent = p
+	}
+	if replaced == p {
+		replaced = nil
+	}
+	h.mu.Unlock()
+	if replaced != nil {
+		replaced.close("replaced")
+	}
+
+	sess, ok := h.st.Get(sessionID)
+	if ok && sess.State != StateClosed {
+		return true
+	}
+	h.dropPeer(sessionID, p)
+	reason := "session-closed"
+	if ok && sess.CloseReason != "" {
+		reason = sess.CloseReason
+	}
+	p.close(reason)
+	return false
+}
+
+// dropPeer forgets one connection without closing anything; it runs when the
+// owning handler returns so a session that never reaches Close cannot leave
+// the peer behind.
+func (h *Handler) dropPeer(sessionID string, p *peer) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	sp := h.peers[sessionID]
+	if sp == nil {
+		return
+	}
+	if sp.host == p {
+		sp.host = nil
+	}
+	if sp.agent == p {
+		sp.agent = nil
+	}
+	if sp.host == nil && sp.agent == nil {
+		delete(h.peers, sessionID)
+	}
+}
+
+// closeOnExit closes a peer when its handler returns. The session record is
+// authoritative: if the session already closed (the other side dropped, the
+// bridge failed, or the store expired it) the peer must see that reason on the
+// wire instead of the handler's generic fallback. The fallback is only for
+// connections that never joined a session.
+func (h *Handler) closeOnExit(sessionID, fallback string, p *peer) {
+	if sessionID != "" {
+		if sess, ok := h.st.Get(sessionID); ok && sess.State == StateClosed && sess.CloseReason != "" {
+			p.close(sess.CloseReason)
+			return
+		}
+	}
+	p.close(fallback)
+}
+
+// liveHost reports the host connection of a session, or nil once the host has
+// dropped.
+func (h *Handler) liveHost(sessionID string) *peer {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if sp := h.peers[sessionID]; sp != nil && !sp.hostGone {
+		return sp.host
+	}
+	return nil
+}
+
 // teardown is the store close subscriber: it closes both peers with the
-// session's close reason and records interrupted commands as unknown.
+// session's close reason and records interrupted commands as unknown. The
+// peers are taken out of the map only here, after the close, so a peer that
+// reported its own disconnect first cannot hide the other side.
+//
+// teardown waits for both closes because callers rely on it being settled,
+// such as shutdown draining the store's close subscribers before the audit
+// file closes. The closes run concurrently so the budget stays at one peer:
+// peer.close allows 2s for the close frame plus Dispatch.Close's 2s reader and
+// 2s writer waits, roughly 6s per peer.
 func (h *Handler) teardown(sessionID, reason string) {
 	h.mu.Lock()
-	host := h.hosts[sessionID]
-	agent := h.agents[sessionID]
-	delete(h.hosts, sessionID)
-	delete(h.agents, sessionID)
+	sp := h.peers[sessionID]
+	delete(h.peers, sessionID)
 	h.mu.Unlock()
+
+	var wg sync.WaitGroup
+	closePeer := func(p *peer) {
+		if p == nil {
+			return
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			p.close(reason)
+		}()
+	}
+	if sp != nil {
+		closePeer(sp.host)
+		closePeer(sp.agent)
+	}
 	h.finishSession(sessionID)
-	if host != nil {
-		host.close(reason)
-	}
-	if agent != nil {
-		agent.close(reason)
-	}
+	wg.Wait()
 }
 
 // heartbeat sends an application-level ping every 30 seconds so idle

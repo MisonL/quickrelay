@@ -108,6 +108,7 @@ type testRig struct {
 	store   *Store
 	srv     *httptest.Server
 	audit   *fakeAudit
+	handler *Handler
 	maxAuth int
 }
 
@@ -270,13 +271,13 @@ func newTestRig(t *testing.T) *testRig {
 		RegisterBurst: 100,
 	})
 	audit := &fakeAudit{}
-	mux := NewHandlerConfig(st, HandlerConfig{Audit: audit})
+	handler, mux := newHandler(st, HandlerConfig{Audit: audit})
 	srv := httptest.NewServer(mux)
 	t.Cleanup(func() {
 		srv.Close()
 		st.Stop()
 	})
-	return &testRig{store: st, srv: srv, audit: audit, maxAuth: DefaultAuthBurst}
+	return &testRig{store: st, srv: srv, audit: audit, handler: handler, maxAuth: DefaultAuthBurst}
 }
 
 type helloPayload struct {
@@ -1228,7 +1229,7 @@ func newTestPeer(t *testing.T) (wsPair, *peer) {
 	}
 	fc := proto.NewFrameConn(relayWS)
 	t.Cleanup(func() { _ = fc.Close("test") })
-	return client, newPeer("test-peer", fc, proto.NewDispatch(fc))
+	return client, newPeer("test-peer", peerHost, fc, proto.NewDispatch(fc))
 }
 
 func TestAuditStartAfterSessionCloseIsUnknownWithoutAck(t *testing.T) {
