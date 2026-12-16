@@ -268,19 +268,24 @@ func pendingResultFor(gate *auditGate, kind string, id uint64) {
 	gate.mu.Unlock()
 }
 
-// parkedWaiters reports how many goroutines are blocked in admitStart on the
-// gate's condition variable. Wake tests use it as a barrier so they trigger the
-// event only once the waiter is really parked; a fixed sleep can silently pass
-// before the waiter starts, which would make the test vacuous under load.
-// Counting from goroutine stacks keeps the gate internals untouched.
-func parkedWaiters() int {
+// countStacksWith counts goroutines whose stack block contains every frame.
+// Stack scoping keeps a count immune to unrelated goroutines starting or
+// exiting around it, which a global goroutine count cannot promise.
+func countStacksWith(frames ...string) int {
 	buf := make([]byte, 256<<10)
 	for {
 		n := runtime.Stack(buf, true)
 		if n < len(buf) {
 			count := 0
 			for _, block := range strings.Split(string(buf[:n]), "\n\n") {
-				if strings.Contains(block, "auditGate).admitStart") && strings.Contains(block, "Cond).Wait") {
+				matched := true
+				for _, frame := range frames {
+					if !strings.Contains(block, frame) {
+						matched = false
+						break
+					}
+				}
+				if matched {
 					count++
 				}
 			}
@@ -288,6 +293,20 @@ func parkedWaiters() int {
 		}
 		buf = make([]byte, 2*len(buf))
 	}
+}
+
+// parkedWaiters reports how many goroutines are blocked in admitStart on the
+// gate's condition variable. Wake tests use it as a barrier so they trigger the
+// event only once the waiter is really parked; a fixed sleep can silently pass
+// before the waiter starts, which would make the test vacuous under load.
+func parkedWaiters() int {
+	return countStacksWith("auditGate).admitStart", "Cond).Wait")
+}
+
+// gateWaitGoroutines counts goroutines still inside the admission wait: the
+// waiter itself and the watcher closure started alongside it.
+func gateWaitGoroutines() int {
+	return countStacksWith("auditGate).admitStart")
 }
 
 // waitParked blocks until want goroutines are parked in the admission wait, so
@@ -847,19 +866,31 @@ func TestAuditWaitWakesOnCmdError(t *testing.T) {
 // TestAuditWaitEarlyExitLeavesNoGoroutines covers the ack-success path: the wait
 // ends because the result was acknowledged, and its watcher goroutine must exit
 // right away through the interrupted channel instead of living until the audit
-// timeout.
+// timeout. The check counts goroutines by stack scope, not the global count, so
+// unrelated goroutines entering or leaving around it cannot mask a leak.
 func TestAuditWaitEarlyExitLeavesNoGoroutines(t *testing.T) {
 	conn, fc := newAuditTestConn()
 	gate := newAuditGate(conn, 30*time.Second)
 	pendingResultFor(gate, auditKindCommand, 1)
 
-	baseline := runtime.NumGoroutine()
+	deadline := time.Now().Add(time.Second)
+	for gateWaitGoroutines() != 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if got := gateWaitGoroutines(); got != 0 {
+		t.Fatalf("%d goroutines were already inside the gate wait before the test", got)
+	}
+
 	begun := make(chan error, 1)
 	go func() { begun <- gate.startCommand(context.Background(), 2, "echo next") }()
 	waitParked(t, 1)
+	// A parked start means its waiter goroutine plus the watcher it started.
+	if got := gateWaitGoroutines(); got != 2 {
+		t.Fatalf("gate wait goroutines = %d while parked, want 2", got)
+	}
 
 	gate.ack(auditKindCommand, 1, "result")
-	deadline := time.Now().Add(time.Second)
+	deadline = time.Now().Add(time.Second)
 	for len(fc.snapshot()) == 0 && time.Now().Before(deadline) {
 		time.Sleep(time.Millisecond)
 	}
@@ -876,14 +907,15 @@ func TestAuditWaitEarlyExitLeavesNoGoroutines(t *testing.T) {
 		t.Fatal("start did not return after its ack")
 	}
 
-	// Both the waiter goroutine and its watcher must be gone; without closing
-	// the interrupted channel the watcher would live until the 30s timeout.
+	// Both the waiter goroutine and its watcher must leave the wait; without
+	// closing the interrupted channel the watcher would sit until the 30s
+	// timeout. The scoped count ignores unrelated test goroutines.
 	deadline = time.Now().Add(2 * time.Second)
-	for runtime.NumGoroutine() > baseline && time.Now().Before(deadline) {
+	for gateWaitGoroutines() != 0 && time.Now().Before(deadline) {
 		time.Sleep(5 * time.Millisecond)
 	}
-	if got := runtime.NumGoroutine(); got > baseline {
-		t.Fatalf("goroutines = %d after the wait ended, want %d", got, baseline)
+	if got := gateWaitGoroutines(); got != 0 {
+		t.Fatalf("%d goroutines still inside the gate wait after it ended", got)
 	}
 }
 
