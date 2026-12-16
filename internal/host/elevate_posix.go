@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"syscall"
 )
 
 // IsElevated reports whether the process already runs as root.
@@ -43,10 +44,24 @@ func EnsureElevated(args []string) (bool, error) {
 		var exitErr *exec.ExitError
 		if errors.As(err, &exitErr) {
 			// The child ran and reported its own reason; propagate its code.
-			return true, &ExitCodeError{Code: exitErr.ExitCode()}
+			return true, &ExitCodeError{Code: exitCodeFor(exitErr)}
 		}
 		// sudo itself could not be started (not installed, no tty, ...).
 		return false, fmt.Errorf("host: 无法启动提权程序 sudo：%w", err)
 	}
 	return true, nil
+}
+
+// exitCodeFor normalizes a child's exit status. A child killed by a signal
+// reports ExitCode() == -1, which os.Exit would turn into 255; map it to the
+// conventional 128+signal instead.
+func exitCodeFor(exitErr *exec.ExitError) int {
+	code := exitErr.ExitCode()
+	if code >= 0 {
+		return code
+	}
+	if ws, ok := exitErr.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
+		return 128 + int(ws.Signal())
+	}
+	return 1
 }

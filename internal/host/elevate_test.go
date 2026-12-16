@@ -5,8 +5,10 @@ package host
 import (
 	"errors"
 	"os"
+	"os/exec"
 	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -43,6 +45,21 @@ func TestIsElevatedMatchesEUID(t *testing.T) {
 
 // TestExitCodeError pins the child-exit propagation used to avoid the
 // misleading "sudo relaunch failed" line (D3 P2-4 / P2-3).
+// TestExitCodeForNormalizesSignaledChild pins the exit-status normalization:
+// a child killed by a signal reports ExitCode() == -1, and os.Exit(-1) would
+// become 255; the parent should exit 128+signal instead.
+func TestExitCodeForNormalizesSignaledChild(t *testing.T) {
+	cmd := exec.Command("sh", "-c", "kill -TERM $$")
+	err := cmd.Run()
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) {
+		t.Fatalf("expected an ExitError, got %v", err)
+	}
+	if got, want := exitCodeFor(exitErr), 128+int(syscall.SIGTERM); got != want {
+		t.Fatalf("exitCodeFor(signaled child) = %d, want %d", got, want)
+	}
+}
+
 func TestExitCodeErrorCarriesCode(t *testing.T) {
 	err := &ExitCodeError{Code: 2}
 	var exitErr *ExitCodeError

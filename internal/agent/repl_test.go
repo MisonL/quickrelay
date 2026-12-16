@@ -398,8 +398,10 @@ func TestREPLNormalQuitReturnsNil(t *testing.T) {
 // TestREPLRejectsOverLongCommand covers P2-1: a command over the local cap is
 // refused with a Chinese hint and the session stays usable for the next
 // command, instead of sending an oversized audit frame that tears it down.
-// Removing the local check makes the host's audit write fail and the session
-// die; this test then sees the session-end error instead of the hint.
+// Removing the local check lets the request reach the host, where the shell
+// rejects it ("command too long") and the dispatch guard refuses the oversized
+// audit frame; the session survives but the local Chinese hint is missing, so
+// this test fails on the hint assertion.
 func TestREPLRejectsOverLongCommand(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX shell assertions")
@@ -530,6 +532,10 @@ func (f *pingFC) Close(string) error                                   { f.once.
 // pings must be consumed so a long session cannot overflow the bounded control
 // queue. Two control-queue capacities' worth of pings are pushed inbound; all
 // must be drained without a control-overflow.
+//
+// This test starts the consumer directly to isolate queue draining; the
+// Connect wiring that starts it (go s.consumeControl()) is covered by
+// TestSessionEndsWhenRelayClosesIdleREPL, which fails if that line is removed.
 func TestSessionDrainsPingsWithoutOverflow(t *testing.T) {
 	fc := newPingFC()
 	d := proto.NewDispatch(fc)

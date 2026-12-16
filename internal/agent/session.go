@@ -33,10 +33,15 @@ var ErrTokenRejected = errors.New("agent: remote link rejected by relay")
 // relay forwarded. The handshake is aborted before any command runs.
 var ErrHostKeyMismatch = errors.New("agent: host key does not match the relay-forwarded key")
 
+// commandTooLongHint is the user-facing refusal for a command over the local
+// limit. The error and the REPL response share it so the wording has one
+// source.
+const commandTooLongHint = "命令过长，超过 60 KiB 上限，请拆分后再执行"
+
 // ErrCommandTooLong reports a command longer than proto.MaxCommandBytes. It is
 // refused locally so an over-long script reads as "command too long" instead of
 // tearing the whole session down through an oversized audit frame.
-var ErrCommandTooLong = fmt.Errorf("agent: 命令过长（上限 %d 字节）", proto.MaxCommandBytes)
+var ErrCommandTooLong = errors.New("agent: " + commandTooLongHint)
 
 // ErrInterrupted reports that a command was aborted by SIGINT/Ctrl-C. The REPL
 // reports it as a refusal for that one command and stays open.
