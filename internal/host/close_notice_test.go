@@ -352,7 +352,9 @@ func TestHandshakeAbortedByAgentLoss(t *testing.T) {
 // relay's close frame reaches the host before agent-pubkey does. The host is
 // still inside WaitApproved, so Serve returns the relay's close error
 // directly instead of the ErrHandshakeEnded wrapper; the user-facing notice
-// is the same, and the two paths stay distinct.
+// is the same, and the two paths stay distinct. Per the exit-code policy
+// agent-lost is a normal end whichever path reports it, so the pre-approval
+// close is still IsSessionEnd (stdout, exit 0).
 func TestSessionClosedBeforeApproval(t *testing.T) {
 	st, srv := startRelay(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -387,8 +389,14 @@ func TestSessionClosedBeforeApproval(t *testing.T) {
 	if !errors.As(err, &closed) || closed.Reason != "agent-lost" {
 		t.Fatalf("Serve = %v, want RelayCloseError{agent-lost}", err)
 	}
-	if errors.Is(err, ErrHandshakeEnded) || IsSessionEnd(err) {
-		t.Fatalf("pre-approval close classified as a handshake abort: %v", err)
+	if errors.Is(err, ErrHandshakeEnded) {
+		t.Fatalf("pre-approval close wrapped as a handshake abort: %v", err)
+	}
+	// agent-lost is a normal end wherever it fires (exit-code policy), even
+	// when the close frame beats the agent's pubkey and Serve returns the
+	// relay's error directly.
+	if !IsSessionEnd(err) {
+		t.Fatalf("pre-approval agent loss not classified as a session end: %v", err)
 	}
 	if IsSessionExpired(err) {
 		t.Fatalf("agent loss reported as expiry: %v", err)
