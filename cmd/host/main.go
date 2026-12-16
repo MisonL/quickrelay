@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -20,7 +21,12 @@ import (
 )
 
 func main() {
-	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
+	code := run(os.Args[1:], os.Stdout, os.Stderr)
+	// On Windows a console program's window closes the moment the process
+	// exits, so the final reason would vanish. pauseIfInteractive keeps an
+	// interactive window open; scripts and redirected output are unaffected.
+	pauseIfInteractive(code)
+	os.Exit(code)
 }
 
 // Seams for tests: the exit-code paths must be observable without sudo and
@@ -72,6 +78,12 @@ func run(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "host: 需要管理员权限，正在请求提权…")
 		handled, err := hostEnsureElevated(args)
 		if err != nil {
+			// A child that ran and exited non-zero already printed its own
+			// reason; propagate its code without a misleading second line.
+			var exitErr *host.ExitCodeError
+			if errors.As(err, &exitErr) {
+				return exitErr.Code
+			}
 			fmt.Fprintln(stderr, diagnosticLine(err))
 			return 1
 		}
@@ -80,8 +92,21 @@ func run(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	sigCh := make(chan os.Signal, 4)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
+	defer signal.Stop(sigCh)
+	var hungUp atomic.Bool
+	go func() {
+		for sig := range sigCh {
+			if sig == syscall.SIGHUP {
+				hungUp.Store(true)
+			}
+			cancel()
+			return
+		}
+	}()
 
 	ui := host.ConsoleUI{Out: stdout}
 	conn, err := hostConnect(ctx, host.Config{ServerURL: resolved, UI: ui, WakeBudget: *wakeBudget})
@@ -97,7 +122,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		SFTP:         host.SFTPSubsystem,
 		Logger:       log.New(stderr, "host: ", log.LstdFlags),
 	})
-	end := classifyServeEnd(ctx.Err(), err, conn.ErrAfter)
+	end := serveEndFor(hungUp.Load(), ctx.Err(), err, conn.ErrAfter)
 	if end.stderr {
 		fmt.Fprintln(stderr, end.line)
 	} else {
@@ -105,6 +130,20 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 	return end.code
 }
+
+// serveEndFor renders the final report. A window close (SIGHUP) is its own
+// normal end: Serve has already killed the running command tree, and the user
+// may not see a normal end line, so it gets a dedicated hint.
+func serveEndFor(hungUp bool, ctxErr, serveErr error, settled func(time.Duration) error) serveEnd {
+	if hungUp {
+		return serveEnd{line: hangupLine}
+	}
+	return classifyServeEnd(ctxErr, serveErr, settled)
+}
+
+// hangupLine is the final line when the host's window/terminal closed (SIGHUP):
+// the session ends and any running command has been terminated.
+const hangupLine = "窗口已关闭，会话已结束，当前命令已终止。"
 
 // serveEnd is the final report after Serve returns.
 type serveEnd struct {

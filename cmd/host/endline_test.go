@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"strings"
 	"errors"
 	"fmt"
 	"testing"
@@ -95,14 +96,28 @@ func TestClassifyServeEndAgentQuit(t *testing.T) {
 	}
 }
 
-// TestClassifyServeEndCodeExpiryStaysAFailure keeps the unapproved pairing
-// code expiry on its failure path: stderr and exit 1.
-func TestClassifyServeEndCodeExpiryStaysAFailure(t *testing.T) {
+// TestClassifyServeEndCodeExpiryIsNormalEnd covers P2-4: an expired pairing
+// code is the same normal end as the session TTL (stdout, exit 0), not a
+// failure, since both mean "time ran out, run the program again".
+func TestClassifyServeEndCodeExpiryIsNormalEnd(t *testing.T) {
 	end := classifyServeEnd(nil, &host.RelayCloseError{Reason: "code-expired"}, noWait(t))
-	if !end.stderr || end.code != 1 {
-		t.Fatalf("code expiry reported as stderr=%v code=%d, want stderr/1", end.stderr, end.code)
+	if end.stderr || end.code != 0 {
+		t.Fatalf("code expiry reported as stderr=%v code=%d, want stdout/0", end.stderr, end.code)
 	}
-	if end.line != "host: 配对码已过期，请重新运行本程序获取新配对码。" {
+	if end.line != "配对码已过期，请重新运行本程序获取新配对码。" {
+		t.Fatalf("line = %q", end.line)
+	}
+}
+
+// TestClassifyServeEndRelayShutdownIsNormalEnd covers P2-6: a relay restart or
+// upgrade that closes the session reads as a normal end on stdout/0, the same
+// whether the session was pending or active.
+func TestClassifyServeEndRelayShutdownIsNormalEnd(t *testing.T) {
+	end := classifyServeEnd(nil, &host.RelayCloseError{Reason: "relay-shutdown"}, noWait(t))
+	if end.stderr || end.code != 0 {
+		t.Fatalf("relay-shutdown reported as stderr=%v code=%d, want stdout/0", end.stderr, end.code)
+	}
+	if end.line != "服务端已关闭会话（重启或升级），请重新运行本程序获取新配对码。" {
 		t.Fatalf("line = %q", end.line)
 	}
 }
@@ -199,5 +214,39 @@ func TestClassifyServeEndHandshakeFailureStaysFailure(t *testing.T) {
 	end := classifyServeEnd(nil, errors.New("host: ssh handshake: ssh: overflow reading version string"), noWait(t))
 	if !end.stderr || end.code != 1 {
 		t.Fatalf("handshake failure reported as stderr=%v code=%d, want stderr/1", end.stderr, end.code)
+	}
+}
+
+// TestClassifyServeEndReadFailedIsConnectionFailure pins the exit-code policy:
+// a read-failed close is a connection failure, so it prints on stderr with
+// exit 1 and a Chinese next-step hint, not a normal stdout end.
+func TestClassifyServeEndReadFailedIsConnectionFailure(t *testing.T) {
+	end := classifyServeEnd(nil, &host.RelayCloseError{Reason: "read-failed"}, noWait(t))
+	if !end.stderr || end.code != 1 {
+		t.Fatalf("read-failed reported as stderr=%v code=%d, want stderr/1", end.stderr, end.code)
+	}
+	if !strings.Contains(end.line, "检查网络") {
+		t.Fatalf("read-failed line lacks a next-step hint: %q", end.line)
+	}
+}
+
+// TestClassifyServeEndHeartbeatTimeoutIsConnectionFailure pins the same policy
+// for a heartbeat timeout.
+func TestClassifyServeEndHeartbeatTimeoutIsConnectionFailure(t *testing.T) {
+	end := classifyServeEnd(nil, &host.RelayCloseError{Reason: "heartbeat-timeout"}, noWait(t))
+	if !end.stderr || end.code != 1 {
+		t.Fatalf("heartbeat-timeout reported as stderr=%v code=%d, want stderr/1", end.stderr, end.code)
+	}
+}
+
+// TestClassifyServeEndStreamBackpressureIsNormalEnd keeps the protective
+// teardown on stdout/exit 0 even though it is server-side.
+func TestClassifyServeEndStreamBackpressureIsNormalEnd(t *testing.T) {
+	end := classifyServeEnd(nil, &host.RelayCloseError{Reason: "stream-backpressure"}, noWait(t))
+	if end.stderr || end.code != 0 {
+		t.Fatalf("stream-backpressure reported as stderr=%v code=%d, want stdout/0", end.stderr, end.code)
+	}
+	if !strings.Contains(end.line, "输出量超过安全上限") {
+		t.Fatalf("stream-backpressure line = %q", end.line)
 	}
 }

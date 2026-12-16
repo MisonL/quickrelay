@@ -3,6 +3,7 @@
 package host
 
 import (
+	"errors"
 	"os"
 	"runtime"
 	"strings"
@@ -37,5 +38,15 @@ func TestIsElevatedMatchesEUID(t *testing.T) {
 	want := os.Geteuid() == 0
 	if IsElevated() != want {
 		t.Fatalf("IsElevated() = %v, euid==0 is %v", IsElevated(), want)
+	}
+}
+
+// TestExitCodeError pins the child-exit propagation used to avoid the
+// misleading "sudo relaunch failed" line (D3 P2-4 / P2-3).
+func TestExitCodeErrorCarriesCode(t *testing.T) {
+	err := &ExitCodeError{Code: 2}
+	var exitErr *ExitCodeError
+	if !errors.As(err, &exitErr) || exitErr.Code != 2 {
+		t.Fatalf("ExitCodeError = %v, code %d", err, exitErr.Code)
 	}
 }

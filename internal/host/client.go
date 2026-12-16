@@ -82,6 +82,30 @@ var closeNotices = map[string]string{
 	// action the host can retry in place; a fresh session is the next step.
 	"control-overflow":      "控制通道过载，会话已结束。请重新运行本程序获取新配对码后重试。",
 	"control-send-overflow": "控制通道过载，会话已结束。请重新运行本程序获取新配对码后重试。",
+	// A relay restart or upgrade closes the session normally: act on it by
+	// starting a fresh session.
+	"relay-shutdown": "服务端已关闭会话（重启或升级），请重新运行本程序获取新配对码。",
+	// Connection failures are not a normal end; each still names what to check.
+	"heartbeat-timeout": "与服务端的连接心跳超时，会话已结束；请检查网络后重新运行本程序。",
+	"read-failed":       "与服务端的连接已断开；请检查网络后重新运行本程序。",
+}
+
+// relayEndReasons are the relay close reasons that are a normal end of the
+// session rather than a failure. Per the exit-code policy these print on stdout
+// with exit 0, the same regardless of whether the session was pending or active
+// when the reason fired: an orderly agent exit, the session deadline, an
+// expired pairing code, a relay restart, and the relay's protective teardown
+// (output backpressure, control-queue overflow).
+var relayEndReasons = map[string]bool{
+	"agent-quit":            true,
+	"agent-lost":            true,
+	"host-lost":             true,
+	"ttl":                   true,
+	"code-expired":          true,
+	"relay-shutdown":        true,
+	"stream-backpressure":   true,
+	"control-overflow":      true,
+	"control-send-overflow": true,
 }
 
 // CloseNotice renders the end of a session for the person running host:
@@ -109,20 +133,25 @@ func CloseNotice(err error) (text string, known bool) {
 var ErrHandshakeEnded = errors.New("host: ssh handshake ended with the session")
 
 // IsSessionExpired reports whether err means the session ran out of time,
-// whether the host noticed its own deadline or the relay reported "ttl".
+// whether the host noticed its own deadline or the relay reported it. A pairing
+// code that expired before approval is the same "ran out of time" end.
 func IsSessionExpired(err error) bool {
 	if errors.Is(err, ErrSessionExpired) {
 		return true
 	}
 	var closed *RelayCloseError
-	return errors.As(err, &closed) && closed.Reason == "ttl"
+	return errors.As(err, &closed) && (closed.Reason == "ttl" || closed.Reason == "code-expired")
 }
 
 // IsSessionEnd reports whether err is a normal end of the session rather than
-// a failure: a deadline, or a handshake that stopped because the session
-// ended. Protocol and key errors stay failures.
+// a failure: a deadline, a relay-internal teardown, or a handshake that stopped
+// because the session ended. Protocol and key errors stay failures.
 func IsSessionEnd(err error) bool {
-	return errors.Is(err, ErrHandshakeEnded) || IsSessionExpired(err)
+	if errors.Is(err, ErrHandshakeEnded) || IsSessionExpired(err) {
+		return true
+	}
+	var closed *RelayCloseError
+	return errors.As(err, &closed) && relayEndReasons[closed.Reason]
 }
 
 // Diagnose renders an end or error for the diagnostic stderr line. A

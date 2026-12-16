@@ -3,6 +3,7 @@
 package host
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -20,8 +21,11 @@ func ElevationArgs(exe string, args []string) []string {
 }
 
 // EnsureElevated relaunches the host through sudo when it is not root. It
-// returns handled=true when the caller should exit and let the elevated
-// child continue.
+// returns handled=true when the caller should exit and let the elevated child
+// continue. A child that ran and exited non-zero is reported as an
+// ExitCodeError so the parent propagates that code without a misleading
+// "sudo relaunch failed" line; only a sudo that could not be started at all
+// comes back as an ordinary error.
 func EnsureElevated(args []string) (bool, error) {
 	if IsElevated() {
 		return false, nil
@@ -36,7 +40,13 @@ func EnsureElevated(args []string) (bool, error) {
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	if err := cmd.Run(); err != nil {
-		return false, fmt.Errorf("host: sudo relaunch failed: %w", err)
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			// The child ran and reported its own reason; propagate its code.
+			return true, &ExitCodeError{Code: exitErr.ExitCode()}
+		}
+		// sudo itself could not be started (not installed, no tty, ...).
+		return false, fmt.Errorf("host: 无法启动提权程序 sudo：%w", err)
 	}
 	return true, nil
 }

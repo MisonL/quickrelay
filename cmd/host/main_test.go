@@ -94,3 +94,46 @@ func TestRunConnectFailureExitsOne(t *testing.T) {
 		t.Fatalf("stderr missing the diagnostic: %q", stderr.String())
 	}
 }
+
+// TestRunPropagatesElevatedChildExitCode covers D3 P2-4 / P2-3: a child that
+// ran and exited non-zero (e.g. code-expired exit 1) makes the parent exit
+// with the same code and print no second "sudo relaunch failed" line.
+func TestRunPropagatesElevatedChildExitCode(t *testing.T) {
+	t.Setenv("QUICKRELAY_SERVER", "")
+	saved := hostDefaultServerURL()
+	defer setHostDefaultServerURL(saved)
+	setHostDefaultServerURL("https://relay.example.test")
+
+	prevElevated, prevEnsure := hostIsElevated, hostEnsureElevated
+	hostIsElevated = func() bool { return false }
+	hostEnsureElevated = func([]string) (bool, error) { return true, &host.ExitCodeError{Code: 3} }
+	t.Cleanup(func() { hostIsElevated = prevElevated; hostEnsureElevated = prevEnsure })
+
+	var stdout, stderr bytes.Buffer
+	code := run([]string{}, &stdout, &stderr)
+	if code != 3 {
+		t.Fatalf("exit code = %d, want the child's 3", code)
+	}
+	if strings.Contains(stderr.String(), "sudo relaunch failed") {
+		t.Fatalf("misleading relaunch line printed: %q", stderr.String())
+	}
+}
+
+// TestRunDeduplicatesHostPrefix covers P2-3: an error already carrying "host: "
+// is not prefixed a second time.
+func TestHostLineDeduplicates(t *testing.T) {
+	if got := diagnosticLine(errors.New("host: dial relay: boom")); got != "host: dial relay: boom" {
+		t.Fatalf("diagnosticLine(prefixed) = %q", got)
+	}
+	if got := diagnosticLine(errors.New("boom")); got != "host: boom" {
+		t.Fatalf("diagnosticLine(plain) = %q", got)
+	}
+}
+
+// TestClassifyServeEndHangup covers P2-7's user-facing line: a closed window
+// prints the hangup hint and exits 0.
+func TestHangupLine(t *testing.T) {
+	if !strings.Contains(hangupLine, "窗口已关闭") || !strings.Contains(hangupLine, "终止") {
+		t.Fatalf("hangupLine = %q", hangupLine)
+	}
+}

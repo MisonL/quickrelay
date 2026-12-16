@@ -208,6 +208,13 @@ func Serve(ctx context.Context, conn *Conn, opts Options) error {
 		ctx, cancel = context.WithDeadline(ctx, deadline)
 		defer cancel()
 	}
+	if conn.ui != nil {
+		if deadline.IsZero() {
+			conn.ui.ShowStatus("运维已接入，会话进行中。")
+		} else {
+			conn.ui.ShowStatus(fmt.Sprintf("运维已接入，会话进行中（截止 %s）。", deadline.Local().Format("15:04")))
+		}
+	}
 
 	serverConfig := &ssh.ServerConfig{
 		PublicKeyCallback: func(meta ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error) {
@@ -268,6 +275,12 @@ func Serve(ctx context.Context, conn *Conn, opts Options) error {
 		<-runCtx.Done()
 		svc.killActive()
 	}()
+	// On Windows a console-window close (or Ctrl-C on the console) does not
+	// raise a catchable Go signal, so the platform hook kills the tracked
+	// process tree before the OS tears the process down. On POSIX this is a
+	// no-op: SIGHUP/SIGINT/SIGTERM cancel the context instead.
+	stopConsoleHook := installConsoleCloseHook(svc.killActive)
+	defer stopConsoleHook()
 	go ssh.DiscardRequests(reqs)
 	var wg sync.WaitGroup
 	for newCh := range chans {
