@@ -53,6 +53,23 @@ func requirePeerClosed(t *testing.T, round int, name string, p wsPair, want stri
 	}
 }
 
+// waitSessionClosed waits for the store to record the session as closed. The
+// close notification fans out asynchronously, so a peer's transport can end
+// before the record lands; asserting on the record right after a peer ends
+// races the fan-out.
+func waitSessionClosed(t *testing.T, st *Store, sessionID string, round int) *Session {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if sess, ok := st.Get(sessionID); ok && sess.State == StateClosed {
+			return sess
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	t.Fatalf("round %d: session did not close", round)
+	return nil
+}
+
 // bridgedPair sets up a host and an agent over real WebSockets, consumes the
 // agent-pubkey frame and leaves the bridge running.
 func bridgedPair(t *testing.T) (rig *testRig, host, agent wsPair, reg registeredPayload) {
@@ -86,29 +103,21 @@ func bridgeRoundTrip(t *testing.T, host, agent wsPair) {
 	}
 }
 
-// flood starts a goroutine that pushes fixed-size binary frames into the
-// given peer for as long as the returned stop channel is open.
-func flood(p wsPair, size int) (stop func()) {
-	stopCh := make(chan struct{})
-	payload := make([]byte, size)
-	go func() {
-		for {
-			select {
-			case <-stopCh:
-				return
-			default:
-			}
-			// A bounded write context keeps the flood from outliving the
-			// test when the peer disappears mid-flight.
-			ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
-			err := p.fc.WriteFrame(ctx, proto.Frame{Type: proto.FrameData, Binary: payload})
-			cancel()
-			if err != nil {
-				return
-			}
+// burst writes frames as fast as the connection accepts them and returns. It
+// keeps the bridge mid-copy at the drop without approaching the relay's stream
+// queue bound (proto.DefaultStreamQueue), so the relay's own backpressure
+// guard cannot close the surviving peer before the drop does.
+func burst(t *testing.T, p wsPair, frames int) {
+	t.Helper()
+	payload := make([]byte, 16*1024)
+	for i := 0; i < frames; i++ {
+		// The connection's own lifetime governs the write: a cancelled write
+		// makes coder/websocket tear the peer down locally, and the surviving
+		// peer's teardown is exactly what these tests watch.
+		if err := p.fc.WriteFrame(context.Background(), proto.Frame{Type: proto.FrameData, Binary: payload}); err != nil {
+			return
 		}
-	}()
-	return func() { close(stopCh) }
+	}
 }
 
 // drain reads the peer's stream until it ends so relay writes do not pile up
@@ -125,10 +134,12 @@ func drain(p wsPair) {
 }
 
 // drop kills a peer the way a crashed process looks: the transport is closed
-// without a close handshake and without waiting for the peer.
+// without a close handshake and without waiting for the peer. It returns as
+// soon as the transport is down instead of waiting for the dispatch: the
+// caller writes a few frames right after, and the bridge has to meet the dead
+// destination before the relay's own close handling settles.
 func drop(p wsPair) {
 	_ = p.ws.CloseNow()
-	_ = p.dispatch.Close()
 }
 
 // TestAgentDropMidBridgeClosesHost reproduces the teardown race. The agent
@@ -144,16 +155,18 @@ func TestAgentDropMidBridgeClosesHost(t *testing.T) {
 	for round := 0; round < rounds; round++ {
 		rig, host, agent, reg := bridgedPair(t)
 		bridgeRoundTrip(t, host, agent)
-		stop := flood(host, 16*1024)
 		drain(agent)
-		time.Sleep(5 * time.Millisecond) // let the host->agent copy reach a write
-
+		burst(t, host, 8)
 		drop(agent)
-		stop()
+		// Frames after the drop are what make the bridge hit the dead
+		// destination: with only pre-drop bytes the copy drains before the
+		// drop lands and both copies simply end on the dead reader. The total
+		// stays far below the stream queue bound so the relay's backpressure
+		// guard cannot take over the close.
+		burst(t, host, 4)
 
 		requirePeerClosed(t, round, "host", host, "agent-lost")
-		sess, ok := rig.store.Get(reg.SessionID)
-		if !ok || sess.State != StateClosed || sess.CloseReason != "agent-lost" {
+		if sess := waitSessionClosed(t, rig.store, reg.SessionID, round); sess.CloseReason != "agent-lost" {
 			t.Fatalf("round %d: session state=%q reason=%q, want closed/agent-lost", round, sess.State, sess.CloseReason)
 		}
 	}
@@ -168,16 +181,13 @@ func TestHostDropMidBridgeClosesAgent(t *testing.T) {
 	for round := 0; round < rounds; round++ {
 		rig, host, agent, reg := bridgedPair(t)
 		bridgeRoundTrip(t, host, agent)
-		stop := flood(agent, 16*1024)
 		drain(host)
-		time.Sleep(5 * time.Millisecond)
-
+		burst(t, agent, 8)
 		drop(host)
-		stop()
+		burst(t, agent, 4) // see TestAgentDropMidBridgeClosesHost
 
 		requirePeerClosed(t, round, "agent", agent, "host-lost")
-		sess, ok := rig.store.Get(reg.SessionID)
-		if !ok || sess.State != StateClosed || sess.CloseReason != "host-lost" {
+		if sess := waitSessionClosed(t, rig.store, reg.SessionID, round); sess.CloseReason != "host-lost" {
 			t.Fatalf("round %d: session state=%q reason=%q, want closed/host-lost", round, sess.State, sess.CloseReason)
 		}
 	}
@@ -198,18 +208,7 @@ func TestSimultaneousDropKeepsTeardownIdempotent(t *testing.T) {
 	drop(host)
 	drop(agent)
 
-	deadline := time.Now().Add(2 * time.Second)
-	var sess *Session
-	for time.Now().Before(deadline) {
-		if s, ok := rig.store.Get(reg.SessionID); ok && s.State == StateClosed {
-			sess = s
-			break
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	if sess == nil {
-		t.Fatal("session did not close after both peers dropped")
-	}
+	sess := waitSessionClosed(t, rig.store, reg.SessionID, 0)
 	if sess.CloseReason != "host-lost" && sess.CloseReason != "agent-lost" {
 		t.Fatalf("session close reason = %q, want host-lost or agent-lost", sess.CloseReason)
 	}
@@ -268,8 +267,7 @@ func TestAgentDropDuringHandshakeClosesHost(t *testing.T) {
 		drop(agent)
 
 		requirePeerClosed(t, round, "host", host, "agent-lost")
-		sess, ok := rig.store.Get(reg.SessionID)
-		if !ok || sess.State != StateClosed || sess.CloseReason != "agent-lost" {
+		if sess := waitSessionClosed(t, rig.store, reg.SessionID, round); sess.CloseReason != "agent-lost" {
 			t.Fatalf("round %d: session state=%q reason=%q, want closed/agent-lost", round, sess.State, sess.CloseReason)
 		}
 	}
