@@ -406,6 +406,61 @@ func TestConsoleSecurityHeaders(t *testing.T) {
 		t.Fatalf("login page did not render its inline stylesheet and form")
 	}
 
+	// The outer headers belong to every console response, not only rendered
+	// pages: redirects, auth failures, 404s and 413s carry nosniff and HSTS,
+	// while CSP and X-Frame-Options remain page-only.
+	outerHeaders := func(label string, resp *http.Response) {
+		t.Helper()
+		if got := resp.Header.Get("X-Content-Type-Options"); got != "nosniff" {
+			t.Fatalf("%s: X-Content-Type-Options = %q, want nosniff", label, got)
+		}
+		if got := resp.Header.Get("Strict-Transport-Security"); got != consoleHSTS {
+			t.Fatalf("%s: Strict-Transport-Security = %q, want %q", label, got, consoleHSTS)
+		}
+		if got := resp.Header.Get("Content-Security-Policy"); got != "" {
+			t.Fatalf("%s: non-page response carries CSP %q", label, got)
+		}
+		if got := resp.Header.Get("X-Frame-Options"); got != "" {
+			t.Fatalf("%s: non-page response carries X-Frame-Options %q", label, got)
+		}
+	}
+
+	anon := rig.client(t)
+	redirect, err := anon.Get(rig.srv.URL + "/console")
+	if err != nil {
+		t.Fatalf("GET /console unauthenticated: %v", err)
+	}
+	body(t, redirect)
+	if redirect.StatusCode != http.StatusFound {
+		t.Fatalf("unauthenticated /console status = %d, want 302", redirect.StatusCode)
+	}
+	outerHeaders("302 redirect", redirect)
+
+	unauth := postForm(t, anon, rig.srv.URL, "/console/logout", nil, rig.srv.URL)
+	body(t, unauth)
+	if unauth.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated logout status = %d, want 401", unauth.StatusCode)
+	}
+	outerHeaders("401 unauthorized", unauth)
+
+	notFound, err := anon.Get(rig.srv.URL + "/no-such-page")
+	if err != nil {
+		t.Fatalf("GET missing page: %v", err)
+	}
+	body(t, notFound)
+	if notFound.StatusCode != http.StatusNotFound {
+		t.Fatalf("missing page status = %d, want 404", notFound.StatusCode)
+	}
+	outerHeaders("404 not found", notFound)
+
+	huge := strings.Repeat("a", 128<<10)
+	tooLarge := postForm(t, anon, rig.srv.URL, "/login", url.Values{"password": {huge}}, rig.srv.URL)
+	body(t, tooLarge)
+	if tooLarge.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized login body status = %d, want 413", tooLarge.StatusCode)
+	}
+	outerHeaders("413 too large", tooLarge)
+
 	// A plain-HTTP LAN deployment must not be pinned to HSTS.
 	plainRig := newConsoleRigServer(t, newFakeClock(), AuthConfig{Password: testConsolePassword}, "http://console.corp.test", true)
 	plainClient := plainHostClient(t, plainRig.srv)
@@ -425,6 +480,20 @@ func TestConsoleSecurityHeaders(t *testing.T) {
 	}
 	if !strings.Contains(plainPage, "<style>") {
 		t.Fatalf("plain page did not render its inline stylesheet")
+	}
+	plainRedirect, err := plainClient.Get("http://console.corp.test/console")
+	if err != nil {
+		t.Fatalf("GET plain /console: %v", err)
+	}
+	body(t, plainRedirect)
+	if plainRedirect.StatusCode != http.StatusFound {
+		t.Fatalf("plain unauthenticated /console status = %d, want 302", plainRedirect.StatusCode)
+	}
+	if got := plainRedirect.Header.Get("Strict-Transport-Security"); got != "" {
+		t.Fatalf("plain-HTTP redirect carries HSTS %q", got)
+	}
+	if got := plainRedirect.Header.Get("X-Content-Type-Options"); got != "nosniff" {
+		t.Fatalf("plain redirect X-Content-Type-Options = %q, want nosniff", got)
 	}
 }
 

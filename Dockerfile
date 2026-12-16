@@ -15,6 +15,9 @@ RUN addgroup -S quickrelay \
 COPY --from=build /out/quickrelay-server /usr/local/bin/quickrelay-server
 USER quickrelay
 ENV QUICKRELAY_DATA_DIR=/data
+# Optional: only when the container memory limit is 128 MiB, set
+# GOMEMLIMIT=64MiB (a soft heap limit, not a hard cap) and re-test the login
+# peak. 192 MiB works but has very little margin; 256 MiB is recommended.
 VOLUME ["/data"]
 EXPOSE 8080
 ENTRYPOINT ["/usr/local/bin/quickrelay-server"]

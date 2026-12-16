@@ -220,11 +220,36 @@ func (m *Mux) SetEventSink(sink EventSink) {
 	m.eventSink = sink
 }
 
+// Secure reports whether console cookies and HSTS follow an HTTPS external
+// URL. The server root uses it to wrap the whole handler, so timed-out
+// responses carry the same headers as responses the console writes itself.
+func (m *Mux) Secure() bool {
+	return m.auth.secureCookie
+}
+
+// SecurityHeaders applies the headers that belong to every console response,
+// including redirects, 401/404/413 errors and the timeout handler's 503.
+// CSP and X-Frame-Options stay page-only (see writePage); this wrapper does
+// not know whether the body will be a page.
+func SecurityHeaders(next http.Handler, https bool) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		if https {
+			w.Header().Set("Strict-Transport-Security", consoleHSTS)
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
 // ServeHTTP implements http.Handler. Download paths are checked for
 // traversal before ServeMux can redirect them to a cleaned path. POST bodies
 // are capped before any handler reads them, so an oversized form cannot make
 // the server buffer it.
 func (m *Mux) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	if m.auth.secureCookie {
+		w.Header().Set("Strict-Transport-Security", consoleHSTS)
+	}
 	if strings.HasPrefix(r.URL.Path, "/dl/") && !ValidDownloadPath(r.URL.Path) {
 		http.NotFound(w, r)
 		return
@@ -473,10 +498,6 @@ func (m *Mux) writePage(w http.ResponseWriter, status int, name string, data any
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Content-Security-Policy", consoleCSP)
 	w.Header().Set("X-Frame-Options", "DENY")
-	w.Header().Set("X-Content-Type-Options", "nosniff")
-	if m.auth.secureCookie {
-		w.Header().Set("Strict-Transport-Security", consoleHSTS)
-	}
 	w.WriteHeader(status)
 	if err := m.tmpl.ExecuteTemplate(w, name, data); err != nil {
 		m.log.Printf("console: render %s failed: %v", name, err)

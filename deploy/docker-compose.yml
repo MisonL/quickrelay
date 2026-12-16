@@ -19,6 +19,10 @@ services:
       # empty string disables trust (for direct exposure or an edge that does
       # not rewrite the header). Keep the edge overwriting the header.
       QUICKRELAY_TRUSTED_PROXY_HEADER: ${QUICKRELAY_TRUSTED_PROXY_HEADER-X-Forwarded-For}
+      # Optional: for a 128 MiB container limit set GOMEMLIMIT: 64MiB (a soft
+      # heap limit) and re-test the login peak. Leave unset on 192 MiB or more;
+      # 192 MiB works but has very little margin, so 256 MiB is recommended.
+      # GOMEMLIMIT: 64MiB
     ports:
       - "127.0.0.1:8080:8080"
     volumes:

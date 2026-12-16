@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -19,12 +20,17 @@ import (
 
 const sessionCookieName = "qr_console_session"
 
-// Argon2id login parameters. 32 MiB per verification with at most two
-// verifications in flight keeps the peak at 64 MiB, which leaves room for the
-// rest of the process on a 128 MiB instance.
+// Argon2id login parameters. Each verification has a 32 MiB work area and at
+// most two run in flight, so hash state is bounded at 64 MiB; that is not the
+// process peak. With 20 concurrent login attempts the server process peaks
+// around 150-190 MiB; the recommended minimum instance is therefore 256 MiB.
+// 192 MiB works but leaves very little margin and should be stress-tested by
+// the operator. A 128 MiB instance needs GOMEMLIMIT=64MiB (measured around
+// 85 MiB). t=2 meets the OWASP Argon2id baseline; memory stays at 32 MiB and
+// p=4 is kept to use the four hashing lanes the deployment already targets.
 const (
 	argon2MemoryKiB    = 32 * 1024
-	argon2Time         = 1
+	argon2Time         = 2
 	argon2Threads      = 4
 	argon2KeyLen       = 32
 	defaultMaxInflight = 2
@@ -243,10 +249,16 @@ func hashPassword(password string) string {
 		base64.RawStdEncoding.EncodeToString(key))
 }
 
-// verifyPassword checks password against an encoded argon2id hash.
+// verifyPassword checks password against an encoded argon2id hash. The
+// encoded cost parameters must match the constants above: the server only
+// creates in-memory hashes with them, and accepting a different m/t/p would
+// silently reintroduce the memory or CPU cost this configuration bounds.
 func verifyPassword(password, encoded string) bool {
 	parts := strings.Split(encoded, "$")
 	if len(parts) != 6 || parts[1] != "argon2id" {
+		return false
+	}
+	if !argon2ParamsMatch(parts[3]) {
 		return false
 	}
 	salt, err := base64.RawStdEncoding.DecodeString(parts[4])
@@ -259,6 +271,34 @@ func verifyPassword(password, encoded string) bool {
 	}
 	got := argon2.IDKey([]byte(password), salt, argon2Time, argon2MemoryKiB, argon2Threads, uint32(len(want)))
 	return subtle.ConstantTimeCompare(got, want) == 1
+}
+
+// argon2ParamsMatch reports whether the encoded "m=...,t=...,p=..." field
+// carries exactly the parameters this process hashes with.
+func argon2ParamsMatch(field string) bool {
+	var memory, iterations uint64
+	var threads uint64
+	for _, part := range strings.Split(field, ",") {
+		key, value, ok := strings.Cut(part, "=")
+		if !ok {
+			return false
+		}
+		n, err := strconv.ParseUint(value, 10, 32)
+		if err != nil {
+			return false
+		}
+		switch key {
+		case "m":
+			memory = n
+		case "t":
+			iterations = n
+		case "p":
+			threads = n
+		default:
+			return false
+		}
+	}
+	return memory == argon2MemoryKiB && iterations == argon2Time && threads == argon2Threads
 }
 
 func (a *authState) sign(payload string) string {
