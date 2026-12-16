@@ -104,9 +104,9 @@ func bridgeRoundTrip(t *testing.T, host, agent wsPair) {
 }
 
 // burst writes frames as fast as the connection accepts them and returns. It
-// keeps the bridge mid-copy at the drop without approaching the relay's stream
-// queue bound (proto.DefaultStreamQueue), so the relay's own backpressure
-// guard cannot close the surviving peer before the drop does.
+// keeps the bridge mid-copy at the drop without approaching the relay's
+// stream byte budget, so the relay's own backpressure guard cannot close the
+// surviving peer before the drop does.
 func burst(t *testing.T, p wsPair, frames int) {
 	t.Helper()
 	payload := make([]byte, 16*1024)
@@ -161,7 +161,7 @@ func TestAgentDropMidBridgeClosesHost(t *testing.T) {
 		// Frames after the drop are what make the bridge hit the dead
 		// destination: with only pre-drop bytes the copy drains before the
 		// drop lands and both copies simply end on the dead reader. The total
-		// stays far below the stream queue bound so the relay's backpressure
+		// stays far below the stream byte budget so the relay's backpressure
 		// guard cannot take over the close.
 		burst(t, host, 4)
 

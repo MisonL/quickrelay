@@ -51,7 +51,7 @@ flowchart LR
 
 审计文件是 `<data-dir>/audit.jsonl`（默认 `data/audit.jsonl`），每行一个 JSON 对象，按 `kind` 区分：
 
-- `session`：会话生命周期事件 `registered` / `approved` / `closed`，带会话 ID、机器名和状态；关闭事件带 `reason`：`code-expired`、`ttl`、`agent-quit`（运维端正常退出）、`agent-lost`（运维端异常断开）、`host-lost`（host 断开），以及 relay 停机与重启时的 `relay-shutdown` / `relay-restart`。
+- `session`：会话生命周期事件 `registered` / `approved` / `closed`，带会话 ID、机器名和状态；关闭事件带 `reason`：`code-expired`、`ttl`、`agent-quit`（运维端正常退出）、`agent-lost`（运维端异常断开）、`host-lost`（host 断开）、`stream-backpressure`（输出洪峰超过 relay 流缓冲预算）、`control-overflow` / `control-send-overflow`（控制通道过载），以及 relay 停机与重启时的 `relay-shutdown` / `relay-restart`。
 - `command-start`：命令开始，带会话 ID、命令 ID、命令全文 `text` 与 `text_sha256`。写盘并 fsync 成功后才回 ack，未确认前 host 不执行。
 - `command-result`：命令结果，带命令 ID 和退出码 `exit`；结果回报前会话断开时记 `status` 为 `unknown`。
 - `file-start`：文件传输或破坏性文件操作开始。`dir` 是方向或操作：`push`（上传）/ `pull`（下载），以及 `remove`、`rmdir`、`rename`、`truncate`（带 Size 的 `Setstat`）、`symlink`、`link`；`path` 是远端路径，改名与链接另记 `target`。随机读写的句柄记 `rw`，其中带 create/truncate 标志的（pkg/sftp 客户端的 `Create()`）按 `push` 记。写盘并 fsync 成功后才返回文件句柄或执行操作，未确认前不传输、不改文件系统。

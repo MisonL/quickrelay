@@ -17,9 +17,30 @@ const DefaultControlQueue = 64
 // DefaultStreamBudget bounds their total bytes. A peer that outruns the SSH
 // reader hits a bound and the session is torn down instead of silently
 // dropping bytes or blocking control frames.
+//
+// The byte budget is the real stream bound, matching the documented 4 MiB.
+// The frame capacity is pointer headroom sized for a burst of a few thousand
+// minimum-sized frames, so short command lines are not capped by an arbitrary
+// frame count. It exists only to keep the queue allocation bounded; the
+// budget is enforced separately.
+//
+// When the frame capacity fills before the byte budget does, delivery waits
+// up to DefaultStreamEnqueueWait for the bridge to drain one slot before
+// declaring backpressure. That absorbs scheduling jitter without turning a
+// slow SSH consumer into an unbounded queue.
 const (
-	DefaultStreamQueue  = 32
-	DefaultStreamBudget = 4 << 20
+	DefaultStreamQueue       = 4096
+	DefaultStreamBudget      = 4 << 20
+	DefaultStreamEnqueueWait = 10 * time.Millisecond
+)
+
+// Stream close reasons reported by Dispatch.Reason and sent to the peer as
+// the wire close reason. Relay no longer disguises these as host-lost or
+// agent-lost.
+const (
+	CloseReasonStreamBackpressure  = "stream-backpressure"
+	CloseReasonControlOverflow     = "control-overflow"
+	CloseReasonControlSendOverflow = "control-send-overflow"
 )
 
 // DefaultControlSendQueue bounds queued outbound control frames.
@@ -51,9 +72,10 @@ type Dispatch struct {
 	done    chan struct{}
 	once    sync.Once
 
-	budget int
-	binMu  sync.Mutex
-	queued int
+	budget     int
+	streamWait time.Duration
+	binMu      sync.Mutex
+	queued     int
 
 	urgentQ      chan sendReq
 	sendQ        chan sendReq
@@ -67,6 +89,7 @@ type Dispatch struct {
 
 	mu       sync.Mutex
 	err      error
+	reason   string
 	finished bool
 }
 
@@ -94,8 +117,14 @@ func newDispatchContext(parent context.Context, fc FrameConn, controlCap, stream
 }
 
 // newDispatchLimits is the test-only constructor used to exercise the stream
-// budget without allocating 4 MiB.
+// budget without allocating 4 MiB. It uses the production enqueue wait.
 func newDispatchLimits(parent context.Context, fc FrameConn, controlCap, streamCap, streamBudget int) *Dispatch {
+	return newDispatchLimitsWait(parent, fc, controlCap, streamCap, streamBudget, DefaultStreamEnqueueWait)
+}
+
+// newDispatchLimitsWait is newDispatchLimits with an explicit deadline for a
+// full frame queue, so tests can make the drain race deterministic.
+func newDispatchLimitsWait(parent context.Context, fc FrameConn, controlCap, streamCap, streamBudget int, streamWait time.Duration) *Dispatch {
 	if controlCap <= 0 {
 		controlCap = DefaultControlQueue
 	}
@@ -104,6 +133,9 @@ func newDispatchLimits(parent context.Context, fc FrameConn, controlCap, streamC
 	}
 	if streamBudget <= 0 {
 		streamBudget = DefaultStreamBudget
+	}
+	if streamWait <= 0 {
+		streamWait = DefaultStreamEnqueueWait
 	}
 	ctx, cancel := context.WithCancel(parent)
 	d := &Dispatch{
@@ -114,6 +146,7 @@ func newDispatchLimits(parent context.Context, fc FrameConn, controlCap, streamC
 		binary:       make(chan []byte, streamCap),
 		done:         make(chan struct{}),
 		budget:       streamBudget,
+		streamWait:   streamWait,
 		urgentQ:      make(chan sendReq, DefaultUrgentSendQueue),
 		sendQ:        make(chan sendReq, DefaultControlSendQueue),
 		streamWriteQ: make(chan binaryWrite, DefaultStreamWriteQueue),
@@ -141,13 +174,14 @@ func (d *Dispatch) readLoop() {
 			d.binMu.Lock()
 			if d.queued+len(f.Binary) > d.budget {
 				d.binMu.Unlock()
-				d.finish(errStreamOverflow, "stream-backpressure")
+				d.finish(errStreamOverflow, CloseReasonStreamBackpressure)
 				return
 			}
 			d.queued += len(f.Binary)
 			d.binMu.Unlock()
 			if !d.deliverBinary(f.Binary) {
-				d.finish(errStreamOverflow, "stream-backpressure")
+				d.takeQueued(len(f.Binary))
+				d.finish(errStreamOverflow, CloseReasonStreamBackpressure)
 				return
 			}
 		case f.Type == FrameClose:
@@ -158,7 +192,7 @@ func (d *Dispatch) readLoop() {
 			return
 		default:
 			if !d.deliverControl(f) {
-				d.finish(errControlOverflow, "control-overflow")
+				d.finish(errControlOverflow, CloseReasonControlOverflow)
 				return
 			}
 		}
@@ -191,6 +225,12 @@ func (d *Dispatch) deliverControl(f Frame) bool {
 	}
 }
 
+// deliverBinary hands one binary frame to the stream queue. While the byte
+// budget has room, a full frame queue waits briefly for the bridge to drain a
+// slot instead of treating a scheduling burst as backpressure. The wait is
+// bounded so a genuinely stalled consumer still closes the session. The
+// context is canceled by finish before it takes the write lock, so a waiter
+// holding the read lock always wakes and releases it.
 func (d *Dispatch) deliverBinary(b []byte) bool {
 	d.sendMu.RLock()
 	defer d.sendMu.RUnlock()
@@ -201,6 +241,15 @@ func (d *Dispatch) deliverBinary(b []byte) bool {
 	case d.binary <- b:
 		return true
 	default:
+	}
+	timer := time.NewTimer(d.streamWait)
+	defer timer.Stop()
+	select {
+	case d.binary <- b:
+		return true
+	case <-d.ctx.Done():
+		return false
+	case <-timer.C:
 		return false
 	}
 }
@@ -209,6 +258,7 @@ func (d *Dispatch) finish(err error, reason string) {
 	d.once.Do(func() {
 		d.mu.Lock()
 		d.err = err
+		d.reason = reason
 		d.finished = true
 		d.mu.Unlock()
 		d.cancel()
@@ -222,6 +272,15 @@ func (d *Dispatch) finish(err error, reason string) {
 		// external Close callers never race a concurrent channel send.
 		_ = d.fc.Close(reason)
 	})
+}
+
+// Reason reports why the session ended, as recorded by finish. It is empty
+// until the dispatch finishes; callers use it to report an overflow instead of
+// blaming the peer that happened to read or write last.
+func (d *Dispatch) Reason() string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.reason
 }
 
 // Control returns the bounded control-frame queue. It is closed when the
@@ -288,14 +347,14 @@ func (d *Dispatch) enqueueControl(ctx context.Context, f Frame, done chan error)
 		}
 		// An urgent frame must not be dropped silently; treat a full
 		// urgent queue as a dead peer.
-		d.finish(errControlSendOverflow, "control-send-overflow")
+		d.finish(errControlSendOverflow, CloseReasonControlSendOverflow)
 		return errControlSendOverflow
 	}
 	select {
 	case d.sendQ <- req:
 		return nil
 	default:
-		d.finish(errControlSendOverflow, "control-send-overflow")
+		d.finish(errControlSendOverflow, CloseReasonControlSendOverflow)
 		return errControlSendOverflow
 	}
 }

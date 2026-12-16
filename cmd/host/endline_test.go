@@ -22,6 +22,7 @@ func TestEndLineWording(t *testing.T) {
 		{"agent lost", &host.RelayCloseError{Reason: "agent-lost"}, "运维端已断开，会话结束。"},
 		{"agent quit", &host.RelayCloseError{Reason: "agent-quit"}, "运维端已结束会话。"},
 		{"relay ttl", &host.RelayCloseError{Reason: "ttl"}, expired},
+		{"stream backpressure", &host.RelayCloseError{Reason: "stream-backpressure"}, "输出量超过安全上限，会话已结束。请缩小输出范围（例如分页查看、用 grep 过滤或重定向到文件）后重新运行本程序。"},
 		{"local session expiry", host.ErrSessionExpired, expired},
 		{"unknown reason keeps prefix", &host.RelayCloseError{Reason: "host-lost"}, "会话已结束：host: relay closed the session: host-lost"},
 	}

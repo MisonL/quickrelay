@@ -441,3 +441,93 @@ func TestEndToEndEOFRecordsAgentQuit(t *testing.T) {
 	}
 	t.Fatal("session was not closed with agent-quit after the REPL EOF")
 }
+
+// collectShellStdout decodes the agent's JSON-line stream and concatenates
+// every stdout_tail field, so assertions see the command output itself rather
+// than the host's response framing.
+func collectShellStdout(t *testing.T, raw []byte) string {
+	t.Helper()
+	var out strings.Builder
+	for _, line := range bytes.Split(raw, []byte("\n")) {
+		if len(bytes.TrimSpace(line)) == 0 {
+			continue
+		}
+		var resp struct {
+			Stdout string `json:"stdout_tail"`
+		}
+		if err := json.Unmarshal(line, &resp); err != nil {
+			t.Fatalf("decode shell response %q: %v", line, err)
+		}
+		out.WriteString(resp.Stdout)
+	}
+	return out.String()
+}
+
+func waitCommandCompleted(t *testing.T, rig *fullChain) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if strings.Contains(rig.auditText(t), `"status":"completed"`) {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("audit log has no completed command result (len=%d)", len(rig.auditText(t)))
+}
+
+// TestEndToEndLargeCommandOutputCompletes is the 81.4 regression: a command
+// printing thousands of short lines used to overflow the relay's stream queue
+// and tear the session down after a few dozen lines. All 5000 lines must
+// arrive, the session must stay open, and the audit result must be completed.
+func TestEndToEndLargeCommandOutputCompletes(t *testing.T) {
+	if _, err := os.Stat("/usr/bin/seq"); err != nil {
+		if _, lookErr := os.Stat("/bin/seq"); lookErr != nil {
+			t.Skip("seq is not installed")
+		}
+	}
+	rig := startFullChain(t, chainOptions{})
+	link := rig.approve(t)
+	sess := rig.connectAgent(t, link)
+
+	var out bytes.Buffer
+	exit, err := sess.Exec("seq 1 5000", false, &out)
+	if err != nil || exit != 0 {
+		t.Fatalf("Exec seq 1 5000 = %d, %v", exit, err)
+	}
+	stdout := collectShellStdout(t, out.Bytes())
+	if got := strings.Count(strings.TrimRight(stdout, "\n"), "\n") + 1; got != 5000 {
+		t.Fatalf("seq 1 5000 produced %d lines, want 5000 (last=%q)", got, stdout[len(stdout)-min(len(stdout), 20):])
+	}
+	if !strings.HasSuffix(strings.TrimRight(stdout, "\n"), "5000") {
+		t.Fatalf("seq output does not end at 5000")
+	}
+	if session, ok := rig.store.Get(rig.host.SessionID()); !ok || session.State == relay.StateClosed {
+		t.Fatalf("session closed during large output (state=%q reason=%q)", session.State, session.CloseReason)
+	}
+	waitCommandCompleted(t, rig)
+}
+
+// TestEndToEndTwoMegabyteLine covers a single output line at the protocol's
+// maximum frame size; the frame is split and reassembled without tripping the
+// stream budget.
+func TestEndToEndTwoMegabyteLine(t *testing.T) {
+	rig := startFullChain(t, chainOptions{})
+	link := rig.approve(t)
+	sess := rig.connectAgent(t, link)
+
+	const size = 2 << 20
+	command := "head -c " + fmt.Sprint(size) + " /dev/zero | tr '\\0' x; echo"
+	var out bytes.Buffer
+	exit, err := sess.Exec(command, false, &out)
+	if err != nil || exit != 0 {
+		t.Fatalf("Exec 2 MiB line = %d, %v", exit, err)
+	}
+	stdout := collectShellStdout(t, out.Bytes())
+	if got := strings.Count(stdout, "x"); got != size {
+		t.Fatalf("2 MiB line produced %d bytes, want %d", got, size)
+	}
+	if session, ok := rig.store.Get(rig.host.SessionID()); !ok || session.State == relay.StateClosed {
+		t.Fatalf("session closed during the 2 MiB line (state=%q reason=%q)", session.State, session.CloseReason)
+	}
+	waitCommandCompleted(t, rig)
+}

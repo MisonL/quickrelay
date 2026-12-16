@@ -168,6 +168,65 @@ func (w shortWriter) Write(p []byte) (int, error) {
 	return w.n, nil
 }
 
+// queueFrameConn feeds frames to a real Dispatch, so its overflow path and
+// recorded reason are the production ones.
+type queueFrameConn struct {
+	in     chan proto.Frame
+	closed chan struct{}
+	once   sync.Once
+}
+
+func newQueueFrameConn() *queueFrameConn {
+	return &queueFrameConn{in: make(chan proto.Frame, 8), closed: make(chan struct{})}
+}
+
+func (c *queueFrameConn) ReadFrame(ctx context.Context) (proto.Frame, error) {
+	select {
+	case f := <-c.in:
+		return f, nil
+	case <-c.closed:
+		return proto.Frame{}, io.EOF
+	case <-ctx.Done():
+		return proto.Frame{}, ctx.Err()
+	}
+}
+
+func (c *queueFrameConn) WriteFrame(context.Context, proto.Frame) error { return nil }
+func (c *queueFrameConn) Close(string) error {
+	c.once.Do(func() { close(c.closed) })
+	return nil
+}
+
+// TestPeerGoneRecordsOverflowReason pins the bridge attribution: a peer whose
+// Dispatch overflowed must close the session with the overflow reason, not
+// with the generic host-lost/agent-lost fallback. The reason is what the
+// audit record and console show.
+func TestPeerGoneRecordsOverflowReason(t *testing.T) {
+	st, h := newUnitRig(t)
+	sess := openSession(t, st)
+
+	fc := newQueueFrameConn()
+	dispatch := proto.NewDispatch(fc)
+	t.Cleanup(func() { _ = dispatch.Close() })
+	p := newPeer(sess.ID, peerHost, fc, dispatch)
+
+	payload := make([]byte, proto.MaxBinaryFrame)
+	for i := 0; i < 5; i++ {
+		fc.in <- proto.Frame{Type: proto.FrameData, Binary: payload}
+	}
+	select {
+	case <-dispatch.Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("dispatch did not overflow after exceeding the stream budget")
+	}
+	if got := dispatch.Reason(); got != proto.CloseReasonStreamBackpressure {
+		t.Fatalf("dispatch reason = %q, want %q", got, proto.CloseReasonStreamBackpressure)
+	}
+
+	h.peerGone(sess.ID, p)
+	assertCloseReason(t, st, sess.ID, proto.CloseReasonStreamBackpressure)
+}
+
 // TestCopyStreamBlamesReadFailure pins the rule that a failed read ends the
 // source, not the copy's direction. The old io.Copy bridge blamed the host
 // whenever the host->agent copy stopped.

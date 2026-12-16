@@ -57,12 +57,16 @@ func (h *Handler) copyStream(sessionID string, from, to *peer, src io.Reader, ds
 	}
 }
 
+// peerGone closes the session after a copy ends. The side is chosen by the
+// failing read or write, but an overflow the relay itself recorded wins over
+// the generic "lost" fallback: the peer was closed by our backpressure guard,
+// not by the operator.
 func (h *Handler) peerGone(sessionID string, p *peer) {
 	if p.role == peerHost {
-		h.hostGone(sessionID)
+		h.hostGoneWith(sessionID, peerCloseReason(p, ""))
 		return
 	}
-	h.agentGone(sessionID)
+	h.agentGoneWith(sessionID, peerCloseReason(p, ""))
 }
 
 func writePeer(ctx context.Context, p *peer, f proto.Frame) error {

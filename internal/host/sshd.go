@@ -2,6 +2,7 @@ package host
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -39,12 +40,83 @@ type Options struct {
 }
 
 // persistentShell is one long-lived shell process shared by all commands of
-// a session, so cwd and environment survive between exec calls.
+// a session, so cwd and environment survive between exec calls. Each output
+// pipe is read by a linePump, which lets a command consume lines while a
+// timer flushes small batches without blocking on the pipe itself.
 type persistentShell struct {
-	cmd    *exec.Cmd
-	stdin  io.WriteCloser
-	stdout *bufio.Reader
-	stderr *bufio.Reader
+	cmd         *exec.Cmd
+	stdin       io.WriteCloser
+	stdout      *bufio.Reader
+	stderr      *bufio.Reader
+	stdoutLines *linePump
+	stderrLines *linePump
+}
+
+// Output batching keeps the frame rate of a command that prints one short
+// line at a time from turning into one relay frame per line. A batch is
+// flushed at 32 KiB or after a short idle interval, whichever comes first, so
+// interactive output still appears promptly.
+const (
+	hostOutputBatchBytes    = 32 << 10
+	hostOutputFlushInterval = 5 * time.Millisecond
+)
+
+// outputLine is one read from an output pipe, or the terminal read error.
+type outputLine struct {
+	data []byte
+	err  error
+}
+
+// linePump reads one pipe into a channel so the consumer can select on a
+// flush timer. Closing stop releases a pump blocked on a send when the shell
+// is torn down; the channel is always closed so an err-only stream ends the
+// consumer's range as well.
+type linePump struct {
+	ch   chan outputLine
+	stop chan struct{}
+	once sync.Once
+}
+
+func startLinePump(r *bufio.Reader) *linePump {
+	p := &linePump{ch: make(chan outputLine, 64), stop: make(chan struct{})}
+	go func() {
+		defer close(p.ch)
+		for {
+			line, err := r.ReadBytes('\n')
+			if len(line) > 0 {
+				select {
+				case p.ch <- outputLine{data: line}:
+				case <-p.stop:
+					return
+				}
+			}
+			if err != nil {
+				select {
+				case p.ch <- outputLine{err: err}:
+				case <-p.stop:
+				}
+				return
+			}
+		}
+	}()
+	return p
+}
+
+func (p *linePump) close() { p.once.Do(func() { close(p.stop) }) }
+
+// flushOutput emits one accumulated batch as a single JSON response.
+func flushOutput(enc *jsonLineWriter, id uint64, stderr bool, buf *bytes.Buffer) {
+	if buf.Len() == 0 {
+		return
+	}
+	resp := shellResponse{ID: id}
+	if stderr {
+		resp.Stderr = buf.String()
+	} else {
+		resp.Stdout = buf.String()
+	}
+	buf.Reset()
+	_ = enc.encode(resp)
 }
 
 // shellRequest is one JSON-line command request from the agent over the SSH
@@ -367,23 +439,15 @@ func (s *sshService) runShell(ch ssh.Channel) {
 		}
 		sh = started
 		s.trackActive(started.cmd)
-		go func(stderr *bufio.Reader) {
-			for {
-				line, err := stderr.ReadBytes('\n')
-				if len(line) > 0 {
-					if id := currentID.Load(); id != 0 {
-						_ = enc.encode(shellResponse{ID: id, Stderr: string(line)})
-					}
-				}
-				if err != nil {
-					return
-				}
-			}
-		}(started.stderr)
+		started.stdoutLines = startLinePump(started.stdout)
+		started.stderrLines = startLinePump(started.stderr)
+		go s.pumpStderr(enc, started.stderrLines, &currentID)
 		return nil
 	}
 	defer func() {
 		if sh != nil {
+			sh.stdoutLines.close()
+			sh.stderrLines.close()
 			killProcessTree(sh.cmd)
 			s.clearActive(sh.cmd)
 			sh.stdin.Close()
@@ -568,6 +632,8 @@ func (s *sshService) handleShellRequest(enc *jsonLineWriter, req shellRequest, s
 			exit, alive = s.runPersistent(req, *sh, enc)
 			currentID.Store(0)
 			if !alive {
+				(*sh).stdoutLines.close()
+				(*sh).stderrLines.close()
 				s.clearActive((*sh).cmd)
 				*sh = nil
 			}
@@ -579,26 +645,92 @@ func (s *sshService) handleShellRequest(enc *jsonLineWriter, req shellRequest, s
 	}
 }
 
+// pumpStderr streams the persistent shell's stderr in batches owned by the
+// command that is running when they arrive. A batch spanning a command
+// boundary is flushed under the old id, and bytes that arrive while no
+// command is active are dropped, matching the previous unlabelled background
+// output behaviour.
+func (s *sshService) pumpStderr(enc *jsonLineWriter, lines *linePump, currentID *atomic.Uint64) {
+	ticker := time.NewTicker(hostOutputFlushInterval)
+	defer ticker.Stop()
+	var buf bytes.Buffer
+	var id uint64
+	flush := func() {
+		if buf.Len() == 0 {
+			return
+		}
+		if id != 0 {
+			_ = enc.encode(shellResponse{ID: id, Stderr: buf.String()})
+		}
+		buf.Reset()
+	}
+	for {
+		select {
+		case res, ok := <-lines.ch:
+			if !ok {
+				flush()
+				return
+			}
+			cur := currentID.Load()
+			if cur != id {
+				flush()
+				id = cur
+			}
+			if len(res.data) > 0 && id != 0 {
+				buf.Write(res.data)
+				if buf.Len() >= hostOutputBatchBytes {
+					flush()
+				}
+			}
+			if res.err != nil {
+				flush()
+				return
+			}
+		case <-ticker.C:
+			flush()
+		}
+	}
+}
+
 func (s *sshService) runPersistent(req shellRequest, sh *persistentShell, enc *jsonLineWriter) (exit int, alive bool) {
 	if _, err := io.WriteString(sh.stdin, wrapShellCommand(req.Cmd, s.uuid, req.ID)+"\n"); err != nil {
 		_ = enc.encode(shellResponse{ID: req.ID, Done: true, Exit: 127, Error: fmt.Sprintf("write shell: %v", err)})
 		return 127, false
 	}
+	var out bytes.Buffer
+	flush := func() { flushOutput(enc, req.ID, false, &out) }
+	ticker := time.NewTicker(hostOutputFlushInterval)
+	defer ticker.Stop()
 	for {
-		line, err := sh.stdout.ReadBytes('\n')
-		if len(line) > 0 {
-			if seq, code, ok := parseSentinelLine(string(line)); ok && seq == req.ID {
+		select {
+		case res, ok := <-sh.stdoutLines.ch:
+			if !ok {
+				flush()
+				// A command such as "exit 3" terminates the shell itself. Report
+				// the shell's own exit status; the next request starts a new one.
+				code := exitCode(sh.cmd.Wait())
 				_ = enc.encode(shellResponse{ID: req.ID, Done: true, Exit: code})
-				return code, true
+				return code, false
 			}
-			_ = enc.encode(shellResponse{ID: req.ID, Stdout: string(line)})
-		}
-		if err != nil {
-			// A command such as "exit 3" terminates the shell itself. Report
-			// the shell's own exit status; the next request starts a new one.
-			code := exitCode(sh.cmd.Wait())
-			_ = enc.encode(shellResponse{ID: req.ID, Done: true, Exit: code})
-			return code, false
+			if len(res.data) > 0 {
+				if seq, code, sentinel := parseSentinelLine(string(res.data)); sentinel && seq == req.ID {
+					flush()
+					_ = enc.encode(shellResponse{ID: req.ID, Done: true, Exit: code})
+					return code, true
+				}
+				out.Write(res.data)
+				if out.Len() >= hostOutputBatchBytes {
+					flush()
+				}
+			}
+			if res.err != nil {
+				flush()
+				code := exitCode(sh.cmd.Wait())
+				_ = enc.encode(shellResponse{ID: req.ID, Done: true, Exit: code})
+				return code, false
+			}
+		case <-ticker.C:
+			flush()
 		}
 	}
 }
@@ -624,25 +756,42 @@ func (s *sshService) runFresh(req shellRequest, enc *jsonLineWriter) int {
 	var wg sync.WaitGroup
 	copyLines := func(r *bufio.Reader, stderr bool) {
 		defer wg.Done()
+		lines := startLinePump(r)
+		defer lines.close()
+		ticker := time.NewTicker(hostOutputFlushInterval)
+		defer ticker.Stop()
+		var buf bytes.Buffer
+		flush := func() { flushOutput(enc, req.ID, stderr, &buf) }
 		for {
-			line, err := r.ReadBytes('\n')
-			if len(line) > 0 {
-				if stderr {
-					_ = enc.encode(shellResponse{ID: req.ID, Stderr: string(line)})
-				} else {
-					_ = enc.encode(shellResponse{ID: req.ID, Stdout: string(line)})
+			select {
+			case res, ok := <-lines.ch:
+				if !ok {
+					flush()
+					return
 				}
-			}
-			if err != nil {
-				return
+				if len(res.data) > 0 {
+					buf.Write(res.data)
+					if buf.Len() >= hostOutputBatchBytes {
+						flush()
+					}
+				}
+				if res.err != nil {
+					flush()
+					return
+				}
+			case <-ticker.C:
+				flush()
 			}
 		}
 	}
 	wg.Add(2)
 	go copyLines(bufio.NewReader(stdout), false)
 	go copyLines(bufio.NewReader(stderr), true)
-	err = cmd.Wait()
+	// cmd.Wait closes the stdout/stderr pipes, so both readers must reach EOF
+	// first; waiting before them silently truncates a large output while the
+	// process still reports exit 0.
 	wg.Wait()
+	err = cmd.Wait()
 	exit := exitCode(err)
 	_ = enc.encode(shellResponse{ID: req.ID, Done: true, Exit: exit})
 	return exit

@@ -582,6 +582,98 @@ func TestSSHAuthenticationAndShell(t *testing.T) {
 	t.Fatalf("audit sink saw %d starts / %d results, want at least 8 each", starts, results)
 }
 
+// collect sends one command and accumulates its streamed stdout, the number
+// of response lines the host emitted, and the exit code. Response count is
+// what shows whether output was batched into larger SSH writes.
+func (c *shellClient) collect(t *testing.T, command string, fresh bool) (stdout string, responses, exit int) {
+	t.Helper()
+	c.seq++
+	raw, _ := json.Marshal(shellRequest{ID: c.seq, Cmd: command, Fresh: fresh})
+	if _, err := c.in.Write(append(raw, '\n')); err != nil {
+		t.Fatalf("write command: %v", err)
+	}
+	var out strings.Builder
+	for {
+		line, err := c.reader.ReadBytes('\n')
+		if len(line) > 0 {
+			responses++
+			var resp shellResponse
+			if json.Unmarshal(line, &resp) != nil {
+				t.Fatalf("host sent a non-JSON line: %q", line)
+			}
+			if resp.Error != "" {
+				t.Fatalf("host rejected %q: %s", command, resp.Error)
+			}
+			out.WriteString(resp.Stdout)
+			if resp.Done {
+				return out.String(), responses, resp.Exit
+			}
+		}
+		if err != nil {
+			t.Fatalf("read shell output for %q: %v", command, err)
+		}
+	}
+}
+
+func countOutputLines(s string) int {
+	return strings.Count(strings.TrimRight(s, "\n"), "\n") + 1
+}
+
+// TestSSHPersistentOutputIsBatched pins the frame-rate fix: seq 1 5000 is one
+// short line per SSH write without batching, which is exactly the burst that
+// filled the relay's stream queue. With 32 KiB batches the same output must
+// cross the channel in a handful of responses while every line survives.
+func TestSSHPersistentOutputIsBatched(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell assertions")
+	}
+	rig := newSecureRig(t)
+	shell := dialShell(t, rig)
+
+	out, responses, exit := shell.collect(t, "seq 1 5000", false)
+	if exit != 0 {
+		t.Fatalf("seq 1 5000 exit = %d", exit)
+	}
+	if got := countOutputLines(out); got != 5000 {
+		t.Fatalf("seq 1 5000 produced %d lines, want 5000", got)
+	}
+	if !strings.HasSuffix(strings.TrimRight(out, "\n"), "5000") {
+		t.Fatalf("seq output does not end at 5000: %q", tail(out, 16))
+	}
+	if responses > 500 {
+		t.Fatalf("seq 1 5000 took %d response lines; output is not batched", responses)
+	}
+}
+
+// TestSSHFreshLongOutputCompletes covers the pipe-order bug: cmd.Wait closes
+// the stdout/stderr pipes, so waiting before the readers reach EOF truncates
+// a large output while still reporting exit 0.
+func TestSSHFreshLongOutputCompletes(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell assertions")
+	}
+	rig := newSecureRig(t)
+	shell := dialShell(t, rig)
+
+	out, _, exit := shell.collect(t, "seq 1 20000", true)
+	if exit != 0 {
+		t.Fatalf("fresh seq 1 20000 exit = %d", exit)
+	}
+	if got := countOutputLines(out); got != 20000 {
+		t.Fatalf("fresh seq 1 20000 produced %d lines, want 20000 (truncated)", got)
+	}
+	if !strings.HasSuffix(strings.TrimRight(out, "\n"), "20000") {
+		t.Fatalf("fresh output does not end at 20000: %q", tail(out, 16))
+	}
+}
+
+func tail(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return s[len(s)-n:]
+}
+
 func TestSSHFreshExec(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX shell assertions")
