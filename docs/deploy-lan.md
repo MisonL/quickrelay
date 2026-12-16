@@ -230,8 +230,10 @@ sudo ss -ltnp | grep ':8080'          # 看 8080 被谁占用
    sha256 前 16 位和状态，`audit.jsonl` 里对应 `file-start` 与 `file-result`；
    传输超过 256 MiB 时照常记 `status: completed`，只在 JSON 里记
    `sha256_skipped: "超过 256 MiB"`，页面 sha256 列显示「未计算（超过 256 MiB）」；
-   中途失败（`传输未完成`）或结束但文件读不出来（`无法读取文件`）的传输状态为
-   failed，sha256 列同样显示「未计算（原因）」。删除/改名等破坏性操作同样
+   中途失败记 `传输未完成`、状态为 failed。`无法读取文件` 要分两步看：文件信息
+   （`os.Stat`）读不到时状态为 failed；传输已经完成、只是算 sha256 时读不出内容时
+   状态仍是 `completed`，页面显示「完成」+「未计算（无法读取文件）」。带
+   `sha256_skipped` 的记录 sha256 列都显示「未计算（原因）」。删除/改名等破坏性操作同样
    走这张表（`dir` 为 `remove`/`rmdir`/`rename` 等，改名与链接带 `target`），但
    没有 `bytes` / `sha256`，页面这两列显示「-」；当前 agent REPL 只有
    `exec`/`push`/`pull`，没有删除、改名命令，这一项由 `internal/host/sftp_test.go`
