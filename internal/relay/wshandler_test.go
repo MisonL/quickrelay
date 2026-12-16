@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"slices"
 	"strings"
 	"sync"
@@ -792,6 +793,59 @@ func TestHandshakeBudgetsAreIndependentPerEndpoint(t *testing.T) {
 	}
 }
 
+// TestGlobalInflightHandshakeCapIsPerEndpoint proves the global cap is
+// enforced at the upgrade boundary, not merely tracked: two half-open
+// upgrades fill it while the per-source budget is far from exhausted, a third
+// is refused, and the other endpoint keeps its own global allowance.
+func TestGlobalInflightHandshakeCapIsPerEndpoint(t *testing.T) {
+	rig := newLimitRig(t, HandlerConfig{
+		HandshakeTimeout:       30 * time.Second,
+		MaxInflightHandshakes:  2,
+		MaxHandshakesPerSource: 10,
+	})
+	var held []*websocket.Conn
+	for i := 0; i < 2; i++ {
+		held = append(held, openHalfHandshake(t, rig.srv, "/ws/host", "", ""))
+	}
+	t.Cleanup(func() {
+		for _, ws := range held {
+			_ = ws.Close(websocket.StatusNormalClosure, "")
+		}
+	})
+	if code := upgradeStatus(t, rig.srv, "/ws/host", "", ""); code != http.StatusTooManyRequests {
+		t.Fatalf("third host upgrade returned %d, want 429 from the global cap", code)
+	}
+	if code := upgradeStatus(t, rig.srv, "/ws/agent", "", ""); code != 0 {
+		t.Fatalf("agent endpoint hit the host endpoint's global cap (status %d)", code)
+	}
+}
+
+// TestAgentAuthFailureBudgetDoesNotBlockHost exercises the two budget maps
+// with real upgrades: exhausting the agent auth-failure budget returns 429 on
+// agent upgrades while host upgrades and registration still work.
+func TestAgentAuthFailureBudgetDoesNotBlockHost(t *testing.T) {
+	rig := newLimitRig(t, HandlerConfig{
+		HandshakeTimeout:       5 * time.Second,
+		MaxAuthFailures:        2,
+		MaxInflightHandshakes:  16,
+		MaxHandshakesPerSource: 8,
+	})
+	for i := 0; i < 2; i++ {
+		if err := badAgentAuth(t, rig.srv, "", ""); err != nil {
+			t.Fatalf("bad agent auth %d: %v", i, err)
+		}
+	}
+	if code := upgradeStatus(t, rig.srv, "/ws/agent", "", ""); code != http.StatusTooManyRequests {
+		t.Fatalf("agent upgrade after the failure budget returned %d, want 429", code)
+	}
+	host := dialPairWithHeader(t, rig.srv, "/ws/host", "", "")
+	defer host.close()
+	writeJSON(t, host.fc, proto.FrameHello, helloPayload{Hostname: "PC", HostPubkey: wsHostPubkey})
+	if f := readFrame(t, host); f.Type != proto.FrameRegistered {
+		t.Fatalf("host registration got %q while the agent failure budget was exhausted, want registered", f.Type)
+	}
+}
+
 // TestForwardedAddressesStayCollapsedWithoutTrustedHeader keeps the intended
 // default: without a trusted proxy header the rate-limit key is RemoteAddr, so
 // spoofed X-Forwarded-For values cannot buy extra handshake slots.
@@ -1072,8 +1126,79 @@ func TestDeployProxyTemplatesOverwriteForwardedFor(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read compose file: %v", err)
 	}
-	if !strings.Contains(string(compose), "QUICKRELAY_TRUSTED_PROXY_HEADER: ${QUICKRELAY_TRUSTED_PROXY_HEADER:-X-Forwarded-For}") {
-		t.Fatal("compose example does not default QUICKRELAY_TRUSTED_PROXY_HEADER")
+	// Single-dash interpolation only defaults when the variable is unset. The
+	// ":-" form would replace an explicit empty value with the default again,
+	// making "disable trust" impossible for direct or XFF-rewriting setups.
+	if !strings.Contains(string(compose), "QUICKRELAY_TRUSTED_PROXY_HEADER: ${QUICKRELAY_TRUSTED_PROXY_HEADER-X-Forwarded-For}") {
+		t.Fatal("compose example does not default QUICKRELAY_TRUSTED_PROXY_HEADER with single-dash interpolation")
+	}
+	if strings.Contains(string(compose), "${QUICKRELAY_TRUSTED_PROXY_HEADER:-") {
+		t.Fatal("compose example uses ':-', which makes an explicit empty trusted header impossible")
+	}
+}
+
+// runComposeConfig renders the bundled compose file with the given extra
+// environment and returns the relay service's environment map. It skips when
+// docker compose is unavailable, so the suite stays runnable without it.
+func runComposeConfig(t *testing.T, extraEnv []string) map[string]string {
+	t.Helper()
+	if _, err := exec.LookPath("docker"); err != nil {
+		t.Skip("docker not installed; the compose interpolation probe needs it")
+	}
+	if err := exec.Command("docker", "compose", "version").Run(); err != nil {
+		t.Skip("docker compose plugin unavailable")
+	}
+	env := []string{}
+	for _, kv := range os.Environ() {
+		if strings.HasPrefix(kv, "QUICKRELAY_EXTERNAL_URL=") || strings.HasPrefix(kv, "ADMIN_PASSWORD=") ||
+			strings.HasPrefix(kv, "QUICKRELAY_TRUSTED_PROXY_HEADER=") || strings.HasPrefix(kv, "QUICKRELAY_DOWNLOADS_DIR=") {
+			continue
+		}
+		env = append(env, kv)
+	}
+	env = append(env, "QUICKRELAY_EXTERNAL_URL=https://relay.example.com", "ADMIN_PASSWORD=test-password")
+	env = append(env, extraEnv...)
+	cmd := exec.Command("docker", "compose", "-f", "../../deploy/docker-compose.yml", "config", "--format", "json")
+	cmd.Env = env
+	out, err := cmd.Output()
+	if err != nil {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			t.Fatalf("docker compose config: %v: %s", err, exitErr.Stderr)
+		}
+		t.Fatalf("docker compose config: %v", err)
+	}
+	var doc struct {
+		Services map[string]struct {
+			Environment map[string]string `json:"environment"`
+		} `json:"services"`
+	}
+	if err := json.Unmarshal(out, &doc); err != nil {
+		t.Fatalf("decode compose config: %v", err)
+	}
+	svc, ok := doc.Services["quickrelay"]
+	if !ok {
+		t.Fatalf("compose config has no quickrelay service: %s", out)
+	}
+	return svc.Environment
+}
+
+// TestComposeTrustedHeaderEmptyStringDisablesTrust pins the full interpolation
+// contract of the bundled compose file: unset gets the edge default, an
+// explicit empty value reaches the relay as an empty trusted header (which
+// disables trust), and a custom value passes through.
+func TestComposeTrustedHeaderEmptyStringDisablesTrust(t *testing.T) {
+	env := runComposeConfig(t, []string{"QUICKRELAY_TRUSTED_PROXY_HEADER="})
+	if got, ok := env["QUICKRELAY_TRUSTED_PROXY_HEADER"]; !ok || got != "" {
+		t.Fatalf("empty trusted header rendered as %q (present=%v), want an empty value", got, ok)
+	}
+	env = runComposeConfig(t, nil)
+	if got := env["QUICKRELAY_TRUSTED_PROXY_HEADER"]; got != "X-Forwarded-For" {
+		t.Fatalf("unset trusted header rendered as %q, want the X-Forwarded-For default", got)
+	}
+	env = runComposeConfig(t, []string{"QUICKRELAY_TRUSTED_PROXY_HEADER=X-Real-IP"})
+	if got := env["QUICKRELAY_TRUSTED_PROXY_HEADER"]; got != "X-Real-IP" {
+		t.Fatalf("custom trusted header rendered as %q, want X-Real-IP", got)
 	}
 }
 

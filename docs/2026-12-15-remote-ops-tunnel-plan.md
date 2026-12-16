@@ -214,7 +214,7 @@
 ### Task 10: 服务端组装与审计持久化
 
 **Files:**
-- Create: `cmd/server/main.go`（flag：`--port`=8080、`--external-url`、`--admin-password`/env、`--downloads-dir`、`--data-dir`、`--session-ttl`=30m、`--token-ttl`=5m、`--trusted-proxy-header`，以及可调预算 `--handshake-timeout`、`--max-inflight-handshakes`、`--max-handshakes-per-source`、`--register-burst`、`--register-refill`、`--max-pending`、`--max-auth-failures`，后七项另有 `QUICKRELAY_*` 环境变量且默认值不变；未配置信任头时启动打单 key 限速告警）；审计 JSONL 落盘（`data-dir/audit.jsonl`：开始/结果/会话事件/控制台操作四类记录）
+- Create: `cmd/server/main.go`（flag：`--port`=8080、`--external-url`、`--admin-password`/env、`--downloads-dir`、`--data-dir`、`--session-ttl`=30m、`--token-ttl`=5m、`--trusted-proxy-header`，以及可调预算 `--handshake-timeout`、`--max-inflight-handshakes`、`--max-handshakes-per-source`、`--register-burst`、`--register-refill`、`--max-pending`、`--max-auth-failures`，后七项另有 `QUICKRELAY_*` 环境变量且默认值不变；优先级为显式 flag > 环境变量 > 默认，实际生效值非法则启动失败；未配置信任头时启动打单 key 限速告警，配置时打 info 要求边缘覆盖该头）；审计 JSONL 落盘（`data-dir/audit.jsonl`：开始/结果/会话事件/控制台操作四类记录）
 - Test: `internal/relay/integration_test.go`
 
 **Interfaces:**

@@ -43,13 +43,19 @@ relay 与 console 只把该头的**最右一跳**当作来源地址：随附 ngi
 不支持从可信端解析多级链。PaaS 平台默认不要开启，除非确认平台只设置一层且会覆盖
 客户端输入。
 
-`deploy/docker-compose.yml` 已经把这个变量默认设为 `X-Forwarded-For`，并按
-`${QUICKRELAY_TRUSTED_PROXY_HEADER:-...}` 允许覆盖；不用 compose、自己起进程时，
-按上面的 flag/env 补上。只把 nginx/Caddy 配好、却不给 relay 开这个头，所有客户端
-在 relay 眼里就是反代的一个地址：一个人用 5 次注册、16 个半开 upgrade 或 10 个垃圾
-agent-hello 就能让注册、接入对所有用户不可用。relay 无法判断自己前面有没有反代，
-因此在未配置该头、监听通配地址时会在启动日志打一条「单 key 限速」warning——直连
-部署（如局域网单机）可以忽略，反代部署看到它就应该补配置。
+`deploy/docker-compose.yml` 已经把这个变量默认设为 `X-Forwarded-For`，并用单横线
+插值 `${QUICKRELAY_TRUSTED_PROXY_HEADER-X-Forwarded-For}`：变量**未设置**时取默认；
+显式设为**空串**则配置为空，关闭信任（直连、或边缘不改写 XFF 的部署必须这样关，
+否则伪造 XFF 可绕过每来源限速）。不用 compose、自己起进程时，按上面的 flag/env
+补上。只把 nginx/Caddy 配好、却不给 relay 开这个头，所有客户端在 relay 眼里就是
+反代的一个地址：一个人用 5 次注册、16 个半开 upgrade 或 10 个垃圾 agent-hello 就能
+让注册、接入对所有用户不可用。
+
+relay 无法判断自己前面有没有反代，因此启动时会给出对应的提示：未配置该头时打一条
+「单 key 限速」warning（直连部署可忽略，反代部署看到它就应该补配置）；配置了该头时
+打一条 info，说明 relay 已按该头计来源，**边缘必须覆盖它、不能追加或透传客户端值**。
+多级 CDN/反代链和 PaaS 透传路由器都属于「客户端值可能到达 relay」的形态：要么在
+最内层边缘用 `$remote_addr` 覆盖后再开启，要么保持为空、接受共享单 key 限速。
 
 预算本身可用 `--max-inflight-handshakes`、`--max-handshakes-per-source`、
 `--register-burst`、`--register-refill`、`--max-pending`、`--max-auth-failures`、
