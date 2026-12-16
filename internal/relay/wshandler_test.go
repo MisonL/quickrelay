@@ -1355,3 +1355,58 @@ func TestAuditStartRefusedWhenPendingLimitReached(t *testing.T) {
 		t.Fatalf("refusal frame = %q, want %q", f.Type, proto.FrameCmdError)
 	}
 }
+
+// TestTeardownSettlesPendingWithoutRequestHandlers calls the close subscriber
+// directly, with no WebSocket handler goroutines alive, and checks the two
+// things teardown owes a closing session: both peers get the close frame, and
+// pending command/file starts are recorded as unknown. The bridged tests all
+// go through live handlers, so deleting finishSession from teardown kept them
+// green; this pins it without any request path.
+func TestTeardownSettlesPendingWithoutRequestHandlers(t *testing.T) {
+	st := NewStore(Config{
+		SessionTTL:      time.Minute,
+		TokenTTL:        time.Minute,
+		ExternalURL:     "https://relay.example.test",
+		RegisterBurst:   100,
+		ClosedRetention: time.Minute,
+	})
+	t.Cleanup(st.Stop)
+	audit := &fakeAudit{}
+	h, _ := newHandler(st, HandlerConfig{Audit: audit})
+	sess := openSession(t, st)
+
+	host, hostConn := stubPeer(t, sess.ID, peerHost)
+	agent, agentConn := stubPeer(t, sess.ID, peerAgent)
+	if !h.addPeer(sess.ID, host) || !h.addPeer(sess.ID, agent) {
+		t.Fatal("addPeer rejected a live session")
+	}
+	h.trackPending(sess.ID, auditKindCommand, 7, true)
+	h.trackPending(sess.ID, auditKindFile, 9, true)
+
+	h.teardown(sess.ID, "host-lost")
+
+	waitCloseReasons(t, hostConn, "host-lost")
+	waitCloseReasons(t, agentConn, "host-lost")
+	if got := audit.unknownIDs(); len(got) != 1 || got[0] != 7 {
+		t.Fatalf("command unknown ids = %v, want [7]", got)
+	}
+	if got := audit.fileUnknownIDs(); len(got) != 1 || got[0] != 9 {
+		t.Fatalf("file unknown ids = %v, want [9]", got)
+	}
+	h.mu.Lock()
+	left := len(h.peers)
+	h.mu.Unlock()
+	if left != 0 {
+		t.Fatalf("handler kept %d peer entries after teardown", left)
+	}
+
+	// Teardown is safe twice, and the second pass must not settle the same
+	// pending ids again.
+	h.teardown(sess.ID, "host-lost")
+	if got := audit.unknownIDs(); len(got) != 1 {
+		t.Fatalf("command unknown ids after second teardown = %v, want [7]", got)
+	}
+	if got := audit.fileUnknownIDs(); len(got) != 1 {
+		t.Fatalf("file unknown ids after second teardown = %v, want [9]", got)
+	}
+}
