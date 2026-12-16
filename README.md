@@ -3,6 +3,7 @@
 开源远程运维临时隧道：用户机免安装 host 客户端、Web 控制台一次性配对、会话 TTL 自动拆除，运维 Agent 拿一个远程链接即可零密钥接入管理员 shell。
 
 [![release](https://github.com/MisonL/quickrelay/actions/workflows/release.yml/badge.svg)](https://github.com/MisonL/quickrelay/actions/workflows/release.yml)
+[![ci](https://github.com/MisonL/quickrelay/actions/workflows/ci.yml/badge.svg)](https://github.com/MisonL/quickrelay/actions/workflows/ci.yml)
 [![Go](https://img.shields.io/badge/Go-1.26-00ADD8)](https://go.dev)
 [![License](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 [![Platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20macOS%20%7C%20Linux-555)](https://github.com/MisonL/quickrelay/releases)
@@ -111,7 +112,7 @@ go test ./...
 gofmt -l .
 ```
 
-`gofmt -l .` 必须为空输出。`go test ./... -race` 覆盖并发会话、令牌重放、审计两阶段与整链回归。
+`gofmt -l .` 必须为空输出。`go test ./... -race` 覆盖并发会话、令牌重放、审计两阶段与整链回归。CI（`.github/workflows/ci.yml`）在 push 与 pull_request 上跑 `go build ./...`、`go vet ./...`、`gofmt -l .`、`go test ./... -race -count=1` 与 `govulncheck ./...`，发布工作流的测试步骤同样带 `-race`；两个工作流都用 `check-latest` 取 Go 1.26 的最新补丁版本，标准库漏洞同样由 govulncheck 把关。直接依赖保持在无已知可达漏洞的版本上；升级后以 `govulncheck ./...` 无代码可达项为准。
 
 ```sh
 # 发布构建：把部署 URL 烧进 host，文件带部署标记，并校验 UAC manifest

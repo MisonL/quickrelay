@@ -1075,11 +1075,25 @@ func TestSFTPFileCommandFailureIsAudited(t *testing.T) {
 	}
 	waitFileAudit(t, rig.audit, 1, 1, 0)
 	starts, results := rig.audit.fileTransferRecords()
-	if len(starts) != 1 || starts[0].Dir != "remove" || starts[0].Path != missing {
-		t.Fatalf("starts = %+v, want one remove start for %q", starts, missing)
+	// pkg/sftp's Client.Remove falls back to Rmdir when the remove fails, so a
+	// missing path can arrive as two requests. Each request must still get a
+	// matching start/result pair, every result must say failed, and the remove
+	// attempt itself must be recorded.
+	if len(starts) == 0 || len(results) != len(starts) {
+		t.Fatalf("starts = %+v, results = %+v, want a matching result per start", starts, results)
 	}
-	if len(results) != 1 || results[0].Dir != "remove" || results[0].Status != "failed" {
-		t.Fatalf("results = %+v, want one failed remove result", results)
+	sawRemove := false
+	for i, start := range starts {
+		result := results[i]
+		if result.Phase != "result" || result.ID != start.ID || result.Dir != start.Dir || result.Status != "failed" {
+			t.Fatalf("start %+v matched result %+v, want failed result for the same request", start, result)
+		}
+		if start.Dir == "remove" && start.Path == missing {
+			sawRemove = true
+		}
+	}
+	if !sawRemove {
+		t.Fatalf("starts = %+v, want a remove start for %q", starts, missing)
 	}
 }
 
