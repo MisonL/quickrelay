@@ -341,7 +341,8 @@ func TestSFTPTransferRefusedAfterResultAuditFails(t *testing.T) {
 func TestSFTPDisconnectLeavesUnknownFileTransfer(t *testing.T) {
 	rig := newSecureRig(t)
 	client := dialSFTP(t, rig)
-	remote := filepath.Join(t.TempDir(), "partial.bin")
+	// The SFTP path is POSIX-style on every platform: "/C:/..." on Windows.
+	remote := realPath(filepath.Join(t.TempDir(), "partial.bin"))
 
 	f, err := client.Create(remote)
 	if err != nil {
@@ -455,7 +456,9 @@ func (s *stubAuditor) AbandonFile(uint64) {}
 
 func TestLocalPath(t *testing.T) {
 	cases := []struct{ in, windows string }{
-		{"/srv/data.bin", "/srv/data.bin"},
+		// A drive-less POSIX path maps to a root-relative path on the current
+		// drive on Windows; the host cannot know which drive was meant.
+		{"/srv/data.bin", `\srv\data.bin`},
 		{"/C:/dir/file.txt", `C:\dir\file.txt`},
 		{`C:\dir\file.txt`, `C:\dir\file.txt`},
 		{"C:/dir/file.txt", `C:\dir\file.txt`},
@@ -477,7 +480,8 @@ func TestLocalPath(t *testing.T) {
 func TestTransferKeepsRemotePathAndLocalPathSeparate(t *testing.T) {
 	dir := t.TempDir()
 	local := filepath.Join(dir, "data.bin")
-	remote := filepath.ToSlash(local)
+	// The SFTP path is POSIX-style on every platform: "/C:/..." on Windows.
+	remote := realPath(local)
 	auditor := &stubAuditor{}
 	h := &transferHandler{ctx: context.Background(), audit: auditor, fs: localFileSystem{}}
 	tr, err := h.begin("push", true, sftp.NewRequest("Put", remote), func() (io.WriterAt, io.ReaderAt, error) {
@@ -1150,6 +1154,8 @@ func TestFileCommandBlocksUntilStartAcked(t *testing.T) {
 	if err := os.WriteFile(file, []byte("keep"), 0o644); err != nil {
 		t.Fatalf("write file: %v", err)
 	}
+	// The SFTP path is POSIX-style on every platform: "/C:/..." on Windows.
+	remote := realPath(file)
 	cmder := &auditedFileCmder{ctx: context.Background(), audit: gate, fs: localFileSystem{}}
 
 	// Baseline before the goroutine starts: a sample taken after the launch can
@@ -1157,7 +1163,7 @@ func TestFileCommandBlocksUntilStartAcked(t *testing.T) {
 	// forever.
 	before := len(fc.snapshot())
 	done := make(chan error, 1)
-	go func() { done <- cmder.Filecmd(sftp.NewRequest("Remove", file)) }()
+	go func() { done <- cmder.Filecmd(sftp.NewRequest("Remove", remote)) }()
 
 	deadline := time.Now().Add(time.Second)
 	for len(fc.snapshot()) == before && time.Now().Before(deadline) {
@@ -1173,8 +1179,8 @@ func TestFileCommandBlocksUntilStartAcked(t *testing.T) {
 		}
 	}
 	start := decodeAudit(t, frames[len(frames)-1])
-	if start.Dir != "remove" || start.Path != file {
-		t.Fatalf("start frame = %+v, want dir remove path %q", start, file)
+	if start.Dir != "remove" || start.Path != remote {
+		t.Fatalf("start frame = %+v, want dir remove path %q", start, remote)
 	}
 
 	select {
@@ -1219,7 +1225,8 @@ func TestFileCommandBlocksUntilStartAcked(t *testing.T) {
 func TestSFTPFileCommandFailureIsAudited(t *testing.T) {
 	rig := newSecureRig(t)
 	client := dialSFTP(t, rig)
-	missing := filepath.Join(t.TempDir(), "missing.txt")
+	// The SFTP path is POSIX-style on every platform: "/C:/..." on Windows.
+	missing := realPath(filepath.Join(t.TempDir(), "missing.txt"))
 
 	if err := client.Remove(missing); err == nil {
 		t.Fatal("Remove of a missing path succeeded")
