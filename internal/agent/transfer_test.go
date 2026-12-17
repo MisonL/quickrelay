@@ -68,26 +68,31 @@ func TestRemoteParentDirMatchesPathDirOnPOSIX(t *testing.T) {
 func TestPushSFTPRequestPaths(t *testing.T) {
 	cases := []struct {
 		name, remote, target, root string
+		seed                       []string
 		mkdirs                     []string
 	}{
-		{"native drive", `C:\a\b\file`, "/C:/a/b/file", "/C:", []string{"/C:/a", "/C:/a/b"}},
-		{"slash drive", "C:/a/b/file", "/C:/a/b/file", "/C:", []string{"/C:/a", "/C:/a/b"}},
-		{"new top level", `C:\newtop\a\b\file`, "/C:/newtop/a/b/file", "/C:", []string{"/C:/newtop", "/C:/newtop/a", "/C:/newtop/a/b"}},
-		{"drive root file", `C:\file`, "/C:/file", "/C:", nil},
-		{"canonical drive", "/C:/a/b/file", "/C:/a/b/file", "/C:", []string{"/C:/a", "/C:/a/b"}},
-		{"UNC share file", `\\srv\share\file.txt`, "//srv/share/file.txt", "//srv/share", nil},
-		{"UNC nested", `\\srv\share\dir\file.txt`, "//srv/share/dir/file.txt", "//srv/share", []string{"//srv/share/dir"}},
-		{"UNC slash nested", "//srv/share/dir/file.txt", "//srv/share/dir/file.txt", "//srv/share", []string{"//srv/share/dir"}},
-		{"POSIX", "/srv/a/b/file", "/srv/a/b/file", "/", []string{"/srv", "/srv/a", "/srv/a/b"}},
-		{"POSIX backslash", `/tmp/a\b/file`, `/tmp/a\b/file`, "/", []string{"/tmp", `/tmp/a\b`}},
-		{"POSIX backslash ending", `/tmp/a\`, `/tmp/a\`, "/", []string{"/tmp"}},
+		{"native drive", `C:\a\b\file`, "/C:/a/b/file", "/C:", nil, []string{"/C:/a", "/C:/a/b"}},
+		{"slash drive", "C:/a/b/file", "/C:/a/b/file", "/C:", nil, []string{"/C:/a", "/C:/a/b"}},
+		{"new top level", `C:\newtop\a\b\file`, "/C:/newtop/a/b/file", "/C:", nil, []string{"/C:/newtop", "/C:/newtop/a", "/C:/newtop/a/b"}},
+		{"drive root file", `C:\file`, "/C:/file", "/C:", nil, nil},
+		{"canonical drive", "/C:/a/b/file", "/C:/a/b/file", "/C:", nil, []string{"/C:/a", "/C:/a/b"}},
+		{"UNC share file", `\\srv\share\file.txt`, "//srv/share/file.txt", "//srv/share", nil, nil},
+		{"UNC nested", `\\srv\share\dir\file.txt`, "//srv/share/dir/file.txt", "//srv/share", nil, []string{"//srv/share/dir"}},
+		{"UNC slash nested", "//srv/share/dir/file.txt", "//srv/share/dir/file.txt", "//srv/share", nil, []string{"//srv/share/dir"}},
+		// A POSIX remote that happens to start with "//" is not a UNC share
+		// root: its parent must be created, as path.Dir did before the fix.
+		{"POSIX double slash", "//var/newdir/file", "/var/newdir/file", "/", []string{"/var"}, []string{"//var/newdir"}},
+		{"POSIX double slash nested", "//var/newdir/sub/file", "/var/newdir/sub/file", "/", []string{"/var"}, []string{"//var/newdir", "//var/newdir/sub"}},
+		{"POSIX", "/srv/a/b/file", "/srv/a/b/file", "/", nil, []string{"/srv", "/srv/a", "/srv/a/b"}},
+		{"POSIX backslash", `/tmp/a\b/file`, `/tmp/a\b/file`, "/", nil, []string{"/tmp", `/tmp/a\b`}},
+		{"POSIX backslash ending", `/tmp/a\`, `/tmp/a\`, "/", nil, []string{"/tmp"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			if tc.root == "/" && strings.Contains(tc.remote, `\`) && runtime.GOOS == "windows" {
 				t.Skip("Windows RequestServer cannot represent a POSIX filename containing a backslash")
 			}
-			client, fs, wire := newTransferTestClient(t, tc.root)
+			client, fs, wire := newTransferTestClient(t, tc.root, tc.seed...)
 			local := transferTestSource(t)
 			if err := Push(client, local, tc.remote); err != nil {
 				t.Fatalf("Push: %v; wire requests: %v", err, wire.snapshot())
@@ -114,6 +119,49 @@ func TestPushSFTPRequestPaths(t *testing.T) {
 				t.Errorf("uploaded content at %q = %q, want payload", tc.target, got)
 			}
 		})
+	}
+}
+
+// An existing UNC share root is not skipped by name any more; MkdirAll Stats
+// it and returns, so a push to a file directly on the share sends no Mkdir.
+func TestPushExistingUNCRootNeedsNoMkdir(t *testing.T) {
+	client, fs, wire := newTransferTestClient(t, "//srv/share")
+	if err := Push(client, transferTestSource(t), `\\srv\share\file.txt`); err != nil {
+		t.Fatalf("Push: %v; wire requests: %v", err, wire.snapshot())
+	}
+	var mkdirs []string
+	for _, r := range wire.snapshot() {
+		if r.kind == 14 {
+			mkdirs = append(mkdirs, r.path)
+		}
+	}
+	if len(mkdirs) != 0 {
+		t.Fatalf("Mkdir requests = %q, want none for an existing share root", mkdirs)
+	}
+	if got := fs.contents("//srv/share/file.txt"); !bytes.Equal(got, []byte("payload\n")) {
+		t.Fatalf("uploaded content = %q, want payload", got)
+	}
+}
+
+// A missing share root is a clear failure: MkdirAll cannot create the server
+// or share, and the push must stop there rather than create anything or loop.
+func TestPushMissingUNCRootFailsClearly(t *testing.T) {
+	client, fs, wire := newTransferTestClient(t, "//")
+	if err := Push(client, transferTestSource(t), `\\srv\share\file.txt`); err == nil ||
+		!strings.Contains(err.Error(), "create remote directory //srv/share") {
+		t.Fatalf("Push error = %v, want a failure naming //srv/share", err)
+	}
+	requests := wire.snapshot()
+	if len(requests) > 64 {
+		t.Fatalf("%d requests for a missing share root, want a bounded failure", len(requests))
+	}
+	for _, r := range requests {
+		if r.kind == 3 {
+			t.Fatalf("Create reached server for a missing share root: %+v", r)
+		}
+	}
+	if fs.createdAny() {
+		t.Fatal("a directory was created for a missing share root")
 	}
 }
 
@@ -155,14 +203,18 @@ func transferTestSource(t *testing.T) string {
 	return local
 }
 
-func newTransferTestClient(t *testing.T, root string) (*sftp.Client, *transferMemoryFS, *transferWire) {
+func newTransferTestClient(t *testing.T, root string, seed ...string) (*sftp.Client, *transferMemoryFS, *transferWire) {
 	t.Helper()
 	serverSide, clientSide := net.Pipe()
 	deadline := time.Now().Add(5 * time.Second)
 	_ = serverSide.SetDeadline(deadline)
 	_ = clientSide.SetDeadline(deadline)
 	wire := &transferWire{Conn: serverSide}
-	fs := &transferMemoryFS{root: root, dirs: map[string]bool{"/": true, root: true}, files: make(map[string]*transferMemoryFile)}
+	dirs := map[string]bool{"/": true, root: true}
+	for _, dir := range seed {
+		dirs[dir] = true
+	}
+	fs := &transferMemoryFS{root: root, dirs: dirs, files: make(map[string]*transferMemoryFile)}
 	server := sftp.NewRequestServer(wire, sftp.Handlers{FileCmd: fs, FilePut: fs, FileList: fs})
 	done := make(chan error, 1)
 	go func() { done <- server.Serve() }()
@@ -237,10 +289,13 @@ type transferMemoryFS struct {
 	failMkdir string
 }
 
-// A macOS RequestServer does not perform Windows filepath.Clean/ToSlash.
-// Model a Windows target only for drive/UNC test cases; POSIX names stay raw.
+// A POSIX RequestServer treats "//x" as "/x"; keep that equivalence so a
+// seeded "/var" also answers a Stat for "//var", as a real POSIX host would.
 func (f *transferMemoryFS) key(p string) string {
 	if f.root == "/" {
+		if strings.HasPrefix(p, "//") {
+			return "/" + strings.TrimLeft(p, "/")
+		}
 		return p
 	}
 	p = path.Clean("/" + strings.TrimLeft(strings.ReplaceAll(p, `\`, "/"), "/"))
@@ -270,11 +325,25 @@ func (f *transferMemoryFS) Filecmd(r *sftp.Request) error {
 	if f.dirs[p] {
 		return os.ErrExist
 	}
+	if f.uncName(p) {
+		// The host maps //server and //server/share to \\server and
+		// \\server\share, which os.Mkdir cannot create.
+		return os.ErrNotExist
+	}
 	if !f.dirs[memoryParent(p)] {
 		return os.ErrNotExist
 	}
 	f.dirs[p] = true
 	return nil
+}
+
+// uncName reports whether p names a UNC server or share, which only exist if
+// they were seeded (that is, the remote share is actually mounted).
+func (f *transferMemoryFS) uncName(p string) bool {
+	if !strings.HasPrefix(f.root, "//") || !strings.HasPrefix(p, "//") {
+		return false
+	}
+	return strings.Count(strings.TrimPrefix(p, "//"), "/") <= 1
 }
 
 func (f *transferMemoryFS) Filelist(r *sftp.Request) (sftp.ListerAt, error) {
@@ -303,6 +372,19 @@ func (f *transferMemoryFS) Filewrite(r *sftp.Request) (io.WriterAt, error) {
 	file := &transferMemoryFile{}
 	f.files[p] = file
 	return file, nil
+}
+
+// createdAny reports whether any directory beyond the root and its seed was
+// created by a Mkdir.
+func (f *transferMemoryFS) createdAny() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for dir := range f.dirs {
+		if dir != "/" && dir != f.root {
+			return true
+		}
+	}
+	return false
 }
 
 func (f *transferMemoryFS) contents(p string) []byte {
