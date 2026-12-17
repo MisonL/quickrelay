@@ -10,18 +10,40 @@ import (
 	"time"
 )
 
-// resetConsoleCodePage forces the shared console back to the Chinese ANSI
-// code page (936/GBK) before a test. The console code page is process-wide,
-// so an earlier PowerShell run that switched it to UTF-8 would otherwise make
-// the next process pass by accident; the fix must work from a clean CP 936.
+// resetConsoleCodePage switches the console shared by this test process and
+// its child PowerShell processes to the Chinese ANSI code page (936/GBK) and
+// restores the original code pages when the test ends. The code page belongs
+// to the console, not to this process alone: every process attached to the
+// same console shares it, so an earlier PowerShell run that switched it to
+// UTF-8 would otherwise make the next test pass by accident. The fix must work
+// from a clean CP 936. Tests skip when the console cannot be switched (no
+// console attached, or code page 936 not installed) rather than silently run
+// on the wrong code page.
 func resetConsoleCodePage(t *testing.T) {
 	t.Helper()
 	kernel32 := syscall.NewLazyDLL("kernel32.dll")
-	for _, name := range []string{"SetConsoleCP", "SetConsoleOutputCP"} {
-		proc := kernel32.NewProc(name)
-		if r1, _, err := proc.Call(936); r1 == 0 {
-			t.Skipf("%s(936) failed (needs a console with code page 936): %v", name, err)
-		}
+	getIn := kernel32.NewProc("GetConsoleCP")
+	getOut := kernel32.NewProc("GetConsoleOutputCP")
+	setIn := kernel32.NewProc("SetConsoleCP")
+	setOut := kernel32.NewProc("SetConsoleOutputCP")
+	origIn, _, _ := getIn.Call()
+	origOut, _, _ := getOut.Call()
+	if origIn == 0 || origOut == 0 {
+		// GetConsoleCP/GetConsoleOutputCP return 0 without an attached console;
+		// without the original values there is nothing safe to restore.
+		t.Skipf("cannot read the console code page (GetConsoleCP=%d, GetConsoleOutputCP=%d; no console attached?)", origIn, origOut)
+	}
+	// t.Cleanup runs after the test function's own defers, so the child
+	// PowerShell processes are already gone when the code page is restored.
+	t.Cleanup(func() {
+		_, _, _ = setIn.Call(origIn)
+		_, _, _ = setOut.Call(origOut)
+	})
+	if r1, _, err := setIn.Call(936); r1 == 0 {
+		t.Skipf("SetConsoleCP(936) failed (needs a console with code page 936): %v", err)
+	}
+	if r1, _, err := setOut.Call(936); r1 == 0 {
+		t.Skipf("SetConsoleOutputCP(936) failed (needs a console with code page 936): %v", err)
 	}
 }
 
@@ -107,5 +129,72 @@ func TestWindowsFreshPowerShellUTF8AndExitCodes(t *testing.T) {
 				t.Fatalf("output %q lacks %q", out, tc.wantOut)
 			}
 		})
+	}
+}
+
+// TestWindowsPersistentPowerShellExitEndsShell pins the documented tradeoff
+// for `exit N` inside a persistent command: it terminates the PowerShell
+// process itself. The host reports the process's own exit status for that
+// command and the next request starts a fresh PowerShell process, which must
+// work. Both the stdout EOF wait and cmd.Wait are bounded so a hung shell
+// fails the test instead of blocking forever.
+func TestWindowsPersistentPowerShellExitEndsShell(t *testing.T) {
+	resetConsoleCodePage(t)
+	sh, err := startPersistentShell()
+	if err != nil {
+		t.Fatalf("startPersistentShell: %v", err)
+	}
+	waited := false
+	t.Cleanup(func() {
+		_ = sh.stdin.Close()
+		if !waited {
+			killProcessTree(sh.cmd)
+		}
+	})
+
+	if _, err := io.WriteString(sh.stdin, wrapShellCommand("exit 7", "exit-test", 1)+"\n"); err != nil {
+		t.Fatalf("write exit command: %v", err)
+	}
+	// exit 7 ends PowerShell before it can print the sentinel, so the command
+	// completes by the stdout pipe closing (EOF), not by a sentinel line.
+	readDone := make(chan error, 1)
+	go func() {
+		_, err := io.Copy(io.Discard, sh.stdout)
+		readDone <- err
+	}()
+	select {
+	case err := <-readDone:
+		if err != nil {
+			t.Fatalf("read shell stdout: %v", err)
+		}
+	case <-time.After(30 * time.Second):
+		_ = sh.cmd.Process.Kill()
+		t.Fatal("shell did not exit after `exit 7` (timed out waiting for stdout EOF)")
+	}
+	// stdout EOF means the process closed its pipe; Wait collects its exit
+	// status. A watchdog kills the process if Wait itself blocks.
+	waitTimer := time.AfterFunc(30*time.Second, func() { _ = sh.cmd.Process.Kill() })
+	err = sh.cmd.Wait()
+	timedOut := !waitTimer.Stop()
+	waited = true
+	if timedOut {
+		t.Fatal("shell process did not exit after `exit 7` (timed out waiting for cmd.Wait)")
+	}
+	if exit := exitCode(err); exit != 7 {
+		t.Fatalf("shell exit = %d, want 7 (err %v)", exit, err)
+	}
+
+	// The next request starts a new persistent shell, which must work.
+	next, err := startPersistentShell()
+	if err != nil {
+		t.Fatalf("startPersistentShell after exit: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = next.stdin.Close()
+		killProcessTree(next.cmd)
+	})
+	res := runShellCommandWithin(t, next, "exit-test", 2, "echo fresh", 30*time.Second)
+	if res.exit != 0 || !strings.Contains(res.output, "fresh") {
+		t.Fatalf("command on new shell: exit %d output %q", res.exit, res.output)
 	}
 }

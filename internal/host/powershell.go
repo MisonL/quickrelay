@@ -39,10 +39,18 @@ const (
 )
 
 // psCommand builds a powershell.exe invocation for either the persistent
-// shell (script "-") or a one-shot exec. -NonInteractive is required in both
-// modes: Windows PowerShell 5.1 with a piped stdin otherwise drives its
-// interactive line reader, which raises an error on every read and adds
-// $Error records that turn every clean cmdlet success into exit 1.
+// shell (script "-") or a one-shot exec (script passed on the command line).
+//
+// In the persistent mode the script arrives line by line on a piped stdin;
+// -NonInteractive is required there because Windows PowerShell 5.1 otherwise
+// drives its interactive line reader, which raises an error on every read and
+// adds $Error records that turn every clean cmdlet success into exit 1.
+//
+// The fresh mode passes the script as the -Command argument, so it never
+// reads a script from stdin; -NonInteractive makes interactive prompts such as
+// Read-Host or -Confirm fail fast instead of waiting on a stdin nobody writes
+// (the exec protocol has no stdin), and keeps both modes on the same
+// invocation.
 func psCommand(script string) *exec.Cmd {
 	return exec.Command("powershell.exe", "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script)
 }

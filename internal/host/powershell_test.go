@@ -2,6 +2,7 @@ package host
 
 import (
 	"bufio"
+	"context"
 	"encoding/base64"
 	"fmt"
 	"io"
@@ -9,6 +10,7 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -74,7 +76,11 @@ func TestPowerShellExitSemantics(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			sentinel := fmt.Sprintf("__QRT_%d__", i)
 			script := tc.prefix + psWrapCommand(tc.command, sentinel)
-			out, err := exec.Command(pwsh, "-NoLogo", "-NoProfile", "-Command", script).CombinedOutput()
+			// Each case starts a fresh pwsh, so the budget has to cover cold
+			// start (observed 2.4-9.1s under load) as well as the command.
+			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+			defer cancel()
+			out, err := exec.CommandContext(ctx, pwsh, "-NoLogo", "-NoProfile", "-Command", script).CombinedOutput()
 			if err != nil {
 				t.Fatalf("pwsh failed: %v\n%s", err, out)
 			}
@@ -107,8 +113,9 @@ func sentinelExit(out, sentinel string) (int, bool) {
 
 // TestPowerShellCommandArgs pins the powershell.exe invocation shared by both
 // modes. -NonInteractive keeps Windows PowerShell 5.1's piped stdin reader
-// from adding $Error records and misdecoding UTF-8 commands, and this check
-// runs where the Windows tests do not (CI is Linux).
+// from adding $Error records; command text no longer depends on stdin decoding
+// because psWrapCommand sends it as ASCII base64. This check runs where the
+// Windows tests do not (CI is Linux).
 func TestPowerShellCommandArgs(t *testing.T) {
 	cmd := psCommand("-")
 	if cmd.Args[0] != "powershell.exe" {
@@ -258,6 +265,16 @@ func TestPowerShellPersistentProtocolUTF8(t *testing.T) {
 	}
 	sh := &persistentShell{cmd: cmd, stdin: stdin, stdout: bufio.NewReader(stdout)}
 
+	// Wait for pwsh to finish its cold start before timing individual
+	// commands: a fresh pwsh took 2.4-9.1s to start under load, which would
+	// otherwise eat most of a per-command budget and make the first subtest
+	// flaky. Once the warmup replies, the process is warm and every command
+	// gets a short budget.
+	ready := runPSWrappedCommand(t, sh, "pwsh-test", 1, "echo ready", 60*time.Second, "pwsh startup")
+	if ready.exit != 0 || !strings.Contains(ready.output, "ready") {
+		t.Fatalf("pwsh warmup: exit %d output %q", ready.exit, ready.output)
+	}
+
 	type psStdinCase struct {
 		name     string
 		command  string
@@ -289,7 +306,7 @@ func TestPowerShellPersistentProtocolUTF8(t *testing.T) {
 	}
 	for i, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			res := runPSWrappedCommand(t, sh, "pwsh-test", uint64(i+1), tc.command, 10*time.Second)
+			res := runPSWrappedCommand(t, sh, "pwsh-test", uint64(i+2), tc.command, 10*time.Second, "command")
 			if res.exit != tc.wantExit {
 				t.Fatalf("exit = %d, want %d (output %q)", res.exit, tc.wantExit, res.output)
 			}
@@ -302,8 +319,10 @@ func TestPowerShellPersistentProtocolUTF8(t *testing.T) {
 
 // runPSWrappedCommand drives a persistent PowerShell session with the same
 // psWrapCommand framing the Windows persistent shell uses (the POSIX
-// wrapShellCommand in shell_test.go is a different shell protocol).
-func runPSWrappedCommand(t *testing.T, sh *persistentShell, uuid string, seq uint64, command string, timeout time.Duration) shellResult {
+// wrapShellCommand in shell_test.go is a different shell protocol). stage
+// names the wait in timeout failures so a slow pwsh cold start can be told
+// apart from a hung command.
+func runPSWrappedCommand(t *testing.T, sh *persistentShell, uuid string, seq uint64, command string, timeout time.Duration, stage string) shellResult {
 	t.Helper()
 	sentinel := sentinelPrefix + uuid + "_" + strconv.FormatUint(seq, 10) + "__"
 	if _, err := io.WriteString(sh.stdin, psWrapCommand(command, sentinel)+"\n"); err != nil {
@@ -314,20 +333,29 @@ func runPSWrappedCommand(t *testing.T, sh *persistentShell, uuid string, seq uin
 		exit   int
 		err    error
 	}
+	var mu sync.Mutex
+	var partial strings.Builder
 	done := make(chan lineResult, 1)
 	go func() {
-		var out strings.Builder
 		for {
 			line, err := sh.stdout.ReadString('\n')
 			if line != "" {
 				if gotSeq, exit, ok := parseSentinelLine(line, uuid); ok && gotSeq == seq {
-					done <- lineResult{output: out.String(), exit: exit}
+					mu.Lock()
+					out := partial.String()
+					mu.Unlock()
+					done <- lineResult{output: out, exit: exit}
 					return
 				}
-				out.WriteString(line)
+				mu.Lock()
+				partial.WriteString(line)
+				mu.Unlock()
 			}
 			if err != nil {
-				done <- lineResult{output: out.String(), err: err}
+				mu.Lock()
+				out := partial.String()
+				mu.Unlock()
+				done <- lineResult{output: out, err: err}
 				return
 			}
 		}
@@ -339,7 +367,13 @@ func runPSWrappedCommand(t *testing.T, sh *persistentShell, uuid string, seq uin
 		}
 		return shellResult{output: res.output, exit: res.exit}
 	case <-time.After(timeout):
-		t.Fatalf("timed out waiting for sentinel of command %q", command)
+		// Kill the shell so the blocked reader goroutine sees EOF instead of
+		// sharing sh.stdout with a later subtest.
+		_ = sh.cmd.Process.Kill()
+		mu.Lock()
+		out := partial.String()
+		mu.Unlock()
+		t.Fatalf("timed out after %s during %s waiting for sentinel of command %q (partial output %q)", timeout, stage, command, out)
 	}
 	return shellResult{}
 }

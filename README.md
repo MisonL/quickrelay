@@ -108,7 +108,7 @@ Agent（`cmd/agent`）：`agent connect [--fresh] <远程链接>`（`--fresh` �
 - 发布二进制不做代码签名，release 工作流预留可选签名步骤槽位；无签名前提下的误报对策见 `docs/2026-12-15-remote-ops-tunnel-design.md`。
 - 秘密扫描告警的复核记录见 [`docs/secret-scan.md`](docs/secret-scan.md)。
 
-已知限制：relay 的会话状态保存在单进程内存里，只支持单副本部署；免费 PaaS 的休眠/缩容会中断隧道，需要常驻实例。审计是单文件 JSONL 追加、无轮转，启动时全量加载，适合单实例与有限历史，长期运行需要外部归档。持久 shell 中以后台方式（`&`）启动的进程，其 stdout 会归到之后执行的命令；stderr 只在命令执行期间归当前命令，空闲期到达会被丢弃。后台任务建议用 `--fresh`（连接级 `agent connect --fresh` 或 JSON 请求 `"fresh":true`）或把输出重定向到文件。
+已知限制：relay 的会话状态保存在单进程内存里，只支持单副本部署；免费 PaaS 的休眠/缩容会中断隧道，需要常驻实例。审计是单文件 JSONL 追加、无轮转，启动时全量加载，适合单实例与有限历史，长期运行需要外部归档。持久 shell 中以后台方式（`&`）启动的进程，其 stdout 会归到之后执行的命令；stderr 只在命令执行期间归当前命令，空闲期到达会被丢弃。后台任务建议用 `--fresh`（连接级 `agent connect --fresh` 或 JSON 请求 `"fresh":true`）或把输出重定向到文件。Windows 持久 PowerShell 中命令以 `exit N` 结束会结束整个 PowerShell 进程（host 以进程退出码作为该命令的退出码，后续命令在新的 PowerShell 进程里执行，变量、函数与当前目录不保留）；包装行出错（语法错误、`throw`）时 PS 5.1 报错信息里的「所在位置」指向含 base64 的 host 包装行（可能回显在错误文本里），错误仍返回给发起该命令的运维端，不写 host 日志。
 
 ## 部署
 
