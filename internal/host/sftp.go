@@ -250,11 +250,18 @@ type fileTransfer struct {
 	bytes       atomic.Int64
 	maxEnd      atomic.Int64
 	interrupted atomic.Bool
-	failed      atomic.Bool
+	// firstIOErr keeps the first I/O error of the transfer. The audit needs
+	// the error itself, not only the fact that the transfer failed: a disk
+	// that ran out of space says so, a generic "传输未完成" does not.
+	firstIOErr atomic.Pointer[transferIOError]
 
 	closeOnce sync.Once
 	closeErr  error
 }
+
+// transferIOError boxes an I/O error so it can be kept in an atomic.Pointer.
+// atomic.Value cannot hold it: the concrete error type differs per failure.
+type transferIOError struct{ err error }
 
 func newFileTransfer(ctx context.Context, audit FileAuditor, dir string, verifySize bool, remote, local string, id uint64, wr io.WriterAt, rd io.ReaderAt) *fileTransfer {
 	return &fileTransfer{ctx: ctx, audit: audit, dir: dir, verifySize: verifySize, remote: remote, local: local, id: id, wr: wr, rd: rd}
@@ -267,7 +274,7 @@ func (t *fileTransfer) ReadAt(p []byte, off int64) (int, error) {
 		t.observeEnd(off + int64(n))
 	}
 	if err != nil && !errors.Is(err, io.EOF) {
-		t.failed.Store(true)
+		t.noteIOError(err)
 	}
 	return n, err
 }
@@ -279,9 +286,19 @@ func (t *fileTransfer) WriteAt(p []byte, off int64) (int, error) {
 		t.observeEnd(off + int64(n))
 	}
 	if err != nil {
-		t.failed.Store(true)
+		t.noteIOError(err)
 	}
 	return n, err
+}
+
+// noteIOError keeps the first I/O error of the transfer; the audit reports it
+// as the failure reason, so a disk that ran out of space says so and the
+// reason is not just the generic "传输未完成". Only the first error is kept:
+// it is the one that stopped the transfer, and later ones are usually its
+// echo. A read that ends in io.EOF reached the end of the file and is not a
+// failure, so ReadAt never reports it here.
+func (t *fileTransfer) noteIOError(err error) {
+	t.firstIOErr.CompareAndSwap(nil, &transferIOError{err: err})
 }
 
 // observeEnd tracks the highest offset that moved data. A resumed or sparse
@@ -330,25 +347,29 @@ func (t *fileTransfer) finish() error {
 	status := "completed"
 	sha, skipped := "", ""
 	reason := ""
+	auditPath := auditPathPair{native: t.local, sftp: t.remote}
 	info, statErr := os.Stat(t.local)
+	ioErr := t.firstIOErr.Load()
 	switch {
-	case closeErr != nil || t.failed.Load():
-		status = "failed"
-		skipped = "传输未完成"
-		reason = "传输未完成"
-		if closeErr != nil {
-			reason = auditReason(closeErr, auditPathPair{native: t.local, sftp: t.remote})
-		}
+	case closeErr != nil:
+		// The handle could not be closed, so the data on disk may be
+		// incomplete; the close error says what went wrong.
+		status, skipped = "failed", "传输未完成"
+		reason = auditReason(closeErr, auditPath)
+	case ioErr != nil:
+		// The transfer stopped on an I/O error (a full disk, a broken
+		// link); the error itself is the reason.
+		status, skipped = "failed", "传输未完成"
+		reason = auditReason(ioErr.err, auditPath)
 	case statErr != nil:
-		status = "failed"
-		skipped = "无法读取文件"
-		reason = auditReason(statErr, auditPathPair{native: t.local, sftp: t.remote})
+		// The file itself cannot be read, so it cannot be hashed either.
+		status, skipped = "failed", "无法读取文件"
+		reason = auditReason(statErr, auditPath)
 	case t.verifySize && info.Size() != t.maxEnd.Load():
 		// A short read/write (for example a local I/O error on the agent
 		// side that still closed the handle) must not look like success.
-		status = "failed"
-		skipped = "传输未完成"
-		reason = "传输未完成"
+		// No error text survives here, so the fixed wording is the reason.
+		status, skipped, reason = "failed", "传输未完成", "传输未完成"
 	case info.Size() > MaxHashedFileSize:
 		skipped = "超过 256 MiB"
 	default:

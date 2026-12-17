@@ -154,10 +154,32 @@ func (f FileRecord) StatusLabel() string {
 	}
 }
 
-// fileReasonLabels translates the relay's own settlement reasons; a
-// filesystem failure reason is shown as it was recorded.
-var fileReasonLabels = map[string]string{
-	"relay-restart": "服务端重启结算",
+// reasonLabels translates a wire reason into the console's Chinese label.
+// Session close reasons and the relay's own file settlement reasons share one
+// table; a filesystem failure reason is not a code and is shown as recorded.
+var reasonLabels = map[string]string{
+	"agent-quit":            "运维端正常结束",
+	"agent-lost":            "运维端断开",
+	"host-lost":             "用户端断开",
+	"ttl":                   "到时限",
+	"code-expired":          "配对码过期",
+	"relay-shutdown":        "服务端关闭",
+	"relay-restart":         "服务端重启结算",
+	"heartbeat-timeout":     "心跳超时",
+	"stream-backpressure":   "输出限流",
+	"control-overflow":      "控制消息积压",
+	"control-send-overflow": "控制消息积压",
+	"read-failed":           "连接断开",
+}
+
+// formatReasonLabel renders one reason the console way: a known code shows its
+// label with the wire value in parentheses so operators can still match logs;
+// an unknown reason stays as it came.
+func formatReasonLabel(reason string) string {
+	if label, ok := reasonLabels[reason]; ok {
+		return label + "（" + reason + "）"
+	}
+	return reason
 }
 
 // ReasonLabel renders the failure reason of a file record. A record without
@@ -167,10 +189,7 @@ func (f FileRecord) ReasonLabel() string {
 	if f.Reason == "" {
 		return "-"
 	}
-	if label, ok := fileReasonLabels[f.Reason]; ok {
-		return label + "（" + f.Reason + "）"
-	}
-	return f.Reason
+	return formatReasonLabel(f.Reason)
 }
 
 // StatusLabel translates the command outcome for the audit page.
@@ -295,24 +314,7 @@ func CloseReasonLabel(reason string) string {
 	if reason == "" {
 		return ""
 	}
-	labels := map[string]string{
-		"agent-quit":            "运维端正常结束",
-		"agent-lost":            "运维端断开",
-		"host-lost":             "用户端断开",
-		"ttl":                   "到时限",
-		"code-expired":          "配对码过期",
-		"relay-shutdown":        "服务端关闭",
-		"relay-restart":         "服务端重启结算",
-		"heartbeat-timeout":     "心跳超时",
-		"stream-backpressure":   "输出限流",
-		"control-overflow":      "控制消息积压",
-		"control-send-overflow": "控制消息积压",
-		"read-failed":           "连接断开",
-	}
-	if label, ok := labels[reason]; ok {
-		return label + "（" + reason + "）"
-	}
-	return reason
+	return formatReasonLabel(reason)
 }
 
 // AuditReader supplies persisted audit data to the console.

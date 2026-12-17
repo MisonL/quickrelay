@@ -49,7 +49,7 @@ pre{margin:0;white-space:pre-wrap;word-break:break-word;font-family:ui-monospace
 <h3>文件传输</h3>
 {{if $files}}
 <table>
-<thead><tr><th>时间（UTC）</th><th>操作/方向</th><th>远端路径</th><th>字节</th><th>sha256</th><th>状态</th><th>原因</th></tr></thead>
+<thead><tr><th>时间（UTC）</th><th>操作/方向</th><th>远端路径</th><th>字节</th><th>sha256</th><th>状态</th><th>失败原因</th></tr></thead>
 <tbody>
 {{range $files}}
 <tr><td>{{auditTime .At}}</td><td>{{.DirLabel}}</td><td><pre>{{.PathLabel}}</pre></td><td>{{.BytesLabel}}</td><td><pre>{{.SHA256Short}}</pre></td><td>{{.StatusLabel}}</td><td><pre>{{.ReasonLabel}}</pre></td></tr>

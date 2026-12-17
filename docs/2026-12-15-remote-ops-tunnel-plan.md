@@ -302,9 +302,9 @@
 
 
 12. **文件失败原因进入审计**（2026-12-17，81.205 真机验收发现「拉取不存在的远端文件」只记 `status:"failed"`、没有任何原因）：
-    - host 的 `FinishFile` / `FinishFileCmd` 增加 `reason` 参数，`auditFrame` 增加 `reason` 字段（`omitempty`）；`internal/host/sftp.go` 在三条失败路径上传入操作错误——句柄打开失败（`open` 错误）、传输收尾失败（关闭错误或 `os.Stat` 错误，短传记「传输未完成」）、破坏性 `FileCmd` 执行失败（`Remove`/`Rmdir`/`Rename`/`Symlink`/`Link`/截断的错误）。成功路径传空串，旧 host 不发该字段，relay 原样透传载荷、console 缺字段按空原因处理，记录仍然有效。
+    - host 的 `FinishFile` / `FinishFileCmd` 增加 `reason` 参数，`auditFrame` 增加 `reason` 字段（`omitempty`）；`internal/host/sftp.go` 在三条失败路径上传入操作错误——句柄打开失败（`open` 错误）、传输收尾失败（关闭错误、`os.Stat` 错误，或传输中途的第一个 I/O 错误，例如磁盘写满）、破坏性 `FileCmd` 执行失败（`Remove`/`Rmdir`/`Rename`/`Symlink`/`Link`/截断的错误）。没有具体错误可写时用固定文案「传输未完成」（短传）或「无法读取文件」（`os.Stat` 失败），relay 重启结算的 `unknown` 记 `relay-restart`。成功路径传空串，旧 host 不发该字段，relay 原样透传载荷、console 缺字段按空原因处理，记录仍然有效。
     - 原因文本按 `internal/host/audit_reason.go` 清洗：只取错误本身（不含操作员命令原文），换行/制表符与其他控制字符折叠成单个空格并保持单行、两端去空白，超过 200 字节按 UTF-8 字符边界截断并加「…（已截断）」标记；错误里的原生路径改写回审计记录的远端路径拼法，保持「只记远端路径」的既有边界。
-    - console 的 `RecordFileResult` 解析可选 `reason` 并写入 JSONL 的 `reason` 字段；重放幂等与冲突判定同样比较 `reason`（同 id、同结果、不同原因记 `file-result-conflict` 并报错）。审计页新增「原因」列，`failed` 与 `unknown` 行显示原因（`relay-restart` 显示为「服务端重启结算（relay-restart）」），由 `html/template` 转义，错误文本不会被当标记。
+    - console 的 `RecordFileResult` 解析可选 `reason` 并写入 JSONL 的 `reason` 字段；重放幂等与冲突判定同样比较 `reason`（同 id、同结果、不同原因记 `file-result-conflict` 并报错）。审计页新增「失败原因」列，`failed` 与 `unknown` 行显示原因（`relay-restart` 显示为「服务端重启结算（relay-restart）」），由 `html/template` 转义，错误文本不会被当标记。
     - 命令（exec）的失败原因**不进**审计：命令失败由退出码表达，把 stderr 写进审计会带出用户输入与可能的敏感信息，保持原口径。
 
 本备案为冻结计划的正式组成部分，实现以备案后语义为准。

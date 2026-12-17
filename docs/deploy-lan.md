@@ -255,13 +255,14 @@ sudo ss -ltnp | grep ':18080'         # 换成实际 --port；示例用 18080
    `completed` 的 `command-result` 一定带数字 `exit`（成功命令也是 `"exit":0`），
    与第 5 步最后一行 JSON 的 `"exit"` 一致；会话中断留下的 `unknown` 结果没有 `exit`。同一页的
    「文件传输」表格应出现第 5 步的 push/pull 记录：时间、操作/方向、远端路径、字节、
-   sha256 前 16 位、状态和失败原因，`audit.jsonl` 里对应 `file-start` 与 `file-result`；
-   成功的记录原因列显示「-」。
+   sha256 前 16 位、状态、失败原因，`audit.jsonl` 里对应 `file-start` 与 `file-result`；
+   成功的记录失败原因列显示「-」。
    传输超过 256 MiB 时照常记 `status: completed`，只在 JSON 里记
    `sha256_skipped: "超过 256 MiB"`，页面 sha256 列显示「未计算（超过 256 MiB）」；
    中途失败记 `传输未完成`、状态为 failed，`reason` 同为「传输未完成」。
    `pull` 一个不存在的远端文件时状态为 failed，`reason` 记一行打开错误
-   （形如 `open <远端路径>: file does not exist`，路径按远端写法记录）。`无法读取文件` 要分两步看：文件信息
+   （形如 `open <远端路径>: <系统错误描述>`；POSIX 为 `no such file or directory`，
+   Windows 为本地化的系统消息），路径按远端写法记录。`无法读取文件` 要分两步看：文件信息
    （`os.Stat`）读不到时状态为 failed；传输已经完成、只是算 sha256 时读不出内容时
    状态仍是 `completed`，页面显示「完成」+「未计算（无法读取文件）」。带
    `sha256_skipped` 的记录 sha256 列都显示「未计算（原因）」。删除/改名等破坏性操作同样
