@@ -11,11 +11,12 @@ import (
 )
 
 // startPersistentShell runs one long-lived Administrator PowerShell. The
-// console is switched to UTF-8 before any command output is read, and
+// console output is switched to UTF-8 before any command runs, and
 // -NonInteractive keeps Windows PowerShell 5.1 from driving stdin through its
-// interactive line reader: with a piped stdin that reader fails on every read,
-// which both adds $Error records (turning every cmdlet success into exit 1)
-// and decodes the host's UTF-8 commands with the console code page.
+// interactive line reader: with a piped stdin that reader fails on every read
+// and adds $Error records, turning every cmdlet success into exit 1. The
+// reader also decodes stdin with the console code page, so commands travel as
+// ASCII base64 lines (psWrapCommand) instead of raw UTF-8 text.
 func startPersistentShell() (*persistentShell, error) {
 	cmd := psCommand("-")
 	stdin, err := cmd.StdinPipe()

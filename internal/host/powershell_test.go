@@ -2,6 +2,7 @@ package host
 
 import (
 	"bufio"
+	"encoding/base64"
 	"fmt"
 	"io"
 	"os"
@@ -138,13 +139,18 @@ func TestPowerShellCommandArgs(t *testing.T) {
 // the encoding switches on every platform, including CI where no PowerShell
 // is installed to run them.
 func TestPowerShellScriptsSwitchConsoleToUTF8(t *testing.T) {
-	for _, want := range []string{psUTF8InputStatement, psUTF8OutputStatement} {
-		if !strings.Contains(psUTF8ConsolePreamble, want) {
-			t.Fatalf("persistent preamble lacks %q: %q", want, psUTF8ConsolePreamble)
-		}
+	if !strings.Contains(psUTF8ConsolePreamble, psUTF8OutputStatement) {
+		t.Fatalf("persistent preamble lacks %q: %q", psUTF8OutputStatement, psUTF8ConsolePreamble)
 	}
 	if !strings.HasSuffix(psUTF8ConsolePreamble, "\n") {
 		t.Fatalf("persistent preamble is not a single stdin line: %q", psUTF8ConsolePreamble)
+	}
+	// Windows PowerShell 5.1 creates its `-Command -` stdin reader with the
+	// console code page at process start; switching [Console]::InputEncoding
+	// afterwards does not change that reader and mutates the shared console
+	// code page, so the preamble must not touch the input encoding.
+	if strings.Contains(psUTF8ConsolePreamble, "InputEncoding") {
+		t.Fatalf("persistent preamble must not switch the console input encoding: %q", psUTF8ConsolePreamble)
 	}
 	fresh := psFreshScript(`Write-Output "你好"`)
 	if !strings.HasPrefix(fresh, psUTF8OutputStatement) {
@@ -157,6 +163,43 @@ func TestPowerShellScriptsSwitchConsoleToUTF8(t *testing.T) {
 	}
 	if !strings.Contains(fresh, "$global:LASTEXITCODE = $null") || !strings.HasSuffix(fresh, "exit $__qr_exit\n") {
 		t.Fatalf("fresh script lost its exit semantics:\n%s", fresh)
+	}
+}
+
+// TestPowerShellWrapCommandIsASCII checks that a persistent-shell command
+// travels as one pure ASCII base64 line wrapped in a script block, so the
+// console code page cannot corrupt it and multi-line commands stay intact.
+func TestPowerShellWrapCommandIsASCII(t *testing.T) {
+	command := "if ($true) {\nWrite-Output \"你好\"\n}"
+	sentinel := "__QR_testuuid_1__"
+	script := psWrapCommand(command, sentinel)
+	for i := 0; i < len(script); i++ {
+		if script[i] >= 0x80 {
+			t.Fatalf("wrapped command is not pure ASCII at byte %d: %q", i, script)
+		}
+	}
+	encoded := base64.StdEncoding.EncodeToString([]byte(command))
+	if !strings.Contains(script, encoded) {
+		t.Fatalf("wrapped command does not carry the base64 payload:\n%s", script)
+	}
+	if strings.Contains(script, "你好") || strings.Contains(script, "if ($true)") {
+		t.Fatalf("wrapped command carries the raw command text:\n%s", script)
+	}
+	lines := strings.Split(strings.TrimSuffix(script, "\n"), "\n")
+	if len(lines) != 8 {
+		t.Fatalf("wrapped command has %d lines, want 8 single-line statements:\n%s", len(lines), script)
+	}
+	for _, want := range []string{
+		"$global:LASTEXITCODE = $null",
+		"$__qr_error_base = $Error.Count",
+		"try { $__qr_sb = [scriptblock]::Create([System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('" + encoded + "'))); . $__qr_sb } catch { Write-Error -ErrorRecord $_ }",
+		"$__qr_ok = $?",
+		"$__qr_native = $LASTEXITCODE",
+		"Write-Output (\"`n\" + \"" + sentinel + "\" + $__qr_exit)",
+	} {
+		if !strings.Contains(script, want) {
+			t.Fatalf("wrapped command lacks %q:\n%s", want, script)
+		}
 	}
 }
 
@@ -225,11 +268,23 @@ func TestPowerShellPersistentProtocolUTF8(t *testing.T) {
 		{name: "clean command exits zero", command: "echo hello", wantOut: "hello", wantExit: 0},
 		{name: "chinese cmdlet output", command: `Write-Output "你好"`, wantOut: "你好", wantExit: 0},
 		{name: "write-error exits one", command: `Write-Error "boom"`, wantExit: 1},
+		{name: "cmdlet failure followed by success exits one", command: "Get-Item /definitely-missing-xyz; Write-Output ok", wantOut: "ok", wantExit: 1},
+		{name: "multiline block runs", command: "if ($true) {\nWrite-Output ml\n}", wantOut: "ml", wantExit: 0},
+		{name: "here-string runs", command: "$s = @'\nline one\n中文行\n'@\nWrite-Output $s", wantOut: "中文行", wantExit: 0},
+		{name: "variable set persists", command: "$QR_PWSH_VAR = 42", wantExit: 0},
+		{name: "variable read in next command", command: `Write-Output "var=$QR_PWSH_VAR"`, wantOut: "var=42", wantExit: 0},
+		{name: "function persists across commands", command: `function Get-QrGreeting { param($n) "hi $n" }`, wantExit: 0},
+		{name: "function call in next command", command: "Get-QrGreeting 世界", wantOut: "hi 世界", wantExit: 0},
+		{name: "syntax error exits one", command: "if (", wantExit: 1},
+		{name: "shell survives syntax error", command: "echo recovered", wantOut: "recovered", wantExit: 0},
+		{name: "throw exits one", command: `throw "boom"`, wantExit: 1},
+		{name: "shell survives throw", command: "echo alive", wantOut: "alive", wantExit: 0},
 	}
 	if _, bashErr := exec.LookPath("bash"); bashErr == nil {
 		cases = append(cases,
 			psStdinCase{name: "native non-zero exit passes through", command: "bash -c 'exit 7'", wantExit: 7},
 			psStdinCase{name: "native zero exit", command: "bash -c 'exit 0'", wantExit: 0},
+			psStdinCase{name: "native failure followed by success keeps native exit", command: "bash -c 'exit 3'; Write-Output ok", wantOut: "ok", wantExit: 3},
 		)
 	}
 	for i, tc := range cases {

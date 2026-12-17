@@ -15,10 +15,17 @@ func TestPowerShellExitCodeDualSemantics(t *testing.T) {
 		"$__qr_native = $LASTEXITCODE",
 		"$null -ne $__qr_native",
 		"$__qr_ok",
+		"[scriptblock]::Create",
+		"FromBase64String",
 		"Write-Output",
 	} {
 		if !strings.Contains(script, want) {
 			t.Fatalf("persistent-shell wrapper lacks %q:\n%s", want, script)
+		}
+	}
+	for i := 0; i < len(script); i++ {
+		if script[i] >= 0x80 {
+			t.Fatalf("persistent-shell wrapper is not pure ASCII at byte %d: %q", i, script)
 		}
 	}
 	fresh := freshExecCmd("Get-ChildItem")
