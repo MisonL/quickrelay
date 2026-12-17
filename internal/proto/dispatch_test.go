@@ -318,6 +318,129 @@ func TestStreamWriteDeadlineAffectsBlockedWrite(t *testing.T) {
 	}
 }
 
+// TestStreamWriteSettlesInFlightFrame pins the write settlement rule: once the
+// writer accepted a frame, a session that ends before the caller observes the
+// acknowledgement must not turn that frame's successful write into a failure.
+// An SSH peer that reads the bytes and closes right after looks exactly like
+// this: the host's teardown reaches the agent's Dispatch before the writer
+// returns, and the agent's Write used to report io.EOF even though the frame
+// had been delivered.
+func TestStreamWriteSettlesInFlightFrame(t *testing.T) {
+	fc := newDeferredWriteFC()
+	d := newDispatchContext(context.Background(), fc, 4, 4)
+	defer d.Close()
+
+	// Unblock a writer that is still held by WriteFrame if the test fails
+	// before releasing it, so d.Close does not wait out its writer budget.
+	release := func() {
+		select {
+		case <-fc.release:
+		default:
+			close(fc.release)
+		}
+	}
+	t.Cleanup(release)
+
+	result := make(chan error, 1)
+	go func() {
+		_, err := d.Stream().Write([]byte("banner"))
+		result <- err
+	}()
+
+	select {
+	case fr := <-fc.writes:
+		if !bytes.Equal(fr.Binary, []byte("banner")) {
+			t.Fatalf("written frame = %q, want the banner bytes", fr.Binary)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("frame write never started")
+	}
+
+	// The frame reached the connection; now the peer closes and the session
+	// ends before the writer has returned.
+	d.finish(io.EOF, "peer-closed")
+
+	// The write must not resolve before the in-flight frame settles: a failure
+	// here would be the spurious EOF from the original flake.
+	select {
+	case err := <-result:
+		t.Fatalf("write resolved to %v before the in-flight frame settled", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	close(fc.release)
+	select {
+	case err := <-result:
+		if err != nil {
+			t.Fatalf("write = %v, want success: the frame reached the connection", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("write did not settle after the frame write returned")
+	}
+}
+
+// TestStreamWriteQueuedAtShutdownSettles covers the other side of the
+// settlement rule: a write still queued when the writer stops reports the
+// dispatch's terminal error instead of blocking forever.
+func TestStreamWriteQueuedAtShutdownSettles(t *testing.T) {
+	fc := newDeferredWriteFC()
+	d := newDispatchContext(context.Background(), fc, 4, 4)
+	defer d.Close()
+
+	release := func() {
+		select {
+		case <-fc.release:
+		default:
+			close(fc.release)
+		}
+	}
+	t.Cleanup(release)
+
+	first := make(chan error, 1)
+	go func() {
+		_, err := d.Stream().Write([]byte("first"))
+		first <- err
+	}()
+	select {
+	case <-fc.writes:
+	case <-time.After(2 * time.Second):
+		t.Fatal("first frame write never started")
+	}
+
+	second := make(chan error, 1)
+	go func() {
+		_, err := d.Stream().Write([]byte("second"))
+		second <- err
+	}()
+	deadline := time.Now().Add(2 * time.Second)
+	for len(d.streamWriteQ) == 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if len(d.streamWriteQ) == 0 {
+		t.Fatal("second frame was not queued behind the held write")
+	}
+
+	d.finish(io.EOF, "peer-closed")
+	release()
+
+	select {
+	case err := <-first:
+		if err != nil {
+			t.Fatalf("first write = %v, want success: its frame reached the connection", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("in-flight write did not settle")
+	}
+	select {
+	case err := <-second:
+		if !errors.Is(err, io.EOF) {
+			t.Fatalf("queued write = %v, want the dispatch's terminal error", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("queued write was never settled after the writer stopped")
+	}
+}
+
 func TestDispatchCloseIsSymmetric(t *testing.T) {
 	fc := newChannelFC()
 	d := newDispatchContext(context.Background(), fc, 4, 4)
@@ -446,6 +569,42 @@ func TestDispatchStreamOverflowReportsReason(t *testing.T) {
 		t.Fatalf("dispatch reason = %q, want %q", got, CloseReasonStreamBackpressure)
 	}
 }
+
+// deferredWriteFC records each binary frame and holds the write open until the
+// test releases it, so a test can end the dispatch while a frame has reached
+// the connection but its writer has not returned yet. It ignores the context
+// cancel on purpose: the frame is already on the wire, and the dispatch's
+// shutdown teardown of the underlying connection is simulated by the test.
+type deferredWriteFC struct {
+	in      chan Frame
+	writes  chan Frame
+	release chan struct{}
+}
+
+func newDeferredWriteFC() *deferredWriteFC {
+	return &deferredWriteFC{
+		in:      make(chan Frame),
+		writes:  make(chan Frame, 4),
+		release: make(chan struct{}),
+	}
+}
+
+func (f *deferredWriteFC) ReadFrame(ctx context.Context) (Frame, error) {
+	select {
+	case fr := <-f.in:
+		return fr, nil
+	case <-ctx.Done():
+		return Frame{}, ctx.Err()
+	}
+}
+
+func (f *deferredWriteFC) WriteFrame(ctx context.Context, fr Frame) error {
+	f.writes <- fr
+	<-f.release
+	return nil
+}
+
+func (f *deferredWriteFC) Close(string) error { return nil }
 
 // serialFC detects interleaved writes and can hold the first binary write
 // open to observe control-frame serialization.
