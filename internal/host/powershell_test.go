@@ -1,11 +1,15 @@
 package host
 
 import (
+	"bufio"
 	"fmt"
+	"io"
+	"os"
 	"os/exec"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 // TestPowerShellExitSemantics runs the generated wrappers against a real
@@ -98,4 +102,189 @@ func sentinelExit(out, sentinel string) (int, bool) {
 		return exit, true
 	}
 	return 0, false
+}
+
+// TestPowerShellCommandArgs pins the powershell.exe invocation shared by both
+// modes. -NonInteractive keeps Windows PowerShell 5.1's piped stdin reader
+// from adding $Error records and misdecoding UTF-8 commands, and this check
+// runs where the Windows tests do not (CI is Linux).
+func TestPowerShellCommandArgs(t *testing.T) {
+	cmd := psCommand("-")
+	if cmd.Args[0] != "powershell.exe" {
+		t.Fatalf("psCommand executable = %q, want powershell.exe", cmd.Args[0])
+	}
+	for _, want := range []string{"-NoLogo", "-NoProfile", "-NonInteractive", "-Command"} {
+		found := false
+		for _, arg := range cmd.Args[1:] {
+			if arg == want {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("psCommand args %v lack %q", cmd.Args, want)
+		}
+	}
+	if got := cmd.Args[len(cmd.Args)-1]; got != "-" {
+		t.Fatalf("persistent psCommand script = %q, want -", got)
+	}
+	fresh := psCommand(psFreshScript("echo hi"))
+	if got := fresh.Args[len(fresh.Args)-1]; !strings.HasPrefix(got, psUTF8OutputStatement) {
+		t.Fatalf("fresh psCommand script does not switch output encoding: %q", got)
+	}
+}
+
+// TestPowerShellScriptsSwitchConsoleToUTF8 checks the generated scripts carry
+// the encoding switches on every platform, including CI where no PowerShell
+// is installed to run them.
+func TestPowerShellScriptsSwitchConsoleToUTF8(t *testing.T) {
+	for _, want := range []string{psUTF8InputStatement, psUTF8OutputStatement} {
+		if !strings.Contains(psUTF8ConsolePreamble, want) {
+			t.Fatalf("persistent preamble lacks %q: %q", want, psUTF8ConsolePreamble)
+		}
+	}
+	if !strings.HasSuffix(psUTF8ConsolePreamble, "\n") {
+		t.Fatalf("persistent preamble is not a single stdin line: %q", psUTF8ConsolePreamble)
+	}
+	fresh := psFreshScript(`Write-Output "你好"`)
+	if !strings.HasPrefix(fresh, psUTF8OutputStatement) {
+		t.Fatalf("fresh script does not switch output encoding first:\n%s", fresh)
+	}
+	// The switch must run before the error baseline is captured, so a failure
+	// to switch encoding can never count as a command error.
+	if strings.Index(fresh, psUTF8OutputStatement) > strings.Index(fresh, "$__qr_error_base = $Error.Count") {
+		t.Fatalf("fresh script switches encoding after the error baseline:\n%s", fresh)
+	}
+	if !strings.Contains(fresh, "$global:LASTEXITCODE = $null") || !strings.HasSuffix(fresh, "exit $__qr_exit\n") {
+		t.Fatalf("fresh script lost its exit semantics:\n%s", fresh)
+	}
+}
+
+// TestPowerShellFreshScriptUTF8 runs the fresh wrapper against pwsh 7 where it
+// is installed. pwsh 7 is UTF-8 by default, so this proves the added switch
+// does not disturb output or exit codes; the Windows PowerShell 5.1 code page
+// failure itself is covered on a Windows machine.
+func TestPowerShellFreshScriptUTF8(t *testing.T) {
+	pwsh, err := exec.LookPath("pwsh")
+	if err != nil {
+		t.Skip("pwsh not installed; fresh PowerShell encoding is covered on Windows")
+	}
+	out, err := exec.Command(pwsh, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
+		psFreshScript(`Write-Output "你好"`)).CombinedOutput()
+	if exit := exitCode(err); exit != 0 {
+		t.Fatalf("exit = %d, want 0\n%s", exit, out)
+	}
+	if !strings.Contains(string(out), "你好") {
+		t.Fatalf("output lost Chinese text:\n%s", out)
+	}
+}
+
+// TestPowerShellPersistentProtocolUTF8 runs the persistent-shell protocol (one
+// UTF-8 preamble, then wrapped commands over `-Command -` stdin) against pwsh
+// 7. It covers the protocol, the preamble's effect on $Error, and the exit
+// rules; pwsh 7 has no cmd.exe and no GBK code page, so native-command and
+// code page behavior is covered on Windows.
+func TestPowerShellPersistentProtocolUTF8(t *testing.T) {
+	pwsh, err := exec.LookPath("pwsh")
+	if err != nil {
+		t.Skip("pwsh not installed; the persistent PowerShell shell is covered on Windows")
+	}
+	cmd := exec.Command(pwsh, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "-")
+	// pwsh on Unix drives Console.ReadLine through terminfo and writes DECCKM
+	// keypad sequences into a piped stdout. Windows PowerShell does not, so
+	// this is test-runner noise, not protocol output.
+	cmd.Env = append(os.Environ(), "TERM=dumb")
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatalf("pwsh stdin: %v", err)
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatalf("pwsh stdout: %v", err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start pwsh: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = stdin.Close()
+		_ = cmd.Process.Kill()
+		_, _ = cmd.Process.Wait()
+	})
+	if _, err := io.WriteString(stdin, psUTF8ConsolePreamble); err != nil {
+		t.Fatalf("write utf8 preamble: %v", err)
+	}
+	sh := &persistentShell{cmd: cmd, stdin: stdin, stdout: bufio.NewReader(stdout)}
+
+	type psStdinCase struct {
+		name     string
+		command  string
+		wantOut  string
+		wantExit int
+	}
+	cases := []psStdinCase{
+		{name: "clean command exits zero", command: "echo hello", wantOut: "hello", wantExit: 0},
+		{name: "chinese cmdlet output", command: `Write-Output "你好"`, wantOut: "你好", wantExit: 0},
+		{name: "write-error exits one", command: `Write-Error "boom"`, wantExit: 1},
+	}
+	if _, bashErr := exec.LookPath("bash"); bashErr == nil {
+		cases = append(cases,
+			psStdinCase{name: "native non-zero exit passes through", command: "bash -c 'exit 7'", wantExit: 7},
+			psStdinCase{name: "native zero exit", command: "bash -c 'exit 0'", wantExit: 0},
+		)
+	}
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			res := runPSWrappedCommand(t, sh, "pwsh-test", uint64(i+1), tc.command, 10*time.Second)
+			if res.exit != tc.wantExit {
+				t.Fatalf("exit = %d, want %d (output %q)", res.exit, tc.wantExit, res.output)
+			}
+			if tc.wantOut != "" && !strings.Contains(res.output, tc.wantOut) {
+				t.Fatalf("output %q lacks %q", res.output, tc.wantOut)
+			}
+		})
+	}
+}
+
+// runPSWrappedCommand drives a persistent PowerShell session with the same
+// psWrapCommand framing the Windows persistent shell uses (the POSIX
+// wrapShellCommand in shell_test.go is a different shell protocol).
+func runPSWrappedCommand(t *testing.T, sh *persistentShell, uuid string, seq uint64, command string, timeout time.Duration) shellResult {
+	t.Helper()
+	sentinel := sentinelPrefix + uuid + "_" + strconv.FormatUint(seq, 10) + "__"
+	if _, err := io.WriteString(sh.stdin, psWrapCommand(command, sentinel)+"\n"); err != nil {
+		t.Fatalf("write command: %v", err)
+	}
+	type lineResult struct {
+		output string
+		exit   int
+		err    error
+	}
+	done := make(chan lineResult, 1)
+	go func() {
+		var out strings.Builder
+		for {
+			line, err := sh.stdout.ReadString('\n')
+			if line != "" {
+				if gotSeq, exit, ok := parseSentinelLine(line, uuid); ok && gotSeq == seq {
+					done <- lineResult{output: out.String(), exit: exit}
+					return
+				}
+				out.WriteString(line)
+			}
+			if err != nil {
+				done <- lineResult{output: out.String(), err: err}
+				return
+			}
+		}
+	}()
+	select {
+	case res := <-done:
+		if res.err != nil {
+			t.Fatalf("read pwsh output: %v (output %q)", res.err, res.output)
+		}
+		return shellResult{output: res.output, exit: res.exit}
+	case <-time.After(timeout):
+		t.Fatalf("timed out waiting for sentinel of command %q", command)
+	}
+	return shellResult{}
 }

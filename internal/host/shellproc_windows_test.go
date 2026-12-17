@@ -26,4 +26,9 @@ func TestPowerShellExitCodeDualSemantics(t *testing.T) {
 	if !strings.Contains(joined, "$global:LASTEXITCODE = $null") || !strings.Contains(joined, "exit $__qr_exit") {
 		t.Fatalf("fresh exec does not apply dual exit semantics: %v", fresh.Args)
 	}
+	for _, want := range []string{"-NonInteractive", psUTF8OutputStatement} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("fresh exec lacks %q: %v", want, fresh.Args)
+		}
+	}
 }
