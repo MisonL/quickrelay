@@ -106,10 +106,14 @@ func TestSSHOverDispatchStreams(t *testing.T) {
 			return
 		}
 		go ssh.DiscardRequests(reqs)
-		go func() {
-			for range chans {
-			}
-		}()
+		// Do not close the transport as soon as NewServerConn returns: the
+		// client's handshake (its userauth write and the server's response)
+		// may still be in flight, and tearing the connection down underneath
+		// it surfaces as "handshake failed: context canceled". The channel
+		// stream ends when the client closes the connection, so wait for it
+		// and then close the server side.
+		for range chans {
+		}
 		serverErr <- conn.Close()
 	}()
 
