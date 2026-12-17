@@ -1591,6 +1591,41 @@ func TestFileAuditKeepsSeparateIDSpace(t *testing.T) {
 	}
 }
 
+// TestFileAuditReasonReachesSinkUntouched pins that the relay forwards a
+// failed file result's reason without rewriting its bytes: the fake sink
+// here decodes the raw frame it receives, so a reason that survives this
+// path arrived intact from the host. It does not cover the real console
+// sink's own parsing struct; that side is pinned by TestAuditLogFileResultRecordsReason
+// in internal/console.
+func TestFileAuditReasonReachesSinkUntouched(t *testing.T) {
+	rig := newTestRig(t)
+	host, reg := rig.registerHost(t, wsHostPubkey)
+	defer host.close()
+	token := rig.approve(t, reg)
+	agent, _ := rig.connectAgent(t, token)
+	defer agent.close()
+	_ = readFrame(t, host)
+
+	want := "open /C:/srv/missing.bin: no such file or directory"
+	writeJSON(t, host.fc, proto.FrameCmd, auditPayload{Kind: auditKindFile, Phase: "start", ID: 8, Dir: "pull", Path: "/srv/missing.bin"})
+	_ = readAck(t, host)
+	writeJSON(t, host.fc, proto.FrameCmd, auditPayload{
+		Kind: auditKindFile, Phase: "result", ID: 8, Dir: "pull", Path: "/srv/missing.bin",
+		Status: "failed", Reason: want,
+	})
+	_ = readAck(t, host)
+
+	if _, results := rig.audit.fileCounts(); results != 1 {
+		t.Fatalf("file audit results = %d, want 1", results)
+	}
+	rig.audit.mu.Lock()
+	fileResult := rig.audit.fileResults[0]
+	rig.audit.mu.Unlock()
+	if fileResult.Status != "failed" || fileResult.Reason != want {
+		t.Fatalf("file result payload = %+v, want failed with reason %q", fileResult, want)
+	}
+}
+
 func TestFileAuditUnknownOnDisconnectKeepsKind(t *testing.T) {
 	rig := newTestRig(t)
 	host, reg := rig.registerHost(t, wsHostPubkey)

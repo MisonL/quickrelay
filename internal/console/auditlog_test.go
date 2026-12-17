@@ -687,3 +687,115 @@ func TestAuditRetentionFollowsStoreConfig(t *testing.T) {
 		t.Fatalf("records reclaimed under the store's 2h retention: %d left", got)
 	}
 }
+
+// fileResultPayloadWithReason is the payload a host sends for a failed
+// transfer: the reason names the failure of the operation.
+func fileResultPayloadWithReason(t *testing.T, id uint64, dir, path, status, reason string) json.RawMessage {
+	t.Helper()
+	raw, err := json.Marshal(map[string]any{
+		"kind": "file", "phase": "result", "id": id, "dir": dir, "path": path,
+		"bytes": 0, "status": status, "reason": reason,
+	})
+	if err != nil {
+		t.Fatalf("marshal file result: %v", err)
+	}
+	return raw
+}
+
+// TestAuditLogFileResultRecordsReason covers the audit gap found on the
+// acceptance machine: a failed transfer was recorded as "failed" without ever
+// saying why. The reason belongs in the JSONL line and in the record the
+// console renders. This test pins the sink's parsing struct: RecordFileResult
+// decodes and re-encodes the payload, so a field the struct does not name is
+// dropped before it reaches the file; relay-side forwarding is pinned by
+// TestFileAuditReasonReachesSinkUntouched in internal/relay.
+func TestAuditLogFileResultRecordsReason(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.jsonl")
+	audit, err := OpenAuditLog(path, nil)
+	if err != nil {
+		t.Fatalf("OpenAuditLog: %v", err)
+	}
+	defer audit.Close()
+
+	const reason = "open /srv/missing.bin: file does not exist"
+	if err := audit.RecordFileStart("s1", fileStartPayload(t, 5, "pull", "/srv/missing.bin")); err != nil {
+		t.Fatalf("file start: %v", err)
+	}
+	if err := audit.RecordFileResult("s1", fileResultPayloadWithReason(t, 5, "pull", "/srv/missing.bin", "failed", reason)); err != nil {
+		t.Fatalf("file result: %v", err)
+	}
+
+	files := audit.Files("s1")
+	if len(files) != 1 {
+		t.Fatalf("files = %+v, want one record", files)
+	}
+	if files[0].Reason != reason {
+		t.Fatalf("record reason = %q, want %q", files[0].Reason, reason)
+	}
+
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read audit: %v", err)
+	}
+	if !strings.Contains(string(raw), `"reason":"`+reason+`"`) {
+		t.Fatalf("audit JSONL missing the reason: %s", raw)
+	}
+
+	// An identical replay stays idempotent.
+	if err := audit.RecordFileResult("s1", fileResultPayloadWithReason(t, 5, "pull", "/srv/missing.bin", "failed", reason)); err != nil {
+		t.Fatalf("identical file result replay: %v", err)
+	}
+	// The same outcome with a different reason is a conflict, not a replay.
+	if err := audit.RecordFileResult("s1", fileResultPayloadWithReason(t, 5, "pull", "/srv/missing.bin", "failed", "open /srv/missing.bin: permission denied")); err == nil {
+		t.Fatal("file result with a different reason was accepted")
+	}
+
+	final, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read audit: %v", err)
+	}
+	if !strings.Contains(string(final), "file-result-replay") {
+		t.Fatalf("audit JSONL missing the replay marker: %s", final)
+	}
+	if !strings.Contains(string(final), "file-result-conflict") {
+		t.Fatalf("audit JSONL missing the conflict marker: %s", final)
+	}
+	// One file-result line: the replay and the conflict must not write a
+	// second result for the same id.
+	if got := strings.Count(string(final), `"kind":"file-result"`); got != 1 {
+		t.Fatalf("file-result lines = %d, want 1: %s", got, final)
+	}
+}
+
+// TestAuditLogFileResultWithoutReasonStaysValid covers an older host that does
+// not report a reason: the payload is still a valid record, and its replay
+// stays idempotent.
+func TestAuditLogFileResultWithoutReasonStaysValid(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.jsonl")
+	audit, err := OpenAuditLog(path, nil)
+	if err != nil {
+		t.Fatalf("OpenAuditLog: %v", err)
+	}
+	defer audit.Close()
+
+	if err := audit.RecordFileStart("s1", fileStartPayload(t, 6, "pull", "/srv/data.bin")); err != nil {
+		t.Fatalf("file start: %v", err)
+	}
+	if err := audit.RecordFileResult("s1", fileResultPayload(t, 6, "pull", "/srv/data.bin", 10, "", "completed")); err != nil {
+		t.Fatalf("file result without a reason: %v", err)
+	}
+	if err := audit.RecordFileResult("s1", fileResultPayload(t, 6, "pull", "/srv/data.bin", 10, "", "completed")); err != nil {
+		t.Fatalf("file result replay without a reason: %v", err)
+	}
+	files := audit.Files("s1")
+	if len(files) != 1 || files[0].Reason != "" {
+		t.Fatalf("file records = %+v, want one record without a reason", files)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read audit: %v", err)
+	}
+	if strings.Contains(string(raw), `"reason"`) {
+		t.Fatalf("audit JSONL grew a reason for a host that reported none: %s", raw)
+	}
+}

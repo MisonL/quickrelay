@@ -60,7 +60,10 @@ type CmdRecord struct {
 
 // FileRecord is one audited file transfer as exposed to the audit view. Dir
 // is "push" (upload) or "pull" (download); Status is "completed", "failed"
-// or "unknown" when the session ended before the result was reported.
+// or "unknown". An unknown record has two causes, and Reason tells them
+// apart: a session that dropped before the result arrived leaves no reason,
+// while a record the relay settled on restart carries "relay-restart". A
+// failed record's Reason is the one-line failure text.
 type FileRecord struct {
 	SessionID     string
 	ID            uint64
@@ -72,6 +75,7 @@ type FileRecord struct {
 	SHA256        string
 	SHA256Skipped string
 	Status        string
+	Reason        string
 	At            string
 }
 
@@ -150,6 +154,44 @@ func (f FileRecord) StatusLabel() string {
 	default:
 		return f.Status
 	}
+}
+
+// reasonLabels translates a wire reason into the console's Chinese label.
+// Session close reasons and the relay's own file settlement reasons share one
+// table; a filesystem failure reason is not a code and is shown as recorded.
+var reasonLabels = map[string]string{
+	"agent-quit":            "运维端正常结束",
+	"agent-lost":            "运维端断开",
+	"host-lost":             "用户端断开",
+	"ttl":                   "到时限",
+	"code-expired":          "配对码过期",
+	"relay-shutdown":        "服务端关闭",
+	"relay-restart":         "服务端重启结算",
+	"heartbeat-timeout":     "心跳超时",
+	"stream-backpressure":   "输出限流",
+	"control-overflow":      "控制消息积压",
+	"control-send-overflow": "控制消息积压",
+	"read-failed":           "连接断开",
+}
+
+// formatReasonLabel renders one reason the console way: a known code shows its
+// label with the wire value in parentheses so operators can still match logs;
+// an unknown reason stays as it came.
+func formatReasonLabel(reason string) string {
+	if label, ok := reasonLabels[reason]; ok {
+		return label + "（" + reason + "）"
+	}
+	return reason
+}
+
+// ReasonLabel renders the failure reason of a file record. A record without
+// one (a completed transfer, or a host that does not report a reason) shows
+// a dash like the other empty columns.
+func (f FileRecord) ReasonLabel() string {
+	if f.Reason == "" {
+		return "-"
+	}
+	return formatReasonLabel(f.Reason)
 }
 
 // StatusLabel translates the command outcome for the audit page.
@@ -274,24 +316,7 @@ func CloseReasonLabel(reason string) string {
 	if reason == "" {
 		return ""
 	}
-	labels := map[string]string{
-		"agent-quit":            "运维端正常结束",
-		"agent-lost":            "运维端断开",
-		"host-lost":             "用户端断开",
-		"ttl":                   "到时限",
-		"code-expired":          "配对码过期",
-		"relay-shutdown":        "服务端关闭",
-		"relay-restart":         "服务端重启结算",
-		"heartbeat-timeout":     "心跳超时",
-		"stream-backpressure":   "输出限流",
-		"control-overflow":      "控制消息积压",
-		"control-send-overflow": "控制消息积压",
-		"read-failed":           "连接断开",
-	}
-	if label, ok := labels[reason]; ok {
-		return label + "（" + reason + "）"
-	}
-	return reason
+	return formatReasonLabel(reason)
 }
 
 // AuditReader supplies persisted audit data to the console.

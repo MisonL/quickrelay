@@ -5,6 +5,7 @@ package host
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/MisonL/quickrelay/internal/agent"
@@ -68,5 +69,51 @@ func TestWindowsRealPathDrivePrefix(t *testing.T) {
 	}
 	if got != "/C:/srv/data" {
 		t.Fatalf("RealPath = %q, want /C:/srv/data", got)
+	}
+}
+
+// TestSFTPWindowsFailureReasonUsesRemoteSpelling covers the Windows half of
+// the failure reason: the audit records the path in the remote spelling
+// ("/C:/...") and never in the host's own spelling ("C:\..."). The POSIX side
+// cannot check this at all, because there both spellings are the same string,
+// so the rewrite never triggers.
+func TestSFTPWindowsFailureReasonUsesRemoteSpelling(t *testing.T) {
+	rig := newSecureRig(t)
+	client := dialSFTP(t, rig)
+
+	// The SFTP path is POSIX-style on every platform: "/C:/..." on Windows.
+	missing := realPath(filepath.Join(t.TempDir(), "no-such-file.bin"))
+	if _, err := client.Open(missing); err == nil {
+		t.Fatal("opening a missing remote file succeeded")
+	}
+	waitFileAudit(t, rig.audit, 1, 1, 0)
+	_, results := rig.audit.fileTransferRecords()
+	var failed *auditFrame
+	for i := range results {
+		if results[i].Status == "failed" {
+			failed = &results[i]
+			break
+		}
+	}
+	if failed == nil {
+		t.Fatalf("file results = %+v, want a failed one", results)
+	}
+	reason := failed.Reason
+	if reason == "" {
+		t.Fatal("failed open recorded no reason")
+	}
+	if len(reason) > maxAuditReasonBytes {
+		t.Fatalf("reason length = %d bytes, want <= %d", len(reason), maxAuditReasonBytes)
+	}
+	if !strings.Contains(reason, missing) {
+		t.Fatalf("reason = %q, want it to name the remote path %q", reason, missing)
+	}
+	native := localPath(missing)
+	if strings.Contains(reason, native) {
+		t.Fatalf("reason = %q, want the remote spelling instead of the native %q", reason, native)
+	}
+	// The native drive prefix ("C:\") must not leak either.
+	if drive := filepath.VolumeName(native); drive != "" && strings.Contains(reason, drive+`\`) {
+		t.Fatalf("reason = %q, want no native drive prefix %q", reason, drive+`\`)
 	}
 }

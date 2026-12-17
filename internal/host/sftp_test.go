@@ -15,6 +15,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode"
 
 	"github.com/coder/websocket"
 	"github.com/pkg/sftp"
@@ -411,6 +412,11 @@ func TestSFTPAbortedPullIsRecordedAsFailed(t *testing.T) {
 	if result.SHA256 != "" || result.SHA256Skipped != "传输未完成" {
 		t.Fatalf("partial pull checksum = %q skipped = %q", result.SHA256, result.SHA256Skipped)
 	}
+	// The short transfer is the reason the record failed; the console shows it
+	// next to the status.
+	if result.Reason != "传输未完成" {
+		t.Fatalf("partial pull reason = %q, want 传输未完成", result.Reason)
+	}
 }
 
 type stubAuditor struct {
@@ -427,10 +433,10 @@ func (s *stubAuditor) BeginFile(context.Context, string, string) (uint64, error)
 	return 7, nil
 }
 
-func (s *stubAuditor) FinishFile(_ context.Context, id uint64, dir, path string, bytes int64, sha, skipped, status string) bool {
+func (s *stubAuditor) FinishFile(_ context.Context, id uint64, dir, path string, bytes int64, sha, skipped, status, reason string) bool {
 	s.finished = append(s.finished, auditFrame{
 		Kind: auditKindFile, Phase: "result", ID: id, Dir: dir, Path: path,
-		Bytes: bytes, SHA256: sha, SHA256Skipped: skipped, Status: status,
+		Bytes: bytes, SHA256: sha, SHA256Skipped: skipped, Status: status, Reason: reason,
 	})
 	return !s.failFinish
 }
@@ -445,9 +451,9 @@ func (s *stubAuditor) BeginFileCmd(_ context.Context, op, path, target string) (
 	return 9, nil
 }
 
-func (s *stubAuditor) FinishFileCmd(_ context.Context, id uint64, op, path, target, status string) bool {
+func (s *stubAuditor) FinishFileCmd(_ context.Context, id uint64, op, path, target, status, reason string) bool {
 	s.finished = append(s.finished, auditFrame{
-		Kind: auditKindFile, Phase: "result", ID: id, Dir: op, Path: path, Target: target, Status: status,
+		Kind: auditKindFile, Phase: "result", ID: id, Dir: op, Path: path, Target: target, Status: status, Reason: reason,
 	})
 	return !s.failFinish
 }
@@ -1281,5 +1287,265 @@ func TestSFTPPosixRenameIsAudited(t *testing.T) {
 	}
 	if _, err := os.Stat(dst); err != nil {
 		t.Fatalf("PosixRename target missing: %v", err)
+	}
+}
+
+// assertSingleLineReason checks a recorded failure reason is a usable one-line
+// diagnostic: no control characters, within the length bound, naming the path in
+// the spelling the audit records rather than the host's own.
+func assertSingleLineReason(t *testing.T, reason, sftpPath string) {
+	t.Helper()
+	for _, r := range reason {
+		if unicode.IsControl(r) {
+			t.Fatalf("reason %q carries control character %q", reason, r)
+		}
+	}
+	if len(reason) > maxAuditReasonBytes {
+		t.Fatalf("reason length = %d bytes, want <= %d", len(reason), maxAuditReasonBytes)
+	}
+	if !strings.Contains(reason, filepath.Base(sftpPath)) {
+		t.Fatalf("reason = %q, want it to name %q", reason, sftpPath)
+	}
+	// The native spelling differs from the SFTP spelling only on Windows
+	// (a drive letter and backslashes); on POSIX both are the same string,
+	// so this check never fires there. The Windows half is covered by
+	// TestSFTPWindowsFailureReasonUsesRemoteSpelling.
+	if native := localPath(sftpPath); native != sftpPath && strings.Contains(reason, native) {
+		t.Fatalf("reason = %q, want the SFTP path instead of the native spelling %q", reason, native)
+	}
+}
+
+// TestSFTPOpenFailureRecordsReason covers the acceptance finding that a failed
+// transfer was audited as "failed" with nothing to say why. The reason has to
+// reach the relay on the wire, under the field name the console parses: the
+// payload is passed through unparsed, so a field that only exists in this
+// package's struct would be dropped in silence.
+func TestSFTPOpenFailureRecordsReason(t *testing.T) {
+	rig := newSecureRig(t)
+	client := dialSFTP(t, rig)
+	// The SFTP path is POSIX-style on every platform: "/C:/..." on Windows.
+	missing := realPath(filepath.Join(t.TempDir(), "no-such-file.bin"))
+
+	if _, err := client.Open(missing); err == nil {
+		t.Fatal("opening a missing remote file succeeded")
+	}
+	waitFileAudit(t, rig.audit, 1, 1, 0)
+	_, results := rig.audit.fileTransferRecords()
+	if len(results) != 1 {
+		t.Fatalf("results = %+v, want one", results)
+	}
+	result := results[0]
+	if result.Status != "failed" {
+		t.Fatalf("status = %q, want failed", result.Status)
+	}
+	if result.Reason == "" {
+		t.Fatal("failed open recorded no reason")
+	}
+	assertSingleLineReason(t, result.Reason, missing)
+
+	payloads := rig.audit.fileResultPayloads()
+	if len(payloads) != 1 {
+		t.Fatalf("raw file-result payloads = %d, want 1", len(payloads))
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(payloads[0], &fields); err != nil {
+		t.Fatalf("decode file-result payload: %v", err)
+	}
+	rawReason, ok := fields["reason"]
+	if !ok {
+		t.Fatalf("payload %s has no reason field", payloads[0])
+	}
+	var wireReason string
+	if err := json.Unmarshal(rawReason, &wireReason); err != nil {
+		t.Fatalf("reason is not a JSON string: %s", rawReason)
+	}
+	if wireReason != result.Reason {
+		t.Fatalf("wire reason = %q, decoded reason = %q", wireReason, result.Reason)
+	}
+}
+
+// TestSFTPFileCommandFailureRecordsReason covers the destructive-command path:
+// a failed remove must record why it failed.
+func TestSFTPFileCommandFailureRecordsReason(t *testing.T) {
+	rig := newSecureRig(t)
+	client := dialSFTP(t, rig)
+	missing := realPath(filepath.Join(t.TempDir(), "gone.txt"))
+
+	if err := client.Remove(missing); err == nil {
+		t.Fatal("Remove of a missing path succeeded")
+	}
+	waitFileAudit(t, rig.audit, 1, 1, 0)
+	_, results := rig.audit.fileTransferRecords()
+	// pkg/sftp's Client.Remove falls back to Rmdir, so one remove attempt can
+	// arrive as two requests. Every failed one must carry a reason.
+	failed := 0
+	for _, result := range results {
+		if result.Status != "failed" {
+			continue
+		}
+		failed++
+		if result.Reason == "" {
+			t.Fatalf("failed %s command recorded no reason: %+v", result.Dir, result)
+		}
+		assertSingleLineReason(t, result.Reason, missing)
+	}
+	if failed == 0 {
+		t.Fatalf("results = %+v, want at least one failed record", results)
+	}
+}
+
+// TestSFTPCompletedRecordsNoReason pins the success path: a completed transfer
+// or file command records no reason, so an old and a new host read the same.
+func TestSFTPCompletedRecordsNoReason(t *testing.T) {
+	rig := newSecureRig(t)
+	client := dialSFTP(t, rig)
+	root := t.TempDir()
+	src := filepath.Join(root, "src.txt")
+	if err := os.WriteFile(src, []byte("payload"), 0o644); err != nil {
+		t.Fatalf("write source: %v", err)
+	}
+	remote := realPath(filepath.Join(root, "pushed.txt"))
+	if err := agent.Push(client, src, remote); err != nil {
+		t.Fatalf("Push: %v", err)
+	}
+	if err := client.Remove(remote); err != nil {
+		t.Fatalf("Remove: %v", err)
+	}
+	waitFileAudit(t, rig.audit, 2, 2, 0)
+	_, results := rig.audit.fileTransferRecords()
+	if len(results) < 2 {
+		t.Fatalf("results = %+v, want at least two", results)
+	}
+	for _, result := range results {
+		if result.Status != "completed" {
+			continue
+		}
+		if result.Reason != "" {
+			t.Fatalf("completed %s result recorded reason %q, want none", result.Dir, result.Reason)
+		}
+	}
+}
+
+// failingCloser is a file handle whose Close fails, so the transfer's
+// close-error branch can be reached without a real I/O fault.
+type failingCloser struct {
+	*os.File
+	closeErr error
+}
+
+func (f *failingCloser) Close() error {
+	_ = f.File.Close()
+	return f.closeErr
+}
+
+// failingWriter is a writer that fails every write, so the transfer can
+// record the I/O error that stopped it.
+type failingWriter struct {
+	err error
+}
+
+func (w *failingWriter) WriteAt(p []byte, off int64) (int, error) { return 0, w.err }
+
+// TestTransferCloseErrorRecordsReason covers the first of the two branches
+// that used to have no test: the handle cannot be closed, so the transfer
+// failed and the close error has to say why.
+func TestTransferCloseErrorRecordsReason(t *testing.T) {
+	local := filepath.Join(t.TempDir(), "close-error.bin")
+	if err := os.WriteFile(local, []byte("data"), 0o644); err != nil {
+		t.Fatalf("write file: %v", err)
+	}
+	f, err := os.OpenFile(local, os.O_WRONLY, 0o644)
+	if err != nil {
+		t.Fatalf("open file: %v", err)
+	}
+	auditor := &stubAuditor{}
+	handle := &failingCloser{File: f, closeErr: errors.New("device is busy")}
+	tr := newFileTransfer(context.Background(), auditor, "push", true, filepath.ToSlash(local), local, 1, handle, nil)
+	if _, err := tr.WriteAt([]byte("data"), 0); err != nil {
+		t.Fatalf("WriteAt: %v", err)
+	}
+	if err := tr.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if len(auditor.finished) != 1 {
+		t.Fatalf("finished records = %+v", auditor.finished)
+	}
+	got := auditor.finished[0]
+	if got.Status != "failed" {
+		t.Fatalf("close-error result = %+v, want failed", got)
+	}
+	if got.SHA256Skipped != "传输未完成" {
+		t.Fatalf("close-error skipped = %q, want 传输未完成", got.SHA256Skipped)
+	}
+	if got.Reason != "device is busy" {
+		t.Fatalf("close-error reason = %q, want the close error text", got.Reason)
+	}
+}
+
+// TestTransferStatErrorRecordsReason covers the second untested branch: the
+// file cannot be stat'ed, so the audit cannot hash it either and has to say
+// that the file could not be read.
+func TestTransferStatErrorRecordsReason(t *testing.T) {
+	handleFile := filepath.Join(t.TempDir(), "handle.bin")
+	if err := os.WriteFile(handleFile, []byte("data"), 0o644); err != nil {
+		t.Fatalf("write file: %v", err)
+	}
+	f, err := os.OpenFile(handleFile, os.O_WRONLY, 0o644)
+	if err != nil {
+		t.Fatalf("open file: %v", err)
+	}
+	// The handle is open on a real file, but the path the audit stats is
+	// gone: the transfer cannot read the file it claims to have written.
+	missing := filepath.Join(t.TempDir(), "gone", "vanished.bin")
+	auditor := &stubAuditor{}
+	tr := newFileTransfer(context.Background(), auditor, "push", true, filepath.ToSlash(missing), missing, 1, f, nil)
+	if _, err := tr.WriteAt([]byte("data"), 0); err != nil {
+		t.Fatalf("WriteAt: %v", err)
+	}
+	if err := tr.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if len(auditor.finished) != 1 {
+		t.Fatalf("finished records = %+v", auditor.finished)
+	}
+	got := auditor.finished[0]
+	if got.Status != "failed" {
+		t.Fatalf("stat-error result = %+v, want failed", got)
+	}
+	if got.SHA256Skipped != "无法读取文件" {
+		t.Fatalf("stat-error skipped = %q, want 无法读取文件", got.SHA256Skipped)
+	}
+	if got.Reason == "" {
+		t.Fatal("stat-error result recorded no reason")
+	}
+	assertSingleLineReason(t, got.Reason, filepath.ToSlash(missing))
+}
+
+// TestTransferIOErrorRecordsReason covers the mid-transfer failure: the
+// transfer stopped on an I/O error, so the reason has to carry that error
+// instead of the generic "传输未完成". The checksum wording does not change.
+func TestTransferIOErrorRecordsReason(t *testing.T) {
+	local := filepath.Join(t.TempDir(), "full-disk.bin")
+	auditor := &stubAuditor{}
+	tr := newFileTransfer(context.Background(), auditor, "push", true, filepath.ToSlash(local), local, 1,
+		&failingWriter{err: errors.New("no space left on device")}, nil)
+	if _, err := tr.WriteAt([]byte("payload"), 0); err == nil {
+		t.Fatal("WriteAt on a failing writer returned no error")
+	}
+	if err := tr.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if len(auditor.finished) != 1 {
+		t.Fatalf("finished records = %+v", auditor.finished)
+	}
+	got := auditor.finished[0]
+	if got.Status != "failed" {
+		t.Fatalf("io-error result = %+v, want failed", got)
+	}
+	if got.SHA256Skipped != "传输未完成" {
+		t.Fatalf("io-error skipped = %q, want 传输未完成", got.SHA256Skipped)
+	}
+	if got.Reason != "no space left on device" {
+		t.Fatalf("io-error reason = %q, want the I/O error text", got.Reason)
 	}
 }

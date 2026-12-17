@@ -1638,3 +1638,73 @@ func TestConsoleLinkValidityCappedBySessionTTL(t *testing.T) {
 		t.Fatal("console page shows the longer token TTL instead of the session cap")
 	}
 }
+
+// TestAuditPageRendersFailureReason covers the operator's view of a failed
+// transfer: the status alone says nothing, so the reason has to be on the page,
+// and a reason that holds markup must stay text.
+func TestAuditPageRendersFailureReason(t *testing.T) {
+	rig := newConsoleRig(t)
+	rig.audit.sessions = []AuditRecord{{SessionID: "s1", Hostname: "PC", State: relay.StateClosed, CreatedAt: "2026-12-15T12:00:00Z"}}
+	rig.audit.files = map[string][]FileRecord{"s1": {
+		{
+			SessionID: "s1", ID: 1, Dir: "pull", Path: "/srv/missing.bin", Status: "failed",
+			Reason: `open /srv/missing.bin: file does not exist`, At: "2026-12-15T12:00:01Z",
+		},
+		{
+			SessionID: "s1", ID: 2, Dir: "remove", Path: "/srv/a<b>&c.bin", Status: "failed",
+			Reason: `<script>alert(1)</script> & "quoted"`, At: "2026-12-15T12:00:02Z",
+		},
+		{
+			SessionID: "s1", ID: 3, Dir: "push", Path: "/srv/ok.bin", Status: "completed",
+			BytesSet: true, At: "2026-12-15T12:00:03Z",
+		},
+		{
+			SessionID: "s1", ID: 4, Dir: "pull", Path: "/srv/dropped.bin", Status: "unknown",
+			Reason: "relay-restart", At: "2026-12-15T12:00:04Z",
+		},
+	}}
+	client := rig.client(t)
+	login(t, rig, client)
+	resp, err := client.Get(rig.srv.URL + "/console/audit")
+	if err != nil {
+		t.Fatalf("GET audit: %v", err)
+	}
+	page := body(t, resp)
+	for _, want := range []string{
+		"原因",
+		"open /srv/missing.bin: file does not exist",
+		"服务端重启结算（relay-restart）",
+	} {
+		if !strings.Contains(page, want) {
+			t.Fatalf("audit page missing %q (len=%d)", want, len(page))
+		}
+	}
+	// The hostile reason renders escaped: neither the tag nor a raw ampersand
+	// may survive into the page.
+	for _, forbidden := range []string{"<script>alert(1)</script>", `&"quoted"`} {
+		if strings.Contains(page, forbidden) {
+			t.Fatalf("audit page rendered the reason as markup: %q", forbidden)
+		}
+	}
+	for _, escaped := range []string{"&lt;script&gt;alert(1)&lt;/script&gt;", "&amp; &#34;quoted&#34;"} {
+		if !strings.Contains(page, escaped) {
+			t.Fatalf("audit page missing the escaped reason %q", escaped)
+		}
+	}
+	// A completed record without a reason keeps the dash used by the other
+	// empty columns, so an old host still reads the same.
+	if got := strings.Count(page, "<td>-</td>"); got < 1 {
+		t.Fatalf("audit page has no dash for the reason-less record")
+	}
+}
+
+// TestFileRecordReasonLabelBackwardCompatible pins the console label for a
+// record written by a host that reports no reason.
+func TestFileRecordReasonLabelBackwardCompatible(t *testing.T) {
+	if got := (FileRecord{Status: "failed"}).ReasonLabel(); got != "-" {
+		t.Fatalf("reason label without a reason = %q, want -", got)
+	}
+	if got := (FileRecord{Status: "failed", Reason: "权限不足"}).ReasonLabel(); got != "权限不足" {
+		t.Fatalf("reason label = %q, want the recorded text", got)
+	}
+}
