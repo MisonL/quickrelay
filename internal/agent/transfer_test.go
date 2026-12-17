@@ -37,6 +37,25 @@ func TestRemoteParentDir(t *testing.T) {
 		{"slash UNC share", "//srv/share", "//srv"},
 		{"POSIX two-segment double slash", "//a/b", "//a"},
 		{"POSIX bare double slash", "//a", "//"},
+		// A "//"-prefixed POSIX path keeps backslashes as filename bytes and
+		// keeps the "//" in the result, matching the POSIX reading used for
+		// every other "//"-prefixed input.
+		{"POSIX double slash backslash", `//tmp/a\b/file`, `//tmp/a\b`},
+		// A trailing backslash after "//" is a filename byte on POSIX, so
+		// the parent is the directory above the name, not a share segment.
+		{"POSIX double slash trailing backslash", `//tmp/a\`, "//tmp"},
+		// On Windows the share is the volume root: ".." there is absorbed,
+		// so \\srv\share\..\x\file is \\srv\share\x\file and its parent is
+		// //srv/share/x; dot-dot after a real segment resolves normally.
+		{"native UNC dotdot escape", `\\srv\share\..\x\file`, "//srv/share/x"},
+		{"native UNC dotdot to share root", `\\srv\share\..\file`, "//srv/share"},
+		{"native UNC dotdot absorbed", `\\srv\share\a\..\..\b\file`, "//srv/share/b"},
+		{"native UNC inside share", `\\srv\share\a\..\b\file`, "//srv/share/b"},
+		// A slash-written "//server/share" is not a native UNC prefix: POSIX
+		// semantics apply and path.Clean resolves dot-dot across the middle
+		// separators.
+		{"slash UNC share with dotdot", "//srv/share/../x/file", "//srv/x"},
+		{"slash UNC share dotdot to share", "//srv/share/a/../../b/file", "//srv/b"},
 		{"POSIX", "/srv/file", "/srv"},
 		{"bare name", "file", "."},
 		{"drive relative", "C:file", "."},
@@ -59,14 +78,26 @@ func TestRemoteParentDir(t *testing.T) {
 	}
 }
 
+// TestRemoteParentDirMatchesPathDirOnPOSIX pins that, for paths without a
+// Windows drive or native UNC prefix, the result is path.Dir's modulo the
+// preserved "//" prefix: on a POSIX host the two spell the same path.
 func TestRemoteParentDirMatchesPathDirOnPOSIX(t *testing.T) {
-	for _, remote := range []string{
+	cases := []string{
 		"", ".", "file", "/", "/file", "/srv/file", "/srv/a/b", "/srv/a/b/",
 		"/C:/a/b", "/C:/a/b/file", "/C:/a/b/", "/C:/a\\b/file",
 		"/tmp/a\\b/file", "/tmp/a\\", "relative/a\\b/file", "C:file", "1:/file",
-	} {
-		if got, want := remoteParentDir(remote), path.Dir(remote); got != want {
-			t.Errorf("remoteParentDir(%q) = %q, want path.Dir %q", remote, got, want)
+		"//a", "//a/b", "//a/b/c", "//var/newdir/file",
+		`//tmp/a\b/file`, `//tmp/a\`, "//a/../b", "//a/b/../../c", "//srv/share/../x/file",
+		"//a//b", "//.",
+		// Trailing separators are handled by remoteTargetIsDir before this
+		// helper runs, so a trailing "/" is out of scope for the parity pin.
+	}
+	for _, remote := range cases {
+		got, want := remoteParentDir(remote), path.Dir(remote)
+		// "//" collapses to "/" in path.Dir but is preserved by design; the
+		// paths are equivalent on a POSIX host.
+		if got != want && got != "//"+strings.TrimPrefix(want, "/") {
+			t.Errorf("remoteParentDir(%q) = %q, want path.Dir %q (or its // form)", remote, got, want)
 		}
 	}
 }
@@ -93,6 +124,12 @@ func TestPushSFTPRequestPaths(t *testing.T) {
 		// bare "//a" has the root as parent and sends no Mkdir.
 		{"POSIX two-segment double slash", "//a/b", "/a/b", "/", nil, []string{"//a"}},
 		{"POSIX bare double slash", "//a", "/a", "/", nil, nil},
+		// A backslash inside a "//" POSIX path is a filename byte, not a
+		// separator: the parent is //tmp/a\b, never //tmp/a or //tmp/a/b.
+		{"POSIX double slash backslash", `//tmp/a\b/file`, `/tmp/a\b/file`, "/", nil, []string{"//tmp", `//tmp/a\b`}},
+		// A trailing backslash after "//" is also a filename byte: the push
+		// proceeds to //tmp/a\ and Mkdir only creates //tmp.
+		{"POSIX double slash trailing backslash", `//tmp/a\`, `/tmp/a\`, "/", nil, []string{"//tmp"}},
 		{"POSIX", "/srv/a/b/file", "/srv/a/b/file", "/", nil, []string{"/srv", "/srv/a", "/srv/a/b"}},
 		{"POSIX backslash", `/tmp/a\b/file`, `/tmp/a\b/file`, "/", nil, []string{"/tmp", `/tmp/a\b`}},
 		{"POSIX backslash ending", `/tmp/a\`, `/tmp/a\`, "/", nil, []string{"/tmp"}},
@@ -179,6 +216,25 @@ func TestPushUNCShareRootTargetRefusedBeforeMkdir(t *testing.T) {
 		if r.kind == 3 {
 			t.Fatalf("Create sent for a share-root target: %+v", r)
 		}
+	}
+}
+
+// A native UNC path with dot-dot must create inside the share: the Mkdir goes
+// to //srv/share/x, never to //srv/x which would climb over the share root.
+// The in-process fixture's RequestServer runs on the test host, whose path
+// cleaning resolves the backslash form differently from a Windows host, so the
+// push itself may fail after Mkdir; the wire requests are what this pins.
+func TestPushNativeUNCDotDotStaysInShare(t *testing.T) {
+	client, _, wire := newTransferTestClient(t, "//srv/share")
+	_ = Push(client, transferTestSource(t), `\\srv\share\..\x\file`)
+	var mkdirs []string
+	for _, r := range wire.snapshot() {
+		if r.kind == 14 {
+			mkdirs = append(mkdirs, r.path)
+		}
+	}
+	if want := []string{"//srv/share/x"}; !reflect.DeepEqual(mkdirs, want) {
+		t.Fatalf("raw Mkdir requests = %q, want %q", mkdirs, want)
 	}
 }
 

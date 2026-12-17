@@ -25,14 +25,18 @@ type TransferOptions struct {
 // MkdirAll splits on '/', so native drive paths need a leading '/' to avoid
 // recursing into a bare volume. A "//" prefix is ambiguous: on a Windows host
 // it is the canonical SFTP form of a UNC share (\\server\share), while on a
-// POSIX host "//x" and "/x" name the same path. The "//" form is kept and the
-// parent is taken below the leading slashes, so "//a/b/file" yields "//a/b"
-// and "//a/b" yields "//a": on POSIX MkdirAll creates /a and /a/b much like
-// path.Dir did before UNC support, and on Windows the host Stats the share
-// before creating anything below it. The two readings only disagree for a
-// bare share root ("//server/share" as the target itself), which is a
-// directory on either host and is refused by the Stat guard in Push before
-// MkdirAll runs. Backslashes in other paths are ordinary filename bytes.
+// POSIX host "//x" and "/x" name the same path. The reading is chosen by the
+// prefix: a native "\\server\share" prefix is UNC — backslashes are
+// separators and the share is the volume root, so ".." is absorbed there —
+// while a slash-written "//a/b/..." is POSIX: backslashes are filename bytes
+// and the parent is resolved over the "/" segments, keeping the "//" prefix so
+// a Windows host still sees the canonical SFTP UNC form. The mixed form
+// "//srv\share\..." is malformed and takes the POSIX reading, backslashes
+// and all. The two readings only disagree for a bare share root ("\\srv\share"
+// or "//a/b" as the target itself), which is a directory on either host:
+// without --force the Stat guard in Push returns ErrTargetExists before
+// MkdirAll runs, and with --force MkdirAll("//srv") fails clearly on the host
+// without a Create.
 func remoteParentDir(remote string) string {
 	if len(remote) == 2 && remote[1] == ':' && isASCIIAlpha(remote[0]) {
 		return "/"
@@ -45,9 +49,14 @@ func remoteParentDir(remote string) string {
 		}
 		return dir
 	}
-	if isUNCPath(remote) {
-		norm := strings.ReplaceAll(remote, `\`, "/")
-		parts := strings.Split(path.Clean(strings.TrimRight(norm[2:], "/")), "/")
+	if strings.HasPrefix(remote, `\\`) {
+		return uncParentDir(remote)
+	}
+	if strings.HasPrefix(remote, "//") {
+		// POSIX reading: a backslash is an ordinary filename byte, so only
+		// "/" splits segments, and runs of leading slashes collapse the way
+		// POSIX treats them. The "//" prefix is kept in the result.
+		parts := strings.Split(path.Clean(strings.TrimLeft(strings.TrimRight(remote, "/"), "/")), "/")
 		switch len(parts) {
 		case 1:
 			// "//a": the parent is the root, nothing to create.
@@ -64,16 +73,45 @@ func remoteParentDir(remote string) string {
 	return path.Dir(remote)
 }
 
+// uncParentDir returns the parent of a native Windows UNC path (a leading
+// "\\server\share" prefix). The server and share are the volume root: they
+// are kept verbatim, and ".." components in the remainder are absorbed at the
+// share instead of escaping it, matching Windows path semantics.
+func uncParentDir(remote string) string {
+	norm := strings.ReplaceAll(strings.TrimRight(remote, `/\`), `\`, "/")
+	rest := strings.TrimPrefix(norm, "//")
+	server, shareAndRest, hasShare := strings.Cut(rest, "/")
+	if !hasShare || shareAndRest == "" {
+		// "\\server" or "\\server\": no share, hence no parent below the root.
+		return "//"
+	}
+	share, tail, hasTail := strings.Cut(shareAndRest, "/")
+	if !hasTail {
+		// "\\server\share" itself is a bare share root: as a push target the
+		// Stat guard rejects it without --force, and with --force the
+		// returned "//server" makes MkdirAll fail clearly, never a Create.
+		return "//" + server
+	}
+	// Resolve dot-dot within the share: ".." at the share root is absorbed
+	// there rather than climbing to the server.
+	segments := strings.Split(path.Clean(tail), "/")
+	for len(segments) > 0 && segments[0] == ".." {
+		segments = segments[1:]
+	}
+	parent := path.Dir(strings.Join(segments, "/"))
+	if parent == "." {
+		// The first remaining segment is the file; its parent is the share.
+		return "//" + server + "/" + share
+	}
+	return "//" + server + "/" + share + "/" + parent
+}
+
 func isASCIIAlpha(c byte) bool {
 	return c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z'
 }
 
 func isWindowsDriveAbs(p string) bool {
 	return len(p) >= 3 && isASCIIAlpha(p[0]) && p[1] == ':' && (p[2] == '\\' || p[2] == '/')
-}
-
-func isUNCPath(p string) bool {
-	return strings.HasPrefix(p, `\\`) || strings.HasPrefix(p, "//")
 }
 
 // isRootOrCurrentDir reports remoteParentDir results with no directory to
@@ -85,9 +123,17 @@ func isRootOrCurrentDir(dir string) bool {
 	return dir == "." || dir == "/" || dir == "//"
 }
 
+// remoteTargetIsDir reports whether remote names a directory rather than the
+// file a push writes. A trailing "/" is a separator everywhere; a trailing "\"
+// is a separator only for a Windows drive path or a native \\server\share
+// prefix. For a "//" path the POSIX reading applies, so a trailing backslash
+// is a filename byte (as it is anywhere else).
 func remoteTargetIsDir(remote string) bool {
-	return strings.HasSuffix(remote, "/") ||
-		(strings.HasSuffix(remote, `\`) && (isWindowsDriveAbs(remote) || isUNCPath(remote)))
+	if strings.HasSuffix(remote, "/") {
+		return true
+	}
+	return strings.HasSuffix(remote, `\`) &&
+		(isWindowsDriveAbs(remote) || strings.HasPrefix(remote, `\\`))
 }
 
 // Push uploads local to remote, refusing to overwrite unless Force is set.
