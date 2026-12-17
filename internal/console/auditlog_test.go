@@ -705,7 +705,10 @@ func fileResultPayloadWithReason(t *testing.T, id uint64, dir, path, status, rea
 // TestAuditLogFileResultRecordsReason covers the audit gap found on the
 // acceptance machine: a failed transfer was recorded as "failed" without ever
 // saying why. The reason belongs in the JSONL line and in the record the
-// console renders.
+// console renders. This test pins the sink's parsing struct: RecordFileResult
+// decodes and re-encodes the payload, so a field the struct does not name is
+// dropped before it reaches the file; relay-side forwarding is pinned by
+// TestFileAuditReasonReachesSinkUntouched in internal/relay.
 func TestAuditLogFileResultRecordsReason(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "audit.jsonl")
 	audit, err := OpenAuditLog(path, nil)
