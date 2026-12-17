@@ -264,13 +264,14 @@ func TestPowerShellPersistentProtocolUTF8(t *testing.T) {
 		t.Fatalf("write utf8 preamble: %v", err)
 	}
 	sh := &persistentShell{cmd: cmd, stdin: stdin, stdout: bufio.NewReader(stdout)}
+	sess := &pwshSession{sh: sh}
 
 	// Wait for pwsh to finish its cold start before timing individual
 	// commands: a fresh pwsh took 2.4-9.1s to start under load, which would
 	// otherwise eat most of a per-command budget and make the first subtest
 	// flaky. Once the warmup replies, the process is warm and every command
 	// gets a short budget.
-	ready := runPSWrappedCommand(t, sh, "pwsh-test", 1, "echo ready", 60*time.Second, "pwsh startup")
+	ready := sess.run(t, "pwsh-test", 1, "echo ready", 60*time.Second, "pwsh startup")
 	if ready.exit != 0 || !strings.Contains(ready.output, "ready") {
 		t.Fatalf("pwsh warmup: exit %d output %q", ready.exit, ready.output)
 	}
@@ -306,7 +307,7 @@ func TestPowerShellPersistentProtocolUTF8(t *testing.T) {
 	}
 	for i, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			res := runPSWrappedCommand(t, sh, "pwsh-test", uint64(i+2), tc.command, 10*time.Second, "command")
+			res := sess.run(t, "pwsh-test", uint64(i+2), tc.command, 10*time.Second, "command")
 			if res.exit != tc.wantExit {
 				t.Fatalf("exit = %d, want %d (output %q)", res.exit, tc.wantExit, res.output)
 			}
@@ -317,13 +318,28 @@ func TestPowerShellPersistentProtocolUTF8(t *testing.T) {
 	}
 }
 
-// runPSWrappedCommand drives a persistent PowerShell session with the same
-// psWrapCommand framing the Windows persistent shell uses (the POSIX
-// wrapShellCommand in shell_test.go is a different shell protocol). stage
-// names the wait in timeout failures so a slow pwsh cold start can be told
-// apart from a hung command.
-func runPSWrappedCommand(t *testing.T, sh *persistentShell, uuid string, seq uint64, command string, timeout time.Duration, stage string) shellResult {
+// pwshSession is one persistent PowerShell shell shared by the subtests of the
+// cross-platform protocol test. A timed-out command leaves its reader
+// goroutine blocked on sh.stdout, so the session remembers that timeout as
+// unusable and later subtests skip instead of starting a second reader on the
+// same bufio.Reader (which would be a data race and could steal their output).
+type pwshSession struct {
+	sh       *persistentShell
+	unusable bool
+	reason   string
+}
+
+// run drives one persistent PowerShell command with the same psWrapCommand
+// framing the Windows persistent shell uses (the POSIX wrapShellCommand in
+// shell_test.go is a different shell protocol). stage names the wait in
+// timeout failures so a slow pwsh cold start can be told apart from a hung
+// command.
+func (s *pwshSession) run(t *testing.T, uuid string, seq uint64, command string, timeout time.Duration, stage string) shellResult {
 	t.Helper()
+	if s.unusable {
+		t.Skipf("shell unusable after timeout: %s", s.reason)
+	}
+	sh := s.sh
 	sentinel := sentinelPrefix + uuid + "_" + strconv.FormatUint(seq, 10) + "__"
 	if _, err := io.WriteString(sh.stdin, psWrapCommand(command, sentinel)+"\n"); err != nil {
 		t.Fatalf("write command: %v", err)
@@ -367,13 +383,24 @@ func runPSWrappedCommand(t *testing.T, sh *persistentShell, uuid string, seq uin
 		}
 		return shellResult{output: res.output, exit: res.exit}
 	case <-time.After(timeout):
-		// Kill the shell so the blocked reader goroutine sees EOF instead of
-		// sharing sh.stdout with a later subtest.
+		// Mark the session unusable before doing anything else: the reader
+		// goroutine is still blocked in sh.stdout.ReadString, and a later
+		// subtest must not start a second reader on the same bufio.Reader.
+		s.unusable = true
+		s.reason = fmt.Sprintf("%s: %q timed out after %s", stage, command, timeout)
+		// Kill the shell and give the blocked reader a bounded window to
+		// observe EOF and return. If something else still holds the stdout
+		// pipe open (e.g. a child process), the session stays unusable so
+		// nobody else reads sh.stdout concurrently.
 		_ = sh.cmd.Process.Kill()
 		mu.Lock()
 		out := partial.String()
 		mu.Unlock()
-		t.Fatalf("timed out after %s during %s waiting for sentinel of command %q (partial output %q)", timeout, stage, command, out)
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+		}
+		t.Fatalf("timed out after %s during %s waiting for sentinel of command %q (partial output %q); shell marked unusable for later subtests", timeout, stage, command, out)
 	}
 	return shellResult{}
 }
