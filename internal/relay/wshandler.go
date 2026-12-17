@@ -382,10 +382,11 @@ const (
 // file frames carry dir/path/bytes/sha256/status/reason. A frame without a
 // kind is a command for backward compatibility.
 //
-// The relay persists the raw frame bytes instead of re-encoding this struct,
-// so a field this struct does not name still reaches the audit file. Keep the
-// struct in step with the frame anyway: if persistence ever decodes and
-// re-encodes, any field missing here would be dropped without a trace.
+// The relay forwards the raw frame bytes, but the default console sink
+// (AuditLog.RecordFileResult) decodes the payload and re-encodes it, so a
+// field only reaches the audit file if both this struct and the sink's
+// parsing struct name it. Keep the two in step: a field missing from either
+// is dropped without a trace.
 type auditPayload struct {
 	Kind          string `json:"kind,omitempty"`
 	Phase         string `json:"phase"`

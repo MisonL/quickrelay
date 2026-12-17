@@ -1533,10 +1533,10 @@ func TestFileAuditKeepsSeparateIDSpace(t *testing.T) {
 }
 
 // TestFileAuditReasonReachesSinkUntouched pins that a failed file result's
-// reason reaches the audit sink byte for byte. The relay persists the raw
-// frame, and auditPayload's Reason field exists only to keep a future
-// decode-and-re-encode from silently dropping the field; this test goes red
-// if that ever stops holding for reason.
+// reason reaches the audit sink byte for byte. The relay forwards the raw
+// frame, but the default console sink decodes and re-encodes the payload, so
+// reason must stay named in both auditPayload and the sink's parsing struct;
+// this test goes red if reason ever stops reaching the audit file intact.
 func TestFileAuditReasonReachesSinkUntouched(t *testing.T) {
 	rig := newTestRig(t)
 	host, reg := rig.registerHost(t, wsHostPubkey)

@@ -259,7 +259,9 @@ sudo ss -ltnp | grep ':18080'         # 换成实际 --port；示例用 18080
    成功的记录失败原因列显示「-」。
    传输超过 256 MiB 时照常记 `status: completed`，只在 JSON 里记
    `sha256_skipped: "超过 256 MiB"`，页面 sha256 列显示「未计算（超过 256 MiB）」；
-   中途失败记 `传输未完成`、状态为 failed，`reason` 同为「传输未完成」。
+   中途失败状态为 failed，`sha256_skipped` 记「传输未完成」，`reason` 取第一个 I/O
+   错误原文（经清洗，磁盘写满时形如 `no space left on device`）；没有错误文本可引用时
+   （短传）才把固定文案「传输未完成」用作 `reason`。
    `pull` 一个不存在的远端文件时状态为 failed，`reason` 记一行打开错误
    （形如 `open <远端路径>: <系统错误描述>`；POSIX 为 `no such file or directory`，
    Windows 为本地化的系统消息），路径按远端写法记录。`无法读取文件` 要分两步看：文件信息
