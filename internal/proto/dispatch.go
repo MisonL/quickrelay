@@ -455,33 +455,81 @@ func (d *Dispatch) writeBinary(req binaryWrite) {
 }
 
 // writeFrame submits one binary frame to the writer and waits for it. The
-// caller's context cancels the wait and the in-flight frame write.
+// caller's context cancels an in-flight frame write; a session that ends while
+// the frame is on the wire does not cancel the wait, because the outcome of a
+// frame the writer already accepted is what the caller must report.
+//
+// Waiting for that outcome is what keeps the result deterministic. The write
+// context is a child of the dispatch's context, so a session teardown cancels
+// it too; racing that cancel against the writer's acknowledgement used to
+// report io.EOF for a frame that had in fact reached the peer, which is how a
+// peer that reads a frame and then closes appeared as a failed write.
 func (d *Dispatch) writeFrame(ctx context.Context, f Frame) error {
 	req := binaryWrite{frame: f, ctx: ctx, done: make(chan error, 1)}
 	select {
 	case d.streamWriteQ <- req:
 	case <-ctx.Done():
+		if d.ctx.Err() != nil {
+			return streamErr(d)
+		}
 		return ctx.Err()
+	case <-d.writerDone:
+		return streamErr(d)
 	case <-d.ctx.Done():
-		return d.Err()
+		return streamErr(d)
 	}
+	// Accepted: the writer reports the frame's own result before it stops, and
+	// writerDone covers a request that raced the writer's shutdown. Waiting
+	// here therefore always terminates.
 	select {
 	case err := <-req.done:
-		if err == nil {
-			return nil
-		}
-		if ctx.Err() != nil {
+		return d.writeResult(ctx, err)
+	case <-ctx.Done():
+		if d.ctx.Err() == nil {
+			// The write deadline canceled the frame write.
 			return ctx.Err()
 		}
-		if d.Err() != nil {
-			return d.Err()
+	case <-d.writerDone:
+		// The writer stopped; a frame that was in flight settled before
+		// writerDone closed and a request that raced the shutdown has no
+		// result.
+		select {
+		case err := <-req.done:
+			return d.writeResult(ctx, err)
+		default:
+			return streamErr(d)
 		}
-		return err
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-d.ctx.Done():
+	}
+	// The dispatch ended and canceled the write context; the writer still
+	// settles the in-flight frame before it closes writerDone.
+	select {
+	case err := <-req.done:
+		return d.writeResult(ctx, err)
+	case <-d.writerDone:
+		select {
+		case err := <-req.done:
+			return d.writeResult(ctx, err)
+		default:
+			return streamErr(d)
+		}
+	}
+}
+
+// writeResult maps a settled frame write to the caller's error. A successful
+// write wins over a concurrently canceled context: the frame is on the wire.
+func (d *Dispatch) writeResult(ctx context.Context, err error) error {
+	if err == nil {
+		return nil
+	}
+	if d.Err() != nil {
+		// The session ended (the write context is its child, so the cancel is
+		// explained by the dispatch), and the dispatch reason is the real one.
 		return d.Err()
 	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return err
 }
 
 // Stream returns the SSH-facing net.Conn. It is the only consumer of binary

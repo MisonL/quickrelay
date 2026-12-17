@@ -438,7 +438,10 @@ func TestHandshakeAbortedByDeadline(t *testing.T) {
 
 // TestHandshakeProtocolErrorStaysFailure makes sure the end detection does
 // not swallow a real handshake failure: a peer that never sends an SSH
-// version line keeps the diagnostic while its stream stays open.
+// version line keeps the diagnostic instead of being reported as a normal
+// session end. The bytes are delivered — they are what the host fails on — so
+// the write must report success even though the host's own teardown follows
+// immediately.
 func TestHandshakeProtocolErrorStaysFailure(t *testing.T) {
 	rig := newSecureRig(t)
 	// The server reads the client's version line first; more than the RFC's
