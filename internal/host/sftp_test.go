@@ -219,6 +219,63 @@ func TestSFTPFileTransfersAreAudited(t *testing.T) {
 	}
 }
 
+// TestSFTPLargePullIsAuditedAsCompleted covers the pkg/sftp client's
+// concurrent pre-reads: for files larger than maxPacket (32 KiB) the client
+// keeps issuing reads past EOF, and those probe reads return (0, io.EOF).
+// They move no data and must not stretch the transfer's tracked range, or a
+// complete pull closes as "failed" with "传输未完成".
+func TestSFTPLargePullIsAuditedAsCompleted(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX path assertions; Windows covered on a real machine")
+	}
+	rig := newSecureRig(t)
+	client := dialSFTP(t, rig)
+	root := t.TempDir()
+
+	content := make([]byte, 256<<10)
+	x := uint32(0x9e3779b9)
+	for i := range content {
+		x = x*1664525 + 1013904223
+		content[i] = byte(x >> 24)
+	}
+	remotePath := filepath.Join(root, "large-source.bin")
+	if err := os.WriteFile(remotePath, content, 0o644); err != nil {
+		t.Fatalf("write source: %v", err)
+	}
+
+	pulledPath := filepath.Join(root, "large-pulled.bin")
+	if err := agent.Pull(client, remotePath, pulledPath); err != nil {
+		t.Fatalf("Pull: %v", err)
+	}
+	back, err := os.ReadFile(pulledPath)
+	if err != nil {
+		t.Fatalf("read pulled file: %v", err)
+	}
+	if !bytes.Equal(back, content) {
+		t.Fatalf("pulled content mismatch: got %d bytes, want %d", len(back), len(content))
+	}
+
+	waitFileAudit(t, rig.audit, 1, 1, 0)
+	_, results := rig.audit.fileTransferRecords()
+	if len(results) != 1 {
+		t.Fatalf("file results = %+v", results)
+	}
+	result := results[0]
+	if result.Dir != "pull" || result.Status != "completed" {
+		t.Fatalf("large pull result = dir %q status %q skipped %q, want pull/completed", result.Dir, result.Status, result.SHA256Skipped)
+	}
+	if result.Bytes != int64(len(content)) {
+		t.Fatalf("large pull bytes = %d, want %d", result.Bytes, len(content))
+	}
+	sum := sha256.Sum256(content)
+	if wantSHA := hex.EncodeToString(sum[:]); result.SHA256 != wantSHA {
+		t.Fatalf("large pull sha256 = %q, want %q", result.SHA256, wantSHA)
+	}
+	if result.SHA256Skipped != "" {
+		t.Fatalf("large pull sha256_skipped = %q, want empty", result.SHA256Skipped)
+	}
+}
+
 func TestSFTPTransferRefusedWhenStartAuditFails(t *testing.T) {
 	rig := newSecureRig(t)
 	client := dialSFTP(t, rig)
@@ -752,6 +809,80 @@ func TestTransferShortWriteStillFails(t *testing.T) {
 	}
 	if got := auditor.finished[0]; got.Status != "failed" {
 		t.Fatalf("short write status = %q, want failed", got.Status)
+	}
+}
+
+// TestTransferZeroByteReadPastEOFStillCompletes covers the probe reads that
+// pkg/sftp's concurrent WriteTo issues past EOF: the server sees ReadAt
+// return (0, io.EOF) at an offset beyond the file. That probe moves no data
+// and must not extend the tracked range; the fully read file still closes as
+// completed with only the bytes actually read.
+func TestTransferZeroByteReadPastEOFStillCompletes(t *testing.T) {
+	local := filepath.Join(t.TempDir(), "probe.bin")
+	content := make([]byte, 100)
+	for i := range content {
+		content[i] = byte(i)
+	}
+	if err := os.WriteFile(local, content, 0o644); err != nil {
+		t.Fatalf("write file: %v", err)
+	}
+	f, err := os.Open(local)
+	if err != nil {
+		t.Fatalf("open file: %v", err)
+	}
+	auditor := &stubAuditor{}
+	tr := newFileTransfer(context.Background(), auditor, "pull", true, filepath.ToSlash(local), local, 1, nil, f)
+	if n, err := tr.ReadAt(make([]byte, len(content)), 0); n != len(content) || err != nil {
+		t.Fatalf("ReadAt full = %d, %v, want %d, nil", n, err, len(content))
+	}
+	if n, err := tr.ReadAt(make([]byte, 16), 200); n != 0 || !errors.Is(err, io.EOF) {
+		t.Fatalf("ReadAt past EOF = %d, %v, want 0, io.EOF", n, err)
+	}
+	if err := tr.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if len(auditor.finished) != 1 {
+		t.Fatalf("finished records = %+v", auditor.finished)
+	}
+	got := auditor.finished[0]
+	if got.Status != "completed" || got.Bytes != int64(len(content)) {
+		t.Fatalf("probe read result = status %q bytes %d skipped %q, want completed with %d bytes", got.Status, got.Bytes, got.SHA256Skipped, len(content))
+	}
+	sum := sha256.Sum256(content)
+	if got.SHA256 != hex.EncodeToString(sum[:]) || got.SHA256Skipped != "" {
+		t.Fatalf("probe read checksum = %q skipped = %q", got.SHA256, got.SHA256Skipped)
+	}
+}
+
+// TestTransferZeroByteWritePastEOFDoesNotStretchRange mirrors the read case
+// for the write path: a zero-length write at an offset beyond the file moves
+// no data and must not extend the tracked range or count bytes.
+func TestTransferZeroByteWritePastEOFDoesNotStretchRange(t *testing.T) {
+	local := filepath.Join(t.TempDir(), "zero-write.bin")
+	if err := os.WriteFile(local, make([]byte, 100), 0o644); err != nil {
+		t.Fatalf("write file: %v", err)
+	}
+	f, err := os.OpenFile(local, os.O_WRONLY, 0o644)
+	if err != nil {
+		t.Fatalf("open file: %v", err)
+	}
+	auditor := &stubAuditor{}
+	tr := newFileTransfer(context.Background(), auditor, "push", true, filepath.ToSlash(local), local, 1, f, nil)
+	if n, err := tr.WriteAt(make([]byte, 100), 0); n != 100 || err != nil {
+		t.Fatalf("WriteAt full = %d, %v, want 100, nil", n, err)
+	}
+	if n, err := tr.WriteAt([]byte{}, 200); n != 0 || err != nil {
+		t.Fatalf("WriteAt past EOF = %d, %v, want 0, nil", n, err)
+	}
+	if err := tr.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if len(auditor.finished) != 1 {
+		t.Fatalf("finished records = %+v", auditor.finished)
+	}
+	got := auditor.finished[0]
+	if got.Status != "completed" || got.Bytes != 100 {
+		t.Fatalf("zero write result = status %q bytes %d skipped %q, want completed with 100 bytes", got.Status, got.Bytes, got.SHA256Skipped)
 	}
 }
 

@@ -249,8 +249,10 @@ func newFileTransfer(ctx context.Context, audit FileAuditor, dir string, verifyS
 
 func (t *fileTransfer) ReadAt(p []byte, off int64) (int, error) {
 	n, err := t.rd.ReadAt(p, off)
-	t.bytes.Add(int64(n))
-	t.observeEnd(off + int64(n))
+	if n > 0 {
+		t.bytes.Add(int64(n))
+		t.observeEnd(off + int64(n))
+	}
 	if err != nil && !errors.Is(err, io.EOF) {
 		t.failed.Store(true)
 	}
@@ -259,17 +261,22 @@ func (t *fileTransfer) ReadAt(p []byte, off int64) (int, error) {
 
 func (t *fileTransfer) WriteAt(p []byte, off int64) (int, error) {
 	n, err := t.wr.WriteAt(p, off)
-	t.bytes.Add(int64(n))
-	t.observeEnd(off + int64(n))
+	if n > 0 {
+		t.bytes.Add(int64(n))
+		t.observeEnd(off + int64(n))
+	}
 	if err != nil {
 		t.failed.Store(true)
 	}
 	return n, err
 }
 
-// observeEnd tracks the highest offset touched. A resumed or sparse transfer
-// can write a file of size N with fewer than N cumulative bytes, so the
-// completeness check compares the file size against this end, not the total.
+// observeEnd tracks the highest offset that moved data. A resumed or sparse
+// transfer can write a file of size N with fewer than N cumulative bytes, so
+// the completeness check compares the file size against this end, not the
+// total. Only positive-length I/O is recorded: a zero-byte read or write
+// (such as pkg/sftp's concurrent pre-reads probing past EOF) moved nothing
+// and must not stretch the tracked range.
 func (t *fileTransfer) observeEnd(end int64) {
 	for cur := t.maxEnd.Load(); end > cur; cur = t.maxEnd.Load() {
 		if t.maxEnd.CompareAndSwap(cur, end) {
