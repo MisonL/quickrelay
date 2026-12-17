@@ -479,7 +479,16 @@ func TestAgentWithoutHostRejected(t *testing.T) {
 	rig := newTestRig(t)
 	host, reg := rig.registerHost(t, wsHostPubkey)
 	token := rig.approve(t, reg)
-	host.close() // host gone: session closes immediately
+	host.close() // host gone: the relay closes the session once it observes the drop
+
+	// host.close() only tears down the client side of the socket. The relay
+	// observes the host's departure asynchronously (its read loop wakes up and
+	// closes the session), so connecting an agent right after host.close()
+	// races that observation: while the session still looks alive the relay
+	// admits the agent. Wait for the observable state — the session recorded
+	// as closed — before connecting, so the rejection below is deterministic
+	// instead of a race against the relay's read loop.
+	waitSessionClosed(t, rig.store, reg.SessionID, 0)
 
 	agent := dialWS(t, wsURL(rig.srv, "/ws/agent"))
 	defer agent.close()
@@ -495,6 +504,56 @@ func TestAgentWithoutHostRejected(t *testing.T) {
 	got, _ := rig.store.Get(reg.SessionID)
 	if got.State != StateClosed {
 		t.Fatalf("session state = %q, want closed", got.State)
+	}
+}
+
+// TestAgentRacingHostDepartureIsTornDown pins the product behaviour of the
+// window TestAgentWithoutHostRejected no longer races: an agent that arrives
+// while the relay has not yet observed the host's departure may be admitted,
+// but it is never left connected — the relay tears the session down as soon
+// as it sees the host is gone, and the agent gets a close frame.
+//
+// The test tolerates either order (rejected outright, or admitted and then
+// torn down) because which one happens depends on how quickly the relay's
+// read loop wakes up. What it pins is the outcome that matters: the agent
+// always ends up closed and the session always ends closed.
+func TestAgentRacingHostDepartureIsTornDown(t *testing.T) {
+	rig := newTestRig(t)
+	host, reg := rig.registerHost(t, wsHostPubkey)
+	token := rig.approve(t, reg)
+	host.close()
+
+	agent := dialWS(t, wsURL(rig.srv, "/ws/agent"))
+	defer agent.close()
+	writeJSON(t, agent.fc, proto.FrameAgentHello, map[string]string{"token": token, "pubkey": wsAgentPubkey})
+
+	// Read control frames until the close arrives. The agent may see "ready"
+	// first when it won the race against the relay's read loop.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Until(deadline))
+		f, err := agent.dispatch.ReadControl(ctx)
+		cancel()
+		if err != nil {
+			t.Fatalf("agent was left without a close frame: %v", err)
+		}
+		if f.Type == proto.FrameClose {
+			break
+		}
+		if f.Type != proto.FrameReady {
+			t.Fatalf("agent got %q, want ready or close", f.Type)
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("agent was not closed after the host departed")
+		}
+	}
+
+	// The close frame and the session record are published by different
+	// goroutines, so wait for the record instead of asserting on it right
+	// after the frame arrives.
+	sess := waitSessionClosed(t, rig.store, reg.SessionID, 0)
+	if sess.CloseReason == "" {
+		t.Fatal("closed session carries no close reason")
 	}
 }
 
