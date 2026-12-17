@@ -223,56 +223,68 @@ func TestSFTPFileTransfersAreAudited(t *testing.T) {
 // concurrent pre-reads: for files larger than maxPacket (32 KiB) the client
 // keeps issuing reads past EOF, and those probe reads return (0, io.EOF).
 // They move no data and must not stretch the transfer's tracked range, or a
-// complete pull closes as "failed" with "传输未完成".
+// complete pull closes as "failed" with "传输未完成". The sizes cover both an
+// exact maxPacket multiple and a final partial chunk, whose ReadAt returns
+// (n > 0, io.EOF).
 func TestSFTPLargePullIsAuditedAsCompleted(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("POSIX path assertions; Windows covered on a real machine")
+	cases := []struct {
+		name string
+		size int
+	}{
+		{name: "maxPacket multiple", size: 256 << 10},
+		{name: "partial final chunk", size: 100000},
 	}
-	rig := newSecureRig(t)
-	client := dialSFTP(t, rig)
-	root := t.TempDir()
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rig := newSecureRig(t)
+			client := dialSFTP(t, rig)
+			root := t.TempDir()
 
-	content := make([]byte, 256<<10)
-	x := uint32(0x9e3779b9)
-	for i := range content {
-		x = x*1664525 + 1013904223
-		content[i] = byte(x >> 24)
-	}
-	remotePath := filepath.Join(root, "large-source.bin")
-	if err := os.WriteFile(remotePath, content, 0o644); err != nil {
-		t.Fatalf("write source: %v", err)
-	}
+			content := make([]byte, tc.size)
+			x := uint32(0x9e3779b9)
+			for i := range content {
+				x = x*1664525 + 1013904223
+				content[i] = byte(x >> 24)
+			}
+			localSrc := filepath.Join(root, "large-source.bin")
+			if err := os.WriteFile(localSrc, content, 0o644); err != nil {
+				t.Fatalf("write source: %v", err)
+			}
+			// The SFTP path is POSIX-style on every platform: "/C:/..." on Windows.
+			remotePath := realPath(localSrc)
 
-	pulledPath := filepath.Join(root, "large-pulled.bin")
-	if err := agent.Pull(client, remotePath, pulledPath); err != nil {
-		t.Fatalf("Pull: %v", err)
-	}
-	back, err := os.ReadFile(pulledPath)
-	if err != nil {
-		t.Fatalf("read pulled file: %v", err)
-	}
-	if !bytes.Equal(back, content) {
-		t.Fatalf("pulled content mismatch: got %d bytes, want %d", len(back), len(content))
-	}
+			pulledPath := filepath.Join(root, "large-pulled.bin")
+			if err := agent.Pull(client, remotePath, pulledPath); err != nil {
+				t.Fatalf("Pull: %v", err)
+			}
+			back, err := os.ReadFile(pulledPath)
+			if err != nil {
+				t.Fatalf("read pulled file: %v", err)
+			}
+			if !bytes.Equal(back, content) {
+				t.Fatalf("pulled content mismatch: got %d bytes, want %d", len(back), len(content))
+			}
 
-	waitFileAudit(t, rig.audit, 1, 1, 0)
-	_, results := rig.audit.fileTransferRecords()
-	if len(results) != 1 {
-		t.Fatalf("file results = %+v", results)
-	}
-	result := results[0]
-	if result.Dir != "pull" || result.Status != "completed" {
-		t.Fatalf("large pull result = dir %q status %q skipped %q, want pull/completed", result.Dir, result.Status, result.SHA256Skipped)
-	}
-	if result.Bytes != int64(len(content)) {
-		t.Fatalf("large pull bytes = %d, want %d", result.Bytes, len(content))
-	}
-	sum := sha256.Sum256(content)
-	if wantSHA := hex.EncodeToString(sum[:]); result.SHA256 != wantSHA {
-		t.Fatalf("large pull sha256 = %q, want %q", result.SHA256, wantSHA)
-	}
-	if result.SHA256Skipped != "" {
-		t.Fatalf("large pull sha256_skipped = %q, want empty", result.SHA256Skipped)
+			waitFileAudit(t, rig.audit, 1, 1, 0)
+			_, results := rig.audit.fileTransferRecords()
+			if len(results) != 1 {
+				t.Fatalf("file results = %+v", results)
+			}
+			result := results[0]
+			if result.Dir != "pull" || result.Status != "completed" {
+				t.Fatalf("large pull result = dir %q status %q skipped %q, want pull/completed", result.Dir, result.Status, result.SHA256Skipped)
+			}
+			if result.Bytes != int64(len(content)) {
+				t.Fatalf("large pull bytes = %d, want %d", result.Bytes, len(content))
+			}
+			sum := sha256.Sum256(content)
+			if wantSHA := hex.EncodeToString(sum[:]); result.SHA256 != wantSHA {
+				t.Fatalf("large pull sha256 = %q, want %q", result.SHA256, wantSHA)
+			}
+			if result.SHA256Skipped != "" {
+				t.Fatalf("large pull sha256_skipped = %q, want empty", result.SHA256Skipped)
+			}
+		})
 	}
 }
 
