@@ -1532,6 +1532,40 @@ func TestFileAuditKeepsSeparateIDSpace(t *testing.T) {
 	}
 }
 
+// TestFileAuditReasonReachesSinkUntouched pins that a failed file result's
+// reason reaches the audit sink byte for byte. The relay persists the raw
+// frame, and auditPayload's Reason field exists only to keep a future
+// decode-and-re-encode from silently dropping the field; this test goes red
+// if that ever stops holding for reason.
+func TestFileAuditReasonReachesSinkUntouched(t *testing.T) {
+	rig := newTestRig(t)
+	host, reg := rig.registerHost(t, wsHostPubkey)
+	defer host.close()
+	token := rig.approve(t, reg)
+	agent, _ := rig.connectAgent(t, token)
+	defer agent.close()
+	_ = readFrame(t, host)
+
+	want := "open /C:/srv/missing.bin: no such file or directory"
+	writeJSON(t, host.fc, proto.FrameCmd, auditPayload{Kind: auditKindFile, Phase: "start", ID: 8, Dir: "pull", Path: "/srv/missing.bin"})
+	_ = readAck(t, host)
+	writeJSON(t, host.fc, proto.FrameCmd, auditPayload{
+		Kind: auditKindFile, Phase: "result", ID: 8, Dir: "pull", Path: "/srv/missing.bin",
+		Status: "failed", Reason: want,
+	})
+	_ = readAck(t, host)
+
+	if _, results := rig.audit.fileCounts(); results != 1 {
+		t.Fatalf("file audit results = %d, want 1", results)
+	}
+	rig.audit.mu.Lock()
+	fileResult := rig.audit.fileResults[0]
+	rig.audit.mu.Unlock()
+	if fileResult.Status != "failed" || fileResult.Reason != want {
+		t.Fatalf("file result payload = %+v, want failed with reason %q", fileResult, want)
+	}
+}
+
 func TestFileAuditUnknownOnDisconnectKeepsKind(t *testing.T) {
 	rig := newTestRig(t)
 	host, reg := rig.registerHost(t, wsHostPubkey)

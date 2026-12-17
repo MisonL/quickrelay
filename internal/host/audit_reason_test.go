@@ -109,3 +109,21 @@ func TestAuditReasonIgnoresIdenticalPathPair(t *testing.T) {
 		t.Fatalf("reason = %q, want the error text unchanged", got)
 	}
 }
+
+// TestAuditReasonFoldsFormatCharacters pins that format characters (bidi
+// overrides, zero-width joiners) are folded like control characters: they
+// survive HTML escaping, so one left in the record would make the console
+// display a line that differs from what the audit file holds. Folding turns
+// each run of them into one space, the same way a newline or tab is folded.
+func TestAuditReasonFoldsFormatCharacters(t *testing.T) {
+	// U+202E RIGHT-TO-LEFT OVERRIDE wrapped around visible text, plus a
+	// U+200D ZERO WIDTH JOINER.
+	got := auditReason(errors.New("open ‮evil‍file.txt: no such file"))
+	if got != "open evil file.txt: no such file" {
+		t.Fatalf("reason = %q, want format characters folded to spaces", got)
+	}
+	// A reason made only of format characters carries nothing to record.
+	if got := auditReason(errors.New("‮‍")); got != "" {
+		t.Fatalf("reason for a format-only error = %q, want empty", got)
+	}
+}

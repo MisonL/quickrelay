@@ -60,8 +60,10 @@ type CmdRecord struct {
 
 // FileRecord is one audited file transfer as exposed to the audit view. Dir
 // is "push" (upload) or "pull" (download); Status is "completed", "failed"
-// or "unknown" when the session ended before the result was reported. Reason
-// holds the one-line failure text of a failed or unknown record.
+// or "unknown". An unknown record has two causes, and Reason tells them
+// apart: a session that dropped before the result arrived leaves no reason,
+// while a record the relay settled on restart carries "relay-restart". A
+// failed record's Reason is the one-line failure text.
 type FileRecord struct {
 	SessionID     string
 	ID            uint64

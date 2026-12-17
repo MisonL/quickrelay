@@ -44,6 +44,15 @@ func auditReason(err error, pairs ...auditPathPair) string {
 // replaceNativePaths rewrites the native paths in text to their SFTP form.
 // Longer paths are replaced first, so a path that is a prefix of another one
 // cannot corrupt the longer match.
+//
+// The replacement is a plain whole-string substitution, so it relies on two
+// things the caller must guarantee: text is a filesystem error message (the
+// path shows up in the error's own path field, not as unrelated prose), and
+// every pair is one of the exact paths the audited operation touched. Under
+// those conditions a stray occurrence of the native path is still the same
+// path and rewriting it is what the audit wants. Reusing this on free-form
+// text would rewrite every matching substring, so a caller that has no such
+// guarantee must narrow the text to the error's path field first.
 func replaceNativePaths(text string, pairs []auditPathPair) string {
 	usable := make([]auditPathPair, 0, len(pairs))
 	for _, p := range pairs {
@@ -62,12 +71,19 @@ func replaceNativePaths(text string, pairs []auditPathPair) string {
 // control characters becomes one space and both ends are trimmed. Text that
 // holds nothing but whitespace and control characters cleans down to an empty
 // string, which is not recorded.
+//
+// Format characters (unicode.Cf) are folded too, not just the control
+// characters (unicode.Cc). A bidi override or a zero-width joiner survives
+// HTML escaping unchanged, so one left in the record would make the console
+// render the line in an order that differs from what the audit file holds.
+// Folding them at write time keeps the two identical; the exact path stays
+// in the record's own path field either way.
 func cleanAuditReason(text string) string {
 	var b strings.Builder
 	b.Grow(len(text))
 	space := false
 	for _, r := range text {
-		if unicode.IsSpace(r) || unicode.IsControl(r) {
+		if unicode.IsSpace(r) || unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
 			space = true
 			continue
 		}

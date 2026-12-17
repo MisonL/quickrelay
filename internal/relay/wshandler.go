@@ -379,8 +379,13 @@ const (
 )
 
 // auditPayload is one host audit report. Command frames carry text/exit;
-// file frames carry dir/path/bytes/sha256/status. A frame without a kind is a
-// command for backward compatibility.
+// file frames carry dir/path/bytes/sha256/status/reason. A frame without a
+// kind is a command for backward compatibility.
+//
+// The relay persists the raw frame bytes instead of re-encoding this struct,
+// so a field this struct does not name still reaches the audit file. Keep the
+// struct in step with the frame anyway: if persistence ever decodes and
+// re-encodes, any field missing here would be dropped without a trace.
 type auditPayload struct {
 	Kind          string `json:"kind,omitempty"`
 	Phase         string `json:"phase"`
@@ -394,6 +399,7 @@ type auditPayload struct {
 	SHA256        string `json:"sha256,omitempty"`
 	SHA256Skipped string `json:"sha256_skipped,omitempty"`
 	Status        string `json:"status,omitempty"`
+	Reason        string `json:"reason,omitempty"`
 }
 
 // pendingKey identifies an in-flight audit record within a session.
