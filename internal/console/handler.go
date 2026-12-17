@@ -60,7 +60,8 @@ type CmdRecord struct {
 
 // FileRecord is one audited file transfer as exposed to the audit view. Dir
 // is "push" (upload) or "pull" (download); Status is "completed", "failed"
-// or "unknown" when the session ended before the result was reported.
+// or "unknown" when the session ended before the result was reported. Reason
+// holds the one-line failure text of a failed or unknown record.
 type FileRecord struct {
 	SessionID     string
 	ID            uint64
@@ -72,6 +73,7 @@ type FileRecord struct {
 	SHA256        string
 	SHA256Skipped string
 	Status        string
+	Reason        string
 	At            string
 }
 
@@ -150,6 +152,25 @@ func (f FileRecord) StatusLabel() string {
 	default:
 		return f.Status
 	}
+}
+
+// fileReasonLabels translates the relay's own settlement reasons; a
+// filesystem failure reason is shown as it was recorded.
+var fileReasonLabels = map[string]string{
+	"relay-restart": "服务端重启结算",
+}
+
+// ReasonLabel renders the failure reason of a file record. A record without
+// one (a completed transfer, or a host that does not report a reason) shows
+// a dash like the other empty columns.
+func (f FileRecord) ReasonLabel() string {
+	if f.Reason == "" {
+		return "-"
+	}
+	if label, ok := fileReasonLabels[f.Reason]; ok {
+		return label + "（" + f.Reason + "）"
+	}
+	return f.Reason
 }
 
 // StatusLabel translates the command outcome for the audit page.

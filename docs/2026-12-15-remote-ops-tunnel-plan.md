@@ -268,7 +268,7 @@
 5. **文件传输审计的实现补充**（2026-12-16，81.4 局域网实测发现 push/pull 无审计记录后补齐；Task 8/10 相关契约同步扩展）：
    - 冻结计划的审计契约只覆盖 shell 命令，实际 SFTP 子系统此前用 `sftp.NewServer` 裸跑，push/pull 完全无记录。现改用 `sftp.NewRequestServer` + `Handlers`，`FileGet`（pull）/`FilePut`（push）以与命令相同的两阶段语义审计：start（方向、远端路径）落盘确认后才返回文件句柄（传输数据前背压），result 携带字节数、sha256 与状态；start 落盘失败拒绝本次传输并进入既有「审计不可用暂停」；result 落盘失败时数据已经传完，本次报错、结果未确认（会话结束时补 unknown），后续传输与命令暂停。断线中断不伪造结果、由 relay 在会话关闭时补记 `unknown`。
    - **`sftp.NewLocalFileSystem` 在 pkg/sftp v1.13.6 不存在**（计划草稿的实现提示有误）：本地文件系统的四个 handler 在 `internal/host/sftp.go` 按库内置 server 的语义自行实现（打开标志、Setstat/Rename/Mkdir/Symlink、List/Stat/Lstat/Readlink/RealPath），不新增依赖。Setstat 按内置 server 的顺序处理 size → permissions → acmodtime → uid/gid，首个失败即返回其错误；`Open` 的读写句柄通过 `OpenFileWriter` 保留原 server 能力。
-   - 文件帧与控制帧共用 `FrameCmd`，用 `kind:"command"` / `kind:"file"` 区分；ack 带同一 `kind`，两族各自使用独立的 id 空间（文件 id 由 host 会话内自增，避免与 agent REPL 的命令 id 混淆）。审计 JSONL 新增 `file-start` / `file-result` 两类记录，控制台审计页按会话展示文件传输表格（时间、方向、远端路径、字节、sha256 前 16 位、状态）。
+   - 文件帧与控制帧共用 `FrameCmd`，用 `kind:"command"` / `kind:"file"` 区分；ack 带同一 `kind`，两族各自使用独立的 id 空间（文件 id 由 host 会话内自增，避免与 agent REPL 的命令 id 混淆）。审计 JSONL 新增 `file-start` / `file-result` 两类记录，控制台审计页按会话展示文件传输表格（时间、方向、远端路径、字节、sha256 前 16 位、状态、失败原因）；`file-result` 的 `reason` 字段自 2026-12-17 起携带失败原因（见第 12 条）。
    - 已知边界：SFTP 的 `FileList`（list/stat/readlink）、`Mkdir` 与 `Setstat` 的非 Size 属性（chmod/chown/时间）不审计，审计不能证明没有枚举目录。破坏性 `FileCmd` 已由 2026-12-16 追加备案（第 9 条）纳入。传播路径只记远端路径，不记文件内容与 agent 本地路径；stat/sha256 使用映射后的本地路径，审计字段保持 SFTP 远端路径（Windows `/C:/...` 与 `C:\...` 都能正确收尾）。
    - 结束时的内容 sha256 在句柄关闭时流式计算；超过 256 MiB 记 `sha256_skipped` 与原因，避免审计收尾阻塞在大文件重读上。pkg/sftp 客户端的 `Create()` 走读写句柄，按创建/截断标志记为 `push`；其他随机读写句柄记 `rw`，字节数为双向 I/O 量、不做文件大小对账。
    - agent REPL `quit`/`exit` 以及输入 EOF（例如 stdin 管道关闭）都会在退出前发送 `bye` 控制帧，relay 据此把关闭原因记为 `agent-quit`；没有 `bye` 的异常断线仍记 `agent-lost`。
@@ -281,7 +281,7 @@
 
 8. **SFTP request-server 的路径语义边界**（2026-12-16 评审 r2，架构限制，不改实现）：`Fstat`/`Fsetstat` 由请求携带路径而不是句柄，若客户端在打开句柄后 `rename` 了该文件，后续 `Fstat`/`Fsetstat` 可能作用到同路径的新文件；`FileList` 分页（offset 翻页）每次重读整个目录再切片，大目录翻页是 O(n²)，未做句柄级快照缓存。两者只影响非审计路径的元数据操作，不影响 put/get 的审计记录。
 
-9. **破坏性 FileCmd 纳入审计**（2026-12-16 评审后主人拍板）：`Remove`、`Rmdir`、`Rename`/`PosixRename`、带 Size 的 `Setstat`（截断）、`Symlink`、`Link` 复用 `kind:"file"` 两阶段通道审计：start 的 `dir` 记操作标签（remove/rmdir/rename/truncate/symlink/link）、`path` 记远端路径、`target` 记改名/链接目标；start 未确认不执行文件系统变更，result 记 `completed`/`failed`（不落底层错误原文），result 未确认时操作已发生、本次报错并进入既有暂停语义。文件操作与 put/get 共用会话内自增 id，断线在 start 与 result 之间由会话关闭清扫补 `unknown`。控制台方向列显示「删除/删除目录/改名/截断/符号链接/硬链接」，改名与链接显示 `path → target`，无字节与 sha 的记录显示「-」。`FileList`、`Mkdir` 与非 Size 的 Setstat 维持不审计：审计不能证明没有枚举目录，mkdir/chmod 等非破坏性操作不记。
+9. **破坏性 FileCmd 纳入审计**（2026-12-16 评审后主人拍板）：`Remove`、`Rmdir`、`Rename`/`PosixRename`、带 Size 的 `Setstat`（截断）、`Symlink`、`Link` 复用 `kind:"file"` 两阶段通道审计：start 的 `dir` 记操作标签（remove/rmdir/rename/truncate/symlink/link）、`path` 记远端路径、`target` 记改名/链接目标；start 未确认不执行文件系统变更，result 记 `completed`/`failed`（`failed` 自 2026-12-17 起带一行清洗后的 `reason`，见第 12 条），result 未确认时操作已发生、本次报错并进入既有暂停语义。文件操作与 put/get 共用会话内自增 id，断线在 start 与 result 之间由会话关闭清扫补 `unknown`。控制台方向列显示「删除/删除目录/改名/截断/符号链接/硬链接」，改名与链接显示 `path → target`，无字节与 sha 的记录显示「-」。`FileList`、`Mkdir` 与非 Size 的 Setstat 维持不审计：审计不能证明没有枚举目录，mkdir/chmod 等非破坏性操作不记。
 
 10. **评审 r3 登记的已知边界**（2026-12-16，均不改行为）：
    - 会话关闭路径的审计写入是同步 fsync；运行期关闭仍是异步订阅回调，但停机路径会在关审计文件前等待 teardown 订阅者完成：drain 槽位在会话标记 closed 的同一次加锁内预占，因此卡在同步 OnSessionEvent（关闭记录 fsync）的 Close 也会被等待；`WaitCloseSubscribers` 封口后不会再异步启动新订阅者，封口后的关闭同步执行订阅者，不会丢弃。只有进程被强杀或崩溃、走不到停机路径时，最后一条 unknown 才可能留到下次启动以 `relay-restart` 结算（自愈）。
@@ -299,5 +299,12 @@
     - `-Command -` 逐行执行，多行块（`if (...) { ... }`）与 here-string 会被静默丢弃。改为每条命令把 UTF-8 原文 base64 成纯 ASCII 单行，在 PowerShell 侧解码为 `[scriptblock]::Create` 后点源执行（变量/函数/当前目录跨命令保持）；每条包装语句都是完整单行，解析错误与 `throw` 由 try/catch 转 `Write-Error`，退出码规则不变。
     - 预热行只保留 `[Console]::OutputEncoding=[System.Text.Encoding]::UTF8`（输出编码与原生子进程继承的控制台代码页）；fresh 一次性执行用 `powershell.exe -NoLogo -NoProfile -NonInteractive -Command <script>`，脚本最前加同一输出编码语句。
     - 已知取舍（错误「所在位置」指向含 base64 的包装行、持久命令 `exit N` 结束整个 PowerShell 进程且后续命令在新进程执行）见 README「已知限制」与 `docs/deploy-lan.md` 第 9 节。
+
+
+12. **文件失败原因进入审计**（2026-12-17，81.205 真机验收发现「拉取不存在的远端文件」只记 `status:"failed"`、没有任何原因）：
+    - host 的 `FinishFile` / `FinishFileCmd` 增加 `reason` 参数，`auditFrame` 增加 `reason` 字段（`omitempty`）；`internal/host/sftp.go` 在三条失败路径上传入操作错误——句柄打开失败（`open` 错误）、传输收尾失败（关闭错误或 `os.Stat` 错误，短传记「传输未完成」）、破坏性 `FileCmd` 执行失败（`Remove`/`Rmdir`/`Rename`/`Symlink`/`Link`/截断的错误）。成功路径传空串，旧 host 不发该字段，relay 原样透传载荷、console 缺字段按空原因处理，记录仍然有效。
+    - 原因文本按 `internal/host/audit_reason.go` 清洗：只取错误本身（不含操作员命令原文），换行/制表符与其他控制字符折叠成单个空格并保持单行、两端去空白，超过 200 字节按 UTF-8 字符边界截断并加「…（已截断）」标记；错误里的原生路径改写回审计记录的远端路径拼法，保持「只记远端路径」的既有边界。
+    - console 的 `RecordFileResult` 解析可选 `reason` 并写入 JSONL 的 `reason` 字段；重放幂等与冲突判定同样比较 `reason`（同 id、同结果、不同原因记 `file-result-conflict` 并报错）。审计页新增「原因」列，`failed` 与 `unknown` 行显示原因（`relay-restart` 显示为「服务端重启结算（relay-restart）」），由 `html/template` 转义，错误文本不会被当标记。
+    - 命令（exec）的失败原因**不进**审计：命令失败由退出码表达，把 stderr 写进审计会带出用户输入与可能的敏感信息，保持原口径。
 
 本备案为冻结计划的正式组成部分，实现以备案后语义为准。

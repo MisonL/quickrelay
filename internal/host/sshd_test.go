@@ -44,6 +44,9 @@ type testAuditSink struct {
 	fileStarts   []auditFrame
 	fileResults  []auditFrame
 	fileUnknowns []uint64
+	// fileResultRaw keeps the wire payloads so a test can assert on the JSON
+	// field names instead of only on this package's own struct tags.
+	fileResultRaw []json.RawMessage
 }
 
 func (s *testAuditSink) RecordCommandStart(_ string, payload json.RawMessage) error {
@@ -129,6 +132,7 @@ func (s *testAuditSink) RecordFileResult(_ string, payload json.RawMessage) erro
 		return err
 	}
 	s.fileResults = append(s.fileResults, f)
+	s.fileResultRaw = append(s.fileResultRaw, append(json.RawMessage(nil), payload...))
 	return nil
 }
 
@@ -149,6 +153,14 @@ func (s *testAuditSink) fileTransferRecords() (starts, results []auditFrame) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return append([]auditFrame(nil), s.fileStarts...), append([]auditFrame(nil), s.fileResults...)
+}
+
+// fileResultPayloads returns the raw file-result payloads as they arrived on
+// the wire, so a test can assert on the JSON field names themselves.
+func (s *testAuditSink) fileResultPayloads() []json.RawMessage {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]json.RawMessage(nil), s.fileResultRaw...)
 }
 
 func (s *testAuditSink) unknownFileIDs() []uint64 {

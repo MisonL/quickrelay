@@ -289,6 +289,7 @@ func (a *AuditLog) apply(line auditLine) {
 		rec.SHA256 = line.SHA256
 		rec.SHA256Skipped = line.SHA256Skipped
 		rec.Status = line.Status
+		rec.Reason = line.Reason
 		if rec.Status == "" {
 			rec.Status = "completed"
 		}
@@ -457,6 +458,9 @@ func (a *AuditLog) RecordFileResult(sessionID string, payload json.RawMessage) e
 		SHA256        string `json:"sha256"`
 		SHA256Skipped string `json:"sha256_skipped"`
 		Status        string `json:"status"`
+		// Reason is absent from a completed result and from an older host that
+		// does not report one, so it must not make the payload malformed.
+		Reason string `json:"reason"`
 	}
 	if err := json.Unmarshal(payload, &rec); err != nil {
 		return fmt.Errorf("console: malformed file-result payload: %w", err)
@@ -464,7 +468,7 @@ func (a *AuditLog) RecordFileResult(sessionID string, payload json.RawMessage) e
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if existing := a.transfers[sessionID][rec.ID]; existing != nil && existing.Status != "running" {
-		if existing.Bytes == rec.Bytes && existing.SHA256 == rec.SHA256 && existing.SHA256Skipped == rec.SHA256Skipped && existing.Status == rec.Status && existing.Target == rec.Target {
+		if existing.Bytes == rec.Bytes && existing.SHA256 == rec.SHA256 && existing.SHA256Skipped == rec.SHA256Skipped && existing.Status == rec.Status && existing.Target == rec.Target && existing.Reason == rec.Reason {
 			return a.appendLine(auditLine{Kind: "console", SessionID: sessionID, Event: "file-result-replay"}, false)
 		}
 		if err := a.appendLine(auditLine{Kind: "console", SessionID: sessionID, Event: "file-result-conflict"}, false); err != nil {
@@ -482,6 +486,7 @@ func (a *AuditLog) RecordFileResult(sessionID string, payload json.RawMessage) e
 		SHA256:        rec.SHA256,
 		SHA256Skipped: rec.SHA256Skipped,
 		Status:        rec.Status,
+		Reason:        rec.Reason,
 	}
 	// Only content moves carry a byte count; destructive commands do not.
 	if transferDir(rec.Dir) {

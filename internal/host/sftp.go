@@ -92,10 +92,12 @@ func (h *auditedFileCmder) Filecmd(r *sftp.Request) error {
 
 	execErr := h.fs.Filecmd(r)
 	status := "completed"
+	reason := ""
 	if execErr != nil {
 		status = "failed"
+		reason = auditReason(execErr, fileCmdPathPairs(path, target)...)
 	}
-	if !h.audit.FinishFileCmd(h.ctx, id, op, path, target, status) {
+	if !h.audit.FinishFileCmd(h.ctx, id, op, path, target, status, reason) {
 		// The operation already ran; the result is just not confirmed. Say so
 		// without echoing the underlying error or any local path.
 		return fmt.Errorf("%w（%s）", errFileCmdAuditResult, op)
@@ -139,6 +141,16 @@ func fileCmdAuditPaths(r *sftp.Request, op string) (path, target string) {
 	default:
 		return r.Filepath, ""
 	}
+}
+
+// fileCmdPathPairs maps the audited SFTP paths back to their native form, so
+// a failure reason can name the path the way the audit records it.
+func fileCmdPathPairs(path, target string) []auditPathPair {
+	pairs := []auditPathPair{{native: localPath(path), sftp: path}}
+	if target != "" {
+		pairs = append(pairs, auditPathPair{native: localPath(target), sftp: target})
+	}
+	return pairs
 }
 
 // transferHandler is the shared audit plumbing for FileGet/FilePut.
@@ -207,7 +219,8 @@ func (h *transferHandler) begin(dir string, verifySize bool, r *sftp.Request, op
 	}
 	wr, rd, openErr := open()
 	if openErr != nil {
-		if !h.audit.FinishFile(h.ctx, id, dir, r.Filepath, 0, "", "", "failed") {
+		reason := auditReason(openErr, auditPathPair{native: localPath(r.Filepath), sftp: r.Filepath})
+		if !h.audit.FinishFile(h.ctx, id, dir, r.Filepath, 0, "", "", "failed", reason) {
 			return nil, fmt.Errorf("%w（%v）", errFileAuditResult, openErr)
 		}
 		return nil, openErr
@@ -316,25 +329,32 @@ func (t *fileTransfer) finish() error {
 	bytes := t.bytes.Load()
 	status := "completed"
 	sha, skipped := "", ""
+	reason := ""
 	info, statErr := os.Stat(t.local)
 	switch {
 	case closeErr != nil || t.failed.Load():
 		status = "failed"
 		skipped = "传输未完成"
+		reason = "传输未完成"
+		if closeErr != nil {
+			reason = auditReason(closeErr, auditPathPair{native: t.local, sftp: t.remote})
+		}
 	case statErr != nil:
 		status = "failed"
 		skipped = "无法读取文件"
+		reason = auditReason(statErr, auditPathPair{native: t.local, sftp: t.remote})
 	case t.verifySize && info.Size() != t.maxEnd.Load():
 		// A short read/write (for example a local I/O error on the agent
 		// side that still closed the handle) must not look like success.
 		status = "failed"
 		skipped = "传输未完成"
+		reason = "传输未完成"
 	case info.Size() > MaxHashedFileSize:
 		skipped = "超过 256 MiB"
 	default:
 		sha, skipped = hashFileContent(t.local)
 	}
-	if !t.audit.FinishFile(t.ctx, t.id, t.dir, t.remote, bytes, sha, skipped, status) {
+	if !t.audit.FinishFile(t.ctx, t.id, t.dir, t.remote, bytes, sha, skipped, status, reason) {
 		return errFileAuditResult
 	}
 	return nil

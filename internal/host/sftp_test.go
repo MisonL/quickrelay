@@ -15,6 +15,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode"
 
 	"github.com/coder/websocket"
 	"github.com/pkg/sftp"
@@ -411,6 +412,11 @@ func TestSFTPAbortedPullIsRecordedAsFailed(t *testing.T) {
 	if result.SHA256 != "" || result.SHA256Skipped != "传输未完成" {
 		t.Fatalf("partial pull checksum = %q skipped = %q", result.SHA256, result.SHA256Skipped)
 	}
+	// The short transfer is the reason the record failed; the console shows it
+	// next to the status.
+	if result.Reason != "传输未完成" {
+		t.Fatalf("partial pull reason = %q, want 传输未完成", result.Reason)
+	}
 }
 
 type stubAuditor struct {
@@ -427,10 +433,10 @@ func (s *stubAuditor) BeginFile(context.Context, string, string) (uint64, error)
 	return 7, nil
 }
 
-func (s *stubAuditor) FinishFile(_ context.Context, id uint64, dir, path string, bytes int64, sha, skipped, status string) bool {
+func (s *stubAuditor) FinishFile(_ context.Context, id uint64, dir, path string, bytes int64, sha, skipped, status, reason string) bool {
 	s.finished = append(s.finished, auditFrame{
 		Kind: auditKindFile, Phase: "result", ID: id, Dir: dir, Path: path,
-		Bytes: bytes, SHA256: sha, SHA256Skipped: skipped, Status: status,
+		Bytes: bytes, SHA256: sha, SHA256Skipped: skipped, Status: status, Reason: reason,
 	})
 	return !s.failFinish
 }
@@ -445,9 +451,9 @@ func (s *stubAuditor) BeginFileCmd(_ context.Context, op, path, target string) (
 	return 9, nil
 }
 
-func (s *stubAuditor) FinishFileCmd(_ context.Context, id uint64, op, path, target, status string) bool {
+func (s *stubAuditor) FinishFileCmd(_ context.Context, id uint64, op, path, target, status, reason string) bool {
 	s.finished = append(s.finished, auditFrame{
-		Kind: auditKindFile, Phase: "result", ID: id, Dir: op, Path: path, Target: target, Status: status,
+		Kind: auditKindFile, Phase: "result", ID: id, Dir: op, Path: path, Target: target, Status: status, Reason: reason,
 	})
 	return !s.failFinish
 }
@@ -1281,5 +1287,137 @@ func TestSFTPPosixRenameIsAudited(t *testing.T) {
 	}
 	if _, err := os.Stat(dst); err != nil {
 		t.Fatalf("PosixRename target missing: %v", err)
+	}
+}
+
+// assertSingleLineReason checks a recorded failure reason is a usable one-line
+// diagnostic: no control characters, within the length bound, naming the path in
+// the spelling the audit records rather than the host's own.
+func assertSingleLineReason(t *testing.T, reason, sftpPath string) {
+	t.Helper()
+	for _, r := range reason {
+		if unicode.IsControl(r) {
+			t.Fatalf("reason %q carries control character %q", reason, r)
+		}
+	}
+	if len(reason) > maxAuditReasonBytes {
+		t.Fatalf("reason length = %d bytes, want <= %d", len(reason), maxAuditReasonBytes)
+	}
+	if !strings.Contains(reason, filepath.Base(sftpPath)) {
+		t.Fatalf("reason = %q, want it to name %q", reason, sftpPath)
+	}
+	if native := localPath(sftpPath); native != sftpPath && strings.Contains(reason, native) {
+		t.Fatalf("reason = %q, want the SFTP path instead of the native spelling %q", reason, native)
+	}
+}
+
+// TestSFTPOpenFailureRecordsReason covers the acceptance finding that a failed
+// transfer was audited as "failed" with nothing to say why. The reason has to
+// reach the relay on the wire, under the field name the console parses: the
+// payload is passed through unparsed, so a field that only exists in this
+// package's struct would be dropped in silence.
+func TestSFTPOpenFailureRecordsReason(t *testing.T) {
+	rig := newSecureRig(t)
+	client := dialSFTP(t, rig)
+	// The SFTP path is POSIX-style on every platform: "/C:/..." on Windows.
+	missing := realPath(filepath.Join(t.TempDir(), "no-such-file.bin"))
+
+	if _, err := client.Open(missing); err == nil {
+		t.Fatal("opening a missing remote file succeeded")
+	}
+	waitFileAudit(t, rig.audit, 1, 1, 0)
+	_, results := rig.audit.fileTransferRecords()
+	if len(results) != 1 {
+		t.Fatalf("results = %+v, want one", results)
+	}
+	result := results[0]
+	if result.Status != "failed" {
+		t.Fatalf("status = %q, want failed", result.Status)
+	}
+	if result.Reason == "" {
+		t.Fatal("failed open recorded no reason")
+	}
+	assertSingleLineReason(t, result.Reason, missing)
+
+	payloads := rig.audit.fileResultPayloads()
+	if len(payloads) != 1 {
+		t.Fatalf("raw file-result payloads = %d, want 1", len(payloads))
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(payloads[0], &fields); err != nil {
+		t.Fatalf("decode file-result payload: %v", err)
+	}
+	rawReason, ok := fields["reason"]
+	if !ok {
+		t.Fatalf("payload %s has no reason field", payloads[0])
+	}
+	var wireReason string
+	if err := json.Unmarshal(rawReason, &wireReason); err != nil {
+		t.Fatalf("reason is not a JSON string: %s", rawReason)
+	}
+	if wireReason != result.Reason {
+		t.Fatalf("wire reason = %q, decoded reason = %q", wireReason, result.Reason)
+	}
+}
+
+// TestSFTPFileCommandFailureRecordsReason covers the destructive-command path:
+// a failed remove must record why it failed.
+func TestSFTPFileCommandFailureRecordsReason(t *testing.T) {
+	rig := newSecureRig(t)
+	client := dialSFTP(t, rig)
+	missing := realPath(filepath.Join(t.TempDir(), "gone.txt"))
+
+	if err := client.Remove(missing); err == nil {
+		t.Fatal("Remove of a missing path succeeded")
+	}
+	waitFileAudit(t, rig.audit, 1, 1, 0)
+	_, results := rig.audit.fileTransferRecords()
+	// pkg/sftp's Client.Remove falls back to Rmdir, so one remove attempt can
+	// arrive as two requests. Every failed one must carry a reason.
+	failed := 0
+	for _, result := range results {
+		if result.Status != "failed" {
+			continue
+		}
+		failed++
+		if result.Reason == "" {
+			t.Fatalf("failed %s command recorded no reason: %+v", result.Dir, result)
+		}
+		assertSingleLineReason(t, result.Reason, missing)
+	}
+	if failed == 0 {
+		t.Fatalf("results = %+v, want at least one failed record", results)
+	}
+}
+
+// TestSFTPCompletedRecordsNoReason pins the success path: a completed transfer
+// or file command records no reason, so an old and a new host read the same.
+func TestSFTPCompletedRecordsNoReason(t *testing.T) {
+	rig := newSecureRig(t)
+	client := dialSFTP(t, rig)
+	root := t.TempDir()
+	src := filepath.Join(root, "src.txt")
+	if err := os.WriteFile(src, []byte("payload"), 0o644); err != nil {
+		t.Fatalf("write source: %v", err)
+	}
+	remote := realPath(filepath.Join(root, "pushed.txt"))
+	if err := agent.Push(client, src, remote); err != nil {
+		t.Fatalf("Push: %v", err)
+	}
+	if err := client.Remove(remote); err != nil {
+		t.Fatalf("Remove: %v", err)
+	}
+	waitFileAudit(t, rig.audit, 2, 2, 0)
+	_, results := rig.audit.fileTransferRecords()
+	if len(results) < 2 {
+		t.Fatalf("results = %+v, want at least two", results)
+	}
+	for _, result := range results {
+		if result.Status != "completed" {
+			continue
+		}
+		if result.Reason != "" {
+			t.Fatalf("completed %s result recorded reason %q, want none", result.Dir, result.Reason)
+		}
 	}
 }

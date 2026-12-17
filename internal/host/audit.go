@@ -24,6 +24,7 @@ const (
 // auditFrame is the control-frame payload for the two-phase audit. Commands
 // carry text/exit fields; file transfers carry direction, remote path, byte
 // count and checksum. Neither carries file content or an agent-local path.
+// A failed file record carries the one-line reason of the failure.
 type auditFrame struct {
 	Kind          string `json:"kind,omitempty"`
 	Phase         string `json:"phase"`
@@ -38,6 +39,7 @@ type auditFrame struct {
 	SHA256        string `json:"sha256,omitempty"`
 	SHA256Skipped string `json:"sha256_skipped,omitempty"`
 	Status        string `json:"status,omitempty"`
+	Reason        string `json:"reason,omitempty"`
 }
 
 // FileAuditor records the two-phase audit of SFTP transfers. BeginFile
@@ -46,13 +48,16 @@ type auditFrame struct {
 // (or surface it as failed) and pauses the session audit gate.
 type FileAuditor interface {
 	BeginFile(ctx context.Context, dir, path string) (uint64, error)
-	FinishFile(ctx context.Context, id uint64, dir, path string, bytes int64, sha256sum, shaSkipped, status string) bool
+	// FinishFile reports the outcome of one transfer. reason carries the
+	// one-line failure text and is empty for a completed transfer.
+	FinishFile(ctx context.Context, id uint64, dir, path string, bytes int64, sha256sum, shaSkipped, status, reason string) bool
 	// BeginFileCmd records a destructive FileCmd (remove/rmdir/rename/
 	// truncate/symlink/link) and returns once the start is durable. The
 	// operation must not touch the filesystem before this returns nil.
 	BeginFileCmd(ctx context.Context, op, path, target string) (uint64, error)
-	// FinishFileCmd records the FileCmd outcome (completed/failed).
-	FinishFileCmd(ctx context.Context, id uint64, op, path, target, status string) bool
+	// FinishFileCmd records the FileCmd outcome (completed/failed). reason
+	// carries the one-line failure text and is empty for a completed command.
+	FinishFileCmd(ctx context.Context, id uint64, op, path, target, status, reason string) bool
 	// AbandonFile releases the local per-session slot of a transfer that ended
 	// without a result. The relay marks it unknown when the session closes;
 	// this writes nothing.
@@ -540,7 +545,7 @@ func (g *auditGate) BeginFileCmd(ctx context.Context, op, path, target string) (
 
 // FinishFileCmd audits one destructive FileCmd outcome. It carries no byte
 // count or checksum because these operations do not move file content.
-func (g *auditGate) FinishFileCmd(ctx context.Context, id uint64, op, path, target, status string) bool {
+func (g *auditGate) FinishFileCmd(ctx context.Context, id uint64, op, path, target, status, reason string) bool {
 	payload, _ := json.Marshal(auditFrame{
 		Kind:   auditKindFile,
 		Phase:  "result",
@@ -549,6 +554,7 @@ func (g *auditGate) FinishFileCmd(ctx context.Context, id uint64, op, path, targ
 		Path:   path,
 		Target: target,
 		Status: status,
+		Reason: reason,
 	})
 	return g.resultKind(ctx, auditKindFile, id, payload)
 }
@@ -608,7 +614,7 @@ func (g *auditGate) releaseTransferSlot() {
 // FinishFile records a file transfer result and waits for the relay ack. A
 // false return means the result is not durable: the transfer must report an
 // error and the gate stays paused.
-func (g *auditGate) FinishFile(ctx context.Context, id uint64, dir, path string, bytes int64, sha256sum, shaSkipped, status string) bool {
+func (g *auditGate) FinishFile(ctx context.Context, id uint64, dir, path string, bytes int64, sha256sum, shaSkipped, status, reason string) bool {
 	payload, _ := json.Marshal(auditFrame{
 		Kind:          auditKindFile,
 		Phase:         "result",
@@ -619,6 +625,7 @@ func (g *auditGate) FinishFile(ctx context.Context, id uint64, dir, path string,
 		SHA256:        sha256sum,
 		SHA256Skipped: shaSkipped,
 		Status:        status,
+		Reason:        reason,
 	})
 	return g.resultKindAfterRelease(ctx, auditKindFile, id, payload, g.releaseTransferSlot)
 }

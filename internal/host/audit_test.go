@@ -474,7 +474,7 @@ func TestAuditFileGateWaitsForAck(t *testing.T) {
 
 	finished := make(chan bool, 1)
 	go func() {
-		finished <- gate.FinishFile(context.Background(), res.id, "push", "/srv/data.bin", 42, "abc123", "", "completed")
+		finished <- gate.FinishFile(context.Background(), res.id, "push", "/srv/data.bin", 42, "abc123", "", "completed", "")
 	}()
 	deadline = time.Now().Add(time.Second)
 	for len(fc.snapshot()) < 2 && time.Now().Before(deadline) {
@@ -517,7 +517,7 @@ func TestAuditFileGateNoAckPausesTransfersAndCommands(t *testing.T) {
 	if gate.begin(context.Background(), 1, "echo blocked") {
 		t.Fatal("paused gate admitted a command")
 	}
-	if gate.FinishFile(context.Background(), 1, "pull", "/srv/blocked", 0, "", "", "completed") {
+	if gate.FinishFile(context.Background(), 1, "pull", "/srv/blocked", 0, "", "", "completed", "") {
 		t.Fatal("FinishFile succeeded without an ack")
 	}
 	if !gate.hardPaused {
@@ -981,7 +981,7 @@ func TestAuditFileAckIsNotReleasedByCommandAck(t *testing.T) {
 
 	finished := make(chan bool, 1)
 	go func() {
-		finished <- gate.FinishFile(context.Background(), 1, "push", "/srv/x", 3, "", "", "completed")
+		finished <- gate.FinishFile(context.Background(), 1, "push", "/srv/x", 3, "", "", "completed", "")
 	}()
 	deadline := time.Now().Add(time.Second)
 	for len(fc.snapshot()) == 0 && time.Now().Before(deadline) {
@@ -1232,7 +1232,7 @@ func TestFinishFileReleasesSlotAfterResultRegistered(t *testing.T) {
 	gate.mu.Lock()
 	finished := make(chan bool, 1)
 	go func() {
-		finished <- gate.FinishFile(ctx, out.id, "push", "/tmp/a", 0, "", "", "completed")
+		finished <- gate.FinishFile(ctx, out.id, "push", "/tmp/a", 0, "", "", "completed", "")
 	}()
 	time.Sleep(100 * time.Millisecond)
 	if gate.acquireTransferSlot() {
