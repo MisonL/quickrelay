@@ -9,6 +9,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"strings"
 
 	"github.com/pkg/sftp"
 )
@@ -19,6 +20,16 @@ var ErrTargetExists = errors.New("agent: target exists")
 // TransferOptions tunes push/pull overwrite behaviour.
 type TransferOptions struct {
 	Force bool
+}
+
+// remoteParentDir returns the remote directory a file at remote would live
+// in, for callers that create it before an upload. The remote path may be a
+// Windows-native form (C:\a\b\file or a UNC path) when the agent runs on
+// Windows, so backslashes are normalised to forward slashes before path.Dir
+// is applied; path.Dir would otherwise return "." and the parent directory
+// would never be created.
+func remoteParentDir(remote string) string {
+	return path.Dir(strings.ReplaceAll(remote, `\`, "/"))
 }
 
 // Push uploads local to remote, refusing to overwrite unless Force is set.
@@ -41,7 +52,7 @@ func PushWithOptions(p *sftp.Client, local, remote string, opts TransferOptions)
 			return fmt.Errorf("agent: stat %s: %w", remote, err)
 		}
 	}
-	if dir := path.Dir(remote); dir != "." && dir != "/" {
+	if dir := remoteParentDir(remote); dir != "." && dir != "/" {
 		if err := p.MkdirAll(dir); err != nil {
 			return fmt.Errorf("agent: create remote directory %s: %w", dir, err)
 		}
