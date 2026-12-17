@@ -23,10 +23,16 @@ type TransferOptions struct {
 }
 
 // MkdirAll splits on '/', so native drive paths need a leading '/' to avoid
-// recursing into a bare volume. A "//" prefix is kept because that is the
-// canonical SFTP form of a Windows UNC share (\\server\share); on a POSIX host
-// "//x" and "/x" are the same path, so "//" paths get the same parent they had
-// before UNC support. Backslashes in other paths are ordinary filename bytes.
+// recursing into a bare volume. A "//" prefix is ambiguous: on a Windows host
+// it is the canonical SFTP form of a UNC share (\\server\share), while on a
+// POSIX host "//x" and "/x" name the same path. The "//" form is kept and the
+// parent is taken below the leading slashes, so "//a/b/file" yields "//a/b"
+// and "//a/b" yields "//a": on POSIX MkdirAll creates /a and /a/b much like
+// path.Dir did before UNC support, and on Windows the host Stats the share
+// before creating anything below it. The two readings only disagree for a
+// bare share root ("//server/share" as the target itself), which is a
+// directory on either host and is refused by the Stat guard in Push before
+// MkdirAll runs. Backslashes in other paths are ordinary filename bytes.
 func remoteParentDir(remote string) string {
 	if len(remote) == 2 && remote[1] == ':' && isASCIIAlpha(remote[0]) {
 		return "/"
@@ -42,12 +48,18 @@ func remoteParentDir(remote string) string {
 	if isUNCPath(remote) {
 		norm := strings.ReplaceAll(remote, `\`, "/")
 		parts := strings.Split(path.Clean(strings.TrimRight(norm[2:], "/")), "/")
-		// Fewer than server/share/file: there is no directory below the
-		// share to name.
-		if len(parts) < 3 {
+		switch len(parts) {
+		case 1:
+			// "//a": the parent is the root, nothing to create.
 			return "//"
+		case 2:
+			// "//a/b": on POSIX the parent is the directory /a, kept in the
+			// "//" form; on Windows this is a share root and MkdirAll Stats
+			// it first, so an existing share is a no-op.
+			return "//" + parts[0]
+		default:
+			return "//" + strings.Join(parts[:len(parts)-1], "/")
 		}
-		return "//" + strings.Join(parts[:len(parts)-1], "/")
 	}
 	return path.Dir(remote)
 }
@@ -68,7 +80,7 @@ func isUNCPath(p string) bool {
 // create: "." and the two roots "/" and "//". Everything else goes to
 // MkdirAll, which Stats the target first and returns nil when it already
 // exists, so an existing UNC share root (//server/share) is a no-op there and
-// a POSIX "//x" path is created exactly as "/x" was before UNC support.
+// a POSIX "//a/b" parent is created in its "//a" form.
 func isRootOrCurrentDir(dir string) bool {
 	return dir == "." || dir == "/" || dir == "//"
 }

@@ -29,8 +29,14 @@ func TestRemoteParentDir(t *testing.T) {
 		{"native UNC", `\\srv\share\file.txt`, "//srv/share"},
 		{"slash UNC", "//srv/share/file.txt", "//srv/share"},
 		{"nested UNC", `\\srv\share\dir\file.txt`, "//srv/share/dir"},
-		{"UNC share", `\\srv\share`, "//"},
-		{"UNC share trailing", `\\srv\share\`, "//"},
+		// A two-segment "//a/b" is the share root on Windows but a plain
+		// directory on POSIX; the parent is //a either way (MkdirAll Stats
+		// first, so an existing share is a no-op).
+		{"UNC share", `\\srv\share`, "//srv"},
+		{"UNC share trailing", `\\srv\share\`, "//srv"},
+		{"slash UNC share", "//srv/share", "//srv"},
+		{"POSIX two-segment double slash", "//a/b", "//a"},
+		{"POSIX bare double slash", "//a", "//"},
 		{"POSIX", "/srv/file", "/srv"},
 		{"bare name", "file", "."},
 		{"drive relative", "C:file", "."},
@@ -83,6 +89,10 @@ func TestPushSFTPRequestPaths(t *testing.T) {
 		// root: its parent must be created, as path.Dir did before the fix.
 		{"POSIX double slash", "//var/newdir/file", "/var/newdir/file", "/", []string{"/var"}, []string{"//var/newdir"}},
 		{"POSIX double slash nested", "//var/newdir/sub/file", "/var/newdir/sub/file", "/", []string{"/var"}, []string{"//var/newdir", "//var/newdir/sub"}},
+		// Two-segment "//a/b": parent //a is created like path.Dir("/a") did;
+		// bare "//a" has the root as parent and sends no Mkdir.
+		{"POSIX two-segment double slash", "//a/b", "/a/b", "/", nil, []string{"//a"}},
+		{"POSIX bare double slash", "//a", "/a", "/", nil, nil},
 		{"POSIX", "/srv/a/b/file", "/srv/a/b/file", "/", nil, []string{"/srv", "/srv/a", "/srv/a/b"}},
 		{"POSIX backslash", `/tmp/a\b/file`, `/tmp/a\b/file`, "/", nil, []string{"/tmp", `/tmp/a\b`}},
 		{"POSIX backslash ending", `/tmp/a\`, `/tmp/a\`, "/", nil, []string{"/tmp"}},
@@ -140,6 +150,35 @@ func TestPushExistingUNCRootNeedsNoMkdir(t *testing.T) {
 	}
 	if got := fs.contents("//srv/share/file.txt"); !bytes.Equal(got, []byte("payload\n")) {
 		t.Fatalf("uploaded content = %q, want payload", got)
+	}
+}
+
+// A bare share root as the push target is a directory on the host; the
+// Stat-based overwrite guard refuses it before MkdirAll sees "//srv".
+func TestPushUNCShareRootTargetRefusedBeforeMkdir(t *testing.T) {
+	client, _, wire := newTransferTestClient(t, "//srv/share")
+	err := Push(client, transferTestSource(t), `\\srv\share`)
+	if !errors.Is(err, ErrTargetExists) {
+		t.Fatalf("Push error = %v, want ErrTargetExists", err)
+	}
+	for _, r := range wire.snapshot() {
+		if r.kind == 14 || r.kind == 3 {
+			t.Fatalf("Mkdir/Create sent for a share-root target: %+v", r)
+		}
+	}
+
+	// With Force the Stat guard is skipped and MkdirAll("//srv") runs; the
+	// fixture refuses to create a UNC server name, so the push fails clearly
+	// instead of creating a directory.
+	client2, _, wire2 := newTransferTestClient(t, "//srv/share")
+	err = PushWithOptions(client2, transferTestSource(t), `\\srv\share`, TransferOptions{Force: true})
+	if err == nil || !strings.Contains(err.Error(), "create remote directory //srv") {
+		t.Fatalf("forced Push error = %v, want MkdirAll failure naming //srv", err)
+	}
+	for _, r := range wire2.snapshot() {
+		if r.kind == 3 {
+			t.Fatalf("Create sent for a share-root target: %+v", r)
+		}
 	}
 }
 
