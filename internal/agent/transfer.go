@@ -22,14 +22,56 @@ type TransferOptions struct {
 	Force bool
 }
 
-// remoteParentDir returns the remote directory a file at remote would live
-// in, for callers that create it before an upload. The remote path may be a
-// Windows-native form (C:\a\b\file or a UNC path) when the agent runs on
-// Windows, so backslashes are normalised to forward slashes before path.Dir
-// is applied; path.Dir would otherwise return "." and the parent directory
-// would never be created.
+// MkdirAll splits on '/', so native drive paths need a leading '/' to avoid
+// recursing into a bare volume. UNC parents must retain their double slash;
+// backslashes in other paths are ordinary POSIX filename characters.
 func remoteParentDir(remote string) string {
-	return path.Dir(strings.ReplaceAll(remote, `\`, "/"))
+	if len(remote) == 2 && remote[1] == ':' && isASCIIAlpha(remote[0]) {
+		return "/"
+	}
+	if isWindowsDriveAbs(remote) {
+		norm := "/" + strings.TrimRight(strings.ReplaceAll(remote, `\`, "/"), "/")
+		dir := path.Dir(norm)
+		if dir == "/" || dir == norm[:3] {
+			return "/"
+		}
+		return dir
+	}
+	if isUNCPath(remote) {
+		norm := strings.ReplaceAll(remote, `\`, "/")
+		parts := strings.Split(path.Clean(strings.TrimRight(norm[2:], "/")), "/")
+		if len(parts) < 3 {
+			return "//"
+		}
+		return "//" + strings.Join(parts[:len(parts)-1], "/")
+	}
+	return path.Dir(remote)
+}
+
+func isASCIIAlpha(c byte) bool {
+	return c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z'
+}
+
+func isWindowsDriveAbs(p string) bool {
+	return len(p) >= 3 && isASCIIAlpha(p[0]) && p[1] == ':' && (p[2] == '\\' || p[2] == '/')
+}
+
+func isUNCPath(p string) bool {
+	return strings.HasPrefix(p, `\\`) || strings.HasPrefix(p, "//")
+}
+
+func isRootOrCurrentDir(dir string) bool {
+	if dir == "." || dir == "/" || dir == "//" {
+		return true
+	}
+	// A UNC server/share is an existing filesystem root, not a directory
+	// MkdirAll should try to create.
+	return strings.HasPrefix(dir, "//") && strings.Count(dir[2:], "/") <= 1
+}
+
+func remoteTargetIsDir(remote string) bool {
+	return strings.HasSuffix(remote, "/") ||
+		(strings.HasSuffix(remote, `\`) && (isWindowsDriveAbs(remote) || isUNCPath(remote)))
 }
 
 // Push uploads local to remote, refusing to overwrite unless Force is set.
@@ -45,6 +87,9 @@ func PushWithOptions(p *sftp.Client, local, remote string, opts TransferOptions)
 	}
 	defer src.Close()
 
+	if remoteTargetIsDir(remote) {
+		return fmt.Errorf("agent: remote path %s names a directory; push needs a file path", remote)
+	}
 	if !opts.Force {
 		if _, err := p.Stat(remote); err == nil {
 			return fmt.Errorf("%w: %s exists (use --force to overwrite)", ErrTargetExists, remote)
@@ -52,7 +97,7 @@ func PushWithOptions(p *sftp.Client, local, remote string, opts TransferOptions)
 			return fmt.Errorf("agent: stat %s: %w", remote, err)
 		}
 	}
-	if dir := remoteParentDir(remote); dir != "." && dir != "/" {
+	if dir := remoteParentDir(remote); !isRootOrCurrentDir(dir) {
 		if err := p.MkdirAll(dir); err != nil {
 			return fmt.Errorf("agent: create remote directory %s: %w", dir, err)
 		}
