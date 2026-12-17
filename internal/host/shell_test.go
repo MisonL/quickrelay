@@ -45,6 +45,13 @@ type shellResult struct {
 
 func runShellCommand(t *testing.T, sh *persistentShell, uuid string, seq uint64, command string) shellResult {
 	t.Helper()
+	return runShellCommandWithin(t, sh, uuid, seq, command, 5*time.Second)
+}
+
+// runShellCommandWithin is runShellCommand with a caller-chosen timeout, for
+// shells whose cold start is slower than a POSIX shell (powershell.exe).
+func runShellCommandWithin(t *testing.T, sh *persistentShell, uuid string, seq uint64, command string, timeout time.Duration) shellResult {
+	t.Helper()
 	if _, err := io.WriteString(sh.stdin, wrapShellCommand(command, uuid, seq)+"\n"); err != nil {
 		t.Fatalf("write command: %v", err)
 	}
@@ -77,7 +84,7 @@ func runShellCommand(t *testing.T, sh *persistentShell, uuid string, seq uint64,
 			t.Fatalf("read shell output: %v (output %q)", res.err, res.output)
 		}
 		return shellResult{output: res.output, exit: res.exit}
-	case <-time.After(5 * time.Second):
+	case <-time.After(timeout):
 		t.Fatalf("timed out waiting for sentinel of command %q", command)
 	}
 	return shellResult{}

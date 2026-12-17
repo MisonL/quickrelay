@@ -307,6 +307,13 @@ sudo ss -ltnp | grep ':18080'         # 换成实际 --port；示例用 18080
   stderr 只在命令执行期间归当前命令，空闲期到达会被丢弃。
   后台任务建议用 `--fresh`（连接级 `agent connect --fresh` 或 JSON 请求
   `"fresh":true`）或把输出重定向到文件。
+- Windows 持久 PowerShell 中命令以 `exit N` 结束时，会结束整个 PowerShell 进程；
+  host 以该进程的退出码（即 N）作为这条命令的退出码，后续命令在新的 PowerShell
+  进程里执行（之前进程中的变量、函数与当前目录不保留），与改前的 `-Command -`
+  行为一致。
+- Windows 包装行出错（语法错误、`throw`）时，PS 5.1 报错信息里的「所在位置」会指向
+  host 的包装行（那一行是 base64，可能回显在错误文本里）；错误仍返回给发起该命令的
+  运维端，不写 host 日志。
 - host 在 Ubuntu 上以 root 运行；没有 UAC，也没有二次提权提示。POSIX 上非 root 启动
   host 时通过 `sudo` 重启自身，不提供 doas/pkexec 兜底；没有 `sudo` 的环境会报「无法
   启动提权程序 sudo」，请直接以 root 运行 host。Windows 上双击

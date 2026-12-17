@@ -11,9 +11,14 @@ import (
 )
 
 // startPersistentShell runs one long-lived Administrator PowerShell. The
-// console is switched to UTF-8 before any command output is read.
+// console output is switched to UTF-8 before any command runs, and
+// -NonInteractive keeps Windows PowerShell 5.1 from driving stdin through its
+// interactive line reader: with a piped stdin that reader fails on every read
+// and adds $Error records, turning every cmdlet success into exit 1. The
+// reader also decodes stdin with the console code page, so commands travel as
+// ASCII base64 lines (psWrapCommand) instead of raw UTF-8 text.
 func startPersistentShell() (*persistentShell, error) {
-	cmd := exec.Command("powershell.exe", "-NoLogo", "-NoProfile", "-Command", "-")
+	cmd := psCommand("-")
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, fmt.Errorf("host: shell stdin: %w", err)
@@ -29,7 +34,7 @@ func startPersistentShell() (*persistentShell, error) {
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("host: start powershell: %w", err)
 	}
-	if _, err := io.WriteString(stdin, "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8\n"); err != nil {
+	if _, err := io.WriteString(stdin, psUTF8ConsolePreamble); err != nil {
 		killProcessTree(cmd)
 		return nil, fmt.Errorf("host: powershell utf8 preamble: %w", err)
 	}
@@ -46,7 +51,7 @@ func startPersistentShell() (*persistentShell, error) {
 // shell sentinel: a native command's $LASTEXITCODE, otherwise $? mapped to
 // 0/1.
 func freshExecCmd(command string) *exec.Cmd {
-	return exec.Command("powershell.exe", "-NoLogo", "-NoProfile", "-Command", psFreshScript(command))
+	return psCommand(psFreshScript(command))
 }
 
 // wrapShellCommand appends the host-owned sentinel line with $LASTEXITCODE;

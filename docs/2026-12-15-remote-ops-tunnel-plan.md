@@ -166,7 +166,7 @@
 - Consumes: Task 6（host key、agent pubkey、桥接流）。
 - Produces:
   - `sshd.Serve(...)`：`x/crypto/ssh` server，host key = 启动时内存 ed25519（已随 hello 绑定 session）；**只接受 publickey 认证且仅授权服务端转来的那把 agent 公钥**。
-  - 命令边界：shell 通道**双向 JSON 行**——请求 `{id, cmd, fresh?}`，响应 `{id, done, stdout_tail, stderr_tail, exit}`（`exit` 缺省=进行中/未知）；PowerShell 进程 `powershell.exe -NoLogo -NoProfile -Command -`（stdin 循环，先发 UTF-8 编码预热行），POSIX `$SHELL -i`/`sh -i`；**哨兵由 host 单方实现**（PS: 回显 `__QR_<uuid>__` 并读至哨兵；POSIX 同型）；**退出码口径（多语句脚本）**：原生命令报 `$LASTEXITCODE`；脚本内 cmdlet 错误以**执行前后错误集合差量**判定（`$Error` 计数比对，避免旧错误残留误判）——**混合优先级：原生命令非 0 → 透传该值；原生命令为 0 但错误集合差量非空 → 非 0；**JSON 编解码错误响应为 `{id, error}` 不杀进程。
+  - 命令边界：shell 通道**双向 JSON 行**——请求 `{id, cmd, fresh?}`，响应 `{id, done, stdout_tail, stderr_tail, exit}`（`exit` 缺省=进行中/未知）；PowerShell 进程 `powershell.exe -NoLogo -NoProfile -NonInteractive -Command -`（持久 shell：stdin 循环，先发 `[Console]::OutputEncoding=[System.Text.Encoding]::UTF8` 预热行，之后每条命令把 UTF-8 原文 base64 成纯 ASCII 单行、在 PowerShell 侧解码为 `[scriptblock]::Create` 后点源执行；`--fresh` 一次性执行用 `powershell.exe -NoLogo -NoProfile -NonInteractive -Command <script>`，脚本最前加同一输出编码语句；偏差见文末备案第 11 条），POSIX `$SHELL -i`/`sh -i`；**哨兵由 host 单方实现**（PS: 回显 `__QR_<uuid>__` 并读至哨兵；POSIX 同型）；**退出码口径（多语句脚本）**：原生命令报 `$LASTEXITCODE`；脚本内 cmdlet 错误以**执行前后错误集合差量**判定（`$Error` 计数比对，避免旧错误残留误判）——**混合优先级：原生命令非 0 → 透传该值；原生命令为 0 但错误集合差量非空 → 非 0；**JSON 编解码错误响应为 `{id, error}` 不杀进程。
   - `audit.go`：**两阶段**——执行前发 `cmd{phase:start, id, text}` 控制帧，**等待服务端 ack 帧才执行**（ack 超时/失败 → 暂停接受新命令，UI/日志可见「审计通道不可用」）；完成后发 `cmd{phase:result, id, exit}`，**等待 result 落盘 ack（`ack{id,phase:result}`）后才接受下一条命令**（失败回 `cmd-error` → 同样暂停）；**背压契约：前一条结果未持久化确认，下一条命令不执行**；该等待有界（最多 `--audit-timeout`，默认 10s，会话结束立即返回），超时只拒绝本次操作、不暂停会话；准入等待与 start ack 两段各约 `--audit-timeout`，控制帧写入本身另有 10s 上限，理论最坏约 2×`--audit-timeout` + 10s（默认约 30s）；**审计记录以 (session, id, phase) 标识且命令身份绑定请求内容**：同 id 不同请求内容 → 服务端拒绝（host 收错误帧不执行），相同请求重试 → 幂等返回已有状态，新执行用新 id（REPL 侧保证递增）。
   - TTL：接受会话 deadline（批准时刻起算，来自服务端控制帧），到期主动关闭 SSH 与子进程树（Windows：taskkill /T /F 自启子树；POSIX 进程组 kill）。
 
@@ -293,5 +293,11 @@
    - 元数据句柄（FileList/Stat/Readlink 等）无并发上限，属 pkg/sftp 库行为。
    - `Remove` 失败会被 pkg/sftp 客户端重试成 `Rmdir`，一次删除可能产生两条 failed 审计记录；这是真实操作序列，排障时注意。
    - 既有偶发失败 `TestExpiredPairingCodeIsClientError`（janitor 与 Approve 竞态，偶发 409/400）已随过期码口径修复消除：回收前后两条路径都返回 `ErrCodeExpired`，该测试同时断言过期文案。
+
+11. **Windows PowerShell 包装改为 `-NonInteractive` + base64 单行 scriptblock 点源**（2026-12-17，81.205 真机实测；计划 Task 7 原文只写 `powershell.exe -NoLogo -NoProfile -Command -` + UTF-8 预热行）：
+    - PS 5.1 `-Command -` 的 stdin 读取器在进程启动时按控制台代码页（中文 Windows 为 936/GBK）创建，预热行设 `[Console]::InputEncoding` 对已创建的读取器无效（还会改共享控制台 CP，影响同控制台的其他进程）；不加 `-NonInteractive` 时管道 stdin 每读一行都往 `$Error` 写异常记录，`$Error` 差量判定把所有干净命令判成 exit 1。
+    - `-Command -` 逐行执行，多行块（`if (...) { ... }`）与 here-string 会被静默丢弃。改为每条命令把 UTF-8 原文 base64 成纯 ASCII 单行，在 PowerShell 侧解码为 `[scriptblock]::Create` 后点源执行（变量/函数/当前目录跨命令保持）；每条包装语句都是完整单行，解析错误与 `throw` 由 try/catch 转 `Write-Error`，退出码规则不变。
+    - 预热行只保留 `[Console]::OutputEncoding=[System.Text.Encoding]::UTF8`（输出编码与原生子进程继承的控制台代码页）；fresh 一次性执行用 `powershell.exe -NoLogo -NoProfile -NonInteractive -Command <script>`，脚本最前加同一输出编码语句。
+    - 已知取舍（错误「所在位置」指向含 base64 的包装行、持久命令 `exit N` 结束整个 PowerShell 进程且后续命令在新进程执行）见 README「已知限制」与 `docs/deploy-lan.md` 第 9 节。
 
 本备案为冻结计划的正式组成部分，实现以备案后语义为准。
