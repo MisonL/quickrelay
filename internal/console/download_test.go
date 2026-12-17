@@ -100,10 +100,7 @@ func TestDownloadScanLogsUnreadableFile(t *testing.T) {
 	if err := os.WriteFile(path, []byte("x"), 0o644); err != nil {
 		t.Fatalf("write fixture: %v", err)
 	}
-	if err := os.Chmod(path, 0); err != nil {
-		t.Fatalf("chmod fixture: %v", err)
-	}
-	t.Cleanup(func() { _ = os.Chmod(path, 0o644) })
+	makeUnreadable(t, path)
 
 	rig := newConsoleRig(t)
 	if err := rig.mux.EnableDownloads(dir); err != nil {

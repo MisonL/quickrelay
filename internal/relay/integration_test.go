@@ -17,6 +17,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -344,6 +345,13 @@ func TestEndToEndFileTransferIsAudited(t *testing.T) {
 		t.Fatalf("write local: %v", err)
 	}
 	remote := filepath.Join(dir, "remote", "uploaded.txt")
+	if runtime.GOOS == "windows" {
+		// The SFTP request server cleans a native drive path into the
+		// "/C:/..." SFTP form and audits that form. Address the transfer the
+		// way SFTP clients do, as the host-package Windows test does, so the
+		// audited path is the path that was sent.
+		remote = "/" + filepath.ToSlash(remote)
+	}
 	if err := sess.Push(local, remote, false); err != nil {
 		t.Fatalf("Push: %v", err)
 	}
@@ -562,6 +570,11 @@ func TestEndToEndTwoMegabyteLine(t *testing.T) {
 
 	const size = 2 << 20
 	command := "head -c " + fmt.Sprint(size) + " /dev/zero | tr '\\0' x; echo"
+	if runtime.GOOS == "windows" {
+		// The host shell is Windows PowerShell: build the same single 2 MiB
+		// line with native string repetition instead of POSIX head/tr.
+		command = "('x' * " + fmt.Sprint(size) + ")"
+	}
 	var out bytes.Buffer
 	exit, err := sess.Exec(command, false, &out)
 	if err != nil || exit != 0 {
