@@ -1204,3 +1204,116 @@ func TestServerTTLFlagsRejectNonPositive(t *testing.T) {
 		}
 	}
 }
+
+// TestPortResolution pins the startup contract for the listen port: a
+// malformed PORT must fail instead of silently falling back to 8080, and the
+// effective port must be inside the TCP range whether it came from the flag
+// default or an explicit --port.
+func TestPortResolution(t *testing.T) {
+	for _, raw := range []string{"abc", "-1", "0", "65536", "80x", " 8080", "1e3"} {
+		if p, err := portFromEnv(func(string) string { return raw }, 8080); err == nil {
+			t.Errorf("PORT=%q resolved to %d, want a startup error", raw, p)
+		}
+	}
+	if p, err := portFromEnv(func(string) string { return "" }, 8080); err != nil || p != 8080 {
+		t.Errorf("unset PORT = %d (%v), want the documented default 8080", p, err)
+	}
+	if p, err := portFromEnv(func(string) string { return "9090" }, 8080); err != nil || p != 9090 {
+		t.Errorf("PORT=9090 = %d (%v), want 9090", p, err)
+	}
+	for _, port := range []int{0, -5, 65536, 70000} {
+		if err := validatePort(port, "--port"); err == nil {
+			t.Errorf("validatePort(%d) = nil, want an error", port)
+		}
+	}
+	for _, port := range []int{1, 8080, 65535} {
+		if err := validatePort(port, "--port"); err != nil {
+			t.Errorf("validatePort(%d) = %v, want nil", port, err)
+		}
+	}
+}
+
+// TestNewServerFlagSetCapturesMalformedPortEnv pins that a bad PORT is
+// reported through the options (so main can fail startup) while the flag
+// default still falls back to 8080, which keeps an explicit --port working
+// even with a stale malformed variable in the environment.
+func TestNewServerFlagSetCapturesMalformedPortEnv(t *testing.T) {
+	t.Setenv("PORT", "not-a-port")
+	_, opts := newServerFlagSet()
+	if opts.portEnvErr == nil {
+		t.Fatal("malformed PORT did not produce a startup error")
+	}
+	if opts.port != 8080 {
+		t.Fatalf("flag default with malformed PORT = %d, want 8080", opts.port)
+	}
+	t.Setenv("PORT", "9099")
+	_, opts = newServerFlagSet()
+	if opts.portEnvErr != nil || opts.port != 9099 {
+		t.Fatalf("PORT=9099 resolved to %d (%v), want 9099 with no error", opts.port, opts.portEnvErr)
+	}
+}
+
+// TestServeReportsListenFailure pins the exit-code path: a port that is
+// already bound makes ListenAndServe fail, and serve must return that error
+// (main turns it into exit code 1) instead of only logging it and stopping
+// with exit 0.
+func TestServeReportsListenFailure(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("occupy port: %v", err)
+	}
+	defer ln.Close()
+	var logs bytes.Buffer
+	server := newHTTPServer(ln.Addr().String(), http.NotFoundHandler())
+	err = serve(context.Background(), server, log.New(&logs, "", 0))
+	if err == nil {
+		t.Fatal("serve returned nil for a port that is already bound")
+	}
+	if !strings.Contains(logs.String(), "http server error") {
+		t.Fatalf("logs = %q, want the failure to stay visible in the log", logs.String())
+	}
+}
+
+// TestServeReturnsNilOnCleanShutdown pins the other half: a normal stop
+// (context canceled, then Shutdown) must not be reported as a failure.
+func TestServeReturnsNilOnCleanShutdown(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("pick free port: %v", err)
+	}
+	addr := ln.Addr().String()
+	if err := ln.Close(); err != nil {
+		t.Fatalf("release port: %v", err)
+	}
+	var logs bytes.Buffer
+	server := newHTTPServer(addr, http.NotFoundHandler())
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- serve(ctx, server, log.New(&logs, "", 0)) }()
+	// Readiness only: wait until the listener accepts a connection, then
+	// cancel; the verdict (nil vs error) is read from the channel, not timed.
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		conn, derr := net.DialTimeout("tcp", addr, 200*time.Millisecond)
+		if derr == nil {
+			_ = conn.Close()
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("server never started listening")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	cancel()
+	if err := server.Shutdown(context.Background()); err != nil {
+		t.Fatalf("shutdown: %v", err)
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("serve = %v, want nil on a clean stop", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("serve did not return after the context was canceled")
+	}
+}
