@@ -89,8 +89,11 @@ var (
 		return sess.Run(in, out)
 	}
 	// signalGrace bounds how long the SIGTERM path waits for the session loop to
-	// stop before forcing the process out.
+	// return before forcing the process out.
 	signalGrace = 3 * time.Second
+	// exitProcess is that force-exit. It is a seam so tests can watch the
+	// fallback fire without ending the test binary.
+	exitProcess = os.Exit
 )
 
 // agentError prefixes an error with "agent: " unless it already carries that
@@ -179,11 +182,11 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	}
 }
 
-// handleSessionSignals routes Ctrl-C to an interrupt of the current command and
-// SIGTERM to a normal session end. A SIGTERM that the loop does not honour
-// within signalGrace force-exits, so a wedged shell never traps the process.
-// The returned channel closes once the handlers are installed, so tests can
-// wait before sending a signal.
+// handleSessionSignals routes Ctrl-C to an interrupt of the current command or
+// transfer and SIGTERM to a normal session end. A SIGTERM whose session loop has
+// not returned within signalGrace force-exits, so a wedged transfer never traps
+// the process. The returned channel closes once the handlers are installed, so
+// tests can wait before sending a signal.
 func handleSessionSignals(sess *agent.Session) (ready <-chan struct{}) {
 	ch := make(chan os.Signal, 4)
 	signal.Notify(ch, os.Interrupt, syscall.SIGTERM)
@@ -197,14 +200,7 @@ func handleSessionSignals(sess *agent.Session) (ready <-chan struct{}) {
 				return
 			case sig := <-ch:
 				if sig == syscall.SIGTERM {
-					go func() {
-						sess.Terminate()
-						select {
-						case <-sess.Done():
-						case <-time.After(signalGrace):
-							os.Exit(1)
-						}
-					}()
+					go stopWedgedSession(sess)
 					continue
 				}
 				sess.Interrupt()
@@ -212,4 +208,19 @@ func handleSessionSignals(sess *agent.Session) (ready <-chan struct{}) {
 		}
 	}()
 	return r
+}
+
+// stopWedgedSession ends the session on SIGTERM and guarantees the process goes
+// down even if the REPL loop never returns. The fallback timer is armed before
+// Terminate, which can itself block (best-effort bye, channel closes), and it
+// waits on RunDone rather than Done: Terminate closes Done itself, so Done says
+// nothing about whether the loop stopped.
+func stopWedgedSession(sess *agent.Session) {
+	deadline := time.After(signalGrace)
+	go sess.Terminate()
+	select {
+	case <-sess.RunDone():
+	case <-deadline:
+		exitProcess(1)
+	}
 }

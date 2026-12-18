@@ -39,6 +39,7 @@ type response struct {
 // ends underneath it (a relay FrameClose or a transport failure) while the
 // REPL is idle on a blocked stdin read.
 func (s *Session) Run(in io.Reader, out io.Writer) error {
+	defer s.markRunEnded()
 	lines := make(chan string, 1)
 	scanErr := make(chan error, 1)
 	go func() {
@@ -215,9 +216,18 @@ func (s *Session) dispatch(req Request, out io.Writer) {
 		} else {
 			err = s.Pull(req.Remote, req.Local, req.Force)
 		}
+		if errors.Is(err, ErrTerminated) {
+			// SIGTERM ended the session mid-transfer; Run reports the
+			// termination without a failure line for the transfer.
+			return
+		}
 		resp := response{ID: req.ID, Op: req.Op, Done: true, Local: req.Local, Remote: req.Remote}
 		if err != nil {
-			resp.Error = err.Error()
+			if errors.Is(err, ErrInterrupted) {
+				resp.Error = "当前传输已中断"
+			} else {
+				resp.Error = err.Error()
+			}
 		}
 		writeResponse(out, resp)
 	default:

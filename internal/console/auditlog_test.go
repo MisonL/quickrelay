@@ -802,3 +802,77 @@ func TestAuditLogFileResultWithoutReasonStaysValid(t *testing.T) {
 		t.Fatalf("audit JSONL grew a reason for a host that reported none: %s", raw)
 	}
 }
+
+// TestAuditCommandUnknownResultWithReason pins the host-reported interrupted
+// command outcome: an unknown result arrives as a command-result payload with
+// status "unknown" and a reason and no exit code. The console records status
+// unknown + reason (no exit), shows it as 结果未知 with the reason on the audit
+// page, replays idempotently and refuses a conflicting outcome for the same id.
+func TestAuditCommandUnknownResultWithReason(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.jsonl")
+	audit, err := OpenAuditLog(path, nil)
+	if err != nil {
+		t.Fatalf("OpenAuditLog: %v", err)
+	}
+	defer audit.Close()
+
+	if err := audit.RecordCommandStart("s1", startPayload(t, 1, "sleep 30")); err != nil {
+		t.Fatalf("command start: %v", err)
+	}
+	unknownPayload, _ := json.Marshal(map[string]any{
+		"kind": "command", "phase": "result", "id": 1, "status": "unknown", "reason": "命令被中断",
+	})
+	if err := audit.RecordCommandResult("s1", unknownPayload); err != nil {
+		t.Fatalf("unknown result: %v", err)
+	}
+
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read audit: %v", err)
+	}
+	found := false
+	for _, line := range strings.Split(string(raw), "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		var rec map[string]any
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			t.Fatalf("decode line: %v", err)
+		}
+		if rec["kind"] != "command-result" {
+			continue
+		}
+		found = true
+		if rec["status"] != "unknown" || rec["reason"] != "命令被中断" {
+			t.Fatalf("unknown result line = %v, want status unknown + reason", rec)
+		}
+		if _, hasExit := rec["exit"]; hasExit {
+			t.Fatalf("unknown result line carries exit: %v", rec)
+		}
+	}
+	if !found {
+		t.Fatal("command-result line missing")
+	}
+	cmds := audit.Commands("s1")
+	if len(cmds) != 1 || cmds[0].Status != "unknown" || cmds[0].Reason != "命令被中断" {
+		t.Fatalf("Commands = %+v, want status unknown with reason", cmds)
+	}
+	if got := cmds[0].StatusLabel(); got != "结果未知" {
+		t.Fatalf("StatusLabel = %q, want 结果未知", got)
+	}
+	if got := cmds[0].ExitLabel(); got != "-" {
+		t.Fatalf("ExitLabel = %q, want -", got)
+	}
+	if got := cmds[0].ReasonLabel(); got != "命令被中断" {
+		t.Fatalf("ReasonLabel = %q, want 命令被中断", got)
+	}
+
+	// Identical replay is idempotent; a completed outcome for the same id is a
+	// conflict.
+	if err := audit.RecordCommandResult("s1", unknownPayload); err != nil {
+		t.Fatalf("identical unknown replay: %v", err)
+	}
+	if err := audit.RecordCommandResult("s1", resultPayload(t, 1, 0)); err == nil {
+		t.Fatal("completed result after an unknown result was accepted")
+	}
+}

@@ -8,6 +8,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/MisonL/quickrelay/internal/proto"
 )
 
 // resetConsoleCodePage switches the console shared by this test process and
@@ -118,6 +120,14 @@ func TestWindowsFreshPowerShellUTF8AndExitCodes(t *testing.T) {
 		{name: "native zero exit", command: "cmd /c exit 0", wantExit: 0},
 		{name: "chinese native output", command: "cmd /c echo 中文", wantOut: "中文", wantExit: 0},
 		{name: "write-error exits one", command: `Write-Error "boom"`, wantExit: 1},
+		{name: "multiline block runs", command: "if ($true) {\nWrite-Output ml\n}", wantOut: "ml", wantExit: 0},
+		{name: "here-string runs", command: "$s = @'\nline one\n中文行\n'@\nWrite-Output $s", wantOut: "中文行", wantExit: 0},
+		{name: "exit N is the process exit code", command: "exit 7", wantExit: 7},
+		{name: "native non-zero exit passes through", command: "cmd /c exit 7; Write-Output done", wantOut: "done", wantExit: 7},
+		// The command text alone is near the 60 KiB protocol cap; as a
+		// -Command argument it would blow the 32767-character CreateProcess
+		// limit and powershell.exe would not start at all.
+		{name: "near-cap command runs", command: "Write-Output '" + strings.Repeat("x", proto.MaxCommandBytes-40) + "'", wantExit: 0},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -127,6 +137,9 @@ func TestWindowsFreshPowerShellUTF8AndExitCodes(t *testing.T) {
 			}
 			if tc.wantOut != "" && !strings.Contains(string(out), tc.wantOut) {
 				t.Fatalf("output %q lacks %q", out, tc.wantOut)
+			}
+			if tc.name == "near-cap command runs" && len(out) < proto.MaxCommandBytes-40 {
+				t.Fatalf("near-cap command output carried %d bytes, want at least %d", len(out), proto.MaxCommandBytes-40)
 			}
 		})
 	}
@@ -196,5 +209,38 @@ func TestWindowsPersistentPowerShellExitEndsShell(t *testing.T) {
 	res := runShellCommandWithin(t, next, "exit-test", 2, "echo fresh", 30*time.Second)
 	if res.exit != 0 || !strings.Contains(res.output, "fresh") {
 		t.Fatalf("command on new shell: exit %d output %q", res.exit, res.output)
+	}
+}
+
+// TestWindowsPersistentPowerShellErrorBufferFull fills the 256-entry rolling
+// $Error buffer through the real powershell.exe persistent shell, then checks
+// that a later failing cmdlet still reports exit 1. The old count-delta rule
+// compared two 256 values and reported exit 0 for every failure after the
+// buffer saturated.
+func TestWindowsPersistentPowerShellErrorBufferFull(t *testing.T) {
+	resetConsoleCodePage(t)
+	sh, err := startPersistentShell()
+	if err != nil {
+		t.Fatalf("startPersistentShell: %v", err)
+	}
+	defer killProcessTree(sh.cmd)
+	defer sh.stdin.Close()
+	go func() { _, _ = io.Copy(io.Discard, sh.stderr) }()
+
+	// Saturate $Error (300 errors, past the 256 cap); the fill command itself
+	// is expected to fail, only the state it leaves matters.
+	runShellCommandWithin(t, sh, "win-full", 1, `1..300 | ForEach-Object { Get-Item ("C:\quickrelay-missing-" + $_) -ErrorAction SilentlyContinue }`, 60*time.Second)
+
+	failing := runShellCommandWithin(t, sh, "win-full", 2, `Get-Item "C:\quickrelay-missing-after-full" -ErrorAction SilentlyContinue`, 30*time.Second)
+	if failing.exit != 1 {
+		t.Fatalf("failing cmdlet after the $Error buffer filled: exit = %d, want 1 (output %q)", failing.exit, failing.output)
+	}
+	errorThenOK := runShellCommandWithin(t, sh, "win-full", 3, `Get-Item "C:\quickrelay-missing-after-full2" -ErrorAction SilentlyContinue; Write-Output ok`, 30*time.Second)
+	if errorThenOK.exit != 1 {
+		t.Fatalf("error followed by success after the $Error buffer filled: exit = %d, want 1 (output %q)", errorThenOK.exit, errorThenOK.output)
+	}
+	clean := runShellCommandWithin(t, sh, "win-full", 4, `Write-Output clean`, 30*time.Second)
+	if clean.exit != 0 {
+		t.Fatalf("clean command after the $Error buffer filled: exit = %d, want 0 (output %q)", clean.exit, clean.output)
 	}
 }

@@ -307,4 +307,62 @@
     - console 的 `RecordFileResult` 解析可选 `reason` 并写入 JSONL 的 `reason` 字段；重放幂等与冲突判定同样比较 `reason`（同 id、同结果、不同原因记 `file-result-conflict` 并报错）。审计页新增「失败原因」列，`failed` 与 `unknown` 行显示原因（`relay-restart` 显示为「服务端重启结算（relay-restart）」），由 `html/template` 转义，错误文本不会被当标记。
     - 命令（exec）的失败原因**不进**审计：命令失败由退出码表达，把 stderr 写进审计会带出用户输入与可能的敏感信息，保持原口径。
 
+
+13. **被中断的命令当场补记 unknown 结果**（2026-12-19，R1 全量评审修复 F9；修订第 10 条登记的「在途上限耗尽后硬暂停」边界）：
+    - host 在 shell 通道被运维端关闭（Ctrl-C 中断）时，若会话仍存活，立即补发一条 `kind:"command"`、`phase:"result"`、`status:"unknown"`、`reason:"命令被中断"` 的审计帧（不带 `exit`），relay 落盘确认后清除该命令的在途记录并回 ack；不再等会话关闭时由清扫补 unknown。会话本身已结束时仍由关闭清扫负责。
+    - 动机：原来每次中断都留下一条在途 start，累计 64 次后 relay 的每会话在途上限拒绝后续所有 start，host 收到 cmd-error 后硬暂停整个会话。host 侧单测（64 次中断后第 65 条命令执行成功）与整链集成用例（真实 relay + 真实 console AuditLog，断言 64 条 `status:"unknown"` + `reason`）都覆盖。
+    - console 的 `RecordCommandResult` 接受可选 `status`/`reason`：`status:"unknown"` 时记录 unknown + 原因且不写 `exit`，重放幂等与冲突判定改为比较完整结果（退出码或状态+原因），审计页命令表新增「说明」列。
+    - 命令（exec）的失败原因仍不进审计；本条只覆盖中断这一无退出码的非正常结果。
+
+
+14. **破坏性 FileCmd 与传输共用槽位；relay 在途上限拒绝只拒本次操作**（2026-12-19，R1 全量评审修复 F10；修订第 10 条中「拒绝时向 host 回 audit-unavailable，host 进入 hardPause」的口径）：
+    - host 的 `BeginFileCmd` 此前不占 `MaxOpenFileTransfers` 槽位，64 个打开传输 + 1 条 FileCmd 会让 relay 的 kind=file 每会话 64 条在途上限拒绝该 start；现在 `BeginFileCmd` 与 `BeginFile` 共用同一槽位并在 `FinishFileCmd` / `AbandonFile` 释放，合规 host 不会触发 relay 的在途上限。
+    - relay 因在途上限拒绝 start 时发 `cmd-error {reason:"too-many-pending", kind, id}`（持久化失败仍是 `audit-unavailable`）；host 按 (kind, id) 路由给等待中的那次 begin，返回 `errAuditRefused` 并只拒绝该次操作，不设置 auditFail、不 soft/hard pause 整个会话；其他 cmd-error（含持久化失败、result-without-start）仍走原暂停路径。
+    - 测试：host 端 BeginFileCmd 满额/释放/与 BeginFile 共用预算、按 key 路由的拒绝不暂停会话；relay 端拒绝帧载荷带 reason/kind/id；host readLoop 把 too-many-pending 与审计不可用分开。
+
+
+15. **审计帧路径截断与超限只拒本次操作**（2026-12-19，R1 全量评审修复 F11）：
+    - `path`/`target` 此前没有截断兜底：一个 60 KiB 级、或约 11 KiB 全为 `<`/`&`（JSON 转义 6 倍放大）的远端路径会把 file 审计帧顶过 `proto.MaxControlFrame`，`Dispatch.SendControl` 返回 `ErrControlFrameTooLarge`（帧根本没发出），`auditGate.abort` 置 `paused` 而永远等不到可解除该状态的 ack，会话进入不可恢复的软暂停。
+    - 现在 `auditFilePaths` 与命令文本同口径限长（`auditPathBudget`/`auditTargetBudget` 合计留出帧信封余量，按 UTF-8 字符边界保留前缀并加「…（路径过长，已截断）」标记，start/result 使用同一份截断值）；`beginKind` 另外把 `ErrControlFrameTooLarge` 当调用方错误：`abortRefused` 清掉本次 pending start 并返回 `errAuditRecordTooLarge`，不置 paused/hardPaused。
+    - 未加路径哈希字段（与命令文本的 `text_sha256` 不同）：审计只保留前缀与截断标记，理由与边界见 README「审计记录」。
+    - 测试：真实 SFTP 会话里拉取超长路径 → 该次传输失败、审计帧在 64 KiB 内、同会话后续传输仍可用；`beginKind` 直接投喂超限帧 → 返回 `errAuditRecordTooLarge`、门控不暂停、pending start 不残留。
+
+16. **POSIX shell 选择按白名单回退**（2026-12-19，R1 全量评审修复 F14）：
+    - 此前 `$SHELL` 原样使用（备案第 1 条的非交互长驻 shell）；csh/tcsh 等非 POSIX shell 对 `exec 9>&1`/`>&9` 的解析不同（csh 的 `>&` 是合并 stdout/stderr 到文件），哨兵永远不到达，第一条命令即挂起直到通道断开。
+    - 现在只看 `$SHELL` 的程序名（basename）是否在白名单（sh/bash/dash/ksh/mksh/pdksh/lksh/zsh/posh/yash），不在则回退 `/bin/sh`；回退会在 host 日志与 host 窗口各提示一次「忽略不支持的 SHELL=…，改用 /bin/sh」，不静默。`--fresh` 的 `-c` 一次性命令与持久 shell 用同一选择。
+    - 测试：`SHELL=/bin/csh` 时 `startPersistentShell` 启动的 shell 能完成命令并返回哨兵（修复前实测 3s 超时）；白名单表的逐项断言。
+
+17. **push 改走只写打开，create 路径补大小核对**（2026-12-19，R1 全量评审修复 F15）：
+    - 此前 agent 的 `PushWithOptions` 用 `p.Create`（读写打开），host 的 `OpenFile` 把带 create/truncate 标志的句柄记 `push` 但 `verifySize=false`；覆盖写时「最终文件大小 ≠ 已写最高偏移」的短传在审计里记 `completed`（如对 100 字节文件写 50 字节即关闭，记 completed/bytes=50），与 README「短传 → failed」表述不符。
+    - 现在 agent push 改用 `p.OpenFile(remote, O_WRONLY|O_CREATE|O_TRUNC)`（只写打开，主机端走 `Filewrite` 并 `verifySize=true`）；host 的 `OpenFile` 对 push 类句柄（带 Creat/Trunc）同样开启大小核对（`rw` 句柄仍不核对）。
+    - 边界（已写进 README）：SFTP 打开请求不携带期望大小，host 无法发现「客户端本打算写 N 字节、只写 M 字节即正常关闭」；这类句柄仍按实际到达内容记 `completed`（bytes/sha256 为实际内容）。短传核对覆盖的是存在参照的大小不一致：pull 对照磁盘文件、覆盖写对照文件现有大小。
+    - 测试：raw SFTP 客户端对 100 字节文件 `OpenFile(O_RDWR|O_CREATE)` 写 50 字节即 Close，修复前记 completed/bytes=50，修复后记 failed/「传输未完成」；`TestPushOpensWriteOnly` 断言 push 的 SSH_FXP_OPEN pflags 为 WRITE|CREAT|TRUNC 且不带 READ（修复前 0x1b 带 READ）。
+
+18. **build.sh 的 manifest 校验改为解析 PE 资源 + XML 校对**（2026-12-19，R1 全量评审修复 F18）：
+    - 此前只对整份可执行文件做 `requireAdministrator` 的 ASCII/UTF-16 子串扫描：二进制里任何一处该字符串（Go 字符串常量、注释、旧资源）都能让它通过，无法证明它位于 `requestedExecutionLevel` 元素里，也查不出并存的 `asInvoker`。
+    - 现在由 `build/check_manifest.py` 解析 PE 头与 `.rsrc` 资源目录树，取每个 `RT_MANIFEST`（type 24）资源体，按 XML 解析后要求每个 `requestedExecutionLevel` 都是 `level="requireAdministrator"` 且 `uiAccess="false"`，且资源文本中不出现 `asInvoker`/`highestAvailable`；没有 `RT_MANIFEST` 资源或解析失败直接报错。版本资源校验（精确 `RAW_VERSION` UTF-16LE）保持不变。
+    - 测试：`build_manifest_test.go` 合成 PE fixture 覆盖合法 manifest、asInvoker + 干扰字符串、UTF-16LE 干扰串、`uiAccess="true"`、`highestAvailable`、多份 manifest 之一为 asInvoker、缺元素、非 XML、无资源目录、非 PE；另有真实 goversioninfo + `go build` 生成的产物（工具缺失时 skip）。本机注入实测：manifest 改成 `asInvoker`（附 `<!-- requireAdministrator -->` 注释）后 `build.sh` 以「manifest resource 1 requests level="asInvoker"」退出 1，同一产物跑旧子串检查仍通过；还原后 `build.sh` 输出 `manifest ok` 并通过。
+
+19. **hello 的 os/arch/version 与 hostname 同口径清洗，控制台渲染再兜一层**（2026-12-19，R1 复评 N1）：
+    - R1 评审修复只清洗了 hello 的 hostname（F5）：同一 hello 的 `os`/`arch`（及 `version`）仍原样进 `Store.Register`，而控制台「系统」列的 `platformLabel` 在未知组合时回退 `goos+"/"+goarch` 原样输出，`hostHelloProblem` 只查字段长度——恶意 host 可把控制字符与 bidi 覆盖符塞进 os/arch/version，在待批准列表里视觉伪装。
+    - 现在 F5 的清洗函数改名导出为 `relay.SanitizeDisplayText`，hello 的 hostname/os/arch/version 四个展示字段在入库前统一走它；控制台的 `platformLabel` 在匹配与回退之前对 os/arch 再调一次同函数（幂等），使旧版本入库的脏值也进不了页面。
+    - 测试：relay 侧 hello 带 U+202E/控制字符的 os/arch/version → 入库值为清洗后文本；console 侧直接以脏 os/arch 入库并渲染待批准列表 → 页面不含 U+202E，标签按清洗后的值显示（去掉任一层清洗，对应用例变红）。
+
+20. **被中断的传输当场补记 unknown 结果**（2026-12-19，路线 3 复评 N2；与第 13 条对命令侧的同类修复）：
+    - 此前 `fileTransfer.finish()` 的 interrupted 分支只调 `AbandonFile` 释放 host 侧槽位、不发 file result，relay 的在途记录要留到会话关闭才由清扫补 unknown；同一会话内累计 64 次中断传输后，relay 的每会话 file 在途上限会拒绝后续所有 file 类 start，进而触发 host 的暂停路径。
+    - 现在 `AbandonFile(ctx, id, dir, path, reason)` 在会话仍存活（ctx 未取消）时与 `FinishFile` 同路发送 `kind:"file"`、`phase:"result"`、`status:"unknown"`、`reason:"传输被中断"` 的记录（不带 `bytes`/`sha256`，路径按既有口径截断），relay 落盘确认（ack）后清掉该传输的在途记录；会话本身已结束（ctx 已取消）时只释放本地槽位，仍由 relay 的关闭清扫补 unknown。
+    - 测试：`TestInterruptedTransferReportsUnknownWhileSessionAlive`（中断后必须写出 status unknown / reason 传输被中断的 result 帧、槽位释放、门控不暂停、下一条传输可被接纳）、`TestInterruptedTransferAtSessionEndLeavesResultToSweep`（ctx 已取消时不写结果帧、只释放槽位）；`TestInterruptedTransfersReleaseOpenSlots` 改为按 relay 行为 ack 掉 unknown 结果。
+
+21. **构建/发布校验收紧：版本资源结构校验、PE 资源遍历有界、发布地址 URL 解析**（2026-12-19，R1 第二轮复评 P2；修订第 18 条中「版本资源 UTF-16LE 校验」的口径）：
+    - `build/check_version.py` 按 PE 版本资源结构严格校验：`VS_VERSION_INFO` 根节点须带合法的 52 字节 `VS_FIXEDFILEINFO`（signature 0xFEEF04BD、dwStrucVersion 0x00010000），`StringFileInfo` 必须是根的直接子节点，每张 StringTable 的 key 须是 8 位十六进制的语言/代码页，字段名大小写不敏感匹配（Windows 的读取也不区分大小写，小写 decoy 不能再被忽略），同表不得重复字段，每张合法 StringTable 都必须自身完整包含 `FileVersion` 与 `ProductVersion` 且值等于期望版本（2026-12-19 第三轮复评修正：多语言资源每语言一张完整表，同名同值跨表是正常结构要放行；把两字段拆到不同表、或某语言表值不一致仍拒绝）；`VarFileInfo` 及根下其它子树不参与字符串收集。此前 `seen` 跨表共用、递归任意层级找 `StringFileInfo`、不查表名/大小写/固定信息，分表拼字段、DECOY 表名、`VarFileInfo` 内嵌 `StringFileInfo`、小写错误版本字段、无效 `VS_FIXEDFILEINFO` 都会被接受。
+    - 两份校验共用的 `build/pe_resources.py` 资源遍历有界：目录限 type/name/language 三级深度（语言层之下再遇目录判畸形），每个目录只能被引用一次（有已访问集合，拒绝自环与共享子图/重复子图），目录偏移、头部、条目数组与数据条目都必须落在 `.rsrc` 区内；任何畸形抛 `ResourceError`，不再是 `RecursionError` 或指数遍历（此前 856 字节、26 层的共享目录图 3 秒不返回）。
+    - `.github/workflows/release.yml` 的 `QUICKRELAY_SERVER_URL` 形状校验改为在元数据步骤内嵌 python3 `urllib.parse.urlsplit` 真正解析：scheme 须为 http/https、`hostname` 非空、端口若出现须可解析且在 1–65535、拒绝 userinfo（含 `@`）与悬空冒号、整串不含空白；带端口/路径/查询串的合法地址（如 `https://relay.example.com:8443/base?x=1`）照常通过，trim 后的值照旧经 `server_url` 输出给 Build 步骤。此前只做前缀/字符串判断，`https://?x=1`、`https://:443`、`:wrong` 端口、`user:pass@` 都会通过。
+    - 测试：`build_version_test.go` 追加结构畸形用例（分表拼字段、DECOY 表名、非十六进制/过短表 key、`VarFileInfo` 内嵌 `StringFileInfo`、小写字段错版本、小写 decoy 在前、同值重复、第二语言表仅含单字段、第二语言表值不一致、空/错签名/错长度/错结构版本的 `VS_FIXEDFILEINFO`）与完整中英双表正例（`TestVersionResourceCheckAcceptsMultipleCompleteStringTables`，第三轮复评前该正例实红），畸形用例修复前实红；`build_resource_walk_test.go` 对两个 checker 入口覆盖自环、共享子目录、语言层下嵌套、26 层共享链、目录/条目/数据条目越界共 14 个子用例（5s 预算），修复前 14/14 实红；`release_workflow_test.go` 追加 8 个畸形地址与 3 个合法地址（含端口+查询串、IPv6），修复前实红。真实 goversioninfo 产物通过、9.9.9 拒绝保持。
+
+22. **发布门禁的服务端地址校验改与 host 同一 Go 解析器（internal/serverurl + cmd/checkurl）**（2026-12-19，R1 第三轮复评 P2；修订第 21 条中 python3 `urllib.parse` 的口径）：
+    - python 的 `urlsplit` 比 host 实际用的 Go `net/url` 宽松：`https://relay.example.com\bad`（反斜杠坏 authority）、`https://relay.example.com/%zz`（坏百分号转义）、路径含 U+0001、`\x01` 前缀等值 python 校验放行且原样输出 `server_url`，而 Go `net/url.Parse` 分别报 invalid character in host name / invalid URL escape / invalid control character in URL——门禁与 host 真实口径不一致，畸形配置可进正式发布。
+    - 现在新增 `internal/serverurl` 包：基于 `net/url.Parse` 并补齐它自身宽松处——空白与 C0 控制字符（含非 ASCII 空白）拒绝、反斜杠拒绝、scheme 白名单、`Hostname()` 非空、userinfo 拒绝、悬空冒号端口拒绝、端口须 1–65535、查询串只校验 `%` 转义是否合法（2026-12-19 第四轮复评修正：不用 `url.ParseQuery` 做表单语义解析——它自 Go 1.17 起拒绝未编码分号，会误拒合法地址如 `https://relay.example.test/base?x=a;b`；改用 `url.QueryUnescape` 只验转义，分号、裸 `&` 原样放行，原始 `RawQuery` 不改写）；错误信息不回显含 userinfo 的原串。host 的 `wsEndpoint` 改走 `serverurl.Parse`（允许 http/https/ws/wss，把 http→ws、https→wss 的映射留在 host），因此 host 现在也会在拨号前拒绝 userinfo、越界端口、路径空白等「能解析但拨不通」的地址；发布门禁在元数据步骤改调 `go run ./cmd/checkurl "$url"`（`serverurl.Parse`，只允许 http/https），不再用 python 手写规则；校验失败时不再把原始 `QUICKRELAY_SERVER_URL` 值回显进日志（避免 userinfo 凭据进 CI 日志）。
+    - trim 后的原值输出给 Build 步骤不变：带端口+路径+查询串（`https://relay.example.com:8443/base?x=1`）、IPv6 字面量、大写 scheme 照常通过。
+    - 测试：`release_workflow_test.go` 在 TestReleaseWorkflowRequiresServerURL 追加 5 类反例（反斜杠 authority、路径 `%zz`、路径控制字符、前缀控制字符、查询 `%zz`，修复前全部 exit 0 实红）、合法例补大写 scheme、并断言元数据块确实调用 `go run ./cmd/checkurl`（helper 改为从仓库根运行以匹配 GitHub 的 cwd）；`internal/serverurl` 与 `internal/host/serverurl_test.go` 覆盖全部拒绝/接受面与 host `wsEndpoint` 的接入（第四轮复评补分号查询串正例 `?x=a;b`、`?a=1;b=2&c=3`、截断转义 `%2` 负例，`release_workflow_test.go` 合法例补 `https://relay.example.com/base?x=a;b`；修复前三层实测均红）（其中拨号侧实测：旧 host 放行 userinfo、端口 65536、路径空白并会拼出 `wss://user:pass@…`，现在与门禁同样拒绝；控制字符、反斜杠、`%zz` 旧 host 本就被 `net/url.Parse` 拒绝，现在错误信息不含原串）。
+
 本备案为冻结计划的正式组成部分，实现以备案后语义为准。

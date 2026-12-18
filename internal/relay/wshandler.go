@@ -7,9 +7,11 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 
 	"github.com/coder/websocket"
 
@@ -327,6 +329,37 @@ const (
 	maxHelloField  = 64
 )
 
+// SanitizeDisplayText cleans the host-reported display strings from hello
+// (hostname, os, arch, version) before they reach the store or any rendering,
+// so the console approval list, the audit page and the audit JSONL all show
+// the same value and no host can disguise what it is with control characters
+// or Unicode format (Cf) characters such as bidi overrides. Control and format
+// characters are dropped; whitespace and line/paragraph separators collapse to
+// a single ASCII space; ordinary visible characters (ASCII, CJK, punctuation)
+// pass through unchanged. The console applies the same function again when
+// rendering the platform column, so a value stored before this cleanup cannot
+// reach the page either.
+func SanitizeDisplayText(name string) string {
+	var b strings.Builder
+	b.Grow(len(name))
+	space := false
+	for _, r := range name {
+		switch {
+		case unicode.IsControl(r), unicode.Is(unicode.Cf, r):
+			continue
+		case unicode.IsSpace(r), r == '\u2028', r == '\u2029':
+			space = true
+			continue
+		}
+		if space && b.Len() > 0 {
+			b.WriteByte(' ')
+		}
+		space = false
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
 func hostHelloProblem(h hostHello) string {
 	switch {
 	case h.HostPubkey == "":
@@ -474,10 +507,10 @@ func (h *Handler) handleHost(w http.ResponseWriter, r *http.Request) {
 	}
 	p.requiresPong = proto.HasCapability(hello.Capabilities, proto.CapabilityPong)
 	sess, err := h.st.Register(HostInfo{
-		Hostname:   hello.Hostname,
-		OS:         hello.OS,
-		Arch:       hello.Arch,
-		Version:    hello.Version,
+		Hostname:   SanitizeDisplayText(hello.Hostname),
+		OS:         SanitizeDisplayText(hello.OS),
+		Arch:       SanitizeDisplayText(hello.Arch),
+		Version:    SanitizeDisplayText(hello.Version),
 		HostPubkey: hello.HostPubkey,
 		RemoteIP:   ip,
 	})
@@ -670,7 +703,14 @@ func (h *Handler) handleAuditFrame(sessionID string, p *peer, ctx context.Contex
 		closed, err := h.beginAuditRecord(sessionID, kind, rec.ID, raw)
 		if err != nil {
 			h.logger.Printf("relay: audit start failed for session %s kind %s: %v", Fingerprint(sessionID), kind, err)
-			h.refuseAudit(p, ctx)
+			if errors.Is(err, errTooManyPendingRecords) {
+				// The per-session pending cap refused this start only; name the
+				// record so the host refuses this operation without treating it
+				// as an audit outage (which would hard-pause the whole session).
+				h.refuseAuditStart(p, ctx, kind, rec.ID, "too-many-pending")
+			} else {
+				h.refuseAudit(p, ctx)
+			}
 			return
 		}
 		if closed {
@@ -860,6 +900,18 @@ func (h *Handler) refuseAudit(p *peer, ctx context.Context) {
 // audit record was refused.
 func (h *Handler) refuseAuditReason(p *peer, ctx context.Context, reason string) {
 	raw, _ := json.Marshal(map[string]string{"reason": reason})
+	_ = writePeer(ctx, p, proto.Frame{Type: proto.FrameCmdError, JSON: raw})
+}
+
+// refuseAuditStart refuses one start record that hit the per-session pending
+// cap, naming the (kind, id) so the host can fail just that operation instead
+// of pausing the session.
+func (h *Handler) refuseAuditStart(p *peer, ctx context.Context, kind string, id uint64, reason string) {
+	raw, _ := json.Marshal(struct {
+		Reason string `json:"reason"`
+		Kind   string `json:"kind"`
+		ID     uint64 `json:"id"`
+	}{Reason: reason, Kind: kind, ID: id})
 	_ = writePeer(ctx, p, proto.Frame{Type: proto.FrameCmdError, JSON: raw})
 }
 

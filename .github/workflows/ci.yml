@@ -44,6 +44,16 @@ jobs:
       - name: go test
         run: go test ./... -race -count=1
 
+      - name: Build artifacts with build.sh
+        # Real cross-compile + goversioninfo resource generation, so a broken
+        # manifest or version resource fails CI here instead of surfacing only
+        # when a tag release runs. The goversioninfo version matches the pin in
+        # build.sh; OUT=dist is isolated from the sources and gitignored.
+        run: |
+          export PATH="$(go env GOPATH)/bin:$PATH"
+          go install github.com/josephspurrier/goversioninfo/cmd/goversioninfo@v1.4.0
+          OUT=dist ./build.sh --version 0.0.0-ci --server-url https://relay.ci.invalid
+
       - name: govulncheck
         run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
 

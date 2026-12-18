@@ -1929,6 +1929,20 @@ func TestAuditStartRefusedWhenPendingLimitReached(t *testing.T) {
 	if f.Type != proto.FrameCmdError {
 		t.Fatalf("refusal frame = %q, want %q", f.Type, proto.FrameCmdError)
 	}
+	var refusal struct {
+		Reason string `json:"reason"`
+		Kind   string `json:"kind"`
+		ID     uint64 `json:"id"`
+	}
+	if err := json.Unmarshal(f.JSON, &refusal); err != nil {
+		t.Fatalf("decode refusal: %v", err)
+	}
+	// The per-session cap refusal names this specific start so the host can
+	// refuse only this operation instead of hard-pausing the session; a
+	// persistence failure stays the generic audit-unavailable outage.
+	if refusal.Reason != "too-many-pending" || refusal.Kind != auditKindFile || refusal.ID != 1 {
+		t.Fatalf("refusal payload = %+v, want reason too-many-pending for kind=file id=1", refusal)
+	}
 }
 
 // TestCommandPendingLimitMatchesHostAdmission pins the per-session command
@@ -2011,5 +2025,104 @@ func TestTeardownSettlesPendingWithoutRequestHandlers(t *testing.T) {
 	}
 	if got := audit.fileUnknownIDs(); len(got) != 1 {
 		t.Fatalf("file unknown ids after second teardown = %v, want [9]", got)
+	}
+}
+
+// TestHostnameControlAndBidiStripped pins the hello hostname sanitisation at
+// ingress: control characters and Unicode format (Cf) characters such as bidi
+// overrides would let a hostile host visually disguise its machine name in the
+// console approval list, the audit page and the audit JSONL. The stored value
+// (which feeds all three) must be the sanitised form, while ordinary visible
+// characters survive unchanged.
+func TestHostnameControlAndBidiStripped(t *testing.T) {
+	rig := newTestRig(t)
+	host := dialWS(t, wsURL(rig.srv, "/ws/host"))
+	defer host.close()
+	writeJSON(t, host.fc, proto.FrameHello, helloPayload{
+		Hostname:   "web‮01\nFAKE\t​中 文",
+		OS:         "windows",
+		Arch:       "amd64",
+		HostPubkey: wsHostPubkey,
+	})
+	f := readFrame(t, host)
+	if f.Type != proto.FrameRegistered {
+		t.Fatalf("hello with control/bidi hostname got %q, want registered", f.Type)
+	}
+	var reg registeredPayload
+	if err := json.Unmarshal(f.JSON, &reg); err != nil {
+		t.Fatalf("decode registered: %v", err)
+	}
+	sess, ok := rig.store.Get(reg.SessionID)
+	if !ok {
+		t.Fatal("hello did not register a session")
+	}
+	const want = "web01FAKE中 文"
+	if sess.Hostname != want {
+		t.Fatalf("stored hostname = %q, want sanitised %q", sess.Hostname, want)
+	}
+}
+
+// TestHostnameVisibleCharactersPreserved keeps the sanitiser from being a
+// blanket whitelist that mangles ordinary hostnames (ASCII, CJK, dots, dashes).
+func TestHostnameVisibleCharactersPreserved(t *testing.T) {
+	const name = "DESKTOP-ABC_123.中 文.example"
+	rig := newTestRig(t)
+	host := dialWS(t, wsURL(rig.srv, "/ws/host"))
+	defer host.close()
+	writeJSON(t, host.fc, proto.FrameHello, helloPayload{
+		Hostname:   name,
+		OS:         "windows",
+		Arch:       "amd64",
+		HostPubkey: wsHostPubkey,
+	})
+	f := readFrame(t, host)
+	if f.Type != proto.FrameRegistered {
+		t.Fatalf("hello got %q, want registered", f.Type)
+	}
+	var reg registeredPayload
+	if err := json.Unmarshal(f.JSON, &reg); err != nil {
+		t.Fatalf("decode registered: %v", err)
+	}
+	sess, _ := rig.store.Get(reg.SessionID)
+	if sess.Hostname != name {
+		t.Fatalf("stored hostname = %q, want unchanged %q", sess.Hostname, name)
+	}
+}
+
+// TestHelloOSArchVersionSanitised extends the hostname hygiene to the other
+// hello display fields: os, arch and version come from the same untrusted
+// host, reach the store as-is, and os/arch is rendered by the console's
+// 系统 column. They must go through the same control/Cf cleanup as hostname.
+func TestHelloOSArchVersionSanitised(t *testing.T) {
+	rig := newTestRig(t)
+	host := dialWS(t, wsURL(rig.srv, "/ws/host"))
+	defer host.close()
+	writeJSON(t, host.fc, proto.FrameHello, helloPayload{
+		Hostname:   "PC-BIDI",
+		OS:         "windows‮\nFAKE",
+		Arch:       "amd64 \t",
+		Version:    "1.2.3​\r\n",
+		HostPubkey: wsHostPubkey,
+	})
+	f := readFrame(t, host)
+	if f.Type != proto.FrameRegistered {
+		t.Fatalf("hello with control/bidi os/arch/version got %q, want registered", f.Type)
+	}
+	var reg registeredPayload
+	if err := json.Unmarshal(f.JSON, &reg); err != nil {
+		t.Fatalf("decode registered: %v", err)
+	}
+	sess, ok := rig.store.Get(reg.SessionID)
+	if !ok {
+		t.Fatal("hello did not register a session")
+	}
+	if sess.OS != "windowsFAKE" {
+		t.Fatalf("stored os = %q, want sanitised %q", sess.OS, "windowsFAKE")
+	}
+	if sess.Arch != "amd64" {
+		t.Fatalf("stored arch = %q, want sanitised %q", sess.Arch, "amd64")
+	}
+	if sess.Version != "1.2.3" {
+		t.Fatalf("stored version = %q, want sanitised %q", sess.Version, "1.2.3")
 	}
 }

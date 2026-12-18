@@ -9,11 +9,20 @@
 # builds must pass it; without it the host refuses to start until rebuilt.
 # --deploytag is appended to every artifact name so a deployment can pin the
 # exact build it ships.
+#
+# OUT overrides the output directory (default dist). It is resolved and
+# validated before any deletion: an empty value, /, $HOME, the repo root, .git
+# or any path outside the tree is refused, and an existing in-repo directory is
+# only accepted when its name is a dedicated artifact directory (dist*, out*,
+# artifacts*, release*) that holds no files tracked by git. A path that does
+# not exist yet is created fresh and needs no name check.
 set -euo pipefail
 cd "$(dirname "$0")"
 
 VERSION="${VERSION:-0.0.1}"
-OUT="${OUT:-dist}"
+# OUT is kept exactly as given so an explicitly empty OUT is rejected below
+# instead of silently falling back to dist.
+OUT="${OUT-dist}"
 SERVER_URL="${QUICKRELAY_SERVER_URL:-}"
 DEPLOYTAG="${QUICKRELAY_DEPLOYTAG:-}"
 
@@ -23,12 +32,67 @@ while [ $# -gt 0 ]; do
     --deploytag) DEPLOYTAG="${2:-}"; shift 2 ;;
     --version) VERSION="${2:-}"; shift 2 ;;
     -h|--help)
-      sed -n '2,14p' "$0"
+      sed -n '2,18p' "$0"
       exit 0
       ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
 done
+
+if ! command -v python3 >/dev/null 2>&1; then
+  echo "build.sh: python3 is required (OUT path validation, version resource and manifest check)" >&2
+  exit 1
+fi
+
+# OUT comes from the environment, so it is resolved and validated before the
+# rm -rf below: it must stay inside this repository and may not be the repo
+# root, HOME, the filesystem root or the .git directory (symlinks are resolved
+# first, so a link inside the repo cannot smuggle OUT out of the tree).
+REPO_ROOT="$(pwd -P)"
+refuse_out() {
+  echo "build.sh: refusing OUT=${OUT}: $1" >&2
+  exit 1
+}
+resolve_out_dir() {
+  OUT_RAW="$1" REPO="$2" python3 - <<'PY'
+import os
+raw = os.environ["OUT_RAW"]
+repo = os.environ["REPO"]
+# os.path.join returns raw unchanged when it is absolute.
+print(os.path.realpath(os.path.join(repo, raw)))
+PY
+}
+HOME_ABS="$(python3 -c 'import os; print(os.path.realpath(os.path.expanduser("~")))')"
+[ -n "$OUT" ] || refuse_out "OUT must not be empty"
+OUT_ABS="$(resolve_out_dir "$OUT" "$REPO_ROOT")"
+[ "$OUT_ABS" != "$HOME_ABS" ] || refuse_out "resolves to the home directory (${HOME_ABS})"
+case "$OUT_ABS" in
+  /) refuse_out "resolves to the filesystem root" ;;
+  "$REPO_ROOT") refuse_out "resolves to the repository root" ;;
+  "$REPO_ROOT"/.git|"$REPO_ROOT"/.git/*) refuse_out "resolves into the repository's .git directory" ;;
+  "$REPO_ROOT"/*) ;;
+  *) refuse_out "resolves outside the repository (${OUT_ABS}); OUT must stay inside ${REPO_ROOT}" ;;
+esac
+OUT="$OUT_ABS"
+
+# An OUT that already exists is deleted by the rm -rf below, so an existing
+# directory must be a dedicated artifact directory: a dist*/out*/artifacts*/
+# release* name that holds no files tracked by git. Otherwise OUT=cmd or
+# OUT=internal would wipe real source trees inside the repository. A path that
+# does not exist yet is created fresh and needs no name check.
+if [ -e "$OUT" ]; then
+  case "${OUT##*/}" in
+    dist | dist-* | out | out-* | artifacts | artifacts-* | release | release-*) ;;
+    *)
+      refuse_out "${OUT} already exists but is not a dedicated artifact directory (dist*, out*, artifacts*, release*); OUT may not name a source tree"
+      ;;
+  esac
+  if command -v git >/dev/null 2>&1 && git rev-parse --git-dir >/dev/null 2>&1; then
+    if [ -n "$(git ls-files -- "$OUT")" ]; then
+      refuse_out "${OUT} contains files tracked by git; refusing to delete checked-in content"
+    fi
+  fi
+fi
 
 if [ -z "$SERVER_URL" ]; then
   echo "warning: no --server-url baked; the host binary will refuse to start" >&2
@@ -39,8 +103,8 @@ export GOFLAGS=-mod=readonly
 export PATH="$(go env GOPATH)/bin:$PATH"
 
 GOVERSIONINFO_VERSION=v1.4.0
-rm -rf "$OUT"
-mkdir -p "$OUT"
+rm -rf -- "$OUT"
+mkdir -p -- "$OUT"
 
 # RAW_VERSION is the version without a leading "v" (git tags are vX.Y.Z). The
 # Windows version resource and the -ldflags host.Version both use it so the
@@ -121,26 +185,20 @@ build linux   arm64 ./cmd/agent "agent_linux_arm64${suffix}"
 
 build linux amd64 ./cmd/server "server_linux_amd64${suffix}"
 
-# Verify the Windows UAC manifest and version resource with a UTF-16LE aware
-# scan. Plain "strings | grep" misses the resources because they are stored as
-# UTF-16LE. The version check requires the exact RAW_VERSION string in UTF-16LE
-# (an ASCII hit would only prove -ldflags, not the resource).
+# Verify the Windows UAC manifest and version resource. The manifest is checked
+# by walking the PE resource directory (build/check_manifest.py) and parsing
+# each embedded RT_MANIFEST as XML: the requestedExecutionLevel must be exactly
+# requireAdministrator with uiAccess="false" and no asInvoker may be declared.
+# A substring scan is not enough: "requireAdministrator" anywhere in the binary
+# (or an asInvoker manifest next to it) would pass it. The version check
+# (build/check_version.py) parses the VS_VERSION_INFO tree inside the
+# RT_VERSION resource and requires the FileVersion and ProductVersion string
+# entries to equal RAW_VERSION: a whole-file UTF-16LE scan would also accept a
+# decoy copy in another resource or a string literal.
 WINDOWS_HOST="${OUT}/host_windows_amd64${suffix}.exe"
 if [ -f "$WINDOWS_HOST" ]; then
-  python3 - "$WINDOWS_HOST" "$VERSIONINFO_CHECK" <<'PY'
-import sys
-raw = open(sys.argv[1], "rb").read()
-needles = ["requireAdministrator"]
-for needle in needles:
-    utf16 = needle.encode("utf-16le")
-    if utf16 not in raw and needle.encode() not in raw:
-        raise SystemExit(f"manifest check failed: {needle} not found in {sys.argv[1]}")
-if len(sys.argv) < 3 or not sys.argv[2]:
-    raise SystemExit(f"version check failed: no expected version for {sys.argv[1]}")
-version = sys.argv[2]
-if version.encode("utf-16le") not in raw:
-    raise SystemExit(f"version check failed: {version} not found as UTF-16LE in {sys.argv[1]}")
-PY
+  python3 build/check_manifest.py "$WINDOWS_HOST"
+  python3 build/check_version.py "$WINDOWS_HOST" "$VERSIONINFO_CHECK"
 fi
 
 if [ -n "$SERVER_URL" ]; then

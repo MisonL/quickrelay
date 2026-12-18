@@ -25,6 +25,15 @@ import (
 	"github.com/MisonL/quickrelay/internal/relay"
 )
 
+// Documented defaults for the three TTLs. They are flags only (no QUICKRELAY_*
+// environment variable), but live here so defaultLimits and newServerFlagSet
+// cannot drift apart.
+const (
+	defaultSessionTTL = 30 * time.Minute
+	defaultTokenTTL   = 5 * time.Minute
+	defaultCodeTTL    = 10 * time.Minute
+)
+
 type serverOptions struct {
 	port                   int
 	externalURL            string
@@ -63,9 +72,9 @@ func newServerFlagSet() (*flag.FlagSet, *serverOptions) {
 	fs.StringVar(&opts.externalURL, "external-url", os.Getenv("QUICKRELAY_EXTERNAL_URL"), "public base URL used in remote links, e.g. https://relay.example.com")
 	fs.StringVar(&opts.downloadsDir, "downloads-dir", os.Getenv("QUICKRELAY_DOWNLOADS_DIR"), "directory with host/agent binaries served by the download page")
 	fs.StringVar(&opts.dataDir, "data-dir", envOr("QUICKRELAY_DATA_DIR", "data"), "directory for the persisted audit log")
-	fs.DurationVar(&opts.sessionTTL, "session-ttl", 30*time.Minute, "session lifetime before automatic teardown")
-	fs.DurationVar(&opts.tokenTTL, "token-ttl", 5*time.Minute, "one-time remote link token lifetime")
-	fs.DurationVar(&opts.codeTTL, "code-ttl", 10*time.Minute, "pairing-code validity before a pending session expires")
+	fs.DurationVar(&opts.sessionTTL, "session-ttl", defaultSessionTTL, "session lifetime before automatic teardown")
+	fs.DurationVar(&opts.tokenTTL, "token-ttl", defaultTokenTTL, "one-time remote link token lifetime")
+	fs.DurationVar(&opts.codeTTL, "code-ttl", defaultCodeTTL, "pairing-code validity before a pending session expires")
 	// The trusted header keeps its plain environment default: an empty value
 	// there means "do not trust any forwarded header", which must stay
 	// distinguishable from "unset".
@@ -92,17 +101,7 @@ func main() {
 	// value).
 	explicit := make(map[string]bool)
 	fs.Visit(func(f *flag.Flag) { explicit[f.Name] = true })
-	limits, err := resolveLimits(serverLimits{
-		handshakeTimeout:       opts.handshakeTimeout,
-		maxInflightHandshakes:  opts.maxInflightHandshakes,
-		maxHandshakesPerSource: opts.maxHandshakesPerSource,
-		registerBurst:          opts.registerBurst,
-		registerRefill:         opts.registerRefill,
-		maxPending:             opts.maxPending,
-		maxAuthFailures:        opts.maxAuthFailures,
-		heartbeatInterval:      opts.heartbeatInterval,
-		heartbeatTimeout:       opts.heartbeatTimeout,
-	}, explicit, os.Getenv)
+	limits, err := resolveLimits(serverLimitsFromOptions(opts), explicit, os.Getenv)
 	if err != nil {
 		fatal("server: " + err.Error())
 	}
@@ -128,7 +127,7 @@ func main() {
 	if err != nil {
 		fatal("server: " + err.Error())
 	}
-	st := relay.NewStore(newRelayConfig(opts.sessionTTL, opts.tokenTTL, opts.codeTTL,
+	st := relay.NewStore(newRelayConfig(limits.sessionTTL, limits.tokenTTL, limits.codeTTL,
 		strings.TrimRight(opts.externalURL, "/"), limits, audit.OnSessionEvent))
 	audit.SetStore(st)
 	// The store's janitor also drives the audit retention sweep, so per-session
@@ -244,6 +243,9 @@ func envOr(key, fallback string) string {
 // Each one has a flag and an environment variable; the flag default is read
 // from the environment so an explicit flag still wins.
 type serverLimits struct {
+	sessionTTL             time.Duration
+	tokenTTL               time.Duration
+	codeTTL                time.Duration
 	handshakeTimeout       time.Duration
 	maxInflightHandshakes  int
 	maxHandshakesPerSource int
@@ -260,6 +262,9 @@ type serverLimits struct {
 // helper keeps the env/default half of the precedence in one testable place.
 func defaultLimits(getenv func(string) string) (serverLimits, error) {
 	return resolveLimits(serverLimits{
+		sessionTTL:             defaultSessionTTL,
+		tokenTTL:               defaultTokenTTL,
+		codeTTL:                defaultCodeTTL,
 		handshakeTimeout:       relay.DefaultHandshakeTimeout,
 		maxInflightHandshakes:  relay.DefaultMaxInflightHandshakes,
 		maxHandshakesPerSource: relay.DefaultMaxHandshakesPerSource,
@@ -270,6 +275,25 @@ func defaultLimits(getenv func(string) string) (serverLimits, error) {
 		heartbeatInterval:      relay.DefaultHeartbeatInterval,
 		heartbeatTimeout:       relay.DefaultHeartbeatTimeout,
 	}, nil, getenv)
+}
+
+// serverLimitsFromOptions lifts the parsed flags into the limits struct the
+// resolver and validate() operate on, so main and the tests share one mapping.
+func serverLimitsFromOptions(opts *serverOptions) serverLimits {
+	return serverLimits{
+		sessionTTL:             opts.sessionTTL,
+		tokenTTL:               opts.tokenTTL,
+		codeTTL:                opts.codeTTL,
+		handshakeTimeout:       opts.handshakeTimeout,
+		maxInflightHandshakes:  opts.maxInflightHandshakes,
+		maxHandshakesPerSource: opts.maxHandshakesPerSource,
+		registerBurst:          opts.registerBurst,
+		registerRefill:         opts.registerRefill,
+		maxPending:             opts.maxPending,
+		maxAuthFailures:        opts.maxAuthFailures,
+		heartbeatInterval:      opts.heartbeatInterval,
+		heartbeatTimeout:       opts.heartbeatTimeout,
+	}
 }
 
 // resolveLimits applies the configuration precedence: an explicitly given flag
@@ -364,6 +388,9 @@ func (l serverLimits) validate() error {
 		ok  bool
 		msg string
 	}{
+		{l.sessionTTL > 0, "--session-ttl must be positive"},
+		{l.tokenTTL > 0, "--token-ttl must be positive"},
+		{l.codeTTL > 0, "--code-ttl must be positive"},
 		{l.handshakeTimeout > 0, "--handshake-timeout must be positive"},
 		{l.maxInflightHandshakes > 0, "--max-inflight-handshakes must be positive"},
 		{l.maxHandshakesPerSource > 0, "--max-handshakes-per-source must be positive"},

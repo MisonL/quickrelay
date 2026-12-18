@@ -22,6 +22,7 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"github.com/MisonL/quickrelay/internal/agent"
+	"github.com/MisonL/quickrelay/internal/proto"
 )
 
 func dialSFTP(t *testing.T, rig *secureRig) *sftp.Client {
@@ -419,6 +420,45 @@ func TestSFTPAbortedPullIsRecordedAsFailed(t *testing.T) {
 	}
 }
 
+// TestSFTPCreateShortOverwriteIsRecordedAsFailed covers the read-write handle
+// that pkg/sftp's Client.Create uses (creat/trunc flags => audited as "push"):
+// a client that opens an existing file without truncating, writes fewer bytes
+// than the file holds and closes must be recorded failed like the write-only
+// path, not completed.
+func TestSFTPCreateShortOverwriteIsRecordedAsFailed(t *testing.T) {
+	rig := newSecureRig(t)
+	client := dialSFTP(t, rig)
+	root := t.TempDir()
+
+	remote := filepath.Join(root, "existing.bin")
+	if err := os.WriteFile(remote, make([]byte, 100), 0o644); err != nil {
+		t.Fatalf("seed remote: %v", err)
+	}
+	f, err := client.OpenFile(remote, os.O_RDWR|os.O_CREATE)
+	if err != nil {
+		t.Fatalf("open read-write: %v", err)
+	}
+	if _, err := f.Write(make([]byte, 50)); err != nil {
+		t.Fatalf("partial write: %v", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("close partial overwrite: %v", err)
+	}
+
+	waitFileAudit(t, rig.audit, 1, 1, 0)
+	_, results := rig.audit.fileTransferRecords()
+	if len(results) != 1 {
+		t.Fatalf("file results = %+v", results)
+	}
+	result := results[0]
+	if result.Dir != "push" || result.Status != "failed" {
+		t.Fatalf("short create overwrite result = %+v, want dir push, status failed", result)
+	}
+	if result.SHA256 != "" || result.SHA256Skipped != "传输未完成" || result.Reason != "传输未完成" {
+		t.Fatalf("short create overwrite checksum = %q skipped = %q reason = %q", result.SHA256, result.SHA256Skipped, result.Reason)
+	}
+}
+
 type stubAuditor struct {
 	beginErr   error
 	failFinish bool
@@ -458,7 +498,7 @@ func (s *stubAuditor) FinishFileCmd(_ context.Context, id uint64, op, path, targ
 	return !s.failFinish
 }
 
-func (s *stubAuditor) AbandonFile(uint64) {}
+func (s *stubAuditor) AbandonFile(context.Context, uint64, string, string, string) {}
 
 func TestLocalPath(t *testing.T) {
 	cases := []struct{ in, windows string }{
@@ -1547,5 +1587,166 @@ func TestTransferIOErrorRecordsReason(t *testing.T) {
 	}
 	if got.Reason != "no space left on device" {
 		t.Fatalf("io-error reason = %q, want the I/O error text", got.Reason)
+	}
+}
+
+// fileStartPayloads snapshots the raw file-start audit payloads.
+func (s *testAuditSink) fileStartPayloads() []json.RawMessage {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]json.RawMessage(nil), s.fileStartRaw...)
+}
+
+// TestSFTPOverlongPathKeepsSessionUsable covers an over-long remote path in the
+// audit frame. A path that fits one SFTP packet can still blow the 64 KiB
+// control-frame budget once JSON-escaped (every < or > becomes six bytes):
+// Dispatch refuses the frame without sending it, so no ack can ever clear the
+// pause the abort sets, and the whole session stayed softly paused for good.
+// The audit frame now truncates path/target like the command text, so the
+// transfer fails on its own merits and the session keeps working.
+func TestSFTPOverlongPathKeepsSessionUsable(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX path assertions")
+	}
+	rig := newSecureRig(t)
+	client := dialSFTP(t, rig)
+	root := t.TempDir()
+
+	long := filepath.Join(root, "/"+strings.Repeat("<>", 10<<10))
+	local := filepath.Join(root, "out.bin")
+	if err := agent.Pull(client, long, local); err == nil {
+		t.Fatal("pull with an over-long path unexpectedly succeeded")
+	}
+	waitFileAudit(t, rig.audit, 1, 1, 0)
+
+	// The session must still work: a second transfer over the same session
+	// goes through the same audit gate.
+	realPath := filepath.Join(root, "real.txt")
+	if err := os.WriteFile(realPath, []byte("still-usable"), 0o644); err != nil {
+		t.Fatalf("write real file: %v", err)
+	}
+	pulled := filepath.Join(root, "pulled.txt")
+	if err := agent.Pull(client, realPath, pulled); err != nil {
+		t.Fatalf("pull after an over-long path pull: %v", err)
+	}
+	if got, _ := os.ReadFile(pulled); string(got) != "still-usable" {
+		t.Fatalf("pulled content after over-long path = %q", got)
+	}
+	waitFileAudit(t, rig.audit, 2, 2, 0)
+
+	starts := rig.audit.fileStartPayloads()
+	if len(starts) != 2 {
+		t.Fatalf("file start records = %d, want 2", len(starts))
+	}
+	if len(starts[0]) > proto.MaxControlFrame-128 {
+		t.Fatalf("file start payload is %d bytes, want inside the %d byte control frame", len(starts[0]), proto.MaxControlFrame)
+	}
+	var frame auditFrame
+	if err := json.Unmarshal(starts[0], &frame); err != nil {
+		t.Fatalf("decode file start: %v", err)
+	}
+	if !strings.HasSuffix(frame.Path, truncatedPathMarker) {
+		t.Fatalf("over-long path was not truncated with the marker: len=%d tail=%q", len(frame.Path), suffixOf(frame.Path, 40))
+	}
+	if !strings.HasPrefix(frame.Path, root) {
+		t.Fatalf("truncated path lost its prefix: %q", suffixOf(frame.Path, 0))
+	}
+}
+
+func suffixOf(s string, n int) string {
+	if n == 0 || len(s) <= n {
+		return s
+	}
+	return s[len(s)-n:]
+}
+
+// TestInterruptedTransferReportsUnknownWhileSessionAlive pins the audit
+// outcome of a transfer whose SFTP connection dropped while the session is
+// still alive: the host must report an unknown result naming the interruption,
+// so the relay clears the pending record instead of holding it until the
+// session closes. Left holding, every interrupt consumed one of the relay's 64
+// per-session pending file records until every later file start was refused.
+func TestInterruptedTransferReportsUnknownWhileSessionAlive(t *testing.T) {
+	conn, fc := newAuditTestConn()
+	gate := newAuditGate(conn, 2*time.Second)
+	id := beginFileWithAck(t, gate, fc, "/srv/drop.bin")
+
+	tr := newFileTransfer(context.Background(), gate, "push", true, "/srv/drop.bin", localPath("/srv/drop.bin"), id, nil, nil)
+	tr.TransferError(errors.New("connection dropped"))
+
+	done := make(chan error, 1)
+	go func() { done <- tr.Close() }()
+
+	deadline := time.Now().Add(2 * time.Second)
+	var result auditFrame
+	for result.Phase == "" {
+		for _, f := range fc.snapshot() {
+			a := decodeAudit(t, f)
+			if a.Phase == "result" && a.ID == id {
+				result = a
+			}
+		}
+		if result.Phase != "" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("interrupted transfer wrote no result frame")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if result.Kind != auditKindFile || result.Status != "unknown" || result.Reason != "传输被中断" {
+		t.Fatalf("interrupted result = %+v, want kind file, status unknown, reason 传输被中断", result)
+	}
+	if result.Dir != "push" || result.Path != "/srv/drop.bin" {
+		t.Fatalf("interrupted result lost dir/path: %+v", result)
+	}
+	if result.Bytes != 0 || result.SHA256 != "" {
+		t.Fatalf("interrupted result must not claim bytes or a checksum: %+v", result)
+	}
+	gate.ack(auditKindFile, id, "result")
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Close did not return after the result ack")
+	}
+	if got := gate.openTransfers.Load(); got != 0 {
+		t.Fatalf("open transfers = %d, want 0 after the interrupted transfer", got)
+	}
+	gate.mu.Lock()
+	paused := gate.paused || gate.hardPaused
+	gate.mu.Unlock()
+	if paused {
+		t.Fatal("reporting an interrupted transfer paused the gate")
+	}
+	// The next transfer is admitted normally.
+	_ = beginFileWithAck(t, gate, fc, "/srv/next.bin")
+}
+
+// TestInterruptedTransferAtSessionEndLeavesResultToSweep keeps the other half
+// of the rule: when the session itself is ending the close sweep owns the
+// unknown record, so the host writes no result and only frees its slot.
+func TestInterruptedTransferAtSessionEndLeavesResultToSweep(t *testing.T) {
+	conn, fc := newAuditTestConn()
+	gate := newAuditGate(conn, time.Second)
+	id := beginFileWithAck(t, gate, fc, "/srv/dying.bin")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	tr := newFileTransfer(ctx, gate, "pull", true, "/srv/dying.bin", localPath("/srv/dying.bin"), id, nil, nil)
+	tr.TransferError(errors.New("connection dropped"))
+	if err := tr.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	for _, f := range fc.snapshot() {
+		a := decodeAudit(t, f)
+		if a.Phase == "result" && a.ID == id {
+			t.Fatalf("a session that is ending wrote its own result: %+v", a)
+		}
+	}
+	if got := gate.openTransfers.Load(); got != 0 {
+		t.Fatalf("open transfers = %d, want 0", got)
 	}
 }

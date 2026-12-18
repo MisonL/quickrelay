@@ -404,3 +404,53 @@ func TestQueueAckUnblocksWhenSessionEnds(t *testing.T) {
 		t.Fatal("queueAck stayed blocked after the connection context ended")
 	}
 }
+
+// TestReadLoopRoutesStartRefusals pins the host side of the relay's
+// per-session pending-cap refusal: a cmd-error with reason too-many-pending
+// carries the refused (kind, id) and must not mark the audit channel failed or
+// feed the hard-pause channel; other cmd-error reasons keep the outage path.
+func TestReadLoopRoutesStartRefusals(t *testing.T) {
+	conn, fc := newScriptedServeConn(t)
+
+	// Two other begins wait for their own starts; the refusal for (file, 7)
+	// must close only that channel.
+	otherID := conn.watchStartRefusal("file", 8)
+	otherKind := conn.watchStartRefusal("command", 7)
+	refused := conn.watchStartRefusal("file", 7)
+
+	fc.in <- proto.Frame{Type: proto.FrameCmdError, JSON: []byte(`{"reason":"too-many-pending","kind":"file","id":7}`)}
+	select {
+	case <-refused:
+	case <-time.After(time.Second):
+		t.Fatal("start refusal was not routed to the waiting start")
+	}
+	if conn.AuditFailed() {
+		t.Fatal("start refusal marked the audit channel failed")
+	}
+	select {
+	case reason := <-conn.AuditSeen():
+		t.Fatalf("start refusal reached the hard-pause channel with %q", reason)
+	default:
+	}
+	for name, ch := range map[string]<-chan struct{}{"file/8": otherID, "command/7": otherKind} {
+		select {
+		case <-ch:
+			t.Fatalf("refusal woke the unrelated waiter %s", name)
+		default:
+		}
+	}
+
+	// An outage cmd-error still takes the existing path.
+	fc.in <- proto.Frame{Type: proto.FrameCmdError, JSON: []byte(`{"reason":"audit-unavailable"}`)}
+	select {
+	case reason := <-conn.AuditSeen():
+		if reason != "audit-unavailable" {
+			t.Fatalf("outage reason = %q", reason)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("outage cmd-error did not reach AuditSeen")
+	}
+	if !conn.AuditFailed() {
+		t.Fatal("outage cmd-error did not mark the audit channel failed")
+	}
+}

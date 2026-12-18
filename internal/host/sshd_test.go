@@ -47,6 +47,7 @@ type testAuditSink struct {
 	// fileResultRaw keeps the wire payloads so a test can assert on the JSON
 	// field names instead of only on this package's own struct tags.
 	fileResultRaw []json.RawMessage
+	fileStartRaw  []json.RawMessage
 }
 
 func (s *testAuditSink) RecordCommandStart(_ string, payload json.RawMessage) error {
@@ -118,6 +119,7 @@ func (s *testAuditSink) RecordFileStart(_ string, payload json.RawMessage) error
 		return err
 	}
 	s.fileStarts = append(s.fileStarts, f)
+	s.fileStartRaw = append(s.fileStartRaw, append(json.RawMessage(nil), payload...))
 	return nil
 }
 
@@ -173,6 +175,13 @@ func (s *testAuditSink) counts() (starts, results, unknowns int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return len(s.starts), len(s.results), len(s.unknowns)
+}
+
+// commandResults snapshots the command result payloads under the sink lock.
+func (s *testAuditSink) commandResults() []json.RawMessage {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]json.RawMessage(nil), s.results...)
 }
 
 type secureRig struct {
@@ -464,7 +473,7 @@ func TestDuplicateCommandIDIsIdempotent(t *testing.T) {
 
 func TestDisconnectKillsRunningCommand(t *testing.T) {
 	if runtime.GOOS == "windows" {
-		t.Skip("POSIX process-group assertions")
+		t.Skip("POSIX process-group assertions; the Windows counterpart is TestWindowsDisconnectKillsProcessTree")
 	}
 	for _, fresh := range []bool{false, true} {
 		name := "persistent"
@@ -594,56 +603,106 @@ func TestSSHAuthenticationAndShell(t *testing.T) {
 	t.Fatalf("audit sink saw %d starts / %d results, want at least 8 each", starts, results)
 }
 
-// TestLinePumpHoldsAtMostOneLine pins the memory bound: with the consumer
-// stalled, the pump must stop reading the pipe after one line instead of
-// queueing a buffer depth of them. A depth of N multiplied the cost of a
-// single huge line by N; the unbuffered handoff keeps it at one line.
-func TestLinePumpHoldsAtMostOneLine(t *testing.T) {
-	const lineSize = 1 << 20
+// countingReader records how many bytes the pump pulled from the pipe.
+type countingReader struct {
+	r io.Reader
+	n atomic.Int64
+}
+
+func (c *countingReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.n.Add(int64(n))
+	return n, err
+}
+
+// TestLinePumpStopsReadingWithStalledConsumer pins the memory bound: with the
+// consumer stalled the pump must stop reading the pipe once it has one chunk
+// to deliver, however long the line turns out to be. A buffered queue
+// multiplied the cost of a single huge line by its depth; an unbounded
+// ReadBytes line grew with the output itself.
+func TestLinePumpStopsReadingWithStalledConsumer(t *testing.T) {
 	pr, pw := io.Pipe()
 	defer pr.Close()
-	pump := startLinePump(bufio.NewReader(pr))
+	cr := &countingReader{r: pr}
+	pump := startLinePump(bufio.NewReader(cr))
 	defer pump.close()
 
-	var written atomic.Int64
 	go func() {
-		line := append(bytes.Repeat([]byte("x"), lineSize), '\n')
-		for i := 0; i < 64; i++ {
-			n, err := pw.Write(line)
-			written.Add(int64(n))
-			if err != nil {
-				return
-			}
-		}
+		// 8 MiB without any newline: the pathological single line.
+		_, _ = pw.Write(bytes.Repeat([]byte("x"), 8<<20))
 	}()
 
-	// Wait for the pump to consume the first line, then give a buffered queue
-	// time to fill up before measuring.
 	deadline := time.Now().Add(5 * time.Second)
-	for written.Load() < lineSize && time.Now().Before(deadline) {
+	for cr.n.Load() == 0 && time.Now().Before(deadline) {
 		time.Sleep(5 * time.Millisecond)
 	}
 	time.Sleep(200 * time.Millisecond)
 
-	got := written.Load()
-	if got < lineSize {
-		t.Fatalf("linePump consumed %d bytes, want at least one line", got)
+	got := cr.n.Load()
+	if got == 0 {
+		t.Fatal("linePump read nothing")
 	}
-	if got > 2*lineSize {
-		t.Fatalf("linePump consumed %d bytes with a stalled consumer, want at most one line (%d)", got, lineSize)
+	// The bound is deliberately looser than hostOutputChunkBytes: the test
+	// pins the observable contract (a chunk, not a line), not the constant.
+	const maxChunk = 64 << 10
+	if got > 2*maxChunk {
+		t.Fatalf("linePump consumed %d bytes with a stalled consumer, want at most one chunk (<= %d)", got, maxChunk)
 	}
 
-	// The held line must still be delivered intact.
+	// The one held chunk must still be deliverable, and within the bound.
 	select {
-	case line, ok := <-pump.ch:
+	case item, ok := <-pump.ch:
 		if !ok {
-			t.Fatal("linePump channel closed while a line was pending")
+			t.Fatal("linePump channel closed while a chunk was pending")
 		}
-		if len(line.data) != lineSize+1 {
-			t.Fatalf("delivered line = %d bytes, want %d", len(line.data), lineSize+1)
+		if len(item.data) == 0 || len(item.data) > maxChunk {
+			t.Fatalf("delivered chunk = %d bytes, want 1..%d", len(item.data), maxChunk)
 		}
 	case <-time.After(2 * time.Second):
-		t.Fatal("pending line was never delivered")
+		t.Fatal("pending chunk was never delivered")
+	}
+}
+
+// TestLinePumpChunksOverlongLines covers the single-line output fix: a
+// multi-megabyte line without newlines arrives as a sequence of chunks no
+// larger than hostOutputChunkBytes, byte-for-byte intact, and the line that
+// follows (the sentinel shape) is still delivered as a whole line of its own.
+func TestLinePumpChunksOverlongLines(t *testing.T) {
+	const lineSize = 4 << 20
+	pr, pw := io.Pipe()
+	pump := startLinePump(bufio.NewReader(pr))
+	defer pump.close()
+
+	input := append(bytes.Repeat([]byte("x"), lineSize), []byte("\n__QR_marker_1__3\nafter\n")...)
+	go func() {
+		_, _ = pw.Write(input)
+		_ = pw.Close()
+	}()
+
+	var got bytes.Buffer
+	maxItem := 0
+	var sentinelSeq uint64
+	var sentinelExit int
+	for item := range pump.ch {
+		if len(item.data) > 0 {
+			got.Write(item.data)
+			if len(item.data) > maxItem {
+				maxItem = len(item.data)
+			}
+			if seq, exit, ok := parseSentinelLine(string(item.data), "marker"); ok {
+				sentinelSeq, sentinelExit = seq, exit
+			}
+		}
+	}
+	if !bytes.Equal(got.Bytes(), input) {
+		t.Fatalf("pump delivered %d bytes, want %d (content differs)", got.Len(), len(input))
+	}
+	const maxChunk = 64 << 10
+	if maxItem > maxChunk {
+		t.Fatalf("largest pump item = %d bytes, want <= %d", maxItem, maxChunk)
+	}
+	if sentinelSeq != 1 || sentinelExit != 3 {
+		t.Fatalf("sentinel line was not delivered whole: seq=%d exit=%d", sentinelSeq, sentinelExit)
 	}
 }
 
@@ -766,6 +825,63 @@ func TestPersistentShellLargeOutputKeepsFinalNewline(t *testing.T) {
 	}
 	if out != want.String() {
 		t.Fatalf("seq 1 5000 output differs from expected (len %d vs %d, tail %q)", len(out), want.Len(), tail(out, 16))
+	}
+}
+
+// TestPersistentShellHugeLineStaysBounded covers single-line output end to
+// end: a command printing 3 MiB without a newline must arrive byte-for-byte in
+// responses that each carry at most a batch (the pump chunks the line instead
+// of accumulating it), and the command must still finish, which proves the
+// sentinel behind the giant line was recognized.
+func TestPersistentShellHugeLineStaysBounded(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell assertions")
+	}
+	rig := newSecureRig(t)
+	shell := dialShell(t, rig)
+
+	const total = 3 << 20
+	shell.seq++
+	raw, _ := json.Marshal(shellRequest{ID: shell.seq, Cmd: fmt.Sprintf("head -c %d /dev/zero | tr '\\0' a", total)})
+	if _, err := shell.in.Write(append(raw, '\n')); err != nil {
+		t.Fatalf("write command: %v", err)
+	}
+	var out strings.Builder
+	maxResponse := 0
+	for {
+		line, err := shell.reader.ReadBytes('\n')
+		if len(line) > 0 {
+			var resp shellResponse
+			if json.Unmarshal(line, &resp) != nil {
+				t.Fatalf("host sent a non-JSON line (%d bytes)", len(line))
+			}
+			if resp.Error != "" {
+				t.Fatalf("host rejected the command: %s", resp.Error)
+			}
+			out.WriteString(resp.Stdout)
+			if len(resp.Stdout) > maxResponse {
+				maxResponse = len(resp.Stdout)
+			}
+			if resp.Done {
+				if resp.Exit != 0 {
+					t.Fatalf("exit = %d, want 0", resp.Exit)
+				}
+				break
+			}
+		}
+		if err != nil {
+			t.Fatalf("read shell output: %v", err)
+		}
+	}
+	if out.Len() != total {
+		t.Fatalf("output = %d bytes, want %d", out.Len(), total)
+	}
+	if strings.Trim(out.String(), "a") != "" {
+		t.Fatal("output contains bytes other than the expected 'a'")
+	}
+	const limit = 128 << 10
+	if maxResponse > limit {
+		t.Fatalf("one response carried %d stdout bytes, want <= %d", maxResponse, limit)
 	}
 }
 

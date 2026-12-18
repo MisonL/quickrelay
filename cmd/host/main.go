@@ -89,7 +89,12 @@ func runWithSession(args []string, stdout, stderr io.Writer) (int, bool) {
 
 	if !hostIsElevated() {
 		fmt.Fprintln(stderr, "host: 需要管理员权限，正在请求提权…")
-		handled, err := hostEnsureElevated(args)
+		// sudo's default env_reset strips QUICKRELAY_SERVER, so the elevated
+		// child would see no address and exit 2. Pass the resolved address as
+		// an explicit --server flag instead (prepended so a user-supplied
+		// --server later in args stays the effective value, same address).
+		elevated := append([]string{"--server", resolved}, args...)
+		handled, err := hostEnsureElevated(elevated)
 		if err != nil {
 			// A child that ran and exited non-zero already printed its own
 			// reason; propagate its code without a misleading second line.

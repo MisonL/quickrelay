@@ -833,8 +833,8 @@ func TestAuditPageRunningCommandShowsDashExit(t *testing.T) {
 		t.Fatalf("GET audit: %v", err)
 	}
 	page := body(t, resp)
-	if !strings.Contains(page, "</pre></td><td>执行中</td><td>-</td></tr>") {
-		t.Fatal("running command row does not show a dash exit code")
+	if !strings.Contains(page, "</pre></td><td>执行中</td><td>-</td><td>-</td></tr>") {
+		t.Fatal("running command row does not show a dash exit code and a dash note")
 	}
 }
 
@@ -1706,5 +1706,53 @@ func TestFileRecordReasonLabelBackwardCompatible(t *testing.T) {
 	}
 	if got := (FileRecord{Status: "failed", Reason: "权限不足"}).ReasonLabel(); got != "权限不足" {
 		t.Fatalf("reason label = %q, want the recorded text", got)
+	}
+}
+
+// TestConsolePlatformLabelSanitisesUntrustedFields covers the 系统 column
+// rendering host-supplied os/arch: a bidi override or control character must
+// not survive into the pending approval list, whether it arrived through the
+// relay ingress or was written to the store by an older server.
+func TestConsolePlatformLabelSanitisesUntrustedFields(t *testing.T) {
+	cases := []struct {
+		name       string
+		goos       string
+		goarch     string
+		wantAbsent string
+		wantShown  string
+	}{
+		{"known pair with bidi override", "windows‮", "amd64", "‮", "Windows x64"},
+		{"unknown pair with control chars", "win\rdows​", "amd\x07", "​", "windows/amd"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := platformLabel(tc.goos, tc.goarch)
+			if strings.Contains(got, tc.wantAbsent) {
+				t.Fatalf("platformLabel(%q, %q) = %q, still carries %q", tc.goos, tc.goarch, got, tc.wantAbsent)
+			}
+			if got != tc.wantShown {
+				t.Fatalf("platformLabel(%q, %q) = %q, want %q", tc.goos, tc.goarch, got, tc.wantShown)
+			}
+		})
+	}
+
+	rig := newConsoleRig(t)
+	if _, err := rig.store.Register(relay.HostInfo{
+		Hostname: "PC-BIDI", OS: "windows‮", Arch: "amd64", HostPubkey: "ssh-ed25519 AAAA bidi", RemoteIP: "127.0.0.1",
+	}); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	client := rig.client(t)
+	login(t, rig, client)
+	resp, err := client.Get(rig.srv.URL + "/console")
+	if err != nil {
+		t.Fatalf("GET console: %v", err)
+	}
+	page := body(t, resp)
+	if strings.Contains(page, "‮") {
+		t.Fatalf("pending list renders bidi override from os field: %s", redactedPage(page))
+	}
+	if !strings.Contains(page, "Windows x64") {
+		t.Fatalf("pending list lost the platform label: %s", redactedPage(page))
 	}
 }

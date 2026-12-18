@@ -589,3 +589,80 @@ func TestEndToEndTwoMegabyteLine(t *testing.T) {
 	}
 	waitCommandCompleted(t, rig)
 }
+
+// TestEndToEndInterruptedCommandsKeepSessionUsable interrupts 64 running
+// commands (agent Ctrl-C closes the shell channel) and then runs a 65th
+// command on the same session. Each interrupt used to leave a pending audit
+// start on the relay with no result, so the 64-entry per-session cap refused
+// the 65th start and hard-paused the session. The host now reports an unknown
+// result with a reason for each interrupted command while the session lives;
+// the JSONL must carry those records and the session must stay usable.
+func TestEndToEndInterruptedCommandsKeepSessionUsable(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses a POSIX shell marker file to know the command started before interrupting")
+	}
+	rig := startFullChain(t, chainOptions{})
+	link := rig.approve(t)
+	sess := rig.connectAgent(t, link)
+
+	markerDir := t.TempDir()
+	const interrupts = 64
+	for i := 0; i < interrupts; i++ {
+		marker := filepath.Join(markerDir, fmt.Sprintf("started-%d", i))
+		done := make(chan error, 1)
+		go func() {
+			var out bytes.Buffer
+			_, err := sess.Exec("sh -c 'echo started > "+marker+"; exec sleep 30'", false, &out)
+			done <- err
+		}()
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			if _, err := os.Stat(marker); err == nil {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("cycle %d: command did not start", i+1)
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		sess.Interrupt()
+		select {
+		case err := <-done:
+			if !errors.Is(err, agent.ErrInterrupted) {
+				t.Fatalf("cycle %d: interrupted Exec error = %v, want ErrInterrupted", i+1, err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("cycle %d: interrupted Exec did not return", i+1)
+		}
+	}
+
+	var out bytes.Buffer
+	exit, err := sess.Exec("echo after-interrupts", false, &out)
+	if err != nil || exit != 0 {
+		t.Fatalf("command after %d interrupts = exit %d, %v", interrupts, exit, err)
+	}
+	if !strings.Contains(out.String(), "after-interrupts") {
+		t.Fatalf("command after interrupts lost its output (len=%d)", out.Len())
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		raw := rig.auditText(t)
+		if n := strings.Count(raw, `"kind":"command-result"`); n >= interrupts+1 {
+			if got := strings.Count(raw, `"status":"unknown"`); got != interrupts {
+				t.Fatalf("unknown command results = %d, want %d", got, interrupts)
+			}
+			if got := strings.Count(raw, `"reason":"命令被中断"`); got != interrupts {
+				t.Fatalf("interrupted reasons = %d, want %d", got, interrupts)
+			}
+			if !strings.Contains(raw, `"status":"completed"`) {
+				t.Fatal("final command has no completed result")
+			}
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("audit log has %d command-result records, want %d", strings.Count(raw, `"kind":"command-result"`), interrupts+1)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}

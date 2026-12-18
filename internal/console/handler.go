@@ -48,13 +48,16 @@ type AuditRecord struct {
 }
 
 // CmdRecord is one executed command as exposed to the audit view. Status is
-// "unknown" when the session ended before the result was reported.
+// "unknown" when no exit code could be reported: the session ended before the
+// result arrived, or the host reported the command as interrupted, in which
+// case Reason carries the host's note.
 type CmdRecord struct {
 	SessionID string
 	ID        uint64
 	Text      string
 	Exit      int
 	Status    string
+	Reason    string
 	At        string
 }
 
@@ -219,6 +222,15 @@ func (c CmdRecord) ExitLabel() string {
 	return strconv.Itoa(c.Exit)
 }
 
+// ReasonLabel renders the optional outcome note (the interruption reason the
+// host reported), or a dash when there is none.
+func (c CmdRecord) ReasonLabel() string {
+	if c.Reason == "" {
+		return "-"
+	}
+	return c.Reason
+}
+
 // auditRowLimit bounds one command or file table on the audit page. The JSONL
 // remains the complete record; the page keeps the newest rows of a long
 // session instead of growing without bound.
@@ -267,8 +279,13 @@ func tokenTTLText(d time.Duration) string {
 
 // platformLabel renders a host's GOOS/GOARCH pair in a readable platform
 // label (Windows x64 / Linux x86_64 / macOS arm64) instead of the raw Go
-// values. Unknown pairs keep the raw "os/arch" form.
+// values. os and arch come from the host hello, so both are run through the
+// same control/Cf cleanup as the relay ingress before matching or display:
+// the unknown-pair fallback must not pass bidi overrides or control characters
+// into the pending approval list.
 func platformLabel(goos, goarch string) string {
+	goos = relay.SanitizeDisplayText(goos)
+	goarch = relay.SanitizeDisplayText(goarch)
 	var osLabel string
 	switch goos {
 	case "windows":

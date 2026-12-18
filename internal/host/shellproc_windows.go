@@ -10,6 +10,10 @@ import (
 	"strconv"
 )
 
+// shellFallbackNotice is a POSIX-shell concern; PowerShell has no fd 9
+// sentinel wrapper to fall back from.
+func shellFallbackNotice() string { return "" }
+
 // startPersistentShell runs one long-lived Administrator PowerShell. The
 // console output is switched to UTF-8 before any command runs, and
 // -NonInteractive keeps Windows PowerShell 5.1 from driving stdin through its
@@ -46,12 +50,14 @@ func startPersistentShell() (*persistentShell, error) {
 	}, nil
 }
 
-// freshExecCmd builds a one-shot PowerShell command for the exec request.
-// The process exit code follows the same dual semantics as the persistent
-// shell sentinel: a native command's $LASTEXITCODE, otherwise $? mapped to
-// 0/1.
+// freshExecCmd builds a one-shot PowerShell command for the exec request. The
+// process exit code follows the same rules as the persistent shell sentinel: a
+// native command's $LASTEXITCODE, otherwise an error recorded during the
+// command or a failed final statement maps to 1. The script goes to stdin
+// rather than the command line: proto.MaxCommandBytes allows a 60 KiB command,
+// which would not fit the 32767-character CreateProcess limit.
 func freshExecCmd(command string) *exec.Cmd {
-	return psCommand(psFreshScript(command))
+	return psFreshCommand("powershell.exe", command)
 }
 
 // wrapShellCommand appends the host-owned sentinel line with $LASTEXITCODE;

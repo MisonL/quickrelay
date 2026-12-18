@@ -28,18 +28,59 @@ jobs:
 
       - name: Resolve build metadata
         id: meta
+        env:
+          QUICKRELAY_SERVER_URL: ${{ vars.QUICKRELAY_SERVER_URL }}
         run: |
+          # An empty server URL builds a host binary that refuses to start. A
+          # tag release must never ship that, so it fails here; the manual
+          # verification build may run without it, but its artifact names and
+          # the run summary then say the build is not deliverable. The value is
+          # trimmed before the emptiness test (a variable holding only spaces or
+          # tabs counts as missing) and must pass cmd/checkurl, which validates
+          # it with the same Go parser (net/url) the host dials with: scheme
+          # http/https, non-empty hostname, optional port in 1-65535, no
+          # userinfo, no whitespace or control characters, no bad escapes.
+          # Anything the host would reject has to fail here, not at the first
+          # connection attempt of a shipped binary.
+          url="${QUICKRELAY_SERVER_URL-}"
+          url="${url#"${url%%[![:space:]]*}"}"
+          url="${url%"${url##*[![:space:]]}"}"
+          has_url=false
+          if [ -n "$url" ]; then
+            if ! check_out=$(go run ./cmd/checkurl "$url" 2>&1); then
+              echo "::error::QUICKRELAY_SERVER_URL 不是 host 能解析的 http(s) URL（scheme 须为 http/https、主机名非空、端口须在 1-65535、不含用户名密码，且 Go net/url 可解析）：$(printf '%s' "$check_out" | tr '\n\r' '  ')"
+              exit 1
+            fi
+            has_url=true
+          fi
           if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            if [ "$has_url" != "true" ]; then
+              echo "::error::QUICKRELAY_SERVER_URL 未配置：tag 发布必须把服务端地址烧进 host，否则产物启动即退出。请在仓库 Settings → Secrets and variables → Actions → Variables 配置 QUICKRELAY_SERVER_URL 后重新触发发布。"
+              exit 1
+            fi
             echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
             echo "deploytag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
           else
             echo "version=0.0.0-dispatch.${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
-            echo "deploytag=dispatch-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+            if [ "$has_url" = "true" ]; then
+              echo "deploytag=dispatch-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+            else
+              echo "deploytag=dispatch-${GITHUB_SHA::7}-noserverurl" >> "$GITHUB_OUTPUT"
+              echo "::warning::QUICKRELAY_SERVER_URL 未配置，产物名带 noserverurl：未烧录服务端地址，不可交付，仅用于验证构建流程。"
+              if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+                {
+                  echo "> [!WARNING]"
+                  echo "> 未烧录服务端地址，不可交付：本次 workflow_dispatch 构建的 QUICKRELAY_SERVER_URL 为空，host 产物启动即退出。"
+                } >> "$GITHUB_STEP_SUMMARY"
+              fi
+            fi
           fi
+          echo "server_url=$url" >> "$GITHUB_OUTPUT"
+          echo "has_server_url=$has_url" >> "$GITHUB_OUTPUT"
 
       - name: Build release artifacts
         env:
-          QUICKRELAY_SERVER_URL: ${{ vars.QUICKRELAY_SERVER_URL }}
+          QUICKRELAY_SERVER_URL: ${{ steps.meta.outputs.server_url }}
         run: VERSION="${{ steps.meta.outputs.version }}" ./build.sh --server-url "$QUICKRELAY_SERVER_URL" --deploytag "${{ steps.meta.outputs.deploytag }}"
 
       # signing: enable when company cert available
@@ -63,7 +104,10 @@ jobs:
           if-no-files-found: error
 
       - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/')
+        # A release can only be published from a build that baked a server
+        # URL; the tag path above already fails on an empty one, and this gate
+        # keeps any future path from publishing an unbaked host binary.
+        if: startsWith(github.ref, 'refs/tags/') && steps.meta.outputs.has_server_url == 'true'
         uses: softprops/action-gh-release@v2
         with:
           files: dist/*

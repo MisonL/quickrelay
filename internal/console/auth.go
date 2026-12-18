@@ -51,8 +51,10 @@ type AuthConfig struct {
 	MaxSourceFailures int
 	// MaxGlobalFailures is the global login failure budget (default 20).
 	MaxGlobalFailures int
-	// BackoffBase is the first lockout duration (default 2s), doubling per
-	// additional failure up to BackoffMax (default 5m).
+	// BackoffBase is the first lockout duration (default 2s). The global budget
+	// doubles it once per failure beyond MaxGlobalFailures; a source doubles it
+	// once per lockout it has already served, so a source that keeps failing
+	// waits longer each round up to BackoffMax (default 5m).
 	BackoffBase time.Duration
 	BackoffMax  time.Duration
 	// Verify overrides the Argon2id password check. Tests use it to hold a
@@ -82,8 +84,17 @@ type sessionPayload struct {
 }
 
 type failState struct {
+	// count is cumulative: it is never cleared by a lockout expiring, only by
+	// a successful login, so the backoff can keep escalating.
 	count int
-	until time.Time
+	// window is the value of count at the start of the current attempt window.
+	// Expiring a lockout moves window up to count, granting a fresh budget
+	// without forgetting how often this source has already failed.
+	window int
+	// rounds counts lockouts this source has already served, and picks the
+	// backoff step: base for the first lockout, doubling per extra round.
+	rounds int
+	until  time.Time
 }
 
 type loginGuard struct {
@@ -143,9 +154,11 @@ func (g *loginGuard) allowed(key string) bool {
 	if st.until.After(now) {
 		return false
 	}
-	if st.count >= g.maxSource {
-		// The lockout elapsed; give the source a fresh budget.
-		st.count = 0
+	if st.count-st.window >= g.maxSource {
+		// The lockout elapsed: open a fresh attempt window. count is kept so
+		// the next lockout lands one backoff step higher, not back at base.
+		st.window = st.count
+		st.rounds++
 		st.until = time.Time{}
 	}
 	return true
@@ -161,8 +174,8 @@ func (g *loginGuard) failure(key string) {
 		g.source[key] = st
 	}
 	st.count++
-	if st.count >= g.maxSource {
-		st.until = now.Add(g.backoff(st.count - g.maxSource))
+	if st.count-st.window >= g.maxSource {
+		st.until = now.Add(g.backoff(st.rounds))
 	}
 	g.global.count++
 	if g.global.count >= g.maxGlobal {

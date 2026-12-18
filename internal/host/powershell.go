@@ -3,23 +3,28 @@ package host
 import (
 	"encoding/base64"
 	"os/exec"
+	"strings"
 )
 
 // PowerShell command wrapping shared by the Windows shell backend and the
 // cross-platform pwsh tests. The exit code follows three rules, in order:
 //
 //  1. A native command's non-zero $LASTEXITCODE passes through unchanged.
-//  2. Otherwise, any error added by the script (the $Error count delta)
-//     yields 1, even if the final statement succeeded.
+//  2. Otherwise, any error recorded while the command ran ($Error is cleared
+//     immediately before it) yields 1, even if the final statement succeeded.
 //  3. Otherwise the final statement's success status maps to 0 or 1.
 //
-// The error baseline is captured immediately before the measured command, so
-// errors left over from earlier commands never leak into the next result.
+// The command's own error set is measured by clearing $Error first rather than
+// by subtracting a baseline count: $Error is a rolling buffer capped at 256
+// entries, so once it is saturated the count stops growing and a count delta
+// reports 0 for every later failure (reproduced on pwsh 7.5.4: after 300
+// errors, `Get-Item <missing>` came back as exit 0). Clearing keeps the
+// "errors from earlier commands never leak into the next result" property the
+// baseline was there for, and survives the cap.
 const psExitPrelude = "$__qr_ok = $?\n" +
 	"$__qr_native = $LASTEXITCODE\n" +
-	"$__qr_new_errors = $Error.Count - $__qr_error_base\n" +
 	"$__qr_exit = if ($null -ne $__qr_native -and $__qr_native -ne 0) { $__qr_native } " +
-	"elseif ($__qr_new_errors -gt 0 -or -not $__qr_ok) { 1 } else { 0 }\n"
+	"elseif ($Error.Count -gt 0 -or -not $__qr_ok) { 1 } else { 0 }\n"
 
 // Windows PowerShell 5.1 encodes redirected stdout in the console code page
 // (GBK/936 on Chinese Windows) unless told otherwise, so the persistent shell
@@ -38,27 +43,47 @@ const (
 	psUTF8ConsolePreamble = psUTF8OutputStatement + "\n"
 )
 
-// psCommand builds a powershell.exe invocation for either the persistent
-// shell (script "-") or a one-shot exec (script passed on the command line).
+// psCommand builds a powershell.exe invocation. Both shell modes read their
+// script from stdin (`-Command -`): the persistent one keeps the process open
+// across commands, the fresh one gets EOF after the script and exits with the
+// computed code.
 //
-// In the persistent mode the script arrives line by line on a piped stdin;
-// -NonInteractive is required there because Windows PowerShell 5.1 otherwise
-// drives its interactive line reader, which raises an error on every read and
-// adds $Error records that turn every clean cmdlet success into exit 1.
+// -NonInteractive is required because Windows PowerShell 5.1 otherwise drives
+// its interactive line reader, which raises an error on every read and adds
+// $Error records that turn every clean cmdlet success into exit 1. It also
+// makes interactive prompts such as Read-Host or -Confirm fail fast.
 //
-// The fresh mode passes the script as the -Command argument, so it never
-// reads a script from stdin; -NonInteractive makes interactive prompts such as
-// Read-Host or -Confirm fail fast instead of waiting on a stdin nobody writes
-// (the exec protocol has no stdin), and keeps both modes on the same
-// invocation.
+// Nothing about the command may ride the command line any more: CreateProcess
+// caps the whole command line at 32767 characters, while proto.MaxCommandBytes
+// allows a 60 KiB command (and base64 makes the wrapper line longer still).
 func psCommand(script string) *exec.Cmd {
-	return exec.Command("powershell.exe", "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script)
+	return exec.Command("powershell.exe", psArgs(script)...)
 }
 
-// psExitScript frames one command with the baseline and exit-code epilogue.
+// psArgs is the powershell.exe argument list shared by the persistent and
+// fresh invocations.
+func psArgs(script string) []string {
+	return []string{"-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script}
+}
+
+// psFreshCommand builds the one-shot PowerShell invocation for exe
+// (powershell.exe on Windows, pwsh in the cross-platform tests). The script is
+// handed over stdin, so its size is not bounded by the CreateProcess command
+// line; exec.Cmd copies a non-*os.File Stdin through a pipe and closes it when
+// the reader is exhausted, so PowerShell sees EOF after the script and the
+// trailing `exit $__qr_exit` decides the process exit code.
+func psFreshCommand(exe, command string) *exec.Cmd {
+	cmd := exec.Command(exe, psArgs("-")...)
+	cmd.Stdin = strings.NewReader(psFreshScript(command))
+	return cmd
+}
+
+// psExitScript frames one command with the error-set reset and the exit-code
+// epilogue. $Error.Clear() runs inside the same statement sequence as the
+// command, before it, so only this command's errors are visible to the epilogue.
 func psExitScript(command string) string {
 	return "$global:LASTEXITCODE = $null\n" +
-		"$__qr_error_base = $Error.Count\n" +
+		"$Error.Clear()\n" +
 		command + "\n" +
 		psExitPrelude
 }
@@ -76,17 +101,28 @@ func psExitScript(command string) string {
 // shell stays alive. A terminating `exit N` inside a command still ends the
 // PowerShell process, as before.
 func psWrapCommand(command, sentinel string) string {
-	encoded := base64.StdEncoding.EncodeToString([]byte(command))
-	script := "try { $__qr_sb = [scriptblock]::Create([System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('" +
-		encoded + "'))); . $__qr_sb } catch { Write-Error -ErrorRecord $_ }"
-	return psExitScript(script) +
+	return psExitScript(psDecodedCommandLine(command)) +
 		"Write-Output (\"`n\" + \"" + sentinel + "\" + $__qr_exit)\n"
 }
 
+// psDecodedCommandLine frames one command as a single complete statement: its
+// UTF-8 bytes are base64-encoded, rebuilt into a script block inside
+// PowerShell and dot-sourced, so multi-line commands survive a line-by-line
+// stdin reader and shell state persists in the persistent mode. A parse error
+// or throw is caught and reported as a non-terminating error, so the epilogue
+// yields exit 1 while the shell stays alive.
+func psDecodedCommandLine(command string) string {
+	encoded := base64.StdEncoding.EncodeToString([]byte(command))
+	return "try { $__qr_sb = [scriptblock]::Create([System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('" +
+		encoded + "'))); . $__qr_sb } catch { Write-Error -ErrorRecord $_ }"
+}
+
 // psFreshScript frames a one-shot PowerShell invocation that exits with the
-// computed code. A one-shot invocation has no stdin to decode, but its output
-// still needs the UTF-8 switch: on Chinese Windows the default code page would
-// deliver cmdlet and native output as GBK bytes.
+// computed code. Every line is a complete statement and the command itself
+// travels as base64, because `-Command -` executes stdin line by line (see
+// psWrapCommand); the output still needs the UTF-8 switch, since on Chinese
+// Windows the default code page would deliver cmdlet and native output as GBK
+// bytes.
 func psFreshScript(command string) string {
-	return psUTF8OutputStatement + "\n" + psExitScript(command) + "exit $__qr_exit\n"
+	return psUTF8OutputStatement + "\n" + psExitScript(psDecodedCommandLine(command)) + "exit $__qr_exit\n"
 }
