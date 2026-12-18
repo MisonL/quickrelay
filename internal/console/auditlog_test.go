@@ -432,6 +432,9 @@ func TestAuditOpenSettlesRunningRecords(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reopen: %v", err)
 	}
+	// Deferred so failing assertions below still close the handle before
+	// TempDir cleanup: on Windows an open audit.jsonl fails RemoveAll.
+	defer reopened.Close()
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatalf("read audit: %v", err)
