@@ -65,18 +65,17 @@ const (
 // refused locally with a readable hint instead of tearing the session down.
 const MaxCommandBytes = 60 << 10
 
-// Frame is one wire message. Control frames use Type/Seq/JSON; byte-stream
-// frames use Binary with Type reported as FrameData when read.
+// Frame is one wire message. Control frames use Type/JSON; byte-stream frames
+// use Binary with Type reported as FrameData when read.
 type Frame struct {
 	Type   string
-	Seq    uint64
 	JSON   json.RawMessage
 	Binary []byte
 }
 
-// wireFrame is the JSON shape of a control frame.
+// wireFrame is the JSON shape of a control frame. There is no sequence number
+// on the wire: no sender ever assigned one, so the message carries none.
 type wireFrame struct {
 	Type string          `json:"type"`
-	Seq  uint64          `json:"seq,omitempty"`
 	Data json.RawMessage `json:"data,omitempty"`
 }
