@@ -118,7 +118,7 @@ Agent（`cmd/agent`）：`agent connect [--fresh] <远程链接>`（`--fresh` �
 - 域名与证书：`docs/deploy-domain.md`（Cloudflare、阿里云 DNS、DNSPod，任意可解析域名均可）
 - 威胁模型：`docs/threat-model.md`
 - 设计与实施记录：`docs/2026-12-15-remote-ops-tunnel-design.md`、`docs/2026-12-15-remote-ops-tunnel-plan.md`
-- 升级顺序：先升 relay，再升 host/agent。心跳已做能力协商：新 host/agent 在 hello 里声明 `capabilities:["pong"]`，新 relay 只对声明方等待 pong 并按超时关闭；未声明的旧 host/agent 退回旧语义（ping 写成功即存活，写失败仍关闭），所以先升 relay 不会把未升级客户端的会话在心跳后掐断。先升 host/agent 时，旧 relay 只检查 ping 写成功、不等待 pong，会忽略对端回的 pong，心跳同样兼容；但旧 relay 会把新 host 的文件审计帧当命令记录（且 ack 不带 kind，文件传输会被暂停），涉及文件审计的版本仍应先升 relay，两个版本不要混跑。
+- 升级顺序：先升 relay，再升 host/agent。心跳已做能力协商：新 host/agent 在 hello 里声明 `capabilities:["pong"]`，新 relay 只对声明方等待 pong 并按超时关闭；未声明的旧 host/agent 退回旧语义（ping 写成功即存活，写失败仍关闭），所以先升 relay 不会把未升级客户端的会话在心跳后掐断。先升 host/agent 时，旧 relay 只检查 ping 写成功、不等待 pong，会忽略对端回的 pong，心跳同样兼容；但旧 relay 会把新 host 的文件审计帧当命令记录（且 ack 不带 kind，文件传输会被暂停），涉及文件审计的版本仍应先升 relay，两个版本不要混跑。新版 host 对服务地址的校验与发布门禁同口径（`internal/serverurl`）：带 userinfo 的地址（`https://user:pass@host` 或烧录值/`--server` 里含 `@`）、越界端口、空白/控制/格式字符、非 ASCII 主机名在启动时直接报错退出，不会去拨号——现场别误判为网络连不上；旧版 host 曾放行这类地址并表现为连接反复失败，升级后请删掉地址里的用户名密码或改用发布门禁校验过的烧录值。
 
 局域网部署可以省略 TLS 边缘，直接用 `--external-url http://<内网地址>:8080` 对接明文 HTTP；此时控制台 cookie 不设 Secure（仅 `https://` 外部地址才设），登录后能正常进入控制台。**HTTP（无 TLS）形态仅建议内网使用，控制台口令与数据明文过网。**
 

@@ -186,6 +186,12 @@ ufw allow from 192.0.2.0/24 to any port 18080 proto tcp     # 示例，按实际
 「ping 写成功即存活」的旧语义，先升 relay 不会把未升级客户端在心跳后关闭；先升
 host/agent 接旧 relay 时，旧 relay 只检查 ping 写成功、忽略对端回的 pong，同样兼容。
 
+新版 host 对服务地址的校验收紧为与发布门禁同一解析器（`internal/serverurl`）：
+带 userinfo 的地址（如 `--server https://user:pass@relay.example.com` 或烧录值里
+含 `@`）、越界端口、空白/控制/格式字符、非 ASCII 主机名都会**启动即报错退出**
+（不会带着坏地址去拨号）。旧版 host 会放行这类地址、表现为连接反复失败；升级后
+若看到启动报错，先检查 `--server` / 烧录值里的地址写法，不要误判成网络故障。
+
 ## 5. 首次验证
 
 ```sh
