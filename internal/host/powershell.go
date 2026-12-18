@@ -2,8 +2,10 @@ package host
 
 import (
 	"encoding/base64"
+	"encoding/binary"
 	"os/exec"
 	"strings"
+	"unicode/utf16"
 )
 
 // PowerShell command wrapping shared by the Windows shell backend and the
@@ -67,14 +69,24 @@ func psArgs(script string) []string {
 }
 
 // psFreshCommand builds the one-shot PowerShell invocation for exe
-// (powershell.exe on Windows, pwsh in the cross-platform tests). The script is
-// handed over stdin, so its size is not bounded by the CreateProcess command
-// line; exec.Cmd copies a non-*os.File Stdin through a pipe and closes it when
-// the reader is exhausted, so PowerShell sees EOF after the script and the
-// trailing `exit $__qr_exit` decides the process exit code.
+// (powershell.exe on Windows, pwsh in the cross-platform tests). The framing
+// script (output encoding, exit-code epilogue) rides the command line as a
+// small -EncodedCommand, and the user command travels over stdin as one
+// ASCII base64 line, so its size stays off the CreateProcess command line
+// (proto.MaxCommandBytes is 60 KiB, while the command line caps at 32767
+// characters) without the console code page being able to corrupt it.
+//
+// The stdin route needs the split: with `-Command -` the wrapper itself was
+// the stdin script, so a command that read stdin (for example
+// [Console]::In.ReadToEnd()) consumed the wrapper's own epilogue lines and
+// the exit code was never computed (a failing command exited 0). The wrapper
+// reads stdin to EOF before running the command, so the command's own reads
+// see an exhausted stream instead of the framing.
 func psFreshCommand(exe, command string) *exec.Cmd {
-	cmd := exec.Command(exe, psArgs("-")...)
-	cmd.Stdin = strings.NewReader(psFreshScript(command))
+	cmd := exec.Command(exe,
+		"-NoLogo", "-NoProfile", "-NonInteractive",
+		"-EncodedCommand", encodePowerShellCommand(psFreshWrapper))
+	cmd.Stdin = strings.NewReader(base64.StdEncoding.EncodeToString([]byte(command)) + "\n")
 	return cmd
 }
 
@@ -117,12 +129,30 @@ func psDecodedCommandLine(command string) string {
 		encoded + "'))); . $__qr_sb } catch { Write-Error -ErrorRecord $_ }"
 }
 
-// psFreshScript frames a one-shot PowerShell invocation that exits with the
-// computed code. Every line is a complete statement and the command itself
-// travels as base64, because `-Command -` executes stdin line by line (see
-// psWrapCommand); the output still needs the UTF-8 switch, since on Chinese
+// psFreshWrapper is the one-shot framing script delivered through
+// -EncodedCommand: it switches the output encoding to UTF-8 (on Chinese
 // Windows the default code page would deliver cmdlet and native output as GBK
-// bytes.
-func psFreshScript(command string) string {
-	return psUTF8OutputStatement + "\n" + psExitScript(psDecodedCommandLine(command)) + "exit $__qr_exit\n"
+// bytes), reads the user command from stdin as one ASCII base64 line, decodes
+// its UTF-8 bytes, resets the error set, runs it and exits with the computed
+// code. Reading stdin completely before the command runs is what keeps a
+// stdin-reading command (or a native child that reads it) from consuming the
+// framing: the stream is already at EOF.
+const psFreshWrapper = psUTF8OutputStatement + "\n" +
+	"$__qr_line = [Console]::In.ReadToEnd().Trim()\n" +
+	"$__qr_cmd = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($__qr_line))\n" +
+	"$global:LASTEXITCODE = $null\n" +
+	"$Error.Clear()\n" +
+	"try { $__qr_sb = [scriptblock]::Create($__qr_cmd); . $__qr_sb } catch { Write-Error -ErrorRecord $_ }\n" +
+	psExitPrelude +
+	"exit $__qr_exit\n"
+
+// encodePowerShellCommand encodes a script for -EncodedCommand: base64 of its
+// UTF-16LE bytes, the shape both Windows PowerShell 5.1 and pwsh decode.
+func encodePowerShellCommand(script string) string {
+	units := utf16.Encode([]rune(script))
+	raw := make([]byte, len(units)*2)
+	for i, u := range units {
+		binary.LittleEndian.PutUint16(raw[i*2:], u)
+	}
+	return base64.StdEncoding.EncodeToString(raw)
 }
