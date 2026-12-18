@@ -332,4 +332,10 @@
     - 现在只看 `$SHELL` 的程序名（basename）是否在白名单（sh/bash/dash/ksh/mksh/pdksh/lksh/zsh/posh/yash），不在则回退 `/bin/sh`；回退会在 host 日志与 host 窗口各提示一次「忽略不支持的 SHELL=…，改用 /bin/sh」，不静默。`--fresh` 的 `-c` 一次性命令与持久 shell 用同一选择。
     - 测试：`SHELL=/bin/csh` 时 `startPersistentShell` 启动的 shell 能完成命令并返回哨兵（修复前实测 3s 超时）；白名单表的逐项断言。
 
+17. **push 改走只写打开，create 路径补大小核对**（2026-12-19，R1 全量评审修复 F15）：
+    - 此前 agent 的 `PushWithOptions` 用 `p.Create`（读写打开），host 的 `OpenFile` 把带 create/truncate 标志的句柄记 `push` 但 `verifySize=false`；覆盖写时「最终文件大小 ≠ 已写最高偏移」的短传在审计里记 `completed`（如对 100 字节文件写 50 字节即关闭，记 completed/bytes=50），与 README「短传 → failed」表述不符。
+    - 现在 agent push 改用 `p.OpenFile(remote, O_WRONLY|O_CREATE|O_TRUNC)`（只写打开，主机端走 `Filewrite` 并 `verifySize=true`）；host 的 `OpenFile` 对 push 类句柄（带 Creat/Trunc）同样开启大小核对（`rw` 句柄仍不核对）。
+    - 边界（已写进 README）：SFTP 打开请求不携带期望大小，host 无法发现「客户端本打算写 N 字节、只写 M 字节即正常关闭」；这类句柄仍按实际到达内容记 `completed`（bytes/sha256 为实际内容）。短传核对覆盖的是存在参照的大小不一致：pull 对照磁盘文件、覆盖写对照文件现有大小。
+    - 测试：raw SFTP 客户端对 100 字节文件 `OpenFile(O_RDWR|O_CREATE)` 写 50 字节即 Close，修复前记 completed/bytes=50，修复后记 failed/「传输未完成」；`TestPushOpensWriteOnly` 断言 push 的 SSH_FXP_OPEN pflags 为 WRITE|CREAT|TRUNC 且不带 READ（修复前 0x1b 带 READ）。
+
 本备案为冻结计划的正式组成部分，实现以备案后语义为准。

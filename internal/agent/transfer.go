@@ -164,7 +164,12 @@ func PushWithOptions(p *sftp.Client, local, remote string, opts TransferOptions)
 			return fmt.Errorf("agent: create remote directory %s: %w", dir, err)
 		}
 	}
-	dst, err := p.Create(remote)
+	// Open write-only (O_WRONLY|O_CREATE|O_TRUNC) rather than Client.Create:
+	// Create opens read-write, which the host can only audit as a mixed
+	// read-write handle with no size reconciliation. The write-only open goes
+	// through the host's Filewrite path, which checks the resulting file size
+	// against the bytes moved and records a short transfer as failed.
+	dst, err := p.OpenFile(remote, os.O_WRONLY|os.O_CREATE|os.O_TRUNC)
 	if err != nil {
 		return fmt.Errorf("agent: create %s: %w", remote, err)
 	}

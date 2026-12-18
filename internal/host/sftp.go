@@ -180,15 +180,17 @@ func (h *filePutHandler) Filewrite(r *sftp.Request) (io.WriterAt, error) {
 
 // OpenFile keeps the library's read-write handle support. pkg/sftp's client
 // Create() uses the read-write open path, so create/overwrite handles are
-// audited as "push"; other random-access handles are "rw". Because these
-// handles mix reads and writes, the byte total is I/O volume and no
-// file-size reconciliation is possible.
+// audited as "push"; other random-access handles are "rw". Push handles get the
+// same size reconciliation as the write-only Filewrite path: the resulting file
+// size must equal the highest offset that moved data, or the record is a short
+// transfer. Pure read-write handles mix reads and writes, so their byte total
+// is I/O volume and no reconciliation is possible there.
 func (h *filePutHandler) OpenFile(r *sftp.Request) (sftp.WriterAtReaderAt, error) {
 	dir := "rw"
 	if flags := r.Pflags(); flags.Trunc || flags.Creat {
 		dir = "push"
 	}
-	return h.begin(dir, false, r, func() (io.WriterAt, io.ReaderAt, error) {
+	return h.begin(dir, dir == "push", r, func() (io.WriterAt, io.ReaderAt, error) {
 		f, err := h.fs.OpenFile(r)
 		if err != nil {
 			return nil, nil, err

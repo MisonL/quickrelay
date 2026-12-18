@@ -261,7 +261,10 @@ sudo ss -ltnp | grep ':18080'         # 换成实际 --port；示例用 18080
    `sha256_skipped: "超过 256 MiB"`，页面 sha256 列显示「未计算（超过 256 MiB）」；
    中途失败状态为 failed，`sha256_skipped` 记「传输未完成」，`reason` 取第一个 I/O
    错误原文（经清洗，磁盘写满时形如 `no space left on device`）；没有错误文本可引用时
-   （短传）才把固定文案「传输未完成」用作 `reason`。
+   （短传）才把固定文案「传输未完成」用作 `reason`。短传指文件最终大小与本次句柄移动
+   数据的最高偏移不一致，例如 pull 提前停止读取、或写入少于文件已有范围的覆盖写；
+   SFTP 打开不带期望大小，客户端只写了一部分就正常关闭的推送无法由 host 核对，仍按
+   实际到达内容记 completed。
    `pull` 一个不存在的远端文件时状态为 failed，`reason` 记一行打开错误
    （形如 `open <远端路径>: <系统错误描述>`；POSIX 为 `no such file or directory`，
    Windows 为本地化的系统消息），路径按远端写法记录。`无法读取文件` 要分两步看：文件信息

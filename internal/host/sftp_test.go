@@ -420,6 +420,45 @@ func TestSFTPAbortedPullIsRecordedAsFailed(t *testing.T) {
 	}
 }
 
+// TestSFTPCreateShortOverwriteIsRecordedAsFailed covers the read-write handle
+// that pkg/sftp's Client.Create uses (creat/trunc flags => audited as "push"):
+// a client that opens an existing file without truncating, writes fewer bytes
+// than the file holds and closes must be recorded failed like the write-only
+// path, not completed.
+func TestSFTPCreateShortOverwriteIsRecordedAsFailed(t *testing.T) {
+	rig := newSecureRig(t)
+	client := dialSFTP(t, rig)
+	root := t.TempDir()
+
+	remote := filepath.Join(root, "existing.bin")
+	if err := os.WriteFile(remote, make([]byte, 100), 0o644); err != nil {
+		t.Fatalf("seed remote: %v", err)
+	}
+	f, err := client.OpenFile(remote, os.O_RDWR|os.O_CREATE)
+	if err != nil {
+		t.Fatalf("open read-write: %v", err)
+	}
+	if _, err := f.Write(make([]byte, 50)); err != nil {
+		t.Fatalf("partial write: %v", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("close partial overwrite: %v", err)
+	}
+
+	waitFileAudit(t, rig.audit, 1, 1, 0)
+	_, results := rig.audit.fileTransferRecords()
+	if len(results) != 1 {
+		t.Fatalf("file results = %+v", results)
+	}
+	result := results[0]
+	if result.Dir != "push" || result.Status != "failed" {
+		t.Fatalf("short create overwrite result = %+v, want dir push, status failed", result)
+	}
+	if result.SHA256 != "" || result.SHA256Skipped != "传输未完成" || result.Reason != "传输未完成" {
+		t.Fatalf("short create overwrite checksum = %q skipped = %q reason = %q", result.SHA256, result.SHA256Skipped, result.Reason)
+	}
+}
+
 type stubAuditor struct {
 	beginErr   error
 	failFinish bool
