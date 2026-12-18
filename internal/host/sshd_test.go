@@ -473,7 +473,7 @@ func TestDuplicateCommandIDIsIdempotent(t *testing.T) {
 
 func TestDisconnectKillsRunningCommand(t *testing.T) {
 	if runtime.GOOS == "windows" {
-		t.Skip("POSIX process-group assertions")
+		t.Skip("POSIX process-group assertions; the Windows counterpart is TestWindowsDisconnectKillsProcessTree")
 	}
 	for _, fresh := range []bool{false, true} {
 		name := "persistent"
