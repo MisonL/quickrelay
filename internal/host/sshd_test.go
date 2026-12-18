@@ -47,6 +47,7 @@ type testAuditSink struct {
 	// fileResultRaw keeps the wire payloads so a test can assert on the JSON
 	// field names instead of only on this package's own struct tags.
 	fileResultRaw []json.RawMessage
+	fileStartRaw  []json.RawMessage
 }
 
 func (s *testAuditSink) RecordCommandStart(_ string, payload json.RawMessage) error {
@@ -118,6 +119,7 @@ func (s *testAuditSink) RecordFileStart(_ string, payload json.RawMessage) error
 		return err
 	}
 	s.fileStarts = append(s.fileStarts, f)
+	s.fileStartRaw = append(s.fileStartRaw, append(json.RawMessage(nil), payload...))
 	return nil
 }
 

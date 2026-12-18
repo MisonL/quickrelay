@@ -320,4 +320,11 @@
     - relay 因在途上限拒绝 start 时发 `cmd-error {reason:"too-many-pending", kind, id}`（持久化失败仍是 `audit-unavailable`）；host 按 (kind, id) 路由给等待中的那次 begin，返回 `errAuditRefused` 并只拒绝该次操作，不设置 auditFail、不 soft/hard pause 整个会话；其他 cmd-error（含持久化失败、result-without-start）仍走原暂停路径。
     - 测试：host 端 BeginFileCmd 满额/释放/与 BeginFile 共用预算、按 key 路由的拒绝不暂停会话；relay 端拒绝帧载荷带 reason/kind/id；host readLoop 把 too-many-pending 与审计不可用分开。
 
+
+15. **审计帧路径截断与超限只拒本次操作**（2026-12-19，R1 全量评审修复 F11）：
+    - `path`/`target` 此前没有截断兜底：一个 60 KiB 级、或约 11 KiB 全为 `<`/`&`（JSON 转义 6 倍放大）的远端路径会把 file 审计帧顶过 `proto.MaxControlFrame`，`Dispatch.SendControl` 返回 `ErrControlFrameTooLarge`（帧根本没发出），`auditGate.abort` 置 `paused` 而永远等不到可解除该状态的 ack，会话进入不可恢复的软暂停。
+    - 现在 `auditFilePaths` 与命令文本同口径限长（`auditPathBudget`/`auditTargetBudget` 合计留出帧信封余量，按 UTF-8 字符边界保留前缀并加「…（路径过长，已截断）」标记，start/result 使用同一份截断值）；`beginKind` 另外把 `ErrControlFrameTooLarge` 当调用方错误：`abortRefused` 清掉本次 pending start 并返回 `errAuditRecordTooLarge`，不置 paused/hardPaused。
+    - 未加路径哈希字段（与命令文本的 `text_sha256` 不同）：审计只保留前缀与截断标记，理由与边界见 README「审计记录」。
+    - 测试：真实 SFTP 会话里拉取超长路径 → 该次传输失败、审计帧在 64 KiB 内、同会话后续传输仍可用；`beginKind` 直接投喂超限帧 → 返回 `errAuditRecordTooLarge`、门控不暂停、pending start 不残留。
+
 本备案为冻结计划的正式组成部分，实现以备案后语义为准。

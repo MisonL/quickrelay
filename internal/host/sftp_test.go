@@ -22,6 +22,7 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"github.com/MisonL/quickrelay/internal/agent"
+	"github.com/MisonL/quickrelay/internal/proto"
 )
 
 func dialSFTP(t *testing.T, rig *secureRig) *sftp.Client {
@@ -1548,4 +1549,74 @@ func TestTransferIOErrorRecordsReason(t *testing.T) {
 	if got.Reason != "no space left on device" {
 		t.Fatalf("io-error reason = %q, want the I/O error text", got.Reason)
 	}
+}
+
+// fileStartPayloads snapshots the raw file-start audit payloads.
+func (s *testAuditSink) fileStartPayloads() []json.RawMessage {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]json.RawMessage(nil), s.fileStartRaw...)
+}
+
+// TestSFTPOverlongPathKeepsSessionUsable covers an over-long remote path in the
+// audit frame. A path that fits one SFTP packet can still blow the 64 KiB
+// control-frame budget once JSON-escaped (every < or > becomes six bytes):
+// Dispatch refuses the frame without sending it, so no ack can ever clear the
+// pause the abort sets, and the whole session stayed softly paused for good.
+// The audit frame now truncates path/target like the command text, so the
+// transfer fails on its own merits and the session keeps working.
+func TestSFTPOverlongPathKeepsSessionUsable(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX path assertions")
+	}
+	rig := newSecureRig(t)
+	client := dialSFTP(t, rig)
+	root := t.TempDir()
+
+	long := filepath.Join(root, "/"+strings.Repeat("<>", 10<<10))
+	local := filepath.Join(root, "out.bin")
+	if err := agent.Pull(client, long, local); err == nil {
+		t.Fatal("pull with an over-long path unexpectedly succeeded")
+	}
+	waitFileAudit(t, rig.audit, 1, 1, 0)
+
+	// The session must still work: a second transfer over the same session
+	// goes through the same audit gate.
+	realPath := filepath.Join(root, "real.txt")
+	if err := os.WriteFile(realPath, []byte("still-usable"), 0o644); err != nil {
+		t.Fatalf("write real file: %v", err)
+	}
+	pulled := filepath.Join(root, "pulled.txt")
+	if err := agent.Pull(client, realPath, pulled); err != nil {
+		t.Fatalf("pull after an over-long path pull: %v", err)
+	}
+	if got, _ := os.ReadFile(pulled); string(got) != "still-usable" {
+		t.Fatalf("pulled content after over-long path = %q", got)
+	}
+	waitFileAudit(t, rig.audit, 2, 2, 0)
+
+	starts := rig.audit.fileStartPayloads()
+	if len(starts) != 2 {
+		t.Fatalf("file start records = %d, want 2", len(starts))
+	}
+	if len(starts[0]) > proto.MaxControlFrame-128 {
+		t.Fatalf("file start payload is %d bytes, want inside the %d byte control frame", len(starts[0]), proto.MaxControlFrame)
+	}
+	var frame auditFrame
+	if err := json.Unmarshal(starts[0], &frame); err != nil {
+		t.Fatalf("decode file start: %v", err)
+	}
+	if !strings.HasSuffix(frame.Path, truncatedPathMarker) {
+		t.Fatalf("over-long path was not truncated with the marker: len=%d tail=%q", len(frame.Path), suffixOf(frame.Path, 40))
+	}
+	if !strings.HasPrefix(frame.Path, root) {
+		t.Fatalf("truncated path lost its prefix: %q", suffixOf(frame.Path, 0))
+	}
+}
+
+func suffixOf(s string, n int) string {
+	if n == 0 || len(s) <= n {
+		return s
+	}
+	return s[len(s)-n:]
 }

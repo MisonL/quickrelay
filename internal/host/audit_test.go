@@ -1409,3 +1409,50 @@ func TestStartRefusalDoesNotPauseSession(t *testing.T) {
 		t.Fatal("next start after a refusal was not admitted")
 	}
 }
+
+// TestOversizedAuditFrameFailsOperationOnly covers the fallback for a frame
+// Dispatch refuses before sending (the file payloads are truncated to fit, so
+// this is defense in depth): because the frame never reaches the relay no ack
+// can clear a pause, so the refusal must fail only that operation.
+func TestOversizedAuditFrameFailsOperationOnly(t *testing.T) {
+	conn, _ := newScriptedServeConn(t)
+	gate := newAuditGate(conn, 2*time.Second)
+
+	huge, _ := json.Marshal(auditFrame{
+		Kind:  auditKindFile,
+		Phase: "start",
+		ID:    1,
+		Dir:   "pull",
+		Path:  strings.Repeat("x", proto.MaxControlFrame),
+	})
+	if err := gate.beginKind(context.Background(), auditKindFile, 1, huge); !errors.Is(err, errAuditRecordTooLarge) {
+		t.Fatalf("oversized begin error = %v, want %v", err, errAuditRecordTooLarge)
+	}
+	if gate.paused || gate.hardPaused {
+		t.Fatal("an oversized frame the relay never saw paused the session")
+	}
+	gate.mu.Lock()
+	_, pending := gate.pendingStarts[ackKey{kind: auditKindFile, id: 1}]
+	gate.mu.Unlock()
+	if pending {
+		t.Fatal("refused start stayed registered in the gate")
+	}
+
+	// The next start still goes through.
+	small, _ := json.Marshal(auditFrame{Kind: auditKindFile, Phase: "start", ID: 2, Dir: "pull", Path: "/srv/ok"})
+	res := make(chan error, 1)
+	go func() { res <- gate.beginKind(context.Background(), auditKindFile, 2, small) }()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		gate.ack(auditKindFile, 2, "start")
+		select {
+		case err := <-res:
+			if err != nil {
+				t.Fatalf("begin after the refusal = %v, want success", err)
+			}
+			return
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	t.Fatal("begin after the oversized refusal never returned")
+}

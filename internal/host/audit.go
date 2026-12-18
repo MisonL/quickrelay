@@ -78,6 +78,11 @@ var (
 	// already has the maximum number of pending audit records. Only this
 	// operation is refused; the session and its audit channel stay usable.
 	errAuditRefused = errors.New("会话在途审计记录已满，本次操作被拒")
+	// errAuditRecordTooLarge marks a start whose frame Dispatch refused before
+	// sending (the payload was over the control-frame limit). No record exists
+	// on the relay and no ack can ever arrive, so only this operation fails
+	// and the gate is not paused.
+	errAuditRecordTooLarge = errors.New("审计记录超过控制帧上限，本次操作被拒")
 )
 
 // backpressureError is the refusal for a start whose previous result did not
@@ -177,6 +182,10 @@ const maxAuditCommandText = 8 << 10
 // maxAuditCommandText, so an audit reader knows the text is incomplete.
 const truncatedCommandMarker = "\n…（命令过长，已截断；完整内容见 text_sha256）"
 
+// truncatedPathMarker ends a recorded path/target cut short to keep a file
+// audit frame inside the control-frame budget.
+const truncatedPathMarker = "…（路径过长，已截断）"
+
 // auditCommandText returns the text and SHA-256 to record for one command. The
 // hash always covers the complete command. The text is shortened for a command
 // whose JSON encoding would push the start frame past the control-frame limit:
@@ -202,6 +211,47 @@ func encodedJSONLen(s string) int {
 		return len(s)
 	}
 	return len(raw) - 2
+}
+
+// auditPathBudget and auditTargetBudget bound the JSON-encoded size of a file
+// audit frame's path and target. Together they leave room for the rest of the
+// frame (kind, dir, id, sha256, reason, ...) inside proto.MaxControlFrame. A
+// value over its budget is cut at a rune boundary and ends with
+// truncatedPathMarker: Dispatch refuses an oversized frame before it is sent,
+// and because no ack can ever arrive for a frame that was never sent, the
+// abort that follows would leave the session softly paused for good.
+const (
+	auditPathBudget   = (proto.MaxControlFrame - 4096) * 2 / 3
+	auditTargetBudget = (proto.MaxControlFrame - 4096) / 3
+)
+
+// auditFilePaths keeps a file audit frame's path and target inside the
+// control-frame budget, truncating over-long values the same way
+// auditCommandText cuts an over-long command.
+func auditFilePaths(path, target string) (string, string) {
+	if encodedJSONLen(path) <= auditPathBudget && encodedJSONLen(target) <= auditTargetBudget {
+		return path, target
+	}
+	return truncateToJSONLen(path, truncatedPathMarker, auditPathBudget),
+		truncateToJSONLen(target, truncatedPathMarker, auditTargetBudget)
+}
+
+// truncateToJSONLen returns the longest prefix of s, cut at a rune boundary,
+// whose JSON-encoded length plus marker is at most max bytes.
+func truncateToJSONLen(s, marker string, max int) string {
+	if encodedJSONLen(s)+encodedJSONLen(marker) <= max {
+		return s
+	}
+	lo, hi := 0, len(s)
+	for lo < hi {
+		mid := (lo + hi + 1) / 2
+		if encodedJSONLen(truncateRunes(s, mid))+encodedJSONLen(marker) <= max {
+			lo = mid
+		} else {
+			hi = mid - 1
+		}
+	}
+	return truncateRunes(s, lo) + marker
 }
 
 // truncateRunes cuts s to at most max bytes without splitting a UTF-8 rune.
@@ -232,6 +282,13 @@ func (g *auditGate) beginKind(ctx context.Context, kind string, id uint64, paylo
 	err = g.conn.SendControl(sendCtx, proto.Frame{Type: proto.FrameCmd, JSON: payload})
 	cancel()
 	if err != nil {
+		if errors.Is(err, proto.ErrControlFrameTooLarge) {
+			// Dispatch refused the frame locally before it reached the relay:
+			// there is no pending record on the relay side and no ack can ever
+			// arrive, so fail this operation alone and leave the gate usable.
+			g.abortRefused(kind, id)
+			return errAuditRecordTooLarge
+		}
 		g.abort(kind, id)
 		return errAuditUnavailable
 	}
@@ -576,6 +633,7 @@ func (g *auditGate) BeginFileCmd(ctx context.Context, op, path, target string) (
 	if !g.acquireTransferSlot() {
 		return 0, errTooManyTransfers
 	}
+	path, target = auditFilePaths(path, target)
 	id := g.fileSeq.Add(1)
 	payload, _ := json.Marshal(auditFrame{
 		Kind:   auditKindFile,
@@ -596,6 +654,7 @@ func (g *auditGate) BeginFileCmd(ctx context.Context, op, path, target string) (
 // open-transfer slot once the pending result is registered. It carries no byte
 // count or checksum because these operations do not move file content.
 func (g *auditGate) FinishFileCmd(ctx context.Context, id uint64, op, path, target, status, reason string) bool {
+	path, target = auditFilePaths(path, target)
 	payload, _ := json.Marshal(auditFrame{
 		Kind:   auditKindFile,
 		Phase:  "result",
@@ -632,6 +691,7 @@ func (g *auditGate) BeginFile(ctx context.Context, dir, path string) (uint64, er
 	if !g.acquireTransferSlot() {
 		return 0, errTooManyTransfers
 	}
+	path, _ = auditFilePaths(path, "")
 	id := g.fileSeq.Add(1)
 	payload, _ := json.Marshal(auditFrame{
 		Kind:  auditKindFile,
@@ -665,6 +725,7 @@ func (g *auditGate) releaseTransferSlot() {
 // false return means the result is not durable: the transfer must report an
 // error and the gate stays paused.
 func (g *auditGate) FinishFile(ctx context.Context, id uint64, dir, path string, bytes int64, sha256sum, shaSkipped, status, reason string) bool {
+	path, _ = auditFilePaths(path, "")
 	payload, _ := json.Marshal(auditFrame{
 		Kind:          auditKindFile,
 		Phase:         "result",
