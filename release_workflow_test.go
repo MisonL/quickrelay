@@ -1,0 +1,279 @@
+package quickrelay_test
+
+import (
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"testing"
+)
+
+// workflowStepScript returns the indented `run: |` block of the step named
+// name in a GitHub Actions workflow file. It is a deliberately small reader
+// for the subset of YAML this repository's workflows use (a `- name:` line
+// followed later by `run: |` and an indented block), not a YAML parser.
+func workflowStepScript(t *testing.T, workflow, name string) string {
+	t.Helper()
+	lines := strings.Split(workflow, "\n")
+	start := -1
+	for i, line := range lines {
+		if strings.HasPrefix(strings.TrimSpace(line), "- name: "+name) {
+			start = i
+			break
+		}
+	}
+	if start < 0 {
+		t.Fatalf("workflow step %q not found", name)
+	}
+	runIdx := -1
+	for i := start + 1; i < len(lines); i++ {
+		trimmed := strings.TrimSpace(lines[i])
+		if strings.HasPrefix(trimmed, "- name:") {
+			break
+		}
+		if strings.HasPrefix(trimmed, "run: |") {
+			runIdx = i
+			break
+		}
+	}
+	if runIdx < 0 {
+		t.Fatalf("step %q has no `run: |` block", name)
+	}
+	runIndent := len(lines[runIdx]) - len(strings.TrimLeft(lines[runIdx], " "))
+	var block []string
+	for i := runIdx + 1; i < len(lines); i++ {
+		line := lines[i]
+		if strings.TrimSpace(line) == "" {
+			block = append(block, "")
+			continue
+		}
+		indent := len(line) - len(strings.TrimLeft(line, " "))
+		if indent <= runIndent {
+			break
+		}
+		block = append(block, line)
+	}
+	minIndent := -1
+	for _, line := range block {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		indent := len(line) - len(strings.TrimLeft(line, " "))
+		if minIndent < 0 || indent < minIndent {
+			minIndent = indent
+		}
+	}
+	if minIndent < 0 {
+		t.Fatalf("step %q has an empty run block", name)
+	}
+	for i, line := range block {
+		if strings.TrimSpace(line) == "" {
+			block[i] = ""
+			continue
+		}
+		block[i] = strings.TrimRight(line[minIndent:], " ")
+	}
+	return strings.Join(block, "\n") + "\n"
+}
+
+// workflowStepBlock returns the raw text of the step named name up to the next
+// step, for assertions about its keys (env, if, with).
+func workflowStepBlock(t *testing.T, workflow, name string) string {
+	t.Helper()
+	lines := strings.Split(workflow, "\n")
+	start := -1
+	for i, line := range lines {
+		if strings.HasPrefix(strings.TrimSpace(line), "- name: "+name) {
+			start = i
+			break
+		}
+	}
+	if start < 0 {
+		t.Fatalf("workflow step %q not found", name)
+	}
+	end := len(lines)
+	for i := start + 1; i < len(lines); i++ {
+		if strings.HasPrefix(strings.TrimSpace(lines[i]), "- name:") {
+			end = i
+			break
+		}
+	}
+	return strings.Join(lines[start:end], "\n")
+}
+
+type workflowRunResult struct {
+	output   string
+	exitCode int
+	outputs  map[string]string
+	summary  string
+}
+
+func runWorkflowStep(t *testing.T, script string, env map[string]string) workflowRunResult {
+	t.Helper()
+	bash := buildScriptNeedsBash(t)
+	dir := t.TempDir()
+	outFile := filepath.Join(dir, "github_output")
+	summaryFile := filepath.Join(dir, "summary")
+	if err := os.WriteFile(outFile, nil, 0o644); err != nil {
+		t.Fatalf("create GITHUB_OUTPUT: %v", err)
+	}
+	if err := os.WriteFile(summaryFile, nil, 0o644); err != nil {
+		t.Fatalf("create GITHUB_STEP_SUMMARY: %v", err)
+	}
+	scriptFile := filepath.Join(dir, "step.sh")
+	if err := os.WriteFile(scriptFile, []byte("set -euo pipefail\n"+script), 0o644); err != nil {
+		t.Fatalf("write step script: %v", err)
+	}
+	cmdEnv := []string{}
+	for _, kv := range os.Environ() {
+		key, _, _ := strings.Cut(kv, "=")
+		switch key {
+		case "GITHUB_OUTPUT", "GITHUB_STEP_SUMMARY", "GITHUB_REF_TYPE", "GITHUB_REF_NAME", "GITHUB_SHA", "QUICKRELAY_SERVER_URL":
+			continue
+		}
+		cmdEnv = append(cmdEnv, kv)
+	}
+	cmdEnv = append(cmdEnv, "GITHUB_OUTPUT="+outFile, "GITHUB_STEP_SUMMARY="+summaryFile)
+	for k, v := range env {
+		cmdEnv = append(cmdEnv, k+"="+v)
+	}
+	cmd := exec.Command(bash, scriptFile)
+	cmd.Env = cmdEnv
+	cmd.Dir = dir
+	out, err := cmd.CombinedOutput()
+	res := workflowRunResult{output: string(out)}
+	if err != nil {
+		var exitErr *exec.ExitError
+		if ok := asExitError(err, &exitErr); ok {
+			res.exitCode = exitErr.ExitCode()
+		} else {
+			t.Fatalf("run workflow step: %v\n%s", err, out)
+		}
+	}
+	outputs, err := os.ReadFile(outFile)
+	if err != nil {
+		t.Fatalf("read GITHUB_OUTPUT: %v", err)
+	}
+	res.outputs = map[string]string{}
+	for _, line := range strings.Split(string(outputs), "\n") {
+		key, value, ok := strings.Cut(line, "=")
+		if ok {
+			res.outputs[key] = value
+		}
+	}
+	summary, err := os.ReadFile(summaryFile)
+	if err != nil {
+		t.Fatalf("read GITHUB_STEP_SUMMARY: %v", err)
+	}
+	res.summary = string(summary)
+	return res
+}
+
+// TestReleaseWorkflowRequiresServerURL pins the release workflow's server URL
+// gating: a tag release with an empty QUICKRELAY_SERVER_URL must fail before
+// building (an unbaked host exits on startup), while workflow_dispatch may
+// build without it only if the artifacts are marked as not deliverable and the
+// Release step is gated on has_server_url. The step's actual shell block is
+// extracted from the workflow and executed here, so editing the YAML changes
+// what runs.
+func TestReleaseWorkflowRequiresServerURL(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join(".github", "workflows", "release.yml"))
+	if err != nil {
+		t.Fatalf("read release.yml: %v", err)
+	}
+	workflow := string(raw)
+	script := workflowStepScript(t, workflow, "Resolve build metadata")
+
+	base := map[string]string{
+		"GITHUB_SHA": "abc1234def5678",
+	}
+
+	t.Run("tag with empty server url fails", func(t *testing.T) {
+		env := map[string]string{
+			"GITHUB_REF_TYPE":       "tag",
+			"GITHUB_REF_NAME":       "v1.2.3",
+			"QUICKRELAY_SERVER_URL": "",
+			"GITHUB_SHA":            base["GITHUB_SHA"],
+		}
+		res := runWorkflowStep(t, script, env)
+		if res.exitCode == 0 {
+			t.Fatalf("tag release with empty QUICKRELAY_SERVER_URL exited 0; output:\n%s", res.output)
+		}
+		if !strings.Contains(res.output, "QUICKRELAY_SERVER_URL") {
+			t.Fatalf("failure output does not name QUICKRELAY_SERVER_URL:\n%s", res.output)
+		}
+	})
+
+	t.Run("tag with server url succeeds", func(t *testing.T) {
+		env := map[string]string{
+			"GITHUB_REF_TYPE":       "tag",
+			"GITHUB_REF_NAME":       "v1.2.3",
+			"QUICKRELAY_SERVER_URL": "https://relay.example.com",
+			"GITHUB_SHA":            base["GITHUB_SHA"],
+		}
+		res := runWorkflowStep(t, script, env)
+		if res.exitCode != 0 {
+			t.Fatalf("tag release with URL failed (exit %d):\n%s", res.exitCode, res.output)
+		}
+		if res.outputs["version"] != "1.2.3" || res.outputs["deploytag"] != "v1.2.3" || res.outputs["has_server_url"] != "true" {
+			t.Fatalf("unexpected outputs: %#v", res.outputs)
+		}
+	})
+
+	t.Run("dispatch with empty server url marks artifacts", func(t *testing.T) {
+		env := map[string]string{
+			"GITHUB_REF_TYPE":       "branch",
+			"GITHUB_REF_NAME":       "main",
+			"QUICKRELAY_SERVER_URL": "",
+			"GITHUB_SHA":            base["GITHUB_SHA"],
+		}
+		res := runWorkflowStep(t, script, env)
+		if res.exitCode != 0 {
+			t.Fatalf("dispatch build without URL failed (exit %d):\n%s", res.exitCode, res.output)
+		}
+		if res.outputs["has_server_url"] != "false" {
+			t.Fatalf("has_server_url = %q, want false", res.outputs["has_server_url"])
+		}
+		if !strings.Contains(res.outputs["deploytag"], "noserverurl") {
+			t.Fatalf("deploytag = %q, want the noserverurl marker in artifact names", res.outputs["deploytag"])
+		}
+		if !strings.Contains(res.output+res.summary, "未烧录服务端地址，不可交付") {
+			t.Fatalf("dispatch build without URL does not warn that artifacts are not deliverable:\nstdout:\n%s\nsummary:\n%s", res.output, res.summary)
+		}
+	})
+
+	t.Run("dispatch with server url has no marker", func(t *testing.T) {
+		env := map[string]string{
+			"GITHUB_REF_TYPE":       "branch",
+			"GITHUB_REF_NAME":       "main",
+			"QUICKRELAY_SERVER_URL": "https://relay.example.com",
+			"GITHUB_SHA":            base["GITHUB_SHA"],
+		}
+		res := runWorkflowStep(t, script, env)
+		if res.exitCode != 0 {
+			t.Fatalf("dispatch build with URL failed (exit %d):\n%s", res.exitCode, res.output)
+		}
+		if res.outputs["has_server_url"] != "true" {
+			t.Fatalf("has_server_url = %q, want true", res.outputs["has_server_url"])
+		}
+		if strings.Contains(res.outputs["deploytag"], "noserverurl") {
+			t.Fatalf("deploytag = %q, a baked build must not carry the noserverurl marker", res.outputs["deploytag"])
+		}
+	})
+
+	t.Run("release publication is gated on has_server_url", func(t *testing.T) {
+		block := workflowStepBlock(t, workflow, "Publish GitHub Release")
+		gate := regexp.MustCompile(`(?m)^\s*if:.*has_server_url.*'true'`).FindString(block)
+		if gate == "" {
+			t.Fatalf("Publish GitHub Release is not gated on steps.meta.outputs.has_server_url:\n%s", block)
+		}
+	})
+
+	t.Run("build step bakes the resolved server url", func(t *testing.T) {
+		block := workflowStepBlock(t, workflow, "Build release artifacts")
+		if !strings.Contains(block, `--server-url "$QUICKRELAY_SERVER_URL"`) {
+			t.Fatalf("build step does not pass --server-url from QUICKRELAY_SERVER_URL:\n%s", block)
+		}
+	})
+}

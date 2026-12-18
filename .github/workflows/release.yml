@@ -28,14 +28,40 @@ jobs:
 
       - name: Resolve build metadata
         id: meta
+        env:
+          QUICKRELAY_SERVER_URL: ${{ vars.QUICKRELAY_SERVER_URL }}
         run: |
+          # An empty server URL builds a host binary that refuses to start. A
+          # tag release must never ship that, so it fails here; the manual
+          # verification build may run without it, but its artifact names and
+          # the run summary then say the build is not deliverable.
+          has_url=false
+          if [ -n "$QUICKRELAY_SERVER_URL" ]; then
+            has_url=true
+          fi
           if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            if [ "$has_url" != "true" ]; then
+              echo "::error::QUICKRELAY_SERVER_URL 未配置：tag 发布必须把服务端地址烧进 host，否则产物启动即退出。请在仓库 Settings → Secrets and variables → Actions → Variables 配置 QUICKRELAY_SERVER_URL 后重新触发发布。"
+              exit 1
+            fi
             echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
             echo "deploytag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
           else
             echo "version=0.0.0-dispatch.${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
-            echo "deploytag=dispatch-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+            if [ "$has_url" = "true" ]; then
+              echo "deploytag=dispatch-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+            else
+              echo "deploytag=dispatch-${GITHUB_SHA::7}-noserverurl" >> "$GITHUB_OUTPUT"
+              echo "::warning::QUICKRELAY_SERVER_URL 未配置，产物名带 noserverurl：未烧录服务端地址，不可交付，仅用于验证构建流程。"
+              if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+                {
+                  echo "> [!WARNING]"
+                  echo "> 未烧录服务端地址，不可交付：本次 workflow_dispatch 构建的 QUICKRELAY_SERVER_URL 为空，host 产物启动即退出。"
+                } >> "$GITHUB_STEP_SUMMARY"
+              fi
+            fi
           fi
+          echo "has_server_url=$has_url" >> "$GITHUB_OUTPUT"
 
       - name: Build release artifacts
         env:
@@ -63,7 +89,10 @@ jobs:
           if-no-files-found: error
 
       - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/')
+        # A release can only be published from a build that baked a server
+        # URL; the tag path above already fails on an empty one, and this gate
+        # keeps any future path from publishing an unbaked host binary.
+        if: startsWith(github.ref, 'refs/tags/') && steps.meta.outputs.has_server_url == 'true'
         uses: softprops/action-gh-release@v2
         with:
           files: dist/*
