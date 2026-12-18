@@ -37,7 +37,10 @@ func TestCIWorkflowRunsRealBuild(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read ci.yml: %v", err)
 	}
-	workflow := string(raw)
+	// Windows runners check the tree out with CRLF line endings (no
+	// .gitattributes, Git for Windows defaults to core.autocrlf=true), so the
+	// job/step structure is matched on normalized newlines.
+	workflow := strings.ReplaceAll(string(raw), "\r\n", "\n")
 	checkJob := ciCheckJobText(t, workflow)
 
 	buildSh, err := os.ReadFile("build.sh")
