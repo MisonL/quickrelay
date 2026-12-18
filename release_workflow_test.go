@@ -262,6 +262,88 @@ func TestReleaseWorkflowRequiresServerURL(t *testing.T) {
 		}
 	})
 
+	t.Run("tag with whitespace-only server url fails", func(t *testing.T) {
+		for _, raw := range []string{"   ", "\t \t", "\n", "  \n  "} {
+			env := map[string]string{
+				"GITHUB_REF_TYPE":       "tag",
+				"GITHUB_REF_NAME":       "v1.2.3",
+				"QUICKRELAY_SERVER_URL": raw,
+				"GITHUB_SHA":            base["GITHUB_SHA"],
+			}
+			res := runWorkflowStep(t, script, env)
+			if res.exitCode == 0 {
+				t.Fatalf("tag release with whitespace-only QUICKRELAY_SERVER_URL (%q) exited 0; output:\n%s", raw, res.output)
+			}
+		}
+	})
+
+	t.Run("tag with malformed server url fails", func(t *testing.T) {
+		for _, raw := range []string{
+			"relay.example.com",             // no scheme
+			"https://",                      // no host
+			"https:///path",                 // empty host before the path
+			"ftp://relay.example.com",       // not http(s)
+			"https://exa mple.com",          // whitespace inside the host
+			"https://relay.example.com/x y", // whitespace inside the value
+		} {
+			env := map[string]string{
+				"GITHUB_REF_TYPE":       "tag",
+				"GITHUB_REF_NAME":       "v1.2.3",
+				"QUICKRELAY_SERVER_URL": raw,
+				"GITHUB_SHA":            base["GITHUB_SHA"],
+			}
+			res := runWorkflowStep(t, script, env)
+			if res.exitCode == 0 {
+				t.Fatalf("tag release with malformed QUICKRELAY_SERVER_URL (%q) exited 0; output:\n%s", raw, res.output)
+			}
+		}
+	})
+
+	t.Run("surrounding whitespace is trimmed before use", func(t *testing.T) {
+		env := map[string]string{
+			"GITHUB_REF_TYPE":       "tag",
+			"GITHUB_REF_NAME":       "v1.2.3",
+			"QUICKRELAY_SERVER_URL": "  https://relay.example.com \t",
+			"GITHUB_SHA":            base["GITHUB_SHA"],
+		}
+		res := runWorkflowStep(t, script, env)
+		if res.exitCode != 0 {
+			t.Fatalf("tag release with padded URL failed (exit %d):\n%s", res.exitCode, res.output)
+		}
+		if res.outputs["has_server_url"] != "true" {
+			t.Fatalf("has_server_url = %q, want true", res.outputs["has_server_url"])
+		}
+		if res.outputs["server_url"] != "https://relay.example.com" {
+			t.Fatalf("server_url output = %q, want the trimmed URL", res.outputs["server_url"])
+		}
+	})
+
+	t.Run("dispatch with whitespace-only server url is treated as missing", func(t *testing.T) {
+		env := map[string]string{
+			"GITHUB_REF_TYPE":       "branch",
+			"GITHUB_REF_NAME":       "main",
+			"QUICKRELAY_SERVER_URL": "   ",
+			"GITHUB_SHA":            base["GITHUB_SHA"],
+		}
+		res := runWorkflowStep(t, script, env)
+		if res.exitCode != 0 {
+			t.Fatalf("dispatch build with whitespace-only URL failed (exit %d):\n%s", res.exitCode, res.output)
+		}
+		if res.outputs["has_server_url"] != "false" {
+			t.Fatalf("has_server_url = %q, want false", res.outputs["has_server_url"])
+		}
+		if !strings.Contains(res.outputs["deploytag"], "noserverurl") {
+			t.Fatalf("deploytag = %q, want the noserverurl marker", res.outputs["deploytag"])
+		}
+	})
+
+	t.Run("build step bakes the trimmed server url output", func(t *testing.T) {
+		block := workflowStepBlock(t, workflow, "Build release artifacts")
+		if !strings.Contains(block, "steps.meta.outputs.server_url") {
+			t.Fatalf("build step does not take the trimmed URL from the metadata step:\n%s", block)
+		}
+	})
+
 	t.Run("release publication is gated on has_server_url", func(t *testing.T) {
 		block := workflowStepBlock(t, workflow, "Publish GitHub Release")
 		gate := regexp.MustCompile(`(?m)^\s*if:.*has_server_url.*'true'`).FindString(block)

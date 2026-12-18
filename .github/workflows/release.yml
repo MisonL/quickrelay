@@ -34,9 +34,37 @@ jobs:
           # An empty server URL builds a host binary that refuses to start. A
           # tag release must never ship that, so it fails here; the manual
           # verification build may run without it, but its artifact names and
-          # the run summary then say the build is not deliverable.
+          # the run summary then say the build is not deliverable. The value is
+          # trimmed before the emptiness test (a variable holding only spaces or
+          # tabs counts as missing) and must look like an http(s) URL with a
+          # host, otherwise the baked host would start with a value it can
+          # never connect to.
+          url="${QUICKRELAY_SERVER_URL-}"
+          url="${url#"${url%%[![:space:]]*}"}"
+          url="${url%"${url##*[![:space:]]}"}"
           has_url=false
-          if [ -n "$QUICKRELAY_SERVER_URL" ]; then
+          if [ -n "$url" ]; then
+            bad_url=""
+            case "$url" in
+              http://*|https://*) ;;
+              *) bad_url=yes ;;
+            esac
+            if [ -z "$bad_url" ]; then
+              host="${url#*://}"
+              host="${host%%/*}"
+              case "$host" in
+                ""|*[[:space:]]*) bad_url=yes ;;
+              esac
+            fi
+            if [ -z "$bad_url" ]; then
+              case "$url" in
+                *[[:space:]]*) bad_url=yes ;;
+              esac
+            fi
+            if [ -n "$bad_url" ]; then
+              echo "::error::QUICKRELAY_SERVER_URL 不是合法的 http(s) URL（需以 http:// 或 https:// 开头、带主机名且不含空白字符）：'${url}'"
+              exit 1
+            fi
             has_url=true
           fi
           if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
@@ -61,11 +89,12 @@ jobs:
               fi
             fi
           fi
+          echo "server_url=$url" >> "$GITHUB_OUTPUT"
           echo "has_server_url=$has_url" >> "$GITHUB_OUTPUT"
 
       - name: Build release artifacts
         env:
-          QUICKRELAY_SERVER_URL: ${{ vars.QUICKRELAY_SERVER_URL }}
+          QUICKRELAY_SERVER_URL: ${{ steps.meta.outputs.server_url }}
         run: VERSION="${{ steps.meta.outputs.version }}" ./build.sh --server-url "$QUICKRELAY_SERVER_URL" --deploytag "${{ steps.meta.outputs.deploytag }}"
 
       # signing: enable when company cert available
