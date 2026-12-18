@@ -1,0 +1,84 @@
+package serverurl
+
+import (
+	"strings"
+	"testing"
+)
+
+// TestParseRejectsWhatHostCannotDial pins the shared server URL rules: the
+// value must survive Go's net/url.Parse unchanged (no bad escapes, no
+// backslashes or control characters in the authority/path, no whitespace) and
+// pass the checks net/url itself is lenient about (userinfo, port 0 or 65536,
+// a host that is only a colon, an empty hostname). Every rejected value here
+// would otherwise be baked into a release binary that cannot connect.
+func TestParseRejectsWhatHostCannotDial(t *testing.T) {
+	bad := []string{
+		"",                                    // empty
+		"   ",                                 // whitespace only
+		"relay.example.com",                   // no scheme
+		"https://",                            // no host
+		"https:///path",                       // empty host before the path
+		"https://?x=1",                        // query with no authority at all
+		"https://:443",                        // empty host with a port
+		"ftp://relay.example.com",             // not http(s)
+		"https://exa mple.com",                // whitespace inside the host
+		"https://relay.example.com/x y",       // whitespace inside the value
+		"https://relay.example.com:wrong",     // non-numeric port
+		"https://user:pass@relay.example.com", // userinfo must not be baked in
+		"https://u@relay.example.com",         // userinfo without a password
+		"https://@relay.example.com",          // empty userinfo still carries @
+		"https://relay.example.com:0",         // port 0 is not reachable
+		"https://relay.example.com:65536",     // port above the 16-bit range
+		"https://relay.example.com:",          // dangling colon, empty port
+		`https://relay.example.com\bad`,       // backslash breaks the authority
+		"https://relay.example.com/%zz",       // bad percent escape in the path
+		"https://relay.example.com/\x01x",     // control character in the path
+		"\x01https://relay.example.com",       // control character before the scheme
+		"https://relay.example.com/p?x=%zz",   // bad percent escape in the query
+		"https://relay.example.com/ x",        // non-ASCII space in the path
+	}
+	for _, raw := range bad {
+		if u, err := Parse(raw); err == nil {
+			t.Errorf("Parse(%q) = %v, want an error", raw, u)
+		}
+	}
+}
+
+func TestParseAcceptsUsableServerURLs(t *testing.T) {
+	good := []string{
+		"https://relay.example.com",
+		"http://relay.example.com:8080/p",
+		"https://relay.example.com:8443/base?x=1",
+		"https://[::1]:8443/path",
+		"HTTPS://relay.example.com", // net/url lowercases the scheme
+		"https://relay.example.com:1",
+		"https://relay.example.com:65535",
+	}
+	for _, raw := range good {
+		if _, err := Parse(raw); err != nil {
+			t.Errorf("Parse(%q) = %v, want success", raw, err)
+		}
+	}
+}
+
+// TestParseSchemeAllowList pins the one difference between the host and the
+// release gate: the host still dials explicit ws/wss addresses for debugging,
+// while a baked value must be http(s).
+func TestParseSchemeAllowList(t *testing.T) {
+	for _, raw := range []string{"ws://relay.example.com/ws", "wss://relay.example.com/ws"} {
+		if _, err := Parse(raw); err == nil {
+			t.Errorf("Parse(%q) with release schemes = nil, want unsupported scheme", raw)
+		}
+		if _, err := Parse(raw, "http", "https", "ws", "wss"); err != nil {
+			t.Errorf("Parse(%q) with host schemes = %v, want success", raw, err)
+		}
+	}
+	// The error message names the offending scheme, not the URL's userinfo.
+	_, err := Parse("https://user:pass@relay.example.com")
+	if err == nil || !strings.Contains(err.Error(), "credentials") {
+		t.Fatalf("userinfo error = %v, want it to mention credentials", err)
+	}
+	if err != nil && strings.Contains(err.Error(), "user:pass") {
+		t.Fatalf("error message %q echoes credentials", err)
+	}
+}

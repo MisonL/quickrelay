@@ -140,7 +140,14 @@ func runWorkflowStep(t *testing.T, script string, env map[string]string) workflo
 	}
 	cmd := exec.Command(bash, scriptFile)
 	cmd.Env = cmdEnv
-	cmd.Dir = dir
+	// Run from the module root like GitHub does: the step shells out to the
+	// in-repo Go validator (go run ./cmd/checkurl), which needs the go.mod
+	// above it. Only the outputs, which are absolute temp paths, are written.
+	repoRoot, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("resolve working directory: %v", err)
+	}
+	cmd.Dir = repoRoot
 	out, err := cmd.CombinedOutput()
 	res := workflowRunResult{output: string(out)}
 	if err != nil {
@@ -293,6 +300,15 @@ func TestReleaseWorkflowRequiresServerURL(t *testing.T) {
 			"https://relay.example.com:0",         // port 0 is not reachable
 			"https://relay.example.com:65536",     // port above the 16-bit range
 			"https://relay.example.com:",          // dangling colon, empty port
+			// The host dials with Go net/url.Parse: anything that parser
+			// rejects (or the host's own checks refuse) must fail here too, or
+			// the gate and the baked binary would disagree about what a valid
+			// URL is.
+			`https://relay.example.com\bad`,     // backslash breaks the authority
+			"https://relay.example.com/%zz",     // bad percent escape in the path
+			"https://relay.example.com/\x01x",   // control character in the path
+			"\x01https://relay.example.com",     // control character before the scheme
+			"https://relay.example.com/p?x=%zz", // bad percent escape in the query
 		} {
 			env := map[string]string{
 				"GITHUB_REF_TYPE":       "tag",
@@ -312,6 +328,7 @@ func TestReleaseWorkflowRequiresServerURL(t *testing.T) {
 			"https://relay.example.com:8443/base?x=1",
 			"http://relay.example.com:8080",
 			"https://[::1]:8443/path",
+			"HTTPS://relay.example.com",
 		} {
 			env := map[string]string{
 				"GITHUB_REF_TYPE":       "tag",
@@ -326,6 +343,12 @@ func TestReleaseWorkflowRequiresServerURL(t *testing.T) {
 			if res.outputs["has_server_url"] != "true" || res.outputs["server_url"] != raw {
 				t.Fatalf("outputs for %q = %#v, want has_server_url=true and server_url=%q", raw, res.outputs, raw)
 			}
+		}
+	})
+
+	t.Run("metadata step validates with the hosts Go parser", func(t *testing.T) {
+		if !strings.Contains(script, "go run ./cmd/checkurl") {
+			t.Fatalf("metadata step does not validate the URL through the host's Go parser (cmd/checkurl):\n%s", script)
 		}
 	})
 

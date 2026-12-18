@@ -13,7 +13,6 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"net/url"
 	"os"
 	"runtime"
 	"strings"
@@ -24,6 +23,7 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"github.com/MisonL/quickrelay/internal/proto"
+	"github.com/MisonL/quickrelay/internal/serverurl"
 )
 
 // DefaultServerURL is baked at build time through -ldflags. Release builds
@@ -363,18 +363,17 @@ func Connect(ctx context.Context, cfg Config) (*Conn, error) {
 }
 
 func wsEndpoint(serverURL, path string) (string, error) {
-	u, err := url.Parse(serverURL)
+	// Same validation the release gate runs (cmd/checkurl), so a value that
+	// gets baked is a value this host will actually dial.
+	u, err := serverurl.Parse(serverURL, "http", "https", "ws", "wss")
 	if err != nil {
-		return "", fmt.Errorf("host: parse server URL: %w", err)
+		return "", fmt.Errorf("host: server URL: %w", err)
 	}
 	switch u.Scheme {
 	case "http":
 		u.Scheme = "ws"
 	case "https":
 		u.Scheme = "wss"
-	case "ws", "wss":
-	default:
-		return "", fmt.Errorf("host: unsupported server URL scheme %q", u.Scheme)
 	}
 	u.Path = strings.TrimRight(u.Path, "/") + path
 	return u.String(), nil
