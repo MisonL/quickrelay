@@ -138,36 +138,56 @@ func TestPowerShellCommandArgs(t *testing.T) {
 	if got := cmd.Args[len(cmd.Args)-1]; got != "-" {
 		t.Fatalf("persistent psCommand script = %q, want -", got)
 	}
-	fresh := psCommand(psFreshScript("echo hi"))
-	if got := fresh.Args[len(fresh.Args)-1]; !strings.HasPrefix(got, psUTF8OutputStatement) {
-		t.Fatalf("fresh psCommand script does not switch output encoding: %q", got)
+	// The fresh invocation must take the same stdin route and carry the
+	// literal encoding switch (not a copy of the production constant).
+	fresh := psFreshCommand("powershell.exe", "echo hi")
+	if got := fresh.Args[len(fresh.Args)-1]; got != "-" {
+		t.Fatalf("fresh psCommand script = %q, want -", got)
+	}
+	if fresh.Stdin == nil {
+		t.Fatal("fresh psCommand has no stdin")
+	}
+	scriptBytes, err := io.ReadAll(fresh.Stdin)
+	if err != nil {
+		t.Fatalf("read fresh script: %v", err)
+	}
+	const wantUTF8 = "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8;"
+	if !strings.HasPrefix(string(scriptBytes), wantUTF8+"\n") {
+		t.Fatalf("fresh script does not switch output encoding first:\n%s", scriptBytes)
 	}
 }
 
 // TestPowerShellScriptsSwitchConsoleToUTF8 checks the generated scripts carry
 // the encoding switches on every platform, including CI where no PowerShell
-// is installed to run them.
+// is installed to run them. The expected statement is spelled out as a literal
+// here rather than compared against the production constant: comparing two
+// production values proves nothing, and mutating the constant (UTF8 to ASCII,
+// say) left the old check green.
 func TestPowerShellScriptsSwitchConsoleToUTF8(t *testing.T) {
-	if !strings.Contains(psUTF8ConsolePreamble, psUTF8OutputStatement) {
-		t.Fatalf("persistent preamble lacks %q: %q", psUTF8OutputStatement, psUTF8ConsolePreamble)
+	const wantUTF8 = "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8;"
+	if psUTF8ConsolePreamble != wantUTF8+"\n" {
+		t.Fatalf("persistent preamble = %q, want %q", psUTF8ConsolePreamble, wantUTF8+"\n")
 	}
-	if !strings.HasSuffix(psUTF8ConsolePreamble, "\n") {
+	if strings.Count(psUTF8ConsolePreamble, "\n") != 1 {
 		t.Fatalf("persistent preamble is not a single stdin line: %q", psUTF8ConsolePreamble)
 	}
 	// Windows PowerShell 5.1 creates its `-Command -` stdin reader with the
 	// console code page at process start; switching [Console]::InputEncoding
 	// afterwards does not change that reader and mutates the shared console
 	// code page, so the preamble must not touch the input encoding.
-	if strings.Contains(psUTF8ConsolePreamble, "InputEncoding") {
+	if strings.Contains(strings.ToLower(psUTF8ConsolePreamble), "inputencoding") {
 		t.Fatalf("persistent preamble must not switch the console input encoding: %q", psUTF8ConsolePreamble)
 	}
 	fresh := psFreshScript(`Write-Output "你好"`)
-	if !strings.HasPrefix(fresh, psUTF8OutputStatement) {
+	if !strings.HasPrefix(fresh, wantUTF8+"\n") {
 		t.Fatalf("fresh script does not switch output encoding first:\n%s", fresh)
 	}
-	// The switch must run before the error baseline is captured, so a failure
-	// to switch encoding can never count as a command error.
-	if strings.Index(fresh, psUTF8OutputStatement) > strings.Index(fresh, "$Error.Clear()") {
+	if strings.Count(fresh, wantUTF8) != 1 {
+		t.Fatalf("fresh script carries the encoding switch %d times, want exactly 1:\n%s", strings.Count(fresh, wantUTF8), fresh)
+	}
+	// The switch must run before the error set is reset, so a failure to
+	// switch encoding can never count as a command error.
+	if strings.Index(fresh, wantUTF8) > strings.Index(fresh, "$Error.Clear()") {
 		t.Fatalf("fresh script switches encoding after the error-set reset:\n%s", fresh)
 	}
 	if !strings.Contains(fresh, "$global:LASTEXITCODE = $null") || !strings.HasSuffix(fresh, "exit $__qr_exit\n") {
