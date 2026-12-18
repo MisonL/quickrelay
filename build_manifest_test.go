@@ -16,9 +16,6 @@ import (
 // image, so a test can plant decoy text that a substring check would match.
 func buildSyntheticPE(manifests [][]byte, fileTail []byte) []byte {
 	const (
-		peOff      = 0x40
-		optSize    = 240
-		secTable   = peOff + 4 + 20 + optSize
 		rawOff     = 0x400
 		rsrcRVA    = 0x1000
 		dirLen     = 16
@@ -72,13 +69,27 @@ func buildSyntheticPE(manifests [][]byte, fileTail []byte) []byte {
 		copy(rsrc[bodyOff[i]:], manifests[i])
 	}
 
+	return finishSyntheticPE(rsrc, fileTail)
+}
+
+// finishSyntheticPE wraps a prebuilt .rsrc section blob in a minimal PE32+
+// image loaded at RVA 0x1000 and appends fileTail, the way Go string literals
+// live in an image after the sections.
+func finishSyntheticPE(rsrc []byte, fileTail []byte) []byte {
+	const (
+		peOff    = 0x40
+		optSize  = 240
+		secTable = peOff + 4 + 20 + optSize
+		rawOff   = 0x400
+		rsrcRVA  = 0x1000
+	)
 	img := make([]byte, rawOff+len(rsrc))
 	copy(img, "MZ")
 	binary.LittleEndian.PutUint32(img[0x3C:], peOff)
 	copy(img[peOff:], "PE\x00\x00")
 	// COFF file header.
 	putImg16 := func(off, v int) { binary.LittleEndian.PutUint16(img[off:], uint16(v)) }
-	putImg32 := func(off, v int) { binary.LittleEndian.PutUint32(img[off:], uint32(v)) }
+	putImg32 := func(off int, v uint32) { binary.LittleEndian.PutUint32(img[off:], v) }
 	putImg16(peOff+4, 0x8664)   // AMD64
 	putImg16(peOff+6, 1)        // one section
 	putImg16(peOff+20, optSize) // SizeOfOptionalHeader
@@ -88,14 +99,14 @@ func buildSyntheticPE(manifests [][]byte, fileTail []byte) []byte {
 	putImg32(opt+108, 16) // NumberOfRvaAndSizes
 	// DataDirectory[2] = resource table.
 	putImg32(opt+112+2*8, rsrcRVA)
-	putImg32(opt+112+2*8+4, len(rsrc))
+	putImg32(opt+112+2*8+4, uint32(len(rsrc)))
 	// Section header: .rsrc.
 	sec := secTable
 	copy(img[sec:], ".rsrc")
-	putImg32(sec+8, len(rsrc))  // VirtualSize
-	putImg32(sec+12, rsrcRVA)   // VirtualAddress
-	putImg32(sec+16, len(rsrc)) // SizeOfRawData
-	putImg32(sec+20, rawOff)    // PointerToRawData
+	putImg32(sec+8, uint32(len(rsrc)))  // VirtualSize
+	putImg32(sec+12, rsrcRVA)           // VirtualAddress
+	putImg32(sec+16, uint32(len(rsrc))) // SizeOfRawData
+	putImg32(sec+20, rawOff)            // PointerToRawData
 	copy(img[rawOff:], rsrc)
 	return append(img, fileTail...)
 }
@@ -307,27 +318,33 @@ func TestManifestCheckRejectsMissingResource(t *testing.T) {
 	}
 }
 
-// TestManifestCheckOnRealGoversioninfoArtifact runs the checked-in manifest and
-// an asInvoker copy through the real goversioninfo + Go toolchain and then the
-// checker, so the PE walker is exercised against resources an actual build
-// produces rather than only the synthetic layout above. Skipped when the tools
-// are unavailable (the CI check job does not install goversioninfo).
-func TestManifestCheckOnRealGoversioninfoArtifact(t *testing.T) {
+// realWindowsArtifactTools resolves the tools the real-artifact tests need,
+// skipping the test when any is unavailable (the CI check job does not install
+// goversioninfo).
+func realWindowsArtifactTools(t *testing.T) (python, gvi, gobin string) {
+	t.Helper()
 	if runtime.GOOS == "windows" {
 		t.Skip("uses the path-based PE fixture; covered by the synthetic tests")
 	}
-	python, err := exec.LookPath("python3")
-	if err != nil {
+	var err error
+	if python, err = exec.LookPath("python3"); err != nil {
 		t.Skip("python3 not installed")
 	}
-	gvi, err := exec.LookPath("goversioninfo")
-	if err != nil {
+	if gvi, err = exec.LookPath("goversioninfo"); err != nil {
 		t.Skip("goversioninfo not installed")
 	}
-	gobin, err := exec.LookPath("go")
-	if err != nil {
+	if gobin, err = exec.LookPath("go"); err != nil {
 		t.Skip("go not on PATH")
 	}
+	return python, gvi, gobin
+}
+
+// buildRealWindowsArtifact builds a minimal Go program for Windows with a real
+// goversioninfo .syso (checked-in versioninfo.json, optional manifest
+// override) and returns the executable path.
+func buildRealWindowsArtifact(t *testing.T, manifest []byte) string {
+	t.Helper()
+	_, gvi, gobin := realWindowsArtifactTools(t)
 	manifestAbs, err := filepath.Abs(filepath.Join("build", "windows-manifest.xml"))
 	if err != nil {
 		t.Fatalf("resolve manifest path: %v", err)
@@ -336,39 +353,44 @@ func TestManifestCheckOnRealGoversioninfoArtifact(t *testing.T) {
 	if err != nil {
 		t.Fatalf("resolve versioninfo path: %v", err)
 	}
-
-	buildExe := func(t *testing.T, manifest []byte) string {
-		t.Helper()
-		dir := t.TempDir()
-		if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module manifesttest\n\ngo 1.26.0\n"), 0o644); err != nil {
-			t.Fatalf("write go.mod: %v", err)
-		}
-		if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte("package main\n\nfunc main() {}\n"), 0o644); err != nil {
-			t.Fatalf("write main.go: %v", err)
-		}
-		manifestPath := manifestAbs
-		if manifest != nil {
-			manifestPath = filepath.Join(dir, "manifest.xml")
-			if err := os.WriteFile(manifestPath, manifest, 0o644); err != nil {
-				t.Fatalf("write manifest: %v", err)
-			}
-		}
-		syso := filepath.Join(dir, "manifest_windows_amd64.syso")
-		gen := exec.Command(gvi, "-64", "-o", syso, "-manifest", manifestPath, versioninfoAbs)
-		if out, err := gen.CombinedOutput(); err != nil {
-			t.Fatalf("goversioninfo: %v\n%s", err, out)
-		}
-		exe := filepath.Join(dir, "sample.exe")
-		build := exec.Command(gobin, "build", "-trimpath", "-buildvcs=false", "-o", exe, ".")
-		build.Dir = dir
-		build.Env = append(os.Environ(), "GOOS=windows", "GOARCH=amd64", "CGO_ENABLED=0")
-		if out, err := build.CombinedOutput(); err != nil {
-			t.Fatalf("go build: %v\n%s", err, out)
-		}
-		return exe
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module manifesttest\n\ngo 1.26.0\n"), 0o644); err != nil {
+		t.Fatalf("write go.mod: %v", err)
 	}
+	if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte("package main\n\nfunc main() {}\n"), 0o644); err != nil {
+		t.Fatalf("write main.go: %v", err)
+	}
+	manifestPath := manifestAbs
+	if manifest != nil {
+		manifestPath = filepath.Join(dir, "manifest.xml")
+		if err := os.WriteFile(manifestPath, manifest, 0o644); err != nil {
+			t.Fatalf("write manifest: %v", err)
+		}
+	}
+	syso := filepath.Join(dir, "manifest_windows_amd64.syso")
+	gen := exec.Command(gvi, "-64", "-o", syso, "-manifest", manifestPath, versioninfoAbs)
+	if out, err := gen.CombinedOutput(); err != nil {
+		t.Fatalf("goversioninfo: %v\n%s", err, out)
+	}
+	exe := filepath.Join(dir, "sample.exe")
+	build := exec.Command(gobin, "build", "-trimpath", "-buildvcs=false", "-o", exe, ".")
+	build.Dir = dir
+	build.Env = append(os.Environ(), "GOOS=windows", "GOARCH=amd64", "CGO_ENABLED=0")
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("go build: %v\n%s", err, out)
+	}
+	return exe
+}
 
-	exe := buildExe(t, nil)
+// TestManifestCheckOnRealGoversioninfoArtifact runs the checked-in manifest and
+// an asInvoker copy through the real goversioninfo + Go toolchain and then the
+// checker, so the PE walker is exercised against resources an actual build
+// produces rather than only the synthetic layout above. Skipped when the tools
+// are unavailable (the CI check job does not install goversioninfo).
+func TestManifestCheckOnRealGoversioninfoArtifact(t *testing.T) {
+	python, _, _ := realWindowsArtifactTools(t)
+
+	exe := buildRealWindowsArtifact(t, nil)
 	out, err := exec.Command(python, filepath.Join("build", "check_manifest.py"), exe).CombinedOutput()
 	if err != nil {
 		t.Fatalf("check_manifest.py rejected the real requireAdministrator artifact: %v\n%s", err, out)
@@ -377,7 +399,7 @@ func TestManifestCheckOnRealGoversioninfoArtifact(t *testing.T) {
 		t.Fatalf("unexpected output: %s", out)
 	}
 
-	badExe := buildExe(t, manifestWithLevel(t, "asInvoker", "false"))
+	badExe := buildRealWindowsArtifact(t, manifestWithLevel(t, "asInvoker", "false"))
 	out, err = exec.Command(python, filepath.Join("build", "check_manifest.py"), badExe).CombinedOutput()
 	if err == nil {
 		t.Fatalf("check_manifest.py accepted a real asInvoker artifact:\n%s", out)

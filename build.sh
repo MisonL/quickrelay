@@ -191,20 +191,14 @@ build linux amd64 ./cmd/server "server_linux_amd64${suffix}"
 # requireAdministrator with uiAccess="false" and no asInvoker may be declared.
 # A substring scan is not enough: "requireAdministrator" anywhere in the binary
 # (or an asInvoker manifest next to it) would pass it. The version check
-# requires the exact RAW_VERSION string in UTF-16LE (an ASCII hit would only
-# prove -ldflags, not the resource).
+# (build/check_version.py) parses the VS_VERSION_INFO tree inside the
+# RT_VERSION resource and requires the FileVersion and ProductVersion string
+# entries to equal RAW_VERSION: a whole-file UTF-16LE scan would also accept a
+# decoy copy in another resource or a string literal.
 WINDOWS_HOST="${OUT}/host_windows_amd64${suffix}.exe"
 if [ -f "$WINDOWS_HOST" ]; then
   python3 build/check_manifest.py "$WINDOWS_HOST"
-  python3 - "$WINDOWS_HOST" "$VERSIONINFO_CHECK" <<'PY'
-import sys
-raw = open(sys.argv[1], "rb").read()
-if len(sys.argv) < 3 or not sys.argv[2]:
-    raise SystemExit(f"version check failed: no expected version for {sys.argv[1]}")
-version = sys.argv[2]
-if version.encode("utf-16le") not in raw:
-    raise SystemExit(f"version check failed: {version} not found as UTF-16LE in {sys.argv[1]}")
-PY
+  python3 build/check_version.py "$WINDOWS_HOST" "$VERSIONINFO_CHECK"
 fi
 
 if [ -n "$SERVER_URL" ]; then
