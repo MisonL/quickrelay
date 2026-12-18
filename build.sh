@@ -9,11 +9,17 @@
 # builds must pass it; without it the host refuses to start until rebuilt.
 # --deploytag is appended to every artifact name so a deployment can pin the
 # exact build it ships.
+#
+# OUT overrides the output directory (default dist). It is resolved before any
+# deletion and must stay inside the repository: an empty value, /, $HOME, the
+# repo root, .git or any path outside the tree is refused.
 set -euo pipefail
 cd "$(dirname "$0")"
 
 VERSION="${VERSION:-0.0.1}"
-OUT="${OUT:-dist}"
+# OUT is kept exactly as given so an explicitly empty OUT is rejected below
+# instead of silently falling back to dist.
+OUT="${OUT-dist}"
 SERVER_URL="${QUICKRELAY_SERVER_URL:-}"
 DEPLOYTAG="${QUICKRELAY_DEPLOYTAG:-}"
 
@@ -23,12 +29,48 @@ while [ $# -gt 0 ]; do
     --deploytag) DEPLOYTAG="${2:-}"; shift 2 ;;
     --version) VERSION="${2:-}"; shift 2 ;;
     -h|--help)
-      sed -n '2,14p' "$0"
+      sed -n '2,15p' "$0"
       exit 0
       ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
 done
+
+if ! command -v python3 >/dev/null 2>&1; then
+  echo "build.sh: python3 is required (OUT path validation, version resource and manifest check)" >&2
+  exit 1
+fi
+
+# OUT comes from the environment, so it is resolved and validated before the
+# rm -rf below: it must stay inside this repository and may not be the repo
+# root, HOME, the filesystem root or the .git directory (symlinks are resolved
+# first, so a link inside the repo cannot smuggle OUT out of the tree).
+REPO_ROOT="$(pwd -P)"
+refuse_out() {
+  echo "build.sh: refusing OUT=${OUT}: $1" >&2
+  exit 1
+}
+resolve_out_dir() {
+  OUT_RAW="$1" REPO="$2" python3 - <<'PY'
+import os
+raw = os.environ["OUT_RAW"]
+repo = os.environ["REPO"]
+# os.path.join returns raw unchanged when it is absolute.
+print(os.path.realpath(os.path.join(repo, raw)))
+PY
+}
+HOME_ABS="$(python3 -c 'import os; print(os.path.realpath(os.path.expanduser("~")))')"
+[ -n "$OUT" ] || refuse_out "OUT must not be empty"
+OUT_ABS="$(resolve_out_dir "$OUT" "$REPO_ROOT")"
+[ "$OUT_ABS" != "$HOME_ABS" ] || refuse_out "resolves to the home directory (${HOME_ABS})"
+case "$OUT_ABS" in
+  /) refuse_out "resolves to the filesystem root" ;;
+  "$REPO_ROOT") refuse_out "resolves to the repository root" ;;
+  "$REPO_ROOT"/.git|"$REPO_ROOT"/.git/*) refuse_out "resolves into the repository's .git directory" ;;
+  "$REPO_ROOT"/*) ;;
+  *) refuse_out "resolves outside the repository (${OUT_ABS}); OUT must stay inside ${REPO_ROOT}" ;;
+esac
+OUT="$OUT_ABS"
 
 if [ -z "$SERVER_URL" ]; then
   echo "warning: no --server-url baked; the host binary will refuse to start" >&2
@@ -39,8 +81,8 @@ export GOFLAGS=-mod=readonly
 export PATH="$(go env GOPATH)/bin:$PATH"
 
 GOVERSIONINFO_VERSION=v1.4.0
-rm -rf "$OUT"
-mkdir -p "$OUT"
+rm -rf -- "$OUT"
+mkdir -p -- "$OUT"
 
 # RAW_VERSION is the version without a leading "v" (git tags are vX.Y.Z). The
 # Windows version resource and the -ldflags host.Version both use it so the
