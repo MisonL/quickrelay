@@ -314,8 +314,18 @@ func newTransferTestClient(t *testing.T, root string, seed ...string) (*sftp.Cli
 	done := make(chan error, 1)
 	go func() { done <- server.Serve() }()
 	t.Cleanup(func() {
+		// t.Cleanup runs LIFO, so the client.Close() registered below has
+		// already closed the client end of the pipe. Closing only that end
+		// lets Serve observe io.EOF (remote close) and exit; wait for it
+		// BEFORE closing the server end. Closing both ends back-to-back
+		// leaves Serve's next Read racing between the local-close result
+		// (io.ErrClosedPipe, which net.Pipe checks first) and the
+		// remote-close result (io.EOF), and the local close winning was the
+		// intermittent CI failure "SFTP server: ... io: read/write on
+		// closed pipe". With this order the server end is only closed after
+		// Serve has returned, so there is no shut-down error to tolerate
+		// away here and real Serve errors still fail the test.
 		_ = clientSide.Close()
-		_ = server.Close()
 		select {
 		case err := <-done:
 			if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, net.ErrClosed) {
@@ -324,6 +334,7 @@ func newTransferTestClient(t *testing.T, root string, seed ...string) (*sftp.Cli
 		case <-time.After(5 * time.Second):
 			t.Error("SFTP server did not stop")
 		}
+		_ = server.Close()
 	})
 	client, err := sftp.NewClientPipe(clientSide, clientSide)
 	if err != nil {
