@@ -31,6 +31,7 @@ func TestParseRejectsWhatHostCannotDial(t *testing.T) {
 		"https://relay.example.com:65536",     // port above the 16-bit range
 		"https://relay.example.com:",          // dangling colon, empty port
 		`https://relay.example.com\bad`,       // backslash breaks the authority
+		`https://relay.example.com/a\b`,       // backslash at the path position
 		"https://relay.example.com/%zz",       // bad percent escape in the path
 		"https://relay.example.com/\x01x",     // control character in the path
 		"\x01https://relay.example.com",       // control character before the scheme
