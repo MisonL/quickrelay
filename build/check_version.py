@@ -9,10 +9,18 @@ parses the VS_VERSIONINFO tree down to the StringFileInfo string entries and
 requires the FileVersion and ProductVersion values to be exactly the expected
 version.
 
+The check follows the structure Windows sees, not just the node names: the
+root VS_VERSION_INFO must carry a valid 52-byte VS_FIXEDFILEINFO value,
+StringFileInfo must be a direct child of the root, every StringTable key must
+be an 8-digit hex language/code page, field names match case-insensitively and
+may not repeat, and both FileVersion and ProductVersion must sit in the same
+StringTable. VarFileInfo is never searched for strings.
+
 Usage: check_version.py <file.exe> <expected-version>
 Exits non-zero with a one-line reason when a file fails.
 """
 
+import re
 import struct
 import sys
 
@@ -20,7 +28,18 @@ from pe_resources import ResourceError, parse_pe, resources_of_type
 
 RT_VERSION = 16
 
+# The two strings build.sh pins. They are matched case-insensitively: Windows
+# reads them case-insensitively too, so a lowercase decoy copy sitting next to
+# the real one must not be waved through.
 STRINGS = ("FileVersion", "ProductVersion")
+
+FIXED_SIZE = 52
+FIXED_SIGNATURE = 0xFEEF04BD
+FIXED_STRUC_VERSION = 0x00010000
+
+# A StringTable key is a language (2 bytes) plus code page (2 bytes), printed
+# as 8 hex digits, e.g. 040904B0.
+STRING_TABLE_KEY = re.compile(r"^[0-9A-Fa-f]{8}$")
 
 
 class VersionError(Exception):
@@ -68,42 +87,120 @@ def parse_node(data, off, end):
     return {"key": key, "type": w_type, "value": value, "children": children, "end": node_end}
 
 
-def collect_strings(node, out):
-    """Append (key, type, text-or-None) for every String entry under
-    StringFileInfo; other subtrees (VarFileInfo) are ignored."""
-    if node["key"] == "StringFileInfo":
-        for table in node["children"]:
-            for string in table["children"]:
-                text = None
-                if string["type"] == 1:
-                    text = string["value"].decode("utf-16le", "replace").rstrip("\x00")
-                out.append((string["key"], string["type"], text))
-        return
-    for child in node["children"]:
-        collect_strings(child, out)
+def check_fixed_file_info(root, index):
+    """The root VS_VERSION_INFO value must be a valid VS_FIXEDFILEINFO."""
+    if root["type"] != 0:
+        raise VersionError(
+            f"RT_VERSION resource {index}: VS_VERSION_INFO is not a binary node"
+        )
+    value = root["value"]
+    if len(value) != FIXED_SIZE:
+        raise VersionError(
+            f"RT_VERSION resource {index}: VS_FIXEDFILEINFO is {len(value)} bytes, want {FIXED_SIZE}"
+        )
+    signature, struc_version = struct.unpack_from("<II", value, 0)
+    if signature != FIXED_SIGNATURE:
+        raise VersionError(
+            f"RT_VERSION resource {index}: VS_FIXEDFILEINFO signature is 0x{signature:08x}, "
+            f"want 0x{FIXED_SIGNATURE:08x}"
+        )
+    if struc_version != FIXED_STRUC_VERSION:
+        raise VersionError(
+            f"RT_VERSION resource {index}: VS_FIXEDFILEINFO structure version is "
+            f"0x{struc_version:08x}, want 0x{FIXED_STRUC_VERSION:08x}"
+        )
+
+
+def required_name(key):
+    """Return the canonical spelling of a required field, ignoring case."""
+    lowered = key.lower()
+    for name in STRINGS:
+        if lowered == name.lower():
+            return name
+    return None
+
+
+def check_string_file_info(root, expected, index):
+    """Validate the root's StringFileInfo subtree and return its string count.
+
+    Only the direct StringFileInfo child of VS_VERSION_INFO counts; its
+    children are StringTables keyed by an 8-digit hex language/code page.
+    Field names match case-insensitively, a table may not repeat a field, and
+    FileVersion and ProductVersion must both appear exactly once, in the same
+    table, with the expected values. VarFileInfo (and anything else off this
+    path) is never searched for strings.
+    """
+    infos = [child for child in root["children"] if child["key"] == "StringFileInfo"]
+    if not infos:
+        raise VersionError(
+            f"RT_VERSION resource {index} has no StringFileInfo under VS_VERSION_INFO"
+        )
+    if len(infos) != 1:
+        raise VersionError(
+            f"RT_VERSION resource {index} has {len(infos)} StringFileInfo nodes, want exactly one"
+        )
+    found = {}
+    entry_count = 0
+    for table in infos[0]["children"]:
+        if not STRING_TABLE_KEY.match(table["key"]):
+            raise VersionError(
+                f"RT_VERSION resource {index}: StringTable key {table['key']!r} is not an "
+                "8-digit hex language/code page"
+            )
+        if table["type"] != 1:
+            raise VersionError(
+                f"RT_VERSION resource {index}: StringTable {table['key']} is not a text node"
+            )
+        seen_fields = set()
+        for string in table["children"]:
+            entry_count += 1
+            key = string["key"]
+            if key.lower() in seen_fields:
+                raise VersionError(
+                    f"RT_VERSION resource {index}: StringTable {table['key']} repeats the field {key!r}"
+                )
+            seen_fields.add(key.lower())
+            if string["type"] != 1:
+                raise VersionError(
+                    f"RT_VERSION resource {index}: String {key!r} in StringTable "
+                    f"{table['key']} is not a text node"
+                )
+            text = string["value"].decode("utf-16le", "replace").rstrip("\x00")
+            canonical = required_name(key)
+            if canonical is None:
+                continue
+            if text != expected:
+                raise VersionError(
+                    f"RT_VERSION resource {index}: {canonical} = {text!r}, want {expected!r} "
+                    f"(field {key!r} in StringTable {table['key']})"
+                )
+            if canonical in found:
+                raise VersionError(
+                    f"RT_VERSION resource {index}: {canonical} appears in StringTable "
+                    f"{found[canonical]} and again in StringTable {table['key']}"
+                )
+            found[canonical] = table["key"]
+    missing = [name for name in STRINGS if name not in found]
+    if missing:
+        raise VersionError(
+            f"RT_VERSION resource {index} has no {', '.join(missing)} string in a "
+            "StringTable under StringFileInfo"
+        )
+    tables = sorted(set(found.values()))
+    if len(tables) != 1:
+        raise VersionError(
+            f"RT_VERSION resource {index}: FileVersion and ProductVersion are in different "
+            f"StringTables ({', '.join(tables)}); both must be in the same StringTable"
+        )
+    return entry_count
 
 
 def check_rt_version(body, expected, index):
     root = parse_node(body, 0, len(body))
     if root["key"] != "VS_VERSION_INFO":
         raise VersionError(f"RT_VERSION resource {index} root key is {root['key']!r}, want VS_VERSION_INFO")
-    entries = []
-    collect_strings(root, entries)
-    seen = {}
-    for key, w_type, text in entries:
-        if key not in STRINGS:
-            continue
-        if w_type != 1 or text is None:
-            raise VersionError(f"RT_VERSION resource {index}: {key} is not a text string")
-        if text != expected:
-            raise VersionError(f"RT_VERSION resource {index}: {key} = {text!r}, want {expected!r}")
-        seen[key] = seen.get(key, 0) + 1
-    missing = [key for key in STRINGS if key not in seen]
-    if missing:
-        raise VersionError(
-            f"RT_VERSION resource {index} has no {', '.join(missing)} string under StringFileInfo"
-        )
-    return len(entries)
+    check_fixed_file_info(root, index)
+    return check_string_file_info(root, expected, index)
 
 
 def check_file(path, expected):

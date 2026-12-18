@@ -144,17 +144,42 @@ func versionStringEntry(key, value string) []byte {
 	return versionNode(key, 1, v)
 }
 
+// fixedFileInfo returns a valid VS_FIXEDFILEINFO value: 52 bytes with the
+// 0xFEEF04BD signature and structure version 1.0, the way goversioninfo
+// emits it.
+func fixedFileInfo() []byte {
+	fixed := make([]byte, 52)
+	binary.LittleEndian.PutUint32(fixed, 0xFEEF04BD)     // dwSignature
+	binary.LittleEndian.PutUint32(fixed[4:], 0x00010000) // dwStrucVersion
+	return fixed
+}
+
+// versionBody assembles a VS_VERSION_INFO resource body around an explicit
+// VS_FIXEDFILEINFO value and explicit root children.
+func versionBody(fixed []byte, children ...[]byte) []byte {
+	return versionNode("VS_VERSION_INFO", 0, fixed, children...)
+}
+
+// versionStringTable assembles a StringTable node with the given key (an
+// 8-digit hex language/code page) and string entries.
+func versionStringTable(key string, entries ...[]byte) []byte {
+	return versionNode(key, 1, nil, entries...)
+}
+
+// versionStringFileInfo assembles a StringFileInfo node around the given
+// StringTables.
+func versionStringFileInfo(tables ...[]byte) []byte {
+	return versionNode("StringFileInfo", 1, nil, tables...)
+}
+
 // buildVersionInfo assembles a VS_VERSIONINFO resource body with the given
 // FileVersion and ProductVersion strings in a single 040904B0 StringTable
 // (the shape goversioninfo generates from build/versioninfo.json).
 func buildVersionInfo(fileVersion, productVersion string) []byte {
-	table := versionNode("040904B0", 1, nil,
+	table := versionStringTable("040904B0",
 		versionStringEntry("FileVersion", fileVersion),
 		versionStringEntry("ProductVersion", productVersion))
-	sfi := versionNode("StringFileInfo", 1, nil, table)
-	fixed := make([]byte, 52) // VS_FIXEDFILEINFO, contents irrelevant to the check
-	binary.LittleEndian.PutUint32(fixed, 0xFEEF04BD)
-	return versionNode("VS_VERSION_INFO", 0, fixed, sfi)
+	return versionBody(fixedFileInfo(), versionStringFileInfo(table))
 }
 
 func runVersionCheck(t *testing.T, pe []byte, expected string) (string, int) {
@@ -251,10 +276,8 @@ func TestVersionResourceCheckRejectsDecoys(t *testing.T) {
 	}
 
 	t.Run("ProductVersion missing from StringFileInfo", func(t *testing.T) {
-		table := versionNode("040904B0", 1, nil, versionStringEntry("FileVersion", "1.2.3"))
-		sfi := versionNode("StringFileInfo", 1, nil, table)
-		fixed := make([]byte, 52)
-		body := versionNode("VS_VERSION_INFO", 0, fixed, sfi)
+		table := versionStringTable("040904B0", versionStringEntry("FileVersion", "1.2.3"))
+		body := versionBody(fixedFileInfo(), versionStringFileInfo(table))
 		out, code := runVersionCheck(t, versionPE(body, decoy), "1.2.3")
 		if code == 0 {
 			t.Fatalf("check_version.py accepted a resource without ProductVersion:\n%s", out)
@@ -263,6 +286,133 @@ func TestVersionResourceCheckRejectsDecoys(t *testing.T) {
 			t.Fatalf("output %q does not name the missing ProductVersion", out)
 		}
 	})
+}
+
+// TestVersionResourceCheckRejectsMalformedStructures pins the structural
+// checks around the version strings: the two required fields must sit in one
+// real StringTable (8-digit hex language/code page key) directly under the
+// root's StringFileInfo, matched case-insensitively and without duplicates,
+// and the root must carry a valid 52-byte VS_FIXEDFILEINFO value. Each fixture
+// below would have passed a loose walk (recursive collection of every
+// "StringFileInfo" subtree, global seen map, case-sensitive names, unchecked
+// fixed info).
+func TestVersionResourceCheckRejectsMalformedStructures(t *testing.T) {
+	fv := versionStringEntry("FileVersion", "1.2.3")
+	pv := versionStringEntry("ProductVersion", "1.2.3")
+	table := func(entries ...[]byte) []byte { return versionStringTable("040904B0", entries...) }
+
+	cases := []struct {
+		name string
+		body []byte
+		want string
+	}{
+		{
+			name: "FileVersion and ProductVersion in different StringTables",
+			body: versionBody(fixedFileInfo(), versionStringFileInfo(
+				versionStringTable("040904B0", fv),
+				versionStringTable("040704B0", pv),
+			)),
+			want: "same StringTable",
+		},
+		{
+			name: "fields only inside a DECOY-named StringTable",
+			body: versionBody(fixedFileInfo(), versionStringFileInfo(
+				versionStringTable("DECOY", fv, pv),
+			)),
+			want: "8-digit hex",
+		},
+		{
+			name: "StringTable key is not hex",
+			body: versionBody(fixedFileInfo(), versionStringFileInfo(
+				versionStringTable("040904BG", fv, pv),
+			)),
+			want: "8-digit hex",
+		},
+		{
+			name: "StringTable key is too short",
+			body: versionBody(fixedFileInfo(), versionStringFileInfo(
+				versionStringTable("0409", fv, pv),
+			)),
+			want: "8-digit hex",
+		},
+		{
+			name: "StringFileInfo nested under VarFileInfo is not collected",
+			body: versionBody(fixedFileInfo(), versionNode("VarFileInfo", 1, nil,
+				versionStringFileInfo(table(fv, pv)),
+			)),
+			want: "no StringFileInfo",
+		},
+		{
+			name: "lowercase field name carrying another version",
+			body: versionBody(fixedFileInfo(), versionStringFileInfo(
+				table(versionStringEntry("fileversion", "9.9.9"), pv),
+			)),
+			want: "9.9.9",
+		},
+		{
+			name: "lowercase decoy ahead of the correct field",
+			body: versionBody(fixedFileInfo(), versionStringFileInfo(
+				table(versionStringEntry("fileversion", "9.9.9"), fv, pv),
+			)),
+			want: "9.9.9",
+		},
+		{
+			name: "duplicate FileVersion with the same value",
+			body: versionBody(fixedFileInfo(), versionStringFileInfo(
+				table(fv, fv, pv),
+			)),
+			want: "repeats",
+		},
+		{
+			name: "FileVersion repeated in a second StringTable",
+			body: versionBody(fixedFileInfo(), versionStringFileInfo(
+				table(fv, pv),
+				versionStringTable("040704B0", fv),
+			)),
+			want: "again",
+		},
+		{
+			name: "VS_FIXEDFILEINFO is empty",
+			body: versionBody(nil, versionStringFileInfo(table(fv, pv))),
+			want: "VS_FIXEDFILEINFO",
+		},
+		{
+			name: "VS_FIXEDFILEINFO has the wrong signature",
+			body: versionBody(func() []byte {
+				f := fixedFileInfo()
+				binary.LittleEndian.PutUint32(f, 0x12345678)
+				return f
+			}(), versionStringFileInfo(table(fv, pv))),
+			want: "signature",
+		},
+		{
+			name: "VS_FIXEDFILEINFO is the wrong length",
+			body: versionBody(func() []byte {
+				return fixedFileInfo()[:48]
+			}(), versionStringFileInfo(table(fv, pv))),
+			want: "52",
+		},
+		{
+			name: "VS_FIXEDFILEINFO has the wrong structure version",
+			body: versionBody(func() []byte {
+				f := fixedFileInfo()
+				binary.LittleEndian.PutUint32(f[4:], 0x00020000)
+				return f
+			}(), versionStringFileInfo(table(fv, pv))),
+			want: "structure version",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			out, code := runVersionCheck(t, versionPE(tc.body, nil), "1.2.3")
+			if code == 0 {
+				t.Fatalf("check_version.py accepted %s:\n%s", tc.name, out)
+			}
+			if !strings.Contains(out, tc.want) {
+				t.Fatalf("output %q does not contain %q", out, tc.want)
+			}
+		})
+	}
 }
 
 // TestVersionResourceCheckOnRealGoversioninfoArtifact runs the checker on a
