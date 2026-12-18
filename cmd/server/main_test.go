@@ -626,6 +626,9 @@ func TestDefaultLimitsReadsEnv(t *testing.T) {
 		t.Fatalf("defaultLimits: %v", err)
 	}
 	want := serverLimits{
+		sessionTTL:             defaultSessionTTL,
+		tokenTTL:               defaultTokenTTL,
+		codeTTL:                defaultCodeTTL,
 		handshakeTimeout:       45 * time.Second,
 		maxInflightHandshakes:  256,
 		maxHandshakesPerSource: 40,
@@ -646,6 +649,9 @@ func TestDefaultLimitsReadsEnv(t *testing.T) {
 		t.Fatalf("defaultLimits with empty env: %v", err)
 	}
 	wantBase := serverLimits{
+		sessionTTL:             defaultSessionTTL,
+		tokenTTL:               defaultTokenTTL,
+		codeTTL:                defaultCodeTTL,
 		handshakeTimeout:       relay.DefaultHandshakeTimeout,
 		maxInflightHandshakes:  relay.DefaultMaxInflightHandshakes,
 		maxHandshakesPerSource: relay.DefaultMaxHandshakesPerSource,
@@ -705,6 +711,9 @@ func TestRateLimitWarning(t *testing.T) {
 // negative flag must fail startup instead of silently selecting the default.
 func TestServerLimitsValidate(t *testing.T) {
 	base := serverLimits{
+		sessionTTL:             time.Second,
+		tokenTTL:               time.Second,
+		codeTTL:                time.Second,
 		handshakeTimeout:       time.Second,
 		maxInflightHandshakes:  1,
 		maxHandshakesPerSource: 1,
@@ -719,6 +728,12 @@ func TestServerLimitsValidate(t *testing.T) {
 		t.Fatalf("positive limits rejected: %v", err)
 	}
 	for i, zero := range []func(*serverLimits){
+		func(l *serverLimits) { l.sessionTTL = 0 },
+		func(l *serverLimits) { l.sessionTTL = -time.Second },
+		func(l *serverLimits) { l.tokenTTL = 0 },
+		func(l *serverLimits) { l.tokenTTL = -time.Second },
+		func(l *serverLimits) { l.codeTTL = 0 },
+		func(l *serverLimits) { l.codeTTL = -time.Second },
 		func(l *serverLimits) { l.handshakeTimeout = 0 },
 		func(l *serverLimits) { l.maxInflightHandshakes = 0 },
 		func(l *serverLimits) { l.maxHandshakesPerSource = -1 },
@@ -1141,5 +1156,51 @@ func TestHeartbeatFlagsRegistered(t *testing.T) {
 	if defaults.heartbeatInterval != relay.DefaultHeartbeatInterval || defaults.heartbeatTimeout != relay.DefaultHeartbeatTimeout {
 		t.Fatalf("heartbeat defaults = %v/%v, want %v/%v", defaults.heartbeatInterval, defaults.heartbeatTimeout,
 			relay.DefaultHeartbeatInterval, relay.DefaultHeartbeatTimeout)
+	}
+}
+
+// TestServerTTLFlagsRejectNonPositive pins the startup contract documented in
+// the README: a --session-ttl / --token-ttl / --code-ttl that is zero or
+// negative must fail validation instead of being silently replaced by the
+// store's default. The flags go through the same mapping and validate() call
+// main uses.
+func TestServerTTLFlagsRejectNonPositive(t *testing.T) {
+	for _, tc := range []struct {
+		flag string
+		val  string
+	}{
+		{"session-ttl", "0"}, {"session-ttl", "-1s"},
+		{"token-ttl", "0"}, {"token-ttl", "-1s"},
+		{"code-ttl", "0"}, {"code-ttl", "-1s"},
+	} {
+		fs, opts := newServerFlagSet()
+		if err := fs.Parse([]string{"--" + tc.flag, tc.val}); err != nil {
+			t.Fatalf("parse --%s %s: %v", tc.flag, tc.val, err)
+		}
+		limits, err := resolveLimits(serverLimitsFromOptions(opts), map[string]bool{tc.flag: true}, func(string) string { return "" })
+		if err != nil {
+			t.Fatalf("resolve --%s %s: %v", tc.flag, tc.val, err)
+		}
+		if err := limits.validate(); err == nil {
+			t.Fatalf("--%s %s passed validate; zero/negative TTLs must fail startup", tc.flag, tc.val)
+		}
+	}
+
+	// Legal values (explicit and default) still validate.
+	for _, args := range [][]string{
+		nil,
+		{"--session-ttl", "45m", "--token-ttl", "2m", "--code-ttl", "5m"},
+	} {
+		fs, opts := newServerFlagSet()
+		if err := fs.Parse(args); err != nil {
+			t.Fatalf("parse %v: %v", args, err)
+		}
+		limits, err := resolveLimits(serverLimitsFromOptions(opts), nil, func(string) string { return "" })
+		if err != nil {
+			t.Fatalf("resolve %v: %v", args, err)
+		}
+		if err := limits.validate(); err != nil {
+			t.Fatalf("flags %v rejected: %v", args, err)
+		}
 	}
 }
