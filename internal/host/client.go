@@ -192,22 +192,21 @@ type Conn struct {
 	signer     ssh.Signer
 	hostPubkey string
 
-	acks         chan Ack
-	approved     chan struct{}
-	done         chan struct{}
-	auditSeen    chan string
-	auditRefused chan struct{}
+	acks      chan Ack
+	approved  chan struct{}
+	done      chan struct{}
+	auditSeen chan string
 
 	mu        sync.Mutex
 	approval  Approval
 	err       error
 	auditFail bool
 
-	// refusedStarts holds per-start refusals (kind, id) from the relay's
-	// per-session pending cap; they are not audit outages. Guarded by
-	// refusedMu.
+	// refusedStarts holds one refusal channel for each begin waiting on a
+	// start record, keyed by (kind, id): the relay's per-session pending-cap
+	// refusal closes exactly that begin's channel. Guarded by refusedMu.
 	refusedMu     sync.Mutex
-	refusedStarts map[startRefusalKey]struct{}
+	refusedStarts map[startRefusalKey]chan struct{}
 }
 
 // startRefusalKey identifies one start the relay refused because the session
@@ -428,20 +427,19 @@ func connectOnce(parent context.Context, endpoint string, ui UI, signer ssh.Sign
 	}
 
 	c := &Conn{
-		fc:           fc,
-		dispatch:     dispatch,
-		ui:           ui,
-		ctx:          ctx,
-		cancel:       cancel,
-		id:           reg.SessionID,
-		code:         reg.Code,
-		signer:       signer,
-		hostPubkey:   hostPubkey,
-		acks:         make(chan Ack, 64),
-		approved:     make(chan struct{}),
-		done:         make(chan struct{}),
-		auditSeen:    make(chan string, 1),
-		auditRefused: make(chan struct{}, 1),
+		fc:         fc,
+		dispatch:   dispatch,
+		ui:         ui,
+		ctx:        ctx,
+		cancel:     cancel,
+		id:         reg.SessionID,
+		code:       reg.Code,
+		signer:     signer,
+		hostPubkey: hostPubkey,
+		acks:       make(chan Ack, 64),
+		approved:   make(chan struct{}),
+		done:       make(chan struct{}),
+		auditSeen:  make(chan string, 1),
 	}
 	owned = true
 	if ui != nil {
@@ -659,39 +657,50 @@ func (c *Conn) Err() error {
 // start record.
 func (c *Conn) AuditSeen() <-chan string { return c.auditSeen }
 
-// AuditRefused is signalled when the relay refuses one start record because
-// the session reached its pending-record cap. The waiting begin matches its
-// own (kind, id) with takeStartRefusal.
-func (c *Conn) AuditRefused() <-chan struct{} { return c.auditRefused }
-
-// noteStartRefusal records one refused start and wakes any waiting begin.
-func (c *Conn) noteStartRefusal(kind string, id uint64) {
-	c.refusedMu.Lock()
-	if c.refusedStarts == nil {
-		c.refusedStarts = make(map[startRefusalKey]struct{})
-	}
-	c.refusedStarts[startRefusalKey{kind: kind, id: id}] = struct{}{}
-	c.refusedMu.Unlock()
-	if c.auditRefused == nil {
-		return
-	}
-	select {
-	case c.auditRefused <- struct{}{}:
-	default:
-	}
-}
-
-// takeStartRefusal reports whether this (kind, id) was refused and consumes
-// the refusal.
-func (c *Conn) takeStartRefusal(kind string, id uint64) bool {
+// watchStartRefusal registers the calling begin's interest in the refusal of
+// exactly one start (kind, id) and returns a channel closed when the relay
+// refuses it. The begin must call this before sending its start frame: the
+// refusal is routed by (kind, id), so the wake-up can never be consumed by a
+// different waiting begin (a shared token would let that happen, leaving this
+// begin to sit out the audit timeout and soft-pause the whole session). The
+// caller removes the registration with unwatchStartRefusal when it returns.
+func (c *Conn) watchStartRefusal(kind string, id uint64) <-chan struct{} {
+	key := startRefusalKey{kind: kind, id: id}
 	c.refusedMu.Lock()
 	defer c.refusedMu.Unlock()
+	if c.refusedStarts == nil {
+		c.refusedStarts = make(map[startRefusalKey]chan struct{})
+	}
+	ch, ok := c.refusedStarts[key]
+	if !ok {
+		ch = make(chan struct{})
+		c.refusedStarts[key] = ch
+	}
+	return ch
+}
+
+// unwatchStartRefusal drops a begin's refusal registration once it has
+// returned (acknowledged, refused, timed out or cancelled).
+func (c *Conn) unwatchStartRefusal(kind string, id uint64) {
+	c.refusedMu.Lock()
+	delete(c.refusedStarts, startRefusalKey{kind: kind, id: id})
+	c.refusedMu.Unlock()
+}
+
+// noteStartRefusal records one refused start by closing the channel its
+// waiting begin registered. A refusal for a start nobody waits on (the begin
+// already returned) is dropped: nothing could consume it and the entry would
+// linger in the map.
+func (c *Conn) noteStartRefusal(kind string, id uint64) {
 	key := startRefusalKey{kind: kind, id: id}
-	if _, ok := c.refusedStarts[key]; !ok {
-		return false
+	c.refusedMu.Lock()
+	defer c.refusedMu.Unlock()
+	ch, ok := c.refusedStarts[key]
+	if !ok {
+		return
 	}
 	delete(c.refusedStarts, key)
-	return true
+	close(ch)
 }
 
 // AuditFailed reports whether the relay has refused a start record.

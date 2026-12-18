@@ -277,6 +277,11 @@ func (g *auditGate) beginKind(ctx context.Context, kind string, id uint64, paylo
 	if err != nil {
 		return err
 	}
+	// Register for this start's refusal before the frame leaves, so the relay's
+	// refusal cannot arrive before there is a waiter to close. The channel is
+	// per (kind, id): no other begin can take this wake-up.
+	refused := g.conn.watchStartRefusal(kind, id)
+	defer g.conn.unwatchStartRefusal(kind, id)
 
 	sendCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	err = g.conn.SendControl(sendCtx, proto.Frame{Type: proto.FrameCmd, JSON: payload})
@@ -308,14 +313,11 @@ func (g *auditGate) beginKind(ctx context.Context, kind string, id uint64, paylo
 			g.resultCleared.Broadcast()
 			g.mu.Unlock()
 			return errAuditUnavailable
-		case <-g.conn.AuditRefused():
-			// A per-session pending-cap refusal is routed by (kind, id): only
-			// the refused start fails and the gate is not paused. A refusal
-			// for another in-flight start leaves this one waiting.
-			if g.conn.takeStartRefusal(kind, id) {
-				g.abortRefused(kind, id)
-				return errAuditRefused
-			}
+		case <-refused:
+			// A per-session pending-cap refusal wakes only the begin whose
+			// (kind, id) it names: that start fails and the gate is not paused.
+			g.abortRefused(kind, id)
+			return errAuditRefused
 		case <-ctx.Done():
 			if g.abort(kind, id) {
 				return errAuditUnavailable

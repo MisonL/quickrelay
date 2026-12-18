@@ -50,10 +50,9 @@ func (f *fakeFC) snapshot() []proto.Frame {
 func newAuditTestConn() (*Conn, *fakeFC) {
 	fc := &fakeFC{}
 	return &Conn{
-		fc:           fc,
-		acks:         make(chan Ack, 8),
-		auditSeen:    make(chan string, 1),
-		auditRefused: make(chan struct{}, 1),
+		fc:        fc,
+		acks:      make(chan Ack, 8),
+		auditSeen: make(chan string, 1),
 	}, fc
 }
 
@@ -1455,4 +1454,156 @@ func TestOversizedAuditFrameFailsOperationOnly(t *testing.T) {
 		}
 	}
 	t.Fatal("begin after the oversized refusal never returned")
+}
+
+// beginOnePath starts one audited FileCmd and waits until its start frame is
+// on the wire, returning the audit id from that frame. The settle sleep lets
+// this begin park in the gate's select before the next begin starts, which
+// fixes the order the waiters queue up in — the refusal signal is handed to the
+// first parked waiter, so a decoy begun first is the one that eats it.
+func beginOnePath(t *testing.T, gate *auditGate, fc *fakeFC, done chan beginOutcome, path string) uint64 {
+	t.Helper()
+	p := path
+	go func() {
+		_, err := gate.BeginFileCmd(context.Background(), "remove", p, "")
+		done <- beginOutcome{path: p, err: err}
+	}()
+	deadline := time.Now().Add(2 * time.Second)
+	want := len(fc.snapshot()) + 1
+	for len(fc.snapshot()) < want && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	frames := fc.snapshot()
+	if len(frames) < want {
+		t.Fatalf("BeginFileCmd for %s sent no start frame", path)
+	}
+	start := decodeAudit(t, frames[len(frames)-1])
+	if start.Path != path {
+		t.Fatalf("last start frame path = %q, want %q", start.Path, path)
+	}
+	time.Sleep(30 * time.Millisecond)
+	return start.ID
+}
+
+type beginOutcome struct {
+	path string
+	err  error
+}
+
+// TestConcurrentStartRefusalsWakeEveryWaiter pins the wake-up path when
+// refusals land while several begins are parked. The gate signals refusals on
+// one shared token and then looks up only its own (kind, id): a token taken by
+// a waiter whose start was not refused is neither re-armed nor re-checked, so
+// the refused begin sits out AuditTimeout, aborts and soft-pauses the whole
+// session — the behaviour the per-(kind,id) routing was added to avoid. The
+// decoy parks first, so the first refusal is consumed by the wrong waiter; the
+// second refusal then wakes a waiter that is not its owner either.
+func TestConcurrentStartRefusalsWakeEveryWaiter(t *testing.T) {
+	for round := 0; round < 6; round++ {
+		t.Run(fmt.Sprintf("round%d", round), func(t *testing.T) {
+			conn, fc := newAuditTestConn()
+			const ackTimeout = 2 * time.Second
+			gate := newAuditGate(conn, ackTimeout)
+			done := make(chan beginOutcome, 3)
+
+			decoy := beginOnePath(t, gate, fc, done, "/srv/decoy")
+			first := beginOnePath(t, gate, fc, done, "/srv/refused-1")
+			second := beginOnePath(t, gate, fc, done, "/srv/refused-2")
+
+			started := time.Now()
+			conn.noteStartRefusal(auditKindFile, first)
+			conn.noteStartRefusal(auditKindFile, second)
+
+			for seen := 0; seen < 2; seen++ {
+				select {
+				case r := <-done:
+					if !errors.Is(r.err, errAuditRefused) {
+						t.Fatalf("refused begin %s: error = %v, want errAuditRefused", r.path, r.err)
+					}
+					if elapsed := time.Since(started); elapsed > ackTimeout {
+						t.Fatalf("refused begin %s returned only after %v, i.e. on the ack timeout", r.path, elapsed)
+					}
+				case <-time.After(3 * ackTimeout):
+					t.Fatalf("only %d of the two refused begins returned", seen)
+				}
+			}
+			gate.ack(auditKindFile, decoy, "start")
+			select {
+			case r := <-done:
+				if r.err != nil {
+					t.Fatalf("decoy begin error = %v, want nil", r.err)
+				}
+			case <-time.After(3 * ackTimeout):
+				t.Fatal("decoy begin did not return after its ack")
+			}
+			gate.mu.Lock()
+			paused := gate.paused || gate.hardPaused
+			gate.mu.Unlock()
+			if paused {
+				t.Fatal("per-session pending-cap refusals paused the session")
+			}
+			conn.refusedMu.Lock()
+			leftover := len(conn.refusedStarts)
+			conn.refusedMu.Unlock()
+			if leftover != 0 {
+				t.Fatalf("%d refusals left unconsumed in the gate", leftover)
+			}
+		})
+	}
+}
+
+// TestStartRefusalWakesOwnerAmongOtherWaiters is the reviewer's probe: three
+// begins wait, only the last one is refused, and the two unrelated waiters are
+// parked first. The shared token goes to a waiter that does not own the
+// refusal, and nothing re-checks the pending refusals afterwards, so the
+// refused begin never wakes.
+func TestStartRefusalWakesOwnerAmongOtherWaiters(t *testing.T) {
+	for round := 0; round < 6; round++ {
+		t.Run(fmt.Sprintf("round%d", round), func(t *testing.T) {
+			conn, fc := newAuditTestConn()
+			const ackTimeout = 2 * time.Second
+			gate := newAuditGate(conn, ackTimeout)
+			done := make(chan beginOutcome, 3)
+
+			firstDecoy := beginOnePath(t, gate, fc, done, "/srv/decoy-1")
+			secondDecoy := beginOnePath(t, gate, fc, done, "/srv/decoy-2")
+			refused := beginOnePath(t, gate, fc, done, "/srv/refused")
+
+			started := time.Now()
+			conn.noteStartRefusal(auditKindFile, refused)
+
+			select {
+			case r := <-done:
+				if r.path != "/srv/refused" {
+					t.Fatalf("unexpected begin %s returned before the refused one was acked", r.path)
+				}
+				if !errors.Is(r.err, errAuditRefused) {
+					t.Fatalf("refused begin error = %v, want errAuditRefused", r.err)
+				}
+				if elapsed := time.Since(started); elapsed > ackTimeout {
+					t.Fatalf("refused begin returned only after %v, i.e. on the ack timeout, not on its refusal", elapsed)
+				}
+			case <-time.After(3 * ackTimeout):
+				t.Fatal("the refused begin timed out instead of waking on its refusal")
+			}
+			gate.ack(auditKindFile, firstDecoy, "start")
+			gate.ack(auditKindFile, secondDecoy, "start")
+			for i := 0; i < 2; i++ {
+				select {
+				case r := <-done:
+					if r.err != nil {
+						t.Fatalf("decoy begin %s error = %v, want nil", r.path, r.err)
+					}
+				case <-time.After(3 * ackTimeout):
+					t.Fatalf("only %d of the two acked decoys returned", i)
+				}
+			}
+			gate.mu.Lock()
+			paused := gate.paused || gate.hardPaused
+			gate.mu.Unlock()
+			if paused {
+				t.Fatal("a routed refusal paused the session")
+			}
+		})
+	}
 }
