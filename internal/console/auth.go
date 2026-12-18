@@ -95,7 +95,22 @@ type failState struct {
 	// backoff step: base for the first lockout, doubling per extra round.
 	rounds int
 	until  time.Time
+	// last is the time of the most recent failure from this source. It orders
+	// eviction when the table is full and starts the idle window after which
+	// an unlocked source is forgotten.
+	last time.Time
 }
+
+// Bounds on the per-source failure table: without them a stream of one-off
+// source addresses grows the map without limit (a memory DoS). maxGuardSources
+// caps its size, evicting the least recently seen source when full, and a
+// source whose lockout is over and that has not failed for guardIdle is
+// reaped on the next attempt. Both mirror the relay's per-source auth failure
+// table (maxAuthSources there).
+const (
+	maxGuardSources = 2048
+	guardIdle       = time.Hour
+)
 
 type loginGuard struct {
 	mu        sync.Mutex
@@ -147,6 +162,7 @@ func (g *loginGuard) allowed(key string) bool {
 	if g.global.until.After(now) {
 		return false
 	}
+	g.pruneSourcesLocked(now)
 	st := g.source[key]
 	if st == nil {
 		return true
@@ -168,11 +184,16 @@ func (g *loginGuard) failure(key string) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	now := g.now()
+	g.pruneSourcesLocked(now)
 	st := g.source[key]
 	if st == nil {
+		if len(g.source) >= maxGuardSources {
+			g.evictOldestSourceLocked()
+		}
 		st = &failState{}
 		g.source[key] = st
 	}
+	st.last = now
 	st.count++
 	if st.count-st.window >= g.maxSource {
 		st.until = now.Add(g.backoff(st.rounds))
@@ -188,6 +209,34 @@ func (g *loginGuard) success(key string) {
 	defer g.mu.Unlock()
 	delete(g.source, key)
 	g.global = failState{}
+}
+
+// pruneSourcesLocked forgets sources whose lockout has ended and that have
+// not failed for guardIdle: an attempt stream that never succeeds still
+// cannot pin old entries forever. A source still serving a lockout is kept
+// even past the idle window so an active penalty is never forgotten early.
+func (g *loginGuard) pruneSourcesLocked(now time.Time) {
+	for key, st := range g.source {
+		if now.Sub(st.last) < guardIdle || st.until.After(now) {
+			continue
+		}
+		delete(g.source, key)
+	}
+}
+
+// evictOldestSourceLocked drops the least recently seen source so a new one
+// can be tracked. The caller holds g.mu and has already pruned idle entries.
+func (g *loginGuard) evictOldestSourceLocked() {
+	var oldestKey string
+	var oldest time.Time
+	for key, st := range g.source {
+		if oldestKey == "" || st.last.Before(oldest) {
+			oldestKey, oldest = key, st.last
+		}
+	}
+	if oldestKey != "" {
+		delete(g.source, oldestKey)
+	}
 }
 
 func (g *loginGuard) backoff(extra int) time.Duration {
