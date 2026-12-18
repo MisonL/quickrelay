@@ -172,6 +172,15 @@ func versionStringFileInfo(tables ...[]byte) []byte {
 	return versionNode("StringFileInfo", 1, nil, tables...)
 }
 
+// versionTranslation assembles the VarFileInfo Translation value for one
+// (language, code page) pair, the way goversioninfo emits it.
+func versionTranslation(lang, codePage uint16) []byte {
+	v := make([]byte, 4)
+	binary.LittleEndian.PutUint16(v, lang)
+	binary.LittleEndian.PutUint16(v[2:], codePage)
+	return versionNode("Translation", 0, v)
+}
+
 // buildVersionInfo assembles a VS_VERSIONINFO resource body with the given
 // FileVersion and ProductVersion strings in a single 040904B0 StringTable
 // (the shape goversioninfo generates from build/versioninfo.json).
@@ -214,6 +223,33 @@ func TestVersionResourceCheckAcceptsMatchingStrings(t *testing.T) {
 	out, code := runVersionCheck(t, versionPE(buildVersionInfo("1.2.3", "1.2.3"), nil), "1.2.3")
 	if code != 0 {
 		t.Fatalf("check_version.py = %d, want 0\n%s", code, out)
+	}
+	if !strings.Contains(out, "version ok") {
+		t.Fatalf("unexpected output: %s", out)
+	}
+}
+
+// TestVersionResourceCheckAcceptsMultipleCompleteStringTables pins the shape
+// of a bilingual resource: 040904B0 (en-US) and 080404B0 (zh-CN) each carry a
+// complete FileVersion/ProductVersion pair. Field names are per-language, so
+// every legal StringTable is checked on its own and must be complete; a
+// field name repeating across tables is normal, not a duplicate.
+func TestVersionResourceCheckAcceptsMultipleCompleteStringTables(t *testing.T) {
+	fv := versionStringEntry("FileVersion", "1.2.3")
+	pv := versionStringEntry("ProductVersion", "1.2.3")
+	body := versionBody(fixedFileInfo(),
+		versionStringFileInfo(
+			versionStringTable("040904B0", fv, pv),
+			versionStringTable("080404B0", fv, pv),
+		),
+		versionNode("VarFileInfo", 1, nil,
+			versionTranslation(0x0409, 0x04B0),
+			versionTranslation(0x0804, 0x04B0),
+		),
+	)
+	out, code := runVersionCheck(t, versionPE(body, nil), "1.2.3")
+	if code != 0 {
+		t.Fatalf("check_version.py rejected a bilingual resource with two complete StringTables (exit %d):\n%s", code, out)
 	}
 	if !strings.Contains(out, "version ok") {
 		t.Fatalf("unexpected output: %s", out)
@@ -289,13 +325,13 @@ func TestVersionResourceCheckRejectsDecoys(t *testing.T) {
 }
 
 // TestVersionResourceCheckRejectsMalformedStructures pins the structural
-// checks around the version strings: the two required fields must sit in one
-// real StringTable (8-digit hex language/code page key) directly under the
-// root's StringFileInfo, matched case-insensitively and without duplicates,
-// and the root must carry a valid 52-byte VS_FIXEDFILEINFO value. Each fixture
-// below would have passed a loose walk (recursive collection of every
-// "StringFileInfo" subtree, global seen map, case-sensitive names, unchecked
-// fixed info).
+// checks around the version strings: each StringTable (8-digit hex
+// language/code page key) directly under the root's StringFileInfo must carry
+// FileVersion and ProductVersion itself, matched case-insensitively and
+// without repeating a field name inside one table, and the root must carry a
+// valid 52-byte VS_FIXEDFILEINFO value. Each fixture below would have passed a
+// loose walk (recursive collection of every "StringFileInfo" subtree, global
+// seen map, case-sensitive names, unchecked fixed info).
 func TestVersionResourceCheckRejectsMalformedStructures(t *testing.T) {
 	fv := versionStringEntry("FileVersion", "1.2.3")
 	pv := versionStringEntry("ProductVersion", "1.2.3")
@@ -312,7 +348,7 @@ func TestVersionResourceCheckRejectsMalformedStructures(t *testing.T) {
 				versionStringTable("040904B0", fv),
 				versionStringTable("040704B0", pv),
 			)),
-			want: "same StringTable",
+			want: "missing ProductVersion",
 		},
 		{
 			name: "fields only inside a DECOY-named StringTable",
@@ -369,7 +405,16 @@ func TestVersionResourceCheckRejectsMalformedStructures(t *testing.T) {
 				table(fv, pv),
 				versionStringTable("040704B0", fv),
 			)),
-			want: "again",
+			want: "missing ProductVersion",
+		},
+		{
+			name: "second language StringTable carries another version",
+			body: versionBody(fixedFileInfo(), versionStringFileInfo(
+				table(fv, pv),
+				versionStringTable("080404B0",
+					versionStringEntry("FileVersion", "9.9.9"), pv),
+			)),
+			want: "9.9.9",
 		},
 		{
 			name: "VS_FIXEDFILEINFO is empty",

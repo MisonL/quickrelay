@@ -13,8 +13,11 @@ The check follows the structure Windows sees, not just the node names: the
 root VS_VERSION_INFO must carry a valid 52-byte VS_FIXEDFILEINFO value,
 StringFileInfo must be a direct child of the root, every StringTable key must
 be an 8-digit hex language/code page, field names match case-insensitively and
-may not repeat, and both FileVersion and ProductVersion must sit in the same
-StringTable. VarFileInfo is never searched for strings.
+may not repeat inside a table, and each StringTable must itself carry both
+FileVersion and ProductVersion with the expected values (a bilingual resource
+has one complete table per language, so repeating a field name across tables
+is normal, while fields split across tables are not). VarFileInfo is never
+searched for strings.
 
 Usage: check_version.py <file.exe> <expected-version>
 Exits non-zero with a one-line reason when a file fails.
@@ -125,10 +128,14 @@ def check_string_file_info(root, expected, index):
 
     Only the direct StringFileInfo child of VS_VERSION_INFO counts; its
     children are StringTables keyed by an 8-digit hex language/code page.
-    Field names match case-insensitively, a table may not repeat a field, and
-    FileVersion and ProductVersion must both appear exactly once, in the same
-    table, with the expected values. VarFileInfo (and anything else off this
-    path) is never searched for strings.
+    Every legal StringTable is validated on its own: field names match
+    case-insensitively, a table may not repeat a field, and each table must
+    carry both FileVersion and ProductVersion with the expected values. A
+    bilingual resource has one complete table per language, so the same field
+    name in two tables is normal rather than a duplicate, while a table that
+    is missing one of the fields (fields split across tables) still fails.
+    VarFileInfo (and anything else off this path) is never searched for
+    strings.
     """
     infos = [child for child in root["children"] if child["key"] == "StringFileInfo"]
     if not infos:
@@ -139,9 +146,13 @@ def check_string_file_info(root, expected, index):
         raise VersionError(
             f"RT_VERSION resource {index} has {len(infos)} StringFileInfo nodes, want exactly one"
         )
-    found = {}
+    tables = infos[0]["children"]
+    if not tables:
+        raise VersionError(
+            f"RT_VERSION resource {index}: StringFileInfo has no StringTable"
+        )
     entry_count = 0
-    for table in infos[0]["children"]:
+    for table in tables:
         if not STRING_TABLE_KEY.match(table["key"]):
             raise VersionError(
                 f"RT_VERSION resource {index}: StringTable key {table['key']!r} is not an "
@@ -152,6 +163,7 @@ def check_string_file_info(root, expected, index):
                 f"RT_VERSION resource {index}: StringTable {table['key']} is not a text node"
             )
         seen_fields = set()
+        found = set()
         for string in table["children"]:
             entry_count += 1
             key = string["key"]
@@ -174,24 +186,13 @@ def check_string_file_info(root, expected, index):
                     f"RT_VERSION resource {index}: {canonical} = {text!r}, want {expected!r} "
                     f"(field {key!r} in StringTable {table['key']})"
                 )
-            if canonical in found:
-                raise VersionError(
-                    f"RT_VERSION resource {index}: {canonical} appears in StringTable "
-                    f"{found[canonical]} and again in StringTable {table['key']}"
-                )
-            found[canonical] = table["key"]
-    missing = [name for name in STRINGS if name not in found]
-    if missing:
-        raise VersionError(
-            f"RT_VERSION resource {index} has no {', '.join(missing)} string in a "
-            "StringTable under StringFileInfo"
-        )
-    tables = sorted(set(found.values()))
-    if len(tables) != 1:
-        raise VersionError(
-            f"RT_VERSION resource {index}: FileVersion and ProductVersion are in different "
-            f"StringTables ({', '.join(tables)}); both must be in the same StringTable"
-        )
+            found.add(canonical)
+        missing = [name for name in STRINGS if name not in found]
+        if missing:
+            raise VersionError(
+                f"RT_VERSION resource {index}: StringTable {table['key']} is missing "
+                f"{', '.join(missing)}"
+            )
     return entry_count
 
 
