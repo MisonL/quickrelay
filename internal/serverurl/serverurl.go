@@ -26,6 +26,11 @@ func ReleaseSchemes() []string {
 	return []string{"http", "https"}
 }
 
+// maxServerURLLength bounds the raw server URL. A baked base URL is a short
+// address; anything longer is a misconfiguration or abuse that would be
+// copied into every remote link and dial request.
+const maxServerURLLength = 2048
+
 // Parse validates raw as a server URL for one of the given schemes (default
 // http/https) and returns the parsed URL. Every rejection is a value that
 // would otherwise be baked into a release build and only fail at the first
@@ -37,6 +42,9 @@ func Parse(raw string, schemes ...string) (*url.URL, error) {
 	if raw == "" {
 		return nil, errors.New("server URL is empty")
 	}
+	if len(raw) > maxServerURLLength {
+		return nil, fmt.Errorf("server URL is longer than %d bytes", maxServerURLLength)
+	}
 	// net/url tolerates whitespace and control characters outside the
 	// authority; both would be baked into the binary and then fail (or, worse,
 	// silently point at another host), so reject them here.
@@ -46,6 +54,12 @@ func Parse(raw string, schemes ...string) (*url.URL, error) {
 		}
 		if unicode.IsControl(r) {
 			return nil, fmt.Errorf("server URL contains a control character (U+%04X)", r)
+		}
+		// Format characters (Cf) are neither space nor control: a zero-width
+		// space or BOM is invisible in the value yet becomes part of the host
+		// or path that gets dialed.
+		if unicode.Is(unicode.Cf, r) {
+			return nil, fmt.Errorf("server URL contains a format character (U+%04X)", r)
 		}
 	}
 	if strings.ContainsRune(raw, '\\') {
@@ -80,6 +94,14 @@ func Parse(raw string, schemes ...string) (*url.URL, error) {
 	}
 	if u.Hostname() == "" {
 		return nil, errors.New("server URL has an empty hostname")
+	}
+	// An internationalized hostname would pass url.Parse but host's u.String()
+	// percent-encodes it (https://例え.jp -> https://%E4%BE%8B%E3%81%88.jp),
+	// which no resolver can dial: a value the gate accepted could never
+	// connect. Require the ASCII form; punycode (xn--...) names are ASCII and
+	// pass.
+	if !isASCIIHost(u.Hostname()) {
+		return nil, errors.New("server URL host must be ASCII (use the punycode xn-- form for internationalized names)")
 	}
 	if strings.HasSuffix(u.Host, ":") {
 		// The host is not echoed: a colon-suffixed value can be a pasted
@@ -128,6 +150,17 @@ func safeURLError(err error) string {
 	default:
 		return "malformed URL"
 	}
+}
+
+// isASCIIHost reports whether every rune of host is plain ASCII. IPv6
+// literals (with or without a %zone) are ASCII and pass.
+func isASCIIHost(host string) bool {
+	for _, r := range host {
+		if r > unicode.MaxASCII {
+			return false
+		}
+	}
+	return true
 }
 
 func slicesContains(list []string, want string) bool {

@@ -38,6 +38,12 @@ func TestParseRejectsWhatHostCannotDial(t *testing.T) {
 		"https://relay.example.com/p?x=%zz",   // bad percent escape in the query
 		"https://relay.example.com/p?x=%2",    // truncated percent escape
 		"https://relay.example.com/ x",        // non-ASCII space in the path
+		"https://例え.jp",                       // non-ASCII host: u.String() percent-encodes it and DNS cannot resolve it
+		"https://%E4%BE%8B.jp",                // percent-encoded IDN decodes to the same non-ASCII host
+		"https://relay.example.com/\u200Bp",   // zero-width space (Cf) is not IsSpace/IsControl
+		"\uFEFFhttps://relay.example.com",     // BOM (Cf) prefix
+		"https://relay.example.com/\u202Ef",   // bidi override (Cf) in the path
+		"https://relay.example.com/" + strings.Repeat("a", maxServerURLLength),
 	}
 	for _, raw := range bad {
 		if u, err := Parse(raw); err == nil {
@@ -61,6 +67,8 @@ func TestParseAcceptsUsableServerURLs(t *testing.T) {
 		"https://relay.example.test/base?x=a;b",
 		"https://relay.example.test/base?a=1;b=2&c=3",
 		"https://relay.example.com/p?sig=a%2Bb&x=1", // encoded value stays valid
+		"https://xn--r8jz45g.jp",                    // punycode (ASCII) internationalized host
+		"https://relay.example.com/" + strings.Repeat("a", maxServerURLLength-len("https://relay.example.com/")), // exactly at the length cap
 	}
 	for _, raw := range good {
 		if _, err := Parse(raw); err != nil {

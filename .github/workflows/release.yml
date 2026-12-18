@@ -38,8 +38,9 @@ jobs:
           # trimmed before the emptiness test (a variable holding only spaces or
           # tabs counts as missing) and must pass cmd/checkurl, which validates
           # it with the same Go parser (net/url) the host dials with: scheme
-          # http/https, non-empty hostname, optional port in 1-65535, no
-          # userinfo, no whitespace or control characters, no bad escapes.
+          # http/https, non-empty ASCII hostname (punycode for IDN), optional
+          # port in 1-65535, no userinfo, no whitespace, control or format
+          # (Cf) characters, no bad escapes, at most 2048 bytes.
           # Anything the host would reject has to fail here, not at the first
           # connection attempt of a shipped binary.
           url="${QUICKRELAY_SERVER_URL-}"
