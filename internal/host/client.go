@@ -192,15 +192,29 @@ type Conn struct {
 	signer     ssh.Signer
 	hostPubkey string
 
-	acks      chan Ack
-	approved  chan struct{}
-	done      chan struct{}
-	auditSeen chan string
+	acks         chan Ack
+	approved     chan struct{}
+	done         chan struct{}
+	auditSeen    chan string
+	auditRefused chan struct{}
 
 	mu        sync.Mutex
 	approval  Approval
 	err       error
 	auditFail bool
+
+	// refusedStarts holds per-start refusals (kind, id) from the relay's
+	// per-session pending cap; they are not audit outages. Guarded by
+	// refusedMu.
+	refusedMu     sync.Mutex
+	refusedStarts map[startRefusalKey]struct{}
+}
+
+// startRefusalKey identifies one start the relay refused because the session
+// already has the maximum number of pending audit records.
+type startRefusalKey struct {
+	kind string
+	id   uint64
 }
 
 // Ack is one relay acknowledgement: Kind is "command" or "file", ID
@@ -414,19 +428,20 @@ func connectOnce(parent context.Context, endpoint string, ui UI, signer ssh.Sign
 	}
 
 	c := &Conn{
-		fc:         fc,
-		dispatch:   dispatch,
-		ui:         ui,
-		ctx:        ctx,
-		cancel:     cancel,
-		id:         reg.SessionID,
-		code:       reg.Code,
-		signer:     signer,
-		hostPubkey: hostPubkey,
-		acks:       make(chan Ack, 64),
-		approved:   make(chan struct{}),
-		done:       make(chan struct{}),
-		auditSeen:  make(chan string, 1),
+		fc:           fc,
+		dispatch:     dispatch,
+		ui:           ui,
+		ctx:          ctx,
+		cancel:       cancel,
+		id:           reg.SessionID,
+		code:         reg.Code,
+		signer:       signer,
+		hostPubkey:   hostPubkey,
+		acks:         make(chan Ack, 64),
+		approved:     make(chan struct{}),
+		done:         make(chan struct{}),
+		auditSeen:    make(chan string, 1),
+		auditRefused: make(chan struct{}, 1),
 	}
 	owned = true
 	if ui != nil {
@@ -511,8 +526,20 @@ func (c *Conn) readLoop() {
 				c.queueAck(Ack{Kind: ack.Kind, ID: ack.ID, Phase: ack.Phase})
 			}
 		case proto.FrameCmdError:
-			var cp closePayload
+			var cp struct {
+				Reason string `json:"reason"`
+				Kind   string `json:"kind"`
+				ID     uint64 `json:"id"`
+			}
 			_ = json.Unmarshal(f.JSON, &cp)
+			// A per-session pending-cap refusal names the refused start. It is
+			// a refusal of that one operation, not an audit outage: the
+			// channel is fine and the session must stay usable, so it is
+			// routed to the waiting begin instead of the hard-pause channel.
+			if cp.Reason == "too-many-pending" && cp.Kind != "" {
+				c.noteStartRefusal(cp.Kind, cp.ID)
+				continue
+			}
 			c.mu.Lock()
 			c.auditFail = true
 			c.mu.Unlock()
@@ -631,6 +658,41 @@ func (c *Conn) Err() error {
 // uses it to pause command execution after the relay fails to persist a
 // start record.
 func (c *Conn) AuditSeen() <-chan string { return c.auditSeen }
+
+// AuditRefused is signalled when the relay refuses one start record because
+// the session reached its pending-record cap. The waiting begin matches its
+// own (kind, id) with takeStartRefusal.
+func (c *Conn) AuditRefused() <-chan struct{} { return c.auditRefused }
+
+// noteStartRefusal records one refused start and wakes any waiting begin.
+func (c *Conn) noteStartRefusal(kind string, id uint64) {
+	c.refusedMu.Lock()
+	if c.refusedStarts == nil {
+		c.refusedStarts = make(map[startRefusalKey]struct{})
+	}
+	c.refusedStarts[startRefusalKey{kind: kind, id: id}] = struct{}{}
+	c.refusedMu.Unlock()
+	if c.auditRefused == nil {
+		return
+	}
+	select {
+	case c.auditRefused <- struct{}{}:
+	default:
+	}
+}
+
+// takeStartRefusal reports whether this (kind, id) was refused and consumes
+// the refusal.
+func (c *Conn) takeStartRefusal(kind string, id uint64) bool {
+	c.refusedMu.Lock()
+	defer c.refusedMu.Unlock()
+	key := startRefusalKey{kind: kind, id: id}
+	if _, ok := c.refusedStarts[key]; !ok {
+		return false
+	}
+	delete(c.refusedStarts, key)
+	return true
+}
 
 // AuditFailed reports whether the relay has refused a start record.
 func (c *Conn) AuditFailed() bool {

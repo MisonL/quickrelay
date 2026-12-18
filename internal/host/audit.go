@@ -74,6 +74,10 @@ var (
 	// backpressureError that names the wait bound; callers keep matching the
 	// sentinel with errors.Is.
 	errAuditBackpressure = errors.New("上一条审计结果在等待期内未落盘确认")
+	// errAuditRefused marks a start the relay refused because the session
+	// already has the maximum number of pending audit records. Only this
+	// operation is refused; the session and its audit channel stay usable.
+	errAuditRefused = errors.New("会话在途审计记录已满，本次操作被拒")
 )
 
 // backpressureError is the refusal for a start whose previous result did not
@@ -234,29 +238,49 @@ func (g *auditGate) beginKind(ctx context.Context, kind string, id uint64, paylo
 
 	timer := time.NewTimer(g.timeout)
 	defer timer.Stop()
-	select {
-	case <-ch:
-		return nil
-	case <-g.conn.AuditSeen():
-		g.mu.Lock()
-		delete(g.pendingStarts, key)
-		g.paused = true
-		g.hardPaused = true
-		// Same wake as hardPause: waiting starts report the outage at once.
-		g.resultCleared.Broadcast()
-		g.mu.Unlock()
-		return errAuditUnavailable
-	case <-ctx.Done():
-		if g.abort(kind, id) {
+	for {
+		select {
+		case <-ch:
+			return nil
+		case <-g.conn.AuditSeen():
+			g.mu.Lock()
+			delete(g.pendingStarts, key)
+			g.paused = true
+			g.hardPaused = true
+			// Same wake as hardPause: waiting starts report the outage at once.
+			g.resultCleared.Broadcast()
+			g.mu.Unlock()
 			return errAuditUnavailable
+		case <-g.conn.AuditRefused():
+			// A per-session pending-cap refusal is routed by (kind, id): only
+			// the refused start fails and the gate is not paused. A refusal
+			// for another in-flight start leaves this one waiting.
+			if g.conn.takeStartRefusal(kind, id) {
+				g.abortRefused(kind, id)
+				return errAuditRefused
+			}
+		case <-ctx.Done():
+			if g.abort(kind, id) {
+				return errAuditUnavailable
+			}
+			return nil
+		case <-timer.C:
+			if g.abort(kind, id) {
+				return errAuditUnavailable
+			}
+			return nil
 		}
-		return nil
-	case <-timer.C:
-		if g.abort(kind, id) {
-			return errAuditUnavailable
-		}
-		return nil
 	}
+}
+
+// abortRefused drops the pending start of an operation the relay refused
+// because the session's pending-record cap was reached. Unlike abort it does
+// not pause the gate: the audit channel is healthy and later operations may
+// proceed once records settle.
+func (g *auditGate) abortRefused(kind string, id uint64) {
+	g.mu.Lock()
+	delete(g.pendingStarts, ackKey{kind, id})
+	g.mu.Unlock()
 }
 
 // admitStart registers the pending start for key, first waiting for any
@@ -545,7 +569,13 @@ func (g *auditGate) resultKindAfterRelease(ctx context.Context, kind string, id 
 
 // BeginFileCmd audits one destructive FileCmd start. The id shares the file
 // sequence, so a session never reuses an id across transfers and commands.
+// Like BeginFile it holds one open-transfer slot until FinishFileCmd (the
+// relay counts transfers and FileCmds against the same per-session pending
+// cap of 64, so the host's own admission bound has to cover both).
 func (g *auditGate) BeginFileCmd(ctx context.Context, op, path, target string) (uint64, error) {
+	if !g.acquireTransferSlot() {
+		return 0, errTooManyTransfers
+	}
 	id := g.fileSeq.Add(1)
 	payload, _ := json.Marshal(auditFrame{
 		Kind:   auditKindFile,
@@ -556,12 +586,14 @@ func (g *auditGate) BeginFileCmd(ctx context.Context, op, path, target string) (
 		Target: target,
 	})
 	if err := g.beginKind(ctx, auditKindFile, id, payload); err != nil {
+		g.releaseTransferSlot()
 		return 0, err
 	}
 	return id, nil
 }
 
-// FinishFileCmd audits one destructive FileCmd outcome. It carries no byte
+// FinishFileCmd audits one destructive FileCmd outcome and releases the
+// open-transfer slot once the pending result is registered. It carries no byte
 // count or checksum because these operations do not move file content.
 func (g *auditGate) FinishFileCmd(ctx context.Context, id uint64, op, path, target, status, reason string) bool {
 	payload, _ := json.Marshal(auditFrame{
@@ -574,7 +606,7 @@ func (g *auditGate) FinishFileCmd(ctx context.Context, id uint64, op, path, targ
 		Status: status,
 		Reason: reason,
 	})
-	return g.resultKind(ctx, auditKindFile, id, payload)
+	return g.resultKindAfterRelease(ctx, auditKindFile, id, payload, g.releaseTransferSlot)
 }
 
 // AbandonFile releases the open-transfer slot for a dropped transfer without

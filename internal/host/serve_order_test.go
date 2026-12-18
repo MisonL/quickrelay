@@ -67,16 +67,17 @@ func newScriptedServeConn(t *testing.T) (*Conn, *scriptedServeFC) {
 	signer, pubkey := newAgentKey(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	conn := &Conn{
-		fc:         fc,
-		dispatch:   proto.NewDispatch(fc),
-		ctx:        ctx,
-		cancel:     cancel,
-		signer:     signer,
-		hostPubkey: pubkey,
-		acks:       make(chan Ack, 8),
-		approved:   make(chan struct{}),
-		done:       make(chan struct{}),
-		auditSeen:  make(chan string, 1),
+		fc:           fc,
+		dispatch:     proto.NewDispatch(fc),
+		ctx:          ctx,
+		cancel:       cancel,
+		signer:       signer,
+		hostPubkey:   pubkey,
+		acks:         make(chan Ack, 8),
+		approved:     make(chan struct{}),
+		done:         make(chan struct{}),
+		auditSeen:    make(chan string, 1),
+		auditRefused: make(chan struct{}, 1),
 	}
 	go conn.readLoop()
 	t.Cleanup(func() {

@@ -49,7 +49,12 @@ func (f *fakeFC) snapshot() []proto.Frame {
 
 func newAuditTestConn() (*Conn, *fakeFC) {
 	fc := &fakeFC{}
-	return &Conn{fc: fc, acks: make(chan Ack, 8), auditSeen: make(chan string, 1)}, fc
+	return &Conn{
+		fc:           fc,
+		acks:         make(chan Ack, 8),
+		auditSeen:    make(chan string, 1),
+		auditRefused: make(chan struct{}, 1),
+	}, fc
 }
 
 func decodeAudit(t *testing.T, f proto.Frame) auditFrame {
@@ -1259,4 +1264,148 @@ func TestFinishFileReleasesSlotAfterResultRegistered(t *testing.T) {
 		t.Fatal("transfer slot was not released after FinishFile")
 	}
 	gate.releaseTransferSlot()
+}
+
+// beginFileCmdAcked starts one destructive FileCmd and acks its start record,
+// returning the audit id once BeginFileCmd admits it.
+func beginFileCmdAcked(t *testing.T, gate *auditGate, fc *fakeFC, op, path string) uint64 {
+	t.Helper()
+	type res struct {
+		id  uint64
+		err error
+	}
+	done := make(chan res, 1)
+	go func() {
+		id, err := gate.BeginFileCmd(context.Background(), op, path, "")
+		done <- res{id: id, err: err}
+	}()
+	deadline := time.Now().Add(2 * time.Second)
+	before := len(fc.snapshot())
+	for len(fc.snapshot()) <= before && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	frames := fc.snapshot()
+	if len(frames) <= before {
+		t.Fatalf("BeginFileCmd sent no start frame")
+	}
+	start := decodeAudit(t, frames[len(frames)-1])
+	gate.ack(auditKindFile, start.ID, "start")
+	select {
+	case r := <-done:
+		if r.err != nil || r.id == 0 {
+			t.Fatalf("BeginFileCmd = %d, %v", r.id, r.err)
+		}
+		return r.id
+	case <-time.After(2 * time.Second):
+		t.Fatalf("BeginFileCmd did not return after its ack")
+		return 0
+	}
+}
+
+// TestFileCmdSharesOpenTransferBudget pins the host-side admission for
+// destructive FileCmd requests: BeginFile (content moves) and BeginFileCmd
+// (remove/rename/…) share one open-handle budget, matching the relay's
+// per-session pending cap for kind=file. Without a slot for FileCmd, 64 open
+// transfers plus one FileCmd is refused by the relay, and that refusal used to
+// hard-pause the whole session so every later exec/push/pull failed.
+func TestFileCmdSharesOpenTransferBudget(t *testing.T) {
+	conn, fc := newAuditTestConn()
+	gate := newAuditGate(conn, 2*time.Second)
+	defer func(prev int64) { MaxOpenFileTransfers = prev }(MaxOpenFileTransfers)
+	MaxOpenFileTransfers = 2
+
+	idA := beginFileCmdAcked(t, gate, fc, "remove", "/srv/a")
+	beginFileCmdAcked(t, gate, fc, "remove", "/srv/b")
+
+	before := len(fc.snapshot())
+	if _, err := gate.BeginFileCmd(context.Background(), "remove", "/srv/c", ""); !errors.Is(err, errTooManyTransfers) {
+		t.Fatalf("third FileCmd = %v, want the host's own %v refusal", err, errTooManyTransfers)
+	}
+	if after := len(fc.snapshot()); after != before {
+		t.Fatalf("over-budget FileCmd sent %d extra frames, want 0 (the relay must not be asked)", after-before)
+	}
+
+	// A content transfer shares the same budget: with two FileCmd handles open,
+	// BeginFile is refused too.
+	if _, err := gate.BeginFile(context.Background(), "push", "/srv/x"); !errors.Is(err, errTooManyTransfers) {
+		t.Fatalf("BeginFile over the shared budget = %v, want errTooManyTransfers", err)
+	}
+
+	// Finishing a FileCmd releases its slot again: the next start is sent and
+	// admitted after its ack.
+	finishFileCmdAcked(t, gate, fc, idA, "remove", "/srv/a")
+	beginFileCmdAcked(t, gate, fc, "remove", "/srv/d")
+}
+
+// finishFileCmdAcked finishes one FileCmd and acks the result record.
+func finishFileCmdAcked(t *testing.T, gate *auditGate, fc *fakeFC, id uint64, op, path string) {
+	t.Helper()
+	done := make(chan bool, 1)
+	go func() {
+		done <- gate.FinishFileCmd(context.Background(), id, op, path, "", "completed", "")
+	}()
+	deadline := time.Now().Add(2 * time.Second)
+	before := len(fc.snapshot())
+	for len(fc.snapshot()) <= before && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	frames := fc.snapshot()
+	if len(frames) <= before {
+		t.Fatalf("FinishFileCmd sent no result frame")
+	}
+	gate.ack(auditKindFile, id, "result")
+	select {
+	case ok := <-done:
+		if !ok {
+			t.Fatal("FinishFileCmd reported failure after its ack")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("FinishFileCmd did not return after its ack")
+	}
+}
+
+// TestStartRefusalDoesNotPauseSession pins the relay's per-session pending-cap
+// refusal: when the relay refuses one start record because the session already
+// has too many pending records, that is a refusal of this operation, not an
+// audit outage. The waiting start fails with errAuditRefused, the gate stays
+// unpaused, and the next start is admitted normally.
+func TestStartRefusalDoesNotPauseSession(t *testing.T) {
+	conn, fc := newAuditTestConn()
+	gate := newAuditGate(conn, 500*time.Millisecond)
+
+	res := make(chan error, 1)
+	go func() {
+		_, err := gate.BeginFileCmd(context.Background(), "remove", "/srv/one-too-many", "")
+		res <- err
+	}()
+	deadline := time.Now().Add(time.Second)
+	for len(fc.snapshot()) == 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	frames := fc.snapshot()
+	if len(frames) == 0 {
+		t.Fatal("BeginFileCmd sent no start frame")
+	}
+	start := decodeAudit(t, frames[0])
+	conn.noteStartRefusal(auditKindFile, start.ID)
+	select {
+	case err := <-res:
+		if !errors.Is(err, errAuditRefused) {
+			t.Fatalf("refused begin error = %v, want errAuditRefused", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("begin did not return after the start refusal")
+	}
+	if gate.paused || gate.hardPaused {
+		t.Fatal("a per-session pending-cap refusal paused the session")
+	}
+	if conn.AuditFailed() {
+		t.Fatal("a per-session pending-cap refusal marked the audit channel as failed")
+	}
+
+	// The next start still goes through and is admitted after its ack.
+	id := beginFileCmdAcked(t, gate, fc, "remove", "/srv/next")
+	if id == 0 {
+		t.Fatal("next start after a refusal was not admitted")
+	}
 }

@@ -700,7 +700,14 @@ func (h *Handler) handleAuditFrame(sessionID string, p *peer, ctx context.Contex
 		closed, err := h.beginAuditRecord(sessionID, kind, rec.ID, raw)
 		if err != nil {
 			h.logger.Printf("relay: audit start failed for session %s kind %s: %v", Fingerprint(sessionID), kind, err)
-			h.refuseAudit(p, ctx)
+			if errors.Is(err, errTooManyPendingRecords) {
+				// The per-session pending cap refused this start only; name the
+				// record so the host refuses this operation without treating it
+				// as an audit outage (which would hard-pause the whole session).
+				h.refuseAuditStart(p, ctx, kind, rec.ID, "too-many-pending")
+			} else {
+				h.refuseAudit(p, ctx)
+			}
 			return
 		}
 		if closed {
@@ -890,6 +897,18 @@ func (h *Handler) refuseAudit(p *peer, ctx context.Context) {
 // audit record was refused.
 func (h *Handler) refuseAuditReason(p *peer, ctx context.Context, reason string) {
 	raw, _ := json.Marshal(map[string]string{"reason": reason})
+	_ = writePeer(ctx, p, proto.Frame{Type: proto.FrameCmdError, JSON: raw})
+}
+
+// refuseAuditStart refuses one start record that hit the per-session pending
+// cap, naming the (kind, id) so the host can fail just that operation instead
+// of pausing the session.
+func (h *Handler) refuseAuditStart(p *peer, ctx context.Context, kind string, id uint64, reason string) {
+	raw, _ := json.Marshal(struct {
+		Reason string `json:"reason"`
+		Kind   string `json:"kind"`
+		ID     uint64 `json:"id"`
+	}{Reason: reason, Kind: kind, ID: id})
 	_ = writePeer(ctx, p, proto.Frame{Type: proto.FrameCmdError, JSON: raw})
 }
 

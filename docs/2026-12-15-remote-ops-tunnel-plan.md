@@ -314,4 +314,10 @@
     - console 的 `RecordCommandResult` 接受可选 `status`/`reason`：`status:"unknown"` 时记录 unknown + 原因且不写 `exit`，重放幂等与冲突判定改为比较完整结果（退出码或状态+原因），审计页命令表新增「说明」列。
     - 命令（exec）的失败原因仍不进审计；本条只覆盖中断这一无退出码的非正常结果。
 
+
+14. **破坏性 FileCmd 与传输共用槽位；relay 在途上限拒绝只拒本次操作**（2026-12-19，R1 全量评审修复 F10；修订第 10 条中「拒绝时向 host 回 audit-unavailable，host 进入 hardPause」的口径）：
+    - host 的 `BeginFileCmd` 此前不占 `MaxOpenFileTransfers` 槽位，64 个打开传输 + 1 条 FileCmd 会让 relay 的 kind=file 每会话 64 条在途上限拒绝该 start；现在 `BeginFileCmd` 与 `BeginFile` 共用同一槽位并在 `FinishFileCmd` / `AbandonFile` 释放，合规 host 不会触发 relay 的在途上限。
+    - relay 因在途上限拒绝 start 时发 `cmd-error {reason:"too-many-pending", kind, id}`（持久化失败仍是 `audit-unavailable`）；host 按 (kind, id) 路由给等待中的那次 begin，返回 `errAuditRefused` 并只拒绝该次操作，不设置 auditFail、不 soft/hard pause 整个会话；其他 cmd-error（含持久化失败、result-without-start）仍走原暂停路径。
+    - 测试：host 端 BeginFileCmd 满额/释放/与 BeginFile 共用预算、按 key 路由的拒绝不暂停会话；relay 端拒绝帧载荷带 reason/kind/id；host readLoop 把 too-many-pending 与审计不可用分开。
+
 本备案为冻结计划的正式组成部分，实现以备案后语义为准。

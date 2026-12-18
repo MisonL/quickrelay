@@ -1929,6 +1929,20 @@ func TestAuditStartRefusedWhenPendingLimitReached(t *testing.T) {
 	if f.Type != proto.FrameCmdError {
 		t.Fatalf("refusal frame = %q, want %q", f.Type, proto.FrameCmdError)
 	}
+	var refusal struct {
+		Reason string `json:"reason"`
+		Kind   string `json:"kind"`
+		ID     uint64 `json:"id"`
+	}
+	if err := json.Unmarshal(f.JSON, &refusal); err != nil {
+		t.Fatalf("decode refusal: %v", err)
+	}
+	// The per-session cap refusal names this specific start so the host can
+	// refuse only this operation instead of hard-pausing the session; a
+	// persistence failure stays the generic audit-unavailable outage.
+	if refusal.Reason != "too-many-pending" || refusal.Kind != auditKindFile || refusal.ID != 1 {
+		t.Fatalf("refusal payload = %+v, want reason too-many-pending for kind=file id=1", refusal)
+	}
 }
 
 // TestCommandPendingLimitMatchesHostAdmission pins the per-session command

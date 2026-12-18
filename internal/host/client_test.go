@@ -404,3 +404,53 @@ func TestQueueAckUnblocksWhenSessionEnds(t *testing.T) {
 		t.Fatal("queueAck stayed blocked after the connection context ended")
 	}
 }
+
+// TestReadLoopRoutesStartRefusals pins the host side of the relay's
+// per-session pending-cap refusal: a cmd-error with reason too-many-pending
+// carries the refused (kind, id) and must not mark the audit channel failed or
+// feed the hard-pause channel; other cmd-error reasons keep the outage path.
+func TestReadLoopRoutesStartRefusals(t *testing.T) {
+	conn, fc := newScriptedServeConn(t)
+
+	fc.in <- proto.Frame{Type: proto.FrameCmdError, JSON: []byte(`{"reason":"too-many-pending","kind":"file","id":7}`)}
+	deadline := time.Now().Add(time.Second)
+	for {
+		select {
+		case <-conn.AuditRefused():
+			if conn.takeStartRefusal("file", 7) {
+				goto refusalSeen
+			}
+		default:
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("start refusal was not routed to the waiting start")
+		}
+		time.Sleep(time.Millisecond)
+	}
+refusalSeen:
+	if conn.AuditFailed() {
+		t.Fatal("start refusal marked the audit channel failed")
+	}
+	select {
+	case reason := <-conn.AuditSeen():
+		t.Fatalf("start refusal reached the hard-pause channel with %q", reason)
+	default:
+	}
+	if conn.takeStartRefusal("file", 8) || conn.takeStartRefusal("command", 7) {
+		t.Fatal("refusal matched a different kind/id")
+	}
+
+	// An outage cmd-error still takes the existing path.
+	fc.in <- proto.Frame{Type: proto.FrameCmdError, JSON: []byte(`{"reason":"audit-unavailable"}`)}
+	select {
+	case reason := <-conn.AuditSeen():
+		if reason != "audit-unavailable" {
+			t.Fatalf("outage reason = %q", reason)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("outage cmd-error did not reach AuditSeen")
+	}
+	if !conn.AuditFailed() {
+		t.Fatal("outage cmd-error did not mark the audit channel failed")
+	}
+}
