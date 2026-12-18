@@ -8,6 +8,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/MisonL/quickrelay/internal/proto"
 )
 
 // resetConsoleCodePage switches the console shared by this test process and
@@ -118,6 +120,14 @@ func TestWindowsFreshPowerShellUTF8AndExitCodes(t *testing.T) {
 		{name: "native zero exit", command: "cmd /c exit 0", wantExit: 0},
 		{name: "chinese native output", command: "cmd /c echo 中文", wantOut: "中文", wantExit: 0},
 		{name: "write-error exits one", command: `Write-Error "boom"`, wantExit: 1},
+		{name: "multiline block runs", command: "if ($true) {\nWrite-Output ml\n}", wantOut: "ml", wantExit: 0},
+		{name: "here-string runs", command: "$s = @'\nline one\n中文行\n'@\nWrite-Output $s", wantOut: "中文行", wantExit: 0},
+		{name: "exit N is the process exit code", command: "exit 7", wantExit: 7},
+		{name: "native non-zero exit passes through", command: "cmd /c exit 7; Write-Output done", wantOut: "done", wantExit: 7},
+		// The command text alone is near the 60 KiB protocol cap; as a
+		// -Command argument it would blow the 32767-character CreateProcess
+		// limit and powershell.exe would not start at all.
+		{name: "near-cap command runs", command: "Write-Output '" + strings.Repeat("x", proto.MaxCommandBytes-40) + "'", wantExit: 0},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -127,6 +137,9 @@ func TestWindowsFreshPowerShellUTF8AndExitCodes(t *testing.T) {
 			}
 			if tc.wantOut != "" && !strings.Contains(string(out), tc.wantOut) {
 				t.Fatalf("output %q lacks %q", out, tc.wantOut)
+			}
+			if tc.name == "near-cap command runs" && len(out) < proto.MaxCommandBytes-40 {
+				t.Fatalf("near-cap command output carried %d bytes, want at least %d", len(out), proto.MaxCommandBytes-40)
 			}
 		})
 	}

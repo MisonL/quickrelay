@@ -13,6 +13,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/MisonL/quickrelay/internal/proto"
 )
 
 // TestPowerShellExitSemantics runs the generated wrappers against a real
@@ -220,16 +222,28 @@ func TestPowerShellWrapCommandIsASCII(t *testing.T) {
 // does not disturb output or exit codes; the Windows PowerShell 5.1 code page
 // failure itself is covered on a Windows machine.
 func TestPowerShellFreshScriptUTF8(t *testing.T) {
+	// A multi-line command must reach PowerShell as one encoded statement:
+	// `-Command -` executes stdin line by line, so raw command text would be
+	// split into partial statements.
+	script := psFreshScript("if ($true) {\nWrite-Output ml\n}")
+	if strings.Contains(script, "if ($true) {") {
+		t.Fatalf("fresh script embeds raw command text instead of base64:\n%s", script)
+	}
+	for i, line := range strings.Split(strings.TrimSuffix(script, "\n"), "\n") {
+		if strings.TrimSpace(line) == "" {
+			t.Fatalf("fresh script line %d is empty:\n%s", i+1, script)
+		}
+	}
+
 	pwsh, err := exec.LookPath("pwsh")
 	if err != nil {
 		t.Skip("pwsh not installed; fresh PowerShell encoding is covered on Windows")
 	}
-	out, err := exec.Command(pwsh, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
-		psFreshScript(`Write-Output "你好"`)).CombinedOutput()
-	if exit := exitCode(err); exit != 0 {
+	out, exit := freshCommandOutput(t, pwsh, `Write-Output "你好"`)
+	if exit != 0 {
 		t.Fatalf("exit = %d, want 0\n%s", exit, out)
 	}
-	if !strings.Contains(string(out), "你好") {
+	if !strings.Contains(out, "你好") {
 		t.Fatalf("output lost Chinese text:\n%s", out)
 	}
 }
@@ -461,5 +475,89 @@ func TestPowerShellErrorBufferFullStillFails(t *testing.T) {
 	clean := sess.run(t, "ps-full", 4, `Write-Output clean`, 10*time.Second, "clean command after full buffer")
 	if clean.exit != 0 {
 		t.Fatalf("clean command after the $Error buffer filled: exit = %d, want 0 (output %q)", clean.exit, clean.output)
+	}
+}
+
+// freshCommandOutput runs a one-shot PowerShell command through psFreshCommand,
+// the same helper the Windows fresh path uses, against a real PowerShell where
+// one is installed.
+func freshCommandOutput(t *testing.T, exe, command string) (string, int) {
+	t.Helper()
+	cmd := psFreshCommand(exe, command)
+	cmd.Env = append(os.Environ(), "TERM=dumb")
+	out, err := cmd.CombinedOutput()
+	return string(out), exitCode(err)
+}
+
+// TestPowerShellFreshCommandRunsOverStdin pins the fresh-mode invocation shape:
+// a command may be up to proto.MaxCommandBytes (60 KiB), which cannot travel as
+// a CreateProcess command-line argument (32767 characters), so the script goes
+// to stdin with `-Command -` like the persistent shell. Multi-line and
+// non-ASCII commands must still run, because the command text reaches PowerShell
+// as one ASCII base64 line.
+func TestPowerShellFreshCommandRunsOverStdin(t *testing.T) {
+	cmd := psFreshCommand("powershell.exe", "echo hi")
+	if cmd.Args[len(cmd.Args)-1] != "-" {
+		t.Fatalf("fresh psCommand script argument = %q, want - (stdin)", cmd.Args[len(cmd.Args)-1])
+	}
+	if cmd.Stdin == nil {
+		t.Fatal("fresh psCommand has no stdin; the script would have to ride the command line")
+	}
+	scriptBytes, err := io.ReadAll(cmd.Stdin)
+	if err != nil {
+		t.Fatalf("read fresh script stdin: %v", err)
+	}
+	encoded := base64.StdEncoding.EncodeToString([]byte("echo hi"))
+	if !strings.Contains(string(scriptBytes), encoded) {
+		t.Fatalf("fresh script does not carry the base64 command:\n%s", scriptBytes)
+	}
+
+	pwsh, err := exec.LookPath("pwsh")
+	if err != nil {
+		t.Skip("pwsh not installed; fresh PowerShell stdin is covered on Windows")
+	}
+	type freshCase struct {
+		name     string
+		command  string
+		wantOut  string
+		wantExit int
+	}
+	cases := []freshCase{
+		{name: "clean command", command: "echo hello", wantOut: "hello", wantExit: 0},
+		{name: "chinese cmdlet output", command: `Write-Output "你好"`, wantOut: "你好", wantExit: 0},
+		{name: "multiline block", command: "if ($true) {\nWrite-Output ml\n}", wantOut: "ml", wantExit: 0},
+		{name: "here-string", command: "$s = @'\nline one\n中文行\n'@\nWrite-Output $s", wantOut: "中文行", wantExit: 0},
+		{name: "write-error exits one", command: `Write-Error "boom"`, wantExit: 1},
+		{name: "cmdlet failure then success exits one", command: "Get-Item /definitely-missing-xyz; Write-Output ok", wantOut: "ok", wantExit: 1},
+		{name: "exit N ends the process with N", command: "exit 7", wantExit: 7},
+	}
+	if _, bashErr := exec.LookPath("bash"); bashErr == nil {
+		cases = append(cases,
+			freshCase{name: "native non-zero exit passes through", command: "bash -c 'exit 7'", wantExit: 7},
+			freshCase{name: "native zero exit", command: "bash -c 'exit 0'", wantExit: 0},
+		)
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			out, code := freshCommandOutput(t, pwsh, tc.command)
+			if code != tc.wantExit {
+				t.Fatalf("exit = %d, want %d\n%s", code, tc.wantExit, out)
+			}
+			if tc.wantOut != "" && !strings.Contains(out, tc.wantOut) {
+				t.Fatalf("output %q lacks %q", out, tc.wantOut)
+			}
+		})
+	}
+
+	// A command near the protocol cap must run: as a -Command argument this
+	// alone would exceed the 32767-character CreateProcess limit.
+	payload := strings.Repeat("x", proto.MaxCommandBytes-40)
+	long := "Write-Output '" + payload + "'"
+	out, code := freshCommandOutput(t, pwsh, long)
+	if code != 0 {
+		t.Fatalf("near-cap command exit = %d, want 0\n%s", code, out)
+	}
+	if n := strings.Count(out, "x"); n < len(payload) {
+		t.Fatalf("near-cap command output carried %d bytes, want at least %d", n, len(payload))
 	}
 }
