@@ -233,6 +233,17 @@ def main(argv):
     except (VersionError, ResourceError) as exc:
         print(f"version check failed: {path}: {exc}", file=sys.stderr)
         return 1
+    except RecursionError:
+        # The VS_VERSIONINFO grammar is recursive on its own (the PE resource
+        # directory walk in pe_resources is bounded, the node tree is not), so
+        # a deliberately deep nesting exceeds Python's recursion limit here.
+        # Report it as a one-line failure like every other rejection instead of
+        # letting the traceback reach the build log.
+        print(
+            f"version check failed: {path}: version resource nests too deep",
+            file=sys.stderr,
+        )
+        return 1
     print(f'version ok: {path}: {count} RT_VERSION resource(s), {entries} string(s), '
           f'FileVersion/ProductVersion = "{expected}"')
     return 0
