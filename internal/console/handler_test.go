@@ -833,8 +833,8 @@ func TestAuditPageRunningCommandShowsDashExit(t *testing.T) {
 		t.Fatalf("GET audit: %v", err)
 	}
 	page := body(t, resp)
-	if !strings.Contains(page, "</pre></td><td>执行中</td><td>-</td></tr>") {
-		t.Fatal("running command row does not show a dash exit code")
+	if !strings.Contains(page, "</pre></td><td>执行中</td><td>-</td><td>-</td></tr>") {
+		t.Fatal("running command row does not show a dash exit code and a dash note")
 	}
 }
 

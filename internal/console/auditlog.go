@@ -50,7 +50,7 @@ type AuditLog struct {
 	commands  map[string]map[uint64]*CmdRecord
 	order     map[string][]uint64
 	starts    map[string]map[uint64]struct{}
-	results   map[string]map[uint64]int
+	results   map[string]map[uint64]commandOutcome
 	transfers map[string]map[uint64]*FileRecord
 	fileOrder map[string][]uint64
 	sessions  map[string]AuditRecord
@@ -77,7 +77,7 @@ func OpenAuditLog(path string, st *relay.Store) (*AuditLog, error) {
 		commands:  make(map[string]map[uint64]*CmdRecord),
 		order:     make(map[string][]uint64),
 		starts:    make(map[string]map[uint64]struct{}),
-		results:   make(map[string]map[uint64]int),
+		results:   make(map[string]map[uint64]commandOutcome),
 		transfers: make(map[string]map[uint64]*FileRecord),
 		fileOrder: make(map[string][]uint64),
 		sessions:  make(map[string]AuditRecord),
@@ -219,18 +219,21 @@ func (a *AuditLog) apply(line auditLine) {
 		a.order[line.SessionID] = append(a.order[line.SessionID], line.ID)
 	case "command-result":
 		if a.results[line.SessionID] == nil {
-			a.results[line.SessionID] = make(map[uint64]int)
+			a.results[line.SessionID] = make(map[uint64]commandOutcome)
 		}
 		if _, seen := a.results[line.SessionID][line.ID]; seen {
 			return
 		}
 		// Older logs omitted exit when it was 0; a completed result without
 		// the field still means exit 0. Unknown results carry no exit.
-		exit := 0
-		if line.Exit != nil {
-			exit = *line.Exit
+		outcome := commandOutcome{status: line.Status, reason: line.Reason}
+		if outcome.status == "" {
+			outcome.status = "completed"
 		}
-		a.results[line.SessionID][line.ID] = exit
+		if line.Exit != nil {
+			outcome.exit = *line.Exit
+		}
+		a.results[line.SessionID][line.ID] = outcome
 		rec := a.commands[line.SessionID][line.ID]
 		if rec == nil {
 			rec = &CmdRecord{SessionID: line.SessionID, ID: line.ID, At: line.TS}
@@ -243,10 +246,8 @@ func (a *AuditLog) apply(line auditLine) {
 		if line.Exit != nil {
 			rec.Exit = *line.Exit
 		}
-		rec.Status = line.Status
-		if rec.Status == "" {
-			rec.Status = "completed"
-		}
+		rec.Status = outcome.status
+		rec.Reason = line.Reason
 	case "file-start":
 		if a.transfers[line.SessionID] == nil {
 			a.transfers[line.SessionID] = make(map[uint64]*FileRecord)
@@ -367,36 +368,58 @@ func (a *AuditLog) RecordCommandStart(sessionID string, payload json.RawMessage)
 	}, true)
 }
 
+// commandOutcome is the recorded result of one command: an exit code for a
+// completed command, or status "unknown" with a reason when the host reported
+// that the command was interrupted.
+type commandOutcome struct {
+	exit   int
+	status string
+	reason string
+}
+
 // RecordCommandResult appends the deduplicated result record. A nil return
 // is the precondition for the relay's result ack; a persistence failure is
-// reported so the host pauses before running the next command.
+// reported so the host pauses before running the next command. A host may
+// report an interrupted command as status "unknown" with a reason and no exit
+// code; older hosts only send exit codes.
 func (a *AuditLog) RecordCommandResult(sessionID string, payload json.RawMessage) error {
 	var cmd struct {
-		ID   uint64 `json:"id"`
-		Exit int    `json:"exit"`
+		ID     uint64 `json:"id"`
+		Exit   int    `json:"exit"`
+		Status string `json:"status"`
+		Reason string `json:"reason"`
 	}
 	if err := json.Unmarshal(payload, &cmd); err != nil {
 		return fmt.Errorf("console: malformed command-result payload: %w", err)
 	}
+	unknown := cmd.Status == "unknown"
+	outcome := commandOutcome{exit: cmd.Exit, status: "completed"}
+	if unknown {
+		outcome = commandOutcome{status: "unknown", reason: cmd.Reason}
+	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if exit, ok := a.results[sessionID][cmd.ID]; ok {
-		if exit == cmd.Exit {
+	if existing, ok := a.results[sessionID][cmd.ID]; ok {
+		if existing == outcome {
 			return a.appendLine(auditLine{Kind: "console", SessionID: sessionID, Event: "command-result-replay"}, false)
 		}
 		if err := a.appendLine(auditLine{Kind: "console", SessionID: sessionID, Event: "command-result-conflict"}, false); err != nil {
 			return err
 		}
-		return fmt.Errorf("console: command-result id %d conflicts with the recorded exit code", cmd.ID)
+		return fmt.Errorf("console: command-result id %d conflicts with the recorded outcome", cmd.ID)
 	}
-	exit := cmd.Exit
-	return a.appendLine(auditLine{
+	line := auditLine{
 		Kind:      "command-result",
 		SessionID: sessionID,
 		ID:        cmd.ID,
-		Exit:      &exit,
-		Status:    "completed",
-	}, true)
+		Status:    outcome.status,
+		Reason:    outcome.reason,
+	}
+	if !unknown {
+		exit := cmd.Exit
+		line.Exit = &exit
+	}
+	return a.appendLine(line, true)
 }
 
 // RecordCommandUnknown marks an interrupted command's result as unknown.

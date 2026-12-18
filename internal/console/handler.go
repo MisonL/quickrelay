@@ -48,13 +48,16 @@ type AuditRecord struct {
 }
 
 // CmdRecord is one executed command as exposed to the audit view. Status is
-// "unknown" when the session ended before the result was reported.
+// "unknown" when no exit code could be reported: the session ended before the
+// result arrived, or the host reported the command as interrupted, in which
+// case Reason carries the host's note.
 type CmdRecord struct {
 	SessionID string
 	ID        uint64
 	Text      string
 	Exit      int
 	Status    string
+	Reason    string
 	At        string
 }
 
@@ -217,6 +220,15 @@ func (c CmdRecord) ExitLabel() string {
 		return "-"
 	}
 	return strconv.Itoa(c.Exit)
+}
+
+// ReasonLabel renders the optional outcome note (the interruption reason the
+// host reported), or a dash when there is none.
+func (c CmdRecord) ReasonLabel() string {
+	if c.Reason == "" {
+		return "-"
+	}
+	return c.Reason
 }
 
 // auditRowLimit bounds one command or file table on the audit page. The JSONL

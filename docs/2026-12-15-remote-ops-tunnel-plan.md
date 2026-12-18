@@ -307,4 +307,11 @@
     - console 的 `RecordFileResult` 解析可选 `reason` 并写入 JSONL 的 `reason` 字段；重放幂等与冲突判定同样比较 `reason`（同 id、同结果、不同原因记 `file-result-conflict` 并报错）。审计页新增「失败原因」列，`failed` 与 `unknown` 行显示原因（`relay-restart` 显示为「服务端重启结算（relay-restart）」），由 `html/template` 转义，错误文本不会被当标记。
     - 命令（exec）的失败原因**不进**审计：命令失败由退出码表达，把 stderr 写进审计会带出用户输入与可能的敏感信息，保持原口径。
 
+
+13. **被中断的命令当场补记 unknown 结果**（2026-12-19，R1 全量评审修复 F9；修订第 10 条登记的「在途上限耗尽后硬暂停」边界）：
+    - host 在 shell 通道被运维端关闭（Ctrl-C 中断）时，若会话仍存活，立即补发一条 `kind:"command"`、`phase:"result"`、`status:"unknown"`、`reason:"命令被中断"` 的审计帧（不带 `exit`），relay 落盘确认后清除该命令的在途记录并回 ack；不再等会话关闭时由清扫补 unknown。会话本身已结束时仍由关闭清扫负责。
+    - 动机：原来每次中断都留下一条在途 start，累计 64 次后 relay 的每会话在途上限拒绝后续所有 start，host 收到 cmd-error 后硬暂停整个会话。host 侧单测（64 次中断后第 65 条命令执行成功）与整链集成用例（真实 relay + 真实 console AuditLog，断言 64 条 `status:"unknown"` + `reason`）都覆盖。
+    - console 的 `RecordCommandResult` 接受可选 `status`/`reason`：`status:"unknown"` 时记录 unknown + 原因且不写 `exit`，重放幂等与冲突判定改为比较完整结果（退出码或状态+原因），审计页命令表新增「说明」列。
+    - 命令（exec）的失败原因仍不进审计；本条只覆盖中断这一无退出码的非正常结果。
+
 本备案为冻结计划的正式组成部分，实现以备案后语义为准。

@@ -175,6 +175,13 @@ func (s *testAuditSink) counts() (starts, results, unknowns int) {
 	return len(s.starts), len(s.results), len(s.unknowns)
 }
 
+// commandResults snapshots the command result payloads under the sink lock.
+func (s *testAuditSink) commandResults() []json.RawMessage {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]json.RawMessage(nil), s.results...)
+}
+
 type secureRig struct {
 	store    *relay.Store
 	server   *httptest.Server

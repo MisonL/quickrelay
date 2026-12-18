@@ -685,13 +685,27 @@ func (s *sshService) handleShellRequest(enc *jsonLineWriter, req shellRequest, s
 		}
 	}
 	// A command aborted because the shell channel closed (agent interrupt or
-	// disconnect) has no trustworthy outcome: leave the audit result to the
-	// relay, which records it as unknown when the session ends, instead of
-	// reporting a completed exit code for a command that was killed mid-run.
-	// Otherwise register the pending result before releasing the in-flight
-	// slot: a new command admitted by the freed slot must wait for this
-	// result's ack instead of sending its start ahead of it.
-	if !aborted && s.ctx.Err() == nil && !s.isDead() {
+	// disconnect) has no trustworthy exit code, so no completed exit code is
+	// reported. While the session is still alive the command must still be
+	// settled: report an unknown result with a reason so the relay clears the
+	// pending start record. Leaving it to the relay's close sweep makes every
+	// interrupt leak one pending record, and after 64 of them the relay
+	// refuses every later start, which hard-pauses the whole session. When
+	// the session itself is ending the close sweep owns the unknown result.
+	if aborted {
+		if s.ctx.Err() == nil && !s.isDead() {
+			s.audit.resultAbortedAfterRelease(s.ctx, req.ID, "命令被中断", func() {
+				s.completeRequest(rec, exit, errText)
+			})
+		} else {
+			s.completeRequest(rec, exit, errText)
+		}
+		return
+	}
+	// Register the pending result before releasing the in-flight slot: a new
+	// command admitted by the freed slot must wait for this result's ack
+	// instead of sending its start ahead of it.
+	if s.ctx.Err() == nil && !s.isDead() {
 		s.audit.resultAfterRelease(s.ctx, req.ID, exit, func() {
 			s.completeRequest(rec, exit, errText)
 		})

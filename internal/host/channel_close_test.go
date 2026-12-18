@@ -84,3 +84,66 @@ func TestShellChannelCloseKillsFreshCommand(t *testing.T) {
 	}
 	waitForProcessGone(t, pid)
 }
+
+// TestInterruptedCommandsClearAuditPending pins the interrupted-command audit
+// contract: every command whose shell channel is closed mid-run (agent Ctrl-C)
+// leaves a pending start record on the relay, and if the host never reports an
+// outcome the relay's per-session cap (64) fills up and refuses every later
+// command, pausing the whole session. The host must report an unknown result
+// with a reason while the session is still alive, so the record is settled and
+// the next command still executes.
+func TestInterruptedCommandsClearAuditPending(t *testing.T) {
+	rig := newSecureRig(t)
+	client := dialSSHClient(t, rig)
+
+	pidDir := t.TempDir()
+	const interrupts = 64
+	for i := 0; i < interrupts; i++ {
+		shell := openShellOn(t, client)
+		pidPath := filepath.Join(pidDir, strconv.Itoa(i))
+		shell.send(t, uint64(i+1), "sh -c 'echo $$ > "+pidPath+"; exec sleep 30'", false)
+		pid := waitForPIDFile(t, pidPath)
+		t.Cleanup(func() { _ = syscall.Kill(pid, syscall.SIGKILL) })
+		if err := syscall.Kill(pid, 0); err != nil {
+			t.Fatalf("cycle %d: command pid %d not running before close: %v", i+1, pid, err)
+		}
+		if err := shell.sess.Close(); err != nil {
+			t.Fatalf("cycle %d: close shell channel: %v", i+1, err)
+		}
+	}
+
+	// The 65th start must not be refused: with the pending records still open
+	// the relay would reply cmd-error and the host would hard-pause the session.
+	shell := openShellOn(t, client)
+	shell.seq = interrupts // command ids are session-wide; continue after 1..64
+	reply := shell.run(t, "echo after-interrupts", false)
+	if reply.exit != 0 || !strings.Contains(reply.stdout, "after-interrupts") {
+		t.Fatalf("command after %d interrupts = exit %d stdout %q", interrupts, reply.exit, reply.stdout)
+	}
+
+	// Each interrupted command is settled as an unknown result with a reason
+	// (not left for a close sweep that never comes while the session lives).
+	// The agent sees the final done response before the relay has confirmed the
+	// result record (the host releases the request while waiting for the ack),
+	// so poll for the last record instead of checking once.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		starts, results, unknowns := rig.audit.counts()
+		if starts == interrupts+1 && results == interrupts+1 && unknowns == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("audit counts = %d starts / %d results / %d unknowns, want %d / %d / 0",
+				starts, results, unknowns, interrupts+1, interrupts+1)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	for i, raw := range rig.audit.commandResults()[:interrupts] {
+		if !strings.Contains(string(raw), `"status":"unknown"`) {
+			t.Fatalf("interrupted result %d lacks status unknown: %s", i+1, raw)
+		}
+		if !strings.Contains(string(raw), `"reason":"命令被中断"`) {
+			t.Fatalf("interrupted result %d lacks the reason: %s", i+1, raw)
+		}
+	}
+}

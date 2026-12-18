@@ -473,6 +473,24 @@ func (g *auditGate) resultAfterRelease(ctx context.Context, id uint64, exit int,
 	return g.resultKindAfterRelease(ctx, auditKindCommand, id, payload, release)
 }
 
+// resultAbortedAfterRelease reports an interrupted command's outcome as
+// unknown with a reason, freeing the caller's admission slot only after the
+// pending result is registered (the same ordering resultAfterRelease uses).
+// The relay settles the pending start record as an unknown result and clears
+// it; leaving the record for the relay's close sweep would let repeated
+// interrupts fill the per-session pending cap (64) and make every later start
+// in the session fail with a refusal that hard-pauses it.
+func (g *auditGate) resultAbortedAfterRelease(ctx context.Context, id uint64, reason string, release func()) bool {
+	payload, _ := json.Marshal(auditFrame{
+		Kind:   auditKindCommand,
+		Phase:  "result",
+		ID:     id,
+		Status: "unknown",
+		Reason: reason,
+	})
+	return g.resultKindAfterRelease(ctx, auditKindCommand, id, payload, release)
+}
+
 func (g *auditGate) resultKind(ctx context.Context, kind string, id uint64, payload []byte) bool {
 	return g.resultKindAfterRelease(ctx, kind, id, payload, nil)
 }

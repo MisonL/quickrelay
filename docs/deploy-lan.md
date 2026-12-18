@@ -338,9 +338,11 @@ sudo ss -ltnp | grep ':18080'         # 换成实际 --port；示例用 18080
   断开）打印到标准错误、退出码 1，并给中文下一步提示；握手协议/密钥错误与提权失败同样
   是标准错误 + 退出码 1。relay 关闭会话时先发 `FrameClose` 再断流，连接类原因通常经
   `ErrAfter` 的 settled 路径落地，分类规则与直接错误路径一致。
-- 被 Ctrl-C 中断的命令在会话仍存活期间，审计页与 `audit.jsonl` 里保持「执行中」（不发
-  result 记录）；会话关闭时由 relay 按既有口径补记 `status: unknown`，不单独发中断结果
-  帧（不改协议）。
+- 被 Ctrl-C 中断的命令在会话仍存活期间由 host 当场回报一条 `status: unknown`、
+  `reason: 命令被中断` 的 result 记录（不带 `exit`），relay 落盘后清除该命令的在途审计
+  记录；审计页显示「结果未知」并在说明列给出原因。这样反复中断不会耗尽 relay 每会话
+  64 条在途审计记录的上限，会话保持可用。结果回报前会话整体断开时才由 relay 在会话关闭
+  时补记 `status: unknown`。
 - 重签链接是两步确认：点「重签链接」先进入确认页（不撤销旧链接），确认后才撤销并签发新
   链接；页面不依赖内联脚本（控制台 CSP 为 `default-src 'none'`，没有 `script-src`）。
 - 心跳默认每 30s 发 ping、每次 ping 写与等 pong 各 10s 上限（`--heartbeat-interval` /
