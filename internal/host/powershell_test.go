@@ -165,8 +165,8 @@ func TestPowerShellScriptsSwitchConsoleToUTF8(t *testing.T) {
 	}
 	// The switch must run before the error baseline is captured, so a failure
 	// to switch encoding can never count as a command error.
-	if strings.Index(fresh, psUTF8OutputStatement) > strings.Index(fresh, "$__qr_error_base = $Error.Count") {
-		t.Fatalf("fresh script switches encoding after the error baseline:\n%s", fresh)
+	if strings.Index(fresh, psUTF8OutputStatement) > strings.Index(fresh, "$Error.Clear()") {
+		t.Fatalf("fresh script switches encoding after the error-set reset:\n%s", fresh)
 	}
 	if !strings.Contains(fresh, "$global:LASTEXITCODE = $null") || !strings.HasSuffix(fresh, "exit $__qr_exit\n") {
 		t.Fatalf("fresh script lost its exit semantics:\n%s", fresh)
@@ -193,12 +193,17 @@ func TestPowerShellWrapCommandIsASCII(t *testing.T) {
 		t.Fatalf("wrapped command carries the raw command text:\n%s", script)
 	}
 	lines := strings.Split(strings.TrimSuffix(script, "\n"), "\n")
-	if len(lines) != 8 {
-		t.Fatalf("wrapped command has %d lines, want 8 single-line statements:\n%s", len(lines), script)
+	if len(lines) != 7 {
+		t.Fatalf("wrapped command has %d lines, want 7 single-line statements:\n%s", len(lines), script)
+	}
+	// The failure test must not go back to a rolling-buffer count delta: past
+	// 256 recorded errors $Error.Count stops growing, so a delta is always 0.
+	if strings.Contains(script, "$__qr_error_base") {
+		t.Fatalf("wrapped command measures errors with a count delta:\n%s", script)
 	}
 	for _, want := range []string{
 		"$global:LASTEXITCODE = $null",
-		"$__qr_error_base = $Error.Count",
+		"$Error.Clear()",
 		"try { $__qr_sb = [scriptblock]::Create([System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('" + encoded + "'))); . $__qr_sb } catch { Write-Error -ErrorRecord $_ }",
 		"$__qr_ok = $?",
 		"$__qr_native = $LASTEXITCODE",
@@ -403,4 +408,58 @@ func (s *pwshSession) run(t *testing.T, uuid string, seq uint64, command string,
 		t.Fatalf("timed out after %s during %s waiting for sentinel of command %q (partial output %q); shell marked unusable for later subtests", timeout, stage, command, out)
 	}
 	return shellResult{}
+}
+
+// TestPowerShellErrorBufferFullStillFails runs the persistent wrapper against
+// a real PowerShell after $Error's 256-entry rolling buffer is full. The old
+// rule compared $Error.Count with a baseline captured before the command; once
+// the buffer is saturated both are 256, the delta is 0, and a failing cmdlet
+// was reported as exit 0.
+func TestPowerShellErrorBufferFullStillFails(t *testing.T) {
+	pwsh, err := exec.LookPath("pwsh")
+	if err != nil {
+		t.Skip("pwsh not installed; the rolling $Error buffer is covered on Windows too")
+	}
+	cmd := exec.Command(pwsh, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "-")
+	cmd.Env = append(os.Environ(), "TERM=dumb")
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatalf("pwsh stdin: %v", err)
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatalf("pwsh stdout: %v", err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start pwsh: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = stdin.Close()
+		_ = cmd.Process.Kill()
+		_, _ = cmd.Process.Wait()
+	})
+	if _, err := io.WriteString(stdin, psUTF8ConsolePreamble); err != nil {
+		t.Fatalf("write preamble: %v", err)
+	}
+	sess := &pwshSession{sh: &persistentShell{cmd: cmd, stdin: stdin, stdout: bufio.NewReader(stdout)}}
+
+	// Saturate the 256-entry rolling buffer; the fill command itself is
+	// expected to report failures (exit 1), only the state it leaves matters.
+	sess.run(t, "ps-full", 1, `1..300 | ForEach-Object { Get-Item ("/definitely-missing-" + $_) -ErrorAction SilentlyContinue }`, 60*time.Second, "fill")
+
+	failing := sess.run(t, "ps-full", 2, `Get-Item "/definitely-missing-full" -ErrorAction SilentlyContinue`, 10*time.Second, "failing cmdlet after full buffer")
+	if failing.exit != 1 {
+		t.Fatalf("failing cmdlet after the $Error buffer filled: exit = %d, want 1 (output %q)", failing.exit, failing.output)
+	}
+	// An error followed by a successful statement must also stay non-zero: the
+	// final statement's $? alone is true and only the error record proves it
+	// failed.
+	errorThenOK := sess.run(t, "ps-full", 3, `Get-Item "/definitely-missing-full2" -ErrorAction SilentlyContinue; Write-Output ok`, 10*time.Second, "error then success after full buffer")
+	if errorThenOK.exit != 1 {
+		t.Fatalf("error followed by success after the $Error buffer filled: exit = %d, want 1 (output %q)", errorThenOK.exit, errorThenOK.output)
+	}
+	clean := sess.run(t, "ps-full", 4, `Write-Output clean`, 10*time.Second, "clean command after full buffer")
+	if clean.exit != 0 {
+		t.Fatalf("clean command after the $Error buffer filled: exit = %d, want 0 (output %q)", clean.exit, clean.output)
+	}
 }

@@ -198,3 +198,36 @@ func TestWindowsPersistentPowerShellExitEndsShell(t *testing.T) {
 		t.Fatalf("command on new shell: exit %d output %q", res.exit, res.output)
 	}
 }
+
+// TestWindowsPersistentPowerShellErrorBufferFull fills the 256-entry rolling
+// $Error buffer through the real powershell.exe persistent shell, then checks
+// that a later failing cmdlet still reports exit 1. The old count-delta rule
+// compared two 256 values and reported exit 0 for every failure after the
+// buffer saturated.
+func TestWindowsPersistentPowerShellErrorBufferFull(t *testing.T) {
+	resetConsoleCodePage(t)
+	sh, err := startPersistentShell()
+	if err != nil {
+		t.Fatalf("startPersistentShell: %v", err)
+	}
+	defer killProcessTree(sh.cmd)
+	defer sh.stdin.Close()
+	go func() { _, _ = io.Copy(io.Discard, sh.stderr) }()
+
+	// Saturate $Error (300 errors, past the 256 cap); the fill command itself
+	// is expected to fail, only the state it leaves matters.
+	runShellCommandWithin(t, sh, "win-full", 1, `1..300 | ForEach-Object { Get-Item ("C:\quickrelay-missing-" + $_) -ErrorAction SilentlyContinue }`, 60*time.Second)
+
+	failing := runShellCommandWithin(t, sh, "win-full", 2, `Get-Item "C:\quickrelay-missing-after-full" -ErrorAction SilentlyContinue`, 30*time.Second)
+	if failing.exit != 1 {
+		t.Fatalf("failing cmdlet after the $Error buffer filled: exit = %d, want 1 (output %q)", failing.exit, failing.output)
+	}
+	errorThenOK := runShellCommandWithin(t, sh, "win-full", 3, `Get-Item "C:\quickrelay-missing-after-full2" -ErrorAction SilentlyContinue; Write-Output ok`, 30*time.Second)
+	if errorThenOK.exit != 1 {
+		t.Fatalf("error followed by success after the $Error buffer filled: exit = %d, want 1 (output %q)", errorThenOK.exit, errorThenOK.output)
+	}
+	clean := runShellCommandWithin(t, sh, "win-full", 4, `Write-Output clean`, 30*time.Second)
+	if clean.exit != 0 {
+		t.Fatalf("clean command after the $Error buffer filled: exit = %d, want 0 (output %q)", clean.exit, clean.output)
+	}
+}

@@ -9,17 +9,21 @@ import (
 // cross-platform pwsh tests. The exit code follows three rules, in order:
 //
 //  1. A native command's non-zero $LASTEXITCODE passes through unchanged.
-//  2. Otherwise, any error added by the script (the $Error count delta)
-//     yields 1, even if the final statement succeeded.
+//  2. Otherwise, any error recorded while the command ran ($Error is cleared
+//     immediately before it) yields 1, even if the final statement succeeded.
 //  3. Otherwise the final statement's success status maps to 0 or 1.
 //
-// The error baseline is captured immediately before the measured command, so
-// errors left over from earlier commands never leak into the next result.
+// The command's own error set is measured by clearing $Error first rather than
+// by subtracting a baseline count: $Error is a rolling buffer capped at 256
+// entries, so once it is saturated the count stops growing and a count delta
+// reports 0 for every later failure (reproduced on pwsh 7.5.4: after 300
+// errors, `Get-Item <missing>` came back as exit 0). Clearing keeps the
+// "errors from earlier commands never leak into the next result" property the
+// baseline was there for, and survives the cap.
 const psExitPrelude = "$__qr_ok = $?\n" +
 	"$__qr_native = $LASTEXITCODE\n" +
-	"$__qr_new_errors = $Error.Count - $__qr_error_base\n" +
 	"$__qr_exit = if ($null -ne $__qr_native -and $__qr_native -ne 0) { $__qr_native } " +
-	"elseif ($__qr_new_errors -gt 0 -or -not $__qr_ok) { 1 } else { 0 }\n"
+	"elseif ($Error.Count -gt 0 -or -not $__qr_ok) { 1 } else { 0 }\n"
 
 // Windows PowerShell 5.1 encodes redirected stdout in the console code page
 // (GBK/936 on Chinese Windows) unless told otherwise, so the persistent shell
@@ -55,10 +59,12 @@ func psCommand(script string) *exec.Cmd {
 	return exec.Command("powershell.exe", "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script)
 }
 
-// psExitScript frames one command with the baseline and exit-code epilogue.
+// psExitScript frames one command with the error-set reset and the exit-code
+// epilogue. $Error.Clear() runs inside the same statement sequence as the
+// command, before it, so only this command's errors are visible to the epilogue.
 func psExitScript(command string) string {
 	return "$global:LASTEXITCODE = $null\n" +
-		"$__qr_error_base = $Error.Count\n" +
+		"$Error.Clear()\n" +
 		command + "\n" +
 		psExitPrelude
 }
