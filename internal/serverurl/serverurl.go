@@ -18,9 +18,13 @@ import (
 	"unicode"
 )
 
-// ReleaseSchemes are the schemes a baked server URL may use. The host also
-// dials ws/wss, so it passes its own list to Parse.
-var ReleaseSchemes = []string{"http", "https"}
+// ReleaseSchemes returns the schemes a baked server URL may use. It hands out
+// a fresh slice on every call, so a caller cannot rewrite the release-gate
+// policy in place by mutating a shared package variable. The host also dials
+// ws/wss, so it passes its own list to Parse.
+func ReleaseSchemes() []string {
+	return []string{"http", "https"}
+}
 
 // Parse validates raw as a server URL for one of the given schemes (default
 // http/https) and returns the parsed URL. Every rejection is a value that
@@ -28,7 +32,7 @@ var ReleaseSchemes = []string{"http", "https"}
 // connection attempt.
 func Parse(raw string, schemes ...string) (*url.URL, error) {
 	if len(schemes) == 0 {
-		schemes = ReleaseSchemes
+		schemes = ReleaseSchemes()
 	}
 	if raw == "" {
 		return nil, errors.New("server URL is empty")

@@ -89,3 +89,22 @@ func TestParseSchemeAllowList(t *testing.T) {
 		t.Fatalf("error message %q echoes credentials", err)
 	}
 }
+
+// TestReleaseSchemesReturnsFreshCopy pins that the release policy cannot be
+// mutated in place: changing the slice a caller received must not change what
+// the next call returns or what Parse accepts by default.
+func TestReleaseSchemesReturnsFreshCopy(t *testing.T) {
+	got := ReleaseSchemes()
+	if len(got) != 2 || got[0] != "http" || got[1] != "https" {
+		t.Fatalf("ReleaseSchemes() = %v, want [http https]", got)
+	}
+	got[0] = "ws"
+	got[1] = "wss"
+	again := ReleaseSchemes()
+	if len(again) != 2 || again[0] != "http" || again[1] != "https" {
+		t.Fatalf("ReleaseSchemes() after mutating a returned copy = %v, want [http https]", again)
+	}
+	if _, err := Parse("ws://relay.example.com/ws"); err == nil {
+		t.Fatal("Parse with default schemes accepted ws after a returned copy was mutated")
+	}
+}

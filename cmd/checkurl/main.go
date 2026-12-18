@@ -19,7 +19,7 @@ func main() {
 		fmt.Fprintln(os.Stderr, "usage: checkurl <server-url>")
 		os.Exit(2)
 	}
-	if _, err := serverurl.Parse(os.Args[1], serverurl.ReleaseSchemes...); err != nil {
+	if _, err := serverurl.Parse(os.Args[1], serverurl.ReleaseSchemes()...); err != nil {
 		fmt.Fprintf(os.Stderr, "checkurl: %v\n", err)
 		os.Exit(1)
 	}
