@@ -236,3 +236,60 @@ func TestHangupLine(t *testing.T) {
 		t.Fatalf("hangupLine = %q", hangupLine)
 	}
 }
+
+// TestElevationArgsCarryResolvedServer pins the sudo relaunch: sudo's default
+// env_reset strips QUICKRELAY_SERVER, so a host started with that variable (or
+// a baked default) must hand the resolved address to the elevated child as an
+// explicit --server argument; otherwise the child resolves no address at all
+// and exits 2 right after prompting for the password.
+func TestElevationArgsCarryResolvedServer(t *testing.T) {
+	prevElevated, prevEnsure := hostIsElevated, hostEnsureElevated
+	t.Cleanup(func() {
+		hostIsElevated = prevElevated
+		hostEnsureElevated = prevEnsure
+	})
+	hostIsElevated = func() bool { return false }
+	var gotArgs []string
+	hostEnsureElevated = func(args []string) (bool, error) {
+		gotArgs = append([]string(nil), args...)
+		return true, nil
+	}
+	serverFlag := func(args []string) string {
+		server := ""
+		for i := 0; i+1 < len(args); i++ {
+			if args[i] == "--server" {
+				server = args[i+1]
+			}
+		}
+		return server
+	}
+
+	saved := hostDefaultServerURL()
+	defer setHostDefaultServerURL(saved)
+
+	t.Run("env QUICKRELAY_SERVER", func(t *testing.T) {
+		t.Setenv("QUICKRELAY_SERVER", "https://relay.env.example")
+		setHostDefaultServerURL("")
+		gotArgs = nil
+		var stdout, stderr bytes.Buffer
+		if code := run(nil, &stdout, &stderr); code != 0 {
+			t.Fatalf("exit = %d, want 0 from the elevation launcher (stderr=%q)", code, stderr.String())
+		}
+		if got := serverFlag(gotArgs); got != "https://relay.env.example" {
+			t.Fatalf("elevated args = %v, want --server https://relay.env.example", gotArgs)
+		}
+	})
+
+	t.Run("baked default", func(t *testing.T) {
+		t.Setenv("QUICKRELAY_SERVER", "")
+		setHostDefaultServerURL("https://relay.baked.example")
+		gotArgs = nil
+		var stdout, stderr bytes.Buffer
+		if code := run(nil, &stdout, &stderr); code != 0 {
+			t.Fatalf("exit = %d, want 0 from the elevation launcher (stderr=%q)", code, stderr.String())
+		}
+		if got := serverFlag(gotArgs); got != "https://relay.baked.example" {
+			t.Fatalf("elevated args = %v, want --server https://relay.baked.example", gotArgs)
+		}
+	})
+}
