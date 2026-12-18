@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -43,12 +44,12 @@ func TestPowerShellExitSemantics(t *testing.T) {
 		},
 		{
 			name:    "cmdlet failure followed by success is non-zero",
-			command: fmt.Sprintf("Get-Item '%s'; Write-Output ok", missing),
+			command: fmt.Sprintf("Get-Item %s; Write-Output ok", psSingleQuote(missing)),
 			want:    1,
 		},
 		{
 			name:    "old errors do not leak into a clean command",
-			prefix:  fmt.Sprintf("Get-Item '%s' -ErrorAction SilentlyContinue\n", missing),
+			prefix:  fmt.Sprintf("Get-Item %s -ErrorAction SilentlyContinue\n", psSingleQuote(missing)),
 			command: "Write-Output clean",
 			want:    0,
 		},
@@ -57,12 +58,12 @@ func TestPowerShellExitSemantics(t *testing.T) {
 		cases = append(cases,
 			psCase{
 				name:    "cmdlet failure before native success stays non-zero",
-				command: fmt.Sprintf("Get-Item '%s'; bash -c 'exit 0'", missing),
+				command: fmt.Sprintf("Get-Item %s; bash -c 'exit 0'", psSingleQuote(missing)),
 				want:    1,
 			},
 			psCase{
 				name:    "native success before cmdlet failure stays non-zero",
-				command: fmt.Sprintf("bash -c 'exit 0'; Get-Item '%s'", missing),
+				command: fmt.Sprintf("bash -c 'exit 0'; Get-Item %s", psSingleQuote(missing)),
 				want:    1,
 			},
 			psCase{
@@ -95,6 +96,14 @@ func TestPowerShellExitSemantics(t *testing.T) {
 			}
 		})
 	}
+}
+
+// psSingleQuote renders a value as a PowerShell single-quoted string literal.
+// A single quote inside the value is escaped by doubling it; without this a
+// temp path containing an apostrophe (TMPDIR) would terminate the literal and
+// turn the whole statement into a parse error.
+func psSingleQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", "''") + "'"
 }
 
 func sentinelExit(out, sentinel string) (int, bool) {
@@ -579,5 +588,60 @@ func TestPowerShellFreshCommandRunsOverStdin(t *testing.T) {
 	}
 	if n := strings.Count(out, "x"); n < len(payload) {
 		t.Fatalf("near-cap command output carried %d bytes, want at least %d", n, len(payload))
+	}
+}
+
+// TestPowerShellQuotedTempPath pins PowerShell single-quoted string literals
+// built from temp paths: a TMPDIR containing an apostrophe must not break the
+// wrapper syntax (an unterminated string turns the whole statement into a
+// parse error, so a clean command would report exit 1).
+func TestPowerShellQuotedTempPath(t *testing.T) {
+	pwsh, err := exec.LookPath("pwsh")
+	if err != nil {
+		t.Skip("pwsh not installed; PowerShell semantics are covered on Windows")
+	}
+	quotedDir := filepath.Join(t.TempDir(), "it's a temp dir")
+	if err := os.MkdirAll(quotedDir, 0o755); err != nil {
+		t.Fatalf("mkdir quoted dir: %v", err)
+	}
+	missing := quotedDir + "/definitely-missing"
+
+	cases := []struct {
+		name    string
+		prefix  string
+		command string
+		want    int
+	}{
+		{
+			name:    "quoted path in a failing command still yields 1",
+			command: fmt.Sprintf("Get-Item %s; Write-Output ok", psSingleQuote(missing)),
+			want:    1,
+		},
+		{
+			name:    "quoted path error does not leak into a clean command",
+			prefix:  fmt.Sprintf("Get-Item %s -ErrorAction SilentlyContinue\n", psSingleQuote(missing)),
+			command: "Write-Output clean",
+			want:    0,
+		},
+	}
+	for i, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			sentinel := fmt.Sprintf("__QRQ_%d__", i)
+			script := tc.prefix + psWrapCommand(tc.command, sentinel)
+			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+			defer cancel()
+			out, err := exec.CommandContext(ctx, pwsh, "-NoLogo", "-NoProfile", "-Command", script).CombinedOutput()
+			if err != nil {
+				t.Fatalf("pwsh failed: %v\n%s", err, out)
+			}
+			exit, ok := sentinelExit(string(out), sentinel)
+			if !ok {
+				t.Fatalf("no sentinel in output:\n%s", out)
+			}
+			if exit != tc.want {
+				t.Fatalf("exit = %d, want %d\n%s", exit, tc.want, out)
+			}
+		})
 	}
 }
