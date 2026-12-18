@@ -36,33 +36,42 @@ jobs:
           # verification build may run without it, but its artifact names and
           # the run summary then say the build is not deliverable. The value is
           # trimmed before the emptiness test (a variable holding only spaces or
-          # tabs counts as missing) and must look like an http(s) URL with a
-          # host, otherwise the baked host would start with a value it can
-          # never connect to.
+          # tabs counts as missing) and must parse as an http(s) URL with a
+          # hostname, an optional port in 1-65535 and no userinfo, otherwise the
+          # baked host would start with a value it can never connect to. The
+          # parse runs in python3 (present on the runner and required by
+          # build.sh anyway), so host/port/userinfo are actually split instead
+          # of matched by prefix.
           url="${QUICKRELAY_SERVER_URL-}"
           url="${url#"${url%%[![:space:]]*}"}"
           url="${url%"${url##*[![:space:]]}"}"
           has_url=false
           if [ -n "$url" ]; then
-            bad_url=""
-            case "$url" in
-              http://*|https://*) ;;
-              *) bad_url=yes ;;
-            esac
-            if [ -z "$bad_url" ]; then
-              host="${url#*://}"
-              host="${host%%/*}"
-              case "$host" in
-                ""|*[[:space:]]*) bad_url=yes ;;
-              esac
-            fi
-            if [ -z "$bad_url" ]; then
-              case "$url" in
-                *[[:space:]]*) bad_url=yes ;;
-              esac
-            fi
-            if [ -n "$bad_url" ]; then
-              echo "::error::QUICKRELAY_SERVER_URL 不是合法的 http(s) URL（需以 http:// 或 https:// 开头、带主机名且不含空白字符）：'${url}'"
+            if ! python3 - "$url" <<'PYEOF'
+          import sys
+          from urllib.parse import urlsplit
+
+          raw = sys.argv[1]
+          if any(ch.isspace() for ch in raw):
+              sys.exit(1)
+          try:
+              parts = urlsplit(raw)
+              port = parts.port
+          except ValueError:
+              sys.exit(1)
+          if parts.scheme not in ("http", "https"):
+              sys.exit(1)
+          if parts.username is not None or parts.password is not None or "@" in parts.netloc:
+              sys.exit(1)
+          if not parts.hostname:
+              sys.exit(1)
+          if parts.netloc.endswith(":"):
+              sys.exit(1)
+          if port is not None and not 1 <= port <= 65535:
+              sys.exit(1)
+          PYEOF
+            then
+              echo "::error::QUICKRELAY_SERVER_URL 不是合法的 http(s) URL（需为 http(s)://主机名[:端口][路径] 形式：主机名非空、端口须在 1-65535、不含用户名密码（@）且不含空白字符）：'${url}'"
               exit 1
             fi
             has_url=true

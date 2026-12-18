@@ -279,12 +279,20 @@ func TestReleaseWorkflowRequiresServerURL(t *testing.T) {
 
 	t.Run("tag with malformed server url fails", func(t *testing.T) {
 		for _, raw := range []string{
-			"relay.example.com",             // no scheme
-			"https://",                      // no host
-			"https:///path",                 // empty host before the path
-			"ftp://relay.example.com",       // not http(s)
-			"https://exa mple.com",          // whitespace inside the host
-			"https://relay.example.com/x y", // whitespace inside the value
+			"relay.example.com",                   // no scheme
+			"https://",                            // no host
+			"https:///path",                       // empty host before the path
+			"ftp://relay.example.com",             // not http(s)
+			"https://exa mple.com",                // whitespace inside the host
+			"https://relay.example.com/x y",       // whitespace inside the value
+			"https://?x=1",                        // query with no authority at all
+			"https://:443",                        // empty host with a port
+			"https://relay.example.com:wrong",     // non-numeric port
+			"https://user:pass@relay.example.com", // userinfo must not be baked in
+			"https://u@relay.example.com",         // userinfo without a password
+			"https://relay.example.com:0",         // port 0 is not reachable
+			"https://relay.example.com:65536",     // port above the 16-bit range
+			"https://relay.example.com:",          // dangling colon, empty port
 		} {
 			env := map[string]string{
 				"GITHUB_REF_TYPE":       "tag",
@@ -295,6 +303,28 @@ func TestReleaseWorkflowRequiresServerURL(t *testing.T) {
 			res := runWorkflowStep(t, script, env)
 			if res.exitCode == 0 {
 				t.Fatalf("tag release with malformed QUICKRELAY_SERVER_URL (%q) exited 0; output:\n%s", raw, res.output)
+			}
+		}
+	})
+
+	t.Run("legit server urls with port and query are accepted", func(t *testing.T) {
+		for _, raw := range []string{
+			"https://relay.example.com:8443/base?x=1",
+			"http://relay.example.com:8080",
+			"https://[::1]:8443/path",
+		} {
+			env := map[string]string{
+				"GITHUB_REF_TYPE":       "tag",
+				"GITHUB_REF_NAME":       "v1.2.3",
+				"QUICKRELAY_SERVER_URL": raw,
+				"GITHUB_SHA":            base["GITHUB_SHA"],
+			}
+			res := runWorkflowStep(t, script, env)
+			if res.exitCode != 0 {
+				t.Fatalf("tag release with legit QUICKRELAY_SERVER_URL (%q) failed (exit %d):\n%s", raw, res.exitCode, res.output)
+			}
+			if res.outputs["has_server_url"] != "true" || res.outputs["server_url"] != raw {
+				t.Fatalf("outputs for %q = %#v, want has_server_url=true and server_url=%q", raw, res.outputs, raw)
 			}
 		}
 	})
