@@ -313,6 +313,10 @@ sudo ss -ltnp | grep ':18080'         # 换成实际 --port；示例用 18080
   stderr 只在命令执行期间归当前命令，空闲期到达会被丢弃。
   后台任务建议用 `--fresh`（连接级 `agent connect --fresh` 或 JSON 请求
   `"fresh":true`）或把输出重定向到文件。
+- 持久 shell 与 `--fresh` 用的 shell：`$SHELL` 的程序名属于
+  sh/bash/dash/ksh/mksh/pdksh/lksh/zsh/posh/yash 时照用，否则（csh/tcsh、fish
+  等）回退 `/bin/sh` 并在 host 日志与窗口提示一次；哨兵协议依赖 POSIX shell 的
+  fd 9 重定向，非 POSIX shell 不支持。
 - 命令输出按批次回传，单行超过 16 KiB 的 stdout/stderr 按固定大小分块（不按换行
   累积），单个响应携带的 stdout 不超过约 32 KiB 批次加一个分块；agent 侧单条响应
   行超过 1 MiB 按协议违例报错并丢弃该行（正确 host 不会发出）。

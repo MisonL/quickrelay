@@ -296,6 +296,12 @@ func Serve(ctx context.Context, conn *Conn, opts Options) error {
 		ctx, cancel = context.WithDeadline(ctx, deadline)
 		defer cancel()
 	}
+	if notice := shellFallbackNotice(); notice != "" {
+		logger.Printf("host: %s", notice)
+		if conn.ui != nil {
+			conn.ui.ShowStatus(notice)
+		}
+	}
 	if conn.ui != nil {
 		if deadline.IsZero() {
 			conn.ui.ShowStatus("运维已接入，会话进行中。")

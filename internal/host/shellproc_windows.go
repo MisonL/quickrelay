@@ -10,6 +10,10 @@ import (
 	"strconv"
 )
 
+// shellFallbackNotice is a POSIX-shell concern; PowerShell has no fd 9
+// sentinel wrapper to fall back from.
+func shellFallbackNotice() string { return "" }
+
 // startPersistentShell runs one long-lived Administrator PowerShell. The
 // console output is switched to UTF-8 before any command runs, and
 // -NonInteractive keeps Windows PowerShell 5.1 from driving stdin through its

@@ -327,4 +327,9 @@
     - 未加路径哈希字段（与命令文本的 `text_sha256` 不同）：审计只保留前缀与截断标记，理由与边界见 README「审计记录」。
     - 测试：真实 SFTP 会话里拉取超长路径 → 该次传输失败、审计帧在 64 KiB 内、同会话后续传输仍可用；`beginKind` 直接投喂超限帧 → 返回 `errAuditRecordTooLarge`、门控不暂停、pending start 不残留。
 
+16. **POSIX shell 选择按白名单回退**（2026-12-19，R1 全量评审修复 F14）：
+    - 此前 `$SHELL` 原样使用（备案第 1 条的非交互长驻 shell）；csh/tcsh 等非 POSIX shell 对 `exec 9>&1`/`>&9` 的解析不同（csh 的 `>&` 是合并 stdout/stderr 到文件），哨兵永远不到达，第一条命令即挂起直到通道断开。
+    - 现在只看 `$SHELL` 的程序名（basename）是否在白名单（sh/bash/dash/ksh/mksh/pdksh/lksh/zsh/posh/yash），不在则回退 `/bin/sh`；回退会在 host 日志与 host 窗口各提示一次「忽略不支持的 SHELL=…，改用 /bin/sh」，不静默。`--fresh` 的 `-c` 一次性命令与持久 shell 用同一选择。
+    - 测试：`SHELL=/bin/csh` 时 `startPersistentShell` 启动的 shell 能完成命令并返回哨兵（修复前实测 3s 超时）；白名单表的逐项断言。
+
 本备案为冻结计划的正式组成部分，实现以备案后语义为准。

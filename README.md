@@ -103,7 +103,7 @@ Agent（`cmd/agent`）：`agent connect [--fresh] <远程链接>`（`--fresh` �
 - 配对码与远程链接均一次性；重放、过期、伪造都会被拒绝。控制台待接入列表不显示配对码，运维必须向用户索取其窗口上的码后再批准。未登录无法批准会话或查看下载清单；`/dl` 分享链接按设计公开，只提供清单内的文件名（隐藏文件不列出），并做白名单与穿越防护。
 - 退出登录只清当前浏览器的控制台 cookie；服务端不维护撤销列表，已泄露的签名 cookie 在 12 小时到期或 relay 重启前仍有效。共享浏览器用完后应关闭，发现泄露时重启 relay 使其全部失效。
 - host 只接受控制台批准的 Agent 公钥，SSH host key 是启动时生成的临时密钥；agent 只认 relay 在 `ready` 帧转发的 host 公钥。
-- 持久 shell（POSIX）执行命令时命令的 stdin 重定向到 `/dev/null`（exec 协议本身不带 stdin），wrapper 的哨兵行走独立 fd 9（原始 stdout 的副本），由 host 校验会话 marker 后从输出中剥离，不会出现在返回给 agent 的 stdout/stderr 里。marker 不是针对已授权运维的安全边界——运维本来就能执行任意命令；同一 shell 进程内的命令仍可能通过 shell 自己保留的原 stdin fd（如 bash/zsh/sh 的 `/dev/fd/10`）读到 marker，伪造哨兵行提前结束命令或伪造退出码。该机制只避免命令无意读走后续 wrapper 行，不防主动伪造。
+- 持久 shell（POSIX）使用 `$SHELL`，但只接受能跑哨兵 wrapper 的 POSIX shell（sh/bash/dash/ksh/mksh/pdksh/lksh/zsh/posh/yash）；`$SHELL` 指向 csh/tcsh、fish 等其他 shell 时回退 `/bin/sh`，并在 host 日志与窗口提示一次。持久 shell 执行命令时命令的 stdin 重定向到 `/dev/null`（exec 协议本身不带 stdin），wrapper 的哨兵行走独立 fd 9（原始 stdout 的副本），由 host 校验会话 marker 后从输出中剥离，不会出现在返回给 agent 的 stdout/stderr 里。marker 不是针对已授权运维的安全边界——运维本来就能执行任意命令；同一 shell 进程内的命令仍可能通过 shell 自己保留的原 stdin fd（如 bash/zsh/sh 的 `/dev/fd/10`）读到 marker，伪造哨兵行提前结束命令或伪造退出码。该机制只避免命令无意读走后续 wrapper 行，不防主动伪造。
 - 控制面（配对码、机器名、审计文本、公钥）对边缘/服务端可见，数据面加密只在正常转发时成立；完整边界见 [`docs/threat-model.md`](docs/threat-model.md)。
 - 发布二进制不做代码签名，release 工作流预留可选签名步骤槽位；无签名前提下的误报对策见 `docs/2026-12-15-remote-ops-tunnel-design.md`。
 - 秘密扫描告警的复核记录见 [`docs/secret-scan.md`](docs/secret-scan.md)。
