@@ -313,6 +313,9 @@ sudo ss -ltnp | grep ':18080'         # 换成实际 --port；示例用 18080
   stderr 只在命令执行期间归当前命令，空闲期到达会被丢弃。
   后台任务建议用 `--fresh`（连接级 `agent connect --fresh` 或 JSON 请求
   `"fresh":true`）或把输出重定向到文件。
+- 命令输出按批次回传，单行超过 16 KiB 的 stdout/stderr 按固定大小分块（不按换行
+  累积），单个响应携带的 stdout 不超过约 32 KiB 批次加一个分块；agent 侧单条响应
+  行超过 1 MiB 按协议违例报错并丢弃该行（正确 host 不会发出）。
 - Windows 持久 PowerShell 中命令以 `exit N` 结束时，会结束整个 PowerShell 进程；
   host 以该进程的退出码（即 N）作为这条命令的退出码，后续命令在新的 PowerShell
   进程里执行（之前进程中的变量、函数与当前目录不保留），与改前的 `-Command -`

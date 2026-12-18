@@ -28,7 +28,7 @@ go build -o host ./cmd/host && ./host --server http://localhost:8080
 go build -o agent ./cmd/agent && ./agent connect 'http://localhost:8080/#token=<令牌>'
 ```
 
-批准后 Agent 进入 REPL：`exec <命令>`、`push <本地> <远程>`、`pull <远程> <本地>`、`quit`。一次性进程用连接级 `agent connect ... --fresh`，或在 JSON 请求里写 `{"op":"exec","fresh":true,"cmd":"..."}`；裸行糖不支持 `--fresh`。远程链接一次性有效，会话默认 30 分钟后自动拆除；任一端断线立即拆除，没有重连窗口。
+批准后 Agent 进入 REPL：`exec <命令>`、`push <本地> <远程>`、`pull <远程> <本地>`、`quit`。一次性进程用连接级 `agent connect ... --fresh`，或在 JSON 请求里写 `{"op":"exec","fresh":true,"cmd":"..."}`；裸行糖不支持 `--fresh`。远程链接一次性有效，会话默认 30 分钟后自动拆除；任一端断线立即拆除，没有重连窗口。命令输出（stdout/stderr）以 JSON 行分批回传，单行超过 16 KiB 的输出按固定大小分块发送，不按换行累积缓冲，字节内容与顺序保持不变；agent 拒收超过 1 MiB 的单条响应行。
 
 Docker 自托管要提供下载页时，把 `build.sh` 生成的 `dist/` 挂到容器的 `/srv/downloads`：容器内 `QUICKRELAY_DOWNLOADS_DIR` 固定为 `/srv/downloads`，宿主机目录由 `QUICKRELAY_HOST_DOWNLOADS_DIR` 指定，`deploy/docker-compose.yml` 默认取仓库根目录的 `../dist`。
 

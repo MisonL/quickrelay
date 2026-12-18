@@ -59,12 +59,20 @@ type persistentShell struct {
 const (
 	hostOutputBatchBytes    = 32 << 10
 	hostOutputFlushInterval = 5 * time.Millisecond
+	// hostOutputChunkBytes bounds the pump independent of newlines: a line
+	// longer than this is emitted in chunks, so a command that prints megabytes
+	// without a newline cannot grow host memory with the size of its output.
+	hostOutputChunkBytes = 16 << 10
 )
 
 // outputLine is one read from an output pipe, or the terminal read error.
+// line marks data as one whole '\n'-terminated line that starts at a line
+// boundary; only such an item can be the host sentinel. Chunks of an
+// over-long line arrive with line false.
 type outputLine struct {
 	data []byte
 	err  error
+	line bool
 }
 
 // linePump reads one pipe into a channel so the consumer can select on a
@@ -72,13 +80,19 @@ type outputLine struct {
 // is torn down; the channel is always closed so an err-only stream ends the
 // consumer's range as well.
 //
-// The handoff is unbuffered on purpose. A buffered queue of whole lines
-// multiplies the memory a stalled consumer can pin: with a depth of N, one
-// huge line costs N times its size (64 MiB of buffered text for a 1 MiB line,
-// gigabytes for a pathologically long one). Handing over one line at a time
-// bounds the pump to the single line it is trying to deliver — the minimum
-// that preserves line semantics — and the stalled reader backpressures the
-// shell process instead of growing host memory.
+// The handoff is unbuffered on purpose. A buffered queue multiplies the memory
+// a stalled consumer can pin: with a depth of N, every item costs N times its
+// size. Handing over one item at a time, and capping every item at
+// hostOutputChunkBytes regardless of where newlines fall, bounds the pump to a
+// couple of chunks (the one it is trying to deliver and the one it is
+// assembling) and lets the stalled reader backpressure the shell process
+// instead of growing host memory.
+//
+// Line semantics are kept for short lines: a complete line up to the chunk
+// size is delivered as one item with line set, which is what the sentinel
+// check needs. A longer line is cut into line=false chunks; the newline that
+// ends it closes the last chunk at a line boundary and the next line is whole
+// again.
 type linePump struct {
 	ch   chan outputLine
 	stop chan struct{}
@@ -89,16 +103,90 @@ func startLinePump(r *bufio.Reader) *linePump {
 	p := &linePump{ch: make(chan outputLine), stop: make(chan struct{})}
 	go func() {
 		defer close(p.ch)
+		tmp := make([]byte, hostOutputChunkBytes)
+		var pending []byte
+		atLineStart := true
+		emit := func(data []byte, line bool) bool {
+			select {
+			case p.ch <- outputLine{data: data, line: line}:
+				return true
+			case <-p.stop:
+				return false
+			}
+		}
+		// drain emits every complete item pending holds; the remainder (a
+		// partial line shorter than a chunk) waits for the next read. A cut is
+		// only ever made where no newline falls inside it, so a line that fits
+		// in one item is never split across two.
+		drain := func() bool {
+			for len(pending) > 0 {
+				i := bytes.IndexByte(pending, '\n')
+				if atLineStart {
+					switch {
+					case i >= 0 && i+1 <= hostOutputChunkBytes:
+						// a whole line that fits: the only shape the sentinel
+						// check sees
+						chunk := pending[:i+1]
+						rest := append([]byte(nil), pending[i+1:]...)
+						if !emit(chunk, true) {
+							return false
+						}
+						pending = rest
+					case i >= 0 || len(pending) >= hostOutputChunkBytes:
+						// the line is longer than a chunk: cut a piece that is
+						// known to hold no newline (the first one, if any, lies
+						// beyond the cut), so the rest starts mid-line
+						chunk := pending[:hostOutputChunkBytes]
+						rest := append([]byte(nil), pending[hostOutputChunkBytes:]...)
+						if !emit(chunk, false) {
+							return false
+						}
+						pending = rest
+						atLineStart = false
+					default:
+						return true // short partial line: wait for its newline
+					}
+					continue
+				}
+				// Mid a line longer than a chunk: pieces end where a newline
+				// closes the line, otherwise at the chunk boundary.
+				switch {
+				case i >= 0 && i+1 <= hostOutputChunkBytes:
+					chunk := pending[:i+1]
+					rest := append([]byte(nil), pending[i+1:]...)
+					if !emit(chunk, false) {
+						return false
+					}
+					pending = rest
+					atLineStart = true
+				case len(pending) >= hostOutputChunkBytes:
+					chunk := pending[:hostOutputChunkBytes]
+					rest := append([]byte(nil), pending[hostOutputChunkBytes:]...)
+					if !emit(chunk, false) {
+						return false
+					}
+					pending = rest
+				default:
+					return true // short tail of a long line: wait for more
+				}
+			}
+			return true
+		}
 		for {
-			line, err := r.ReadBytes('\n')
-			if len(line) > 0 {
-				select {
-				case p.ch <- outputLine{data: line}:
-				case <-p.stop:
+			n, err := r.Read(tmp)
+			if n > 0 {
+				pending = append(pending, tmp[:n]...)
+				if !drain() {
 					return
 				}
 			}
 			if err != nil {
+				if len(pending) > 0 {
+					if !emit(pending, atLineStart) {
+						return
+					}
+					pending = nil
+				}
 				select {
 				case p.ch <- outputLine{err: err}:
 				case <-p.stop:
@@ -749,10 +837,13 @@ func (s *sshService) pumpStderr(enc *jsonLineWriter, lines *linePump, currentID 
 				// The host-owned sentinel must never reach the agent. It
 				// normally travels on fd 9 (a duplicate of the original
 				// stdout), so this only catches a shell that routed it to
-				// stderr anyway.
-				if _, _, sentinel := parseSentinelLine(string(res.data), s.uuid); sentinel {
-					// Drop the marker line instead of forwarding it.
-				} else {
+				// stderr anyway. Chunks of an over-long line are not a line, so
+				// they are forwarded as they are.
+				sentinel := res.line
+				if sentinel {
+					_, _, sentinel = parseSentinelLine(string(res.data), s.uuid)
+				}
+				if !sentinel {
 					buf.Write(res.data)
 					if buf.Len() >= hostOutputBatchBytes {
 						flush()
@@ -815,13 +906,15 @@ func (s *sshService) runPersistent(req shellRequest, sh *persistentShell, enc *j
 				return code, false, false
 			}
 			if len(res.data) > 0 {
-				if seq, code, sentinel := parseSentinelLine(string(res.data), s.uuid); sentinel && seq == req.ID {
-					// Drop the wrapper's framing newline (heldNewline) and flush
-					// the command output as-is.
-					heldNewline = false
-					flush()
-					_ = enc.encode(shellResponse{ID: req.ID, Done: true, Exit: code})
-					return code, true, false
+				if res.line {
+					if seq, code, sentinel := parseSentinelLine(string(res.data), s.uuid); sentinel && seq == req.ID {
+						// Drop the wrapper's framing newline (heldNewline) and flush
+						// the command output as-is.
+						heldNewline = false
+						flush()
+						_ = enc.encode(shellResponse{ID: req.ID, Done: true, Exit: code})
+						return code, true, false
+					}
 				}
 				writeData(res.data)
 				if out.Len() >= hostOutputBatchBytes {

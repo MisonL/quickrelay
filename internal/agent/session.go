@@ -51,6 +51,39 @@ var ErrInterrupted = errors.New("agent: 当前命令已中断")
 // maps it to exit 0 after the best-effort bye.
 var ErrTerminated = errors.New("agent: 已终止")
 
+// maxShellResponseBytes bounds one host response line on the agent side. A
+// correct host batches output at 32 KiB, so even worst-case JSON escaping of a
+// response stays far below this; a host that sends one longer line is not
+// speaking the protocol and the agent refuses to buffer it without bound.
+const maxShellResponseBytes = 1 << 20
+
+// errShellResponseTooLong reports a host response line over
+// maxShellResponseBytes.
+var errShellResponseTooLong = errors.New("agent: 响应行超过上限")
+
+// readLineBounded reads one '\n'-terminated line from r, keeping at most max
+// bytes: an over-long line is drained to its newline (so the stream stays in
+// sync) and reported as errShellResponseTooLong instead of being buffered
+// whole. A partial line on read failure is returned with the error, the way
+// ReadBytes does.
+func readLineBounded(r *bufio.Reader, max int) ([]byte, error) {
+	var line []byte
+	for {
+		frag, err := r.ReadSlice('\n')
+		line = append(line, frag...)
+		if len(line) > max {
+			for err == bufio.ErrBufferFull {
+				_, err = r.ReadSlice('\n')
+			}
+			return nil, errShellResponseTooLong
+		}
+		if err == bufio.ErrBufferFull {
+			continue
+		}
+		return line, err
+	}
+}
+
 // TokenError reports a remote link the relay refused, carrying the relay's
 // wire reason (token-used, token-expired, token-invalid, ...). It matches
 // ErrTokenRejected so existing error handling keeps working.
@@ -468,7 +501,7 @@ func (s *Session) execWithID(id uint64, command string, fresh bool, out io.Write
 		return -1, fmt.Errorf("agent: write command: %w", err)
 	}
 	for {
-		line, err := reader.ReadBytes('\n')
+		line, err := readLineBounded(reader, maxShellResponseBytes)
 		if len(line) > 0 {
 			if _, werr := out.Write(line); werr != nil {
 				return -1, werr
@@ -495,6 +528,9 @@ func (s *Session) execWithID(id uint64, command string, fresh bool, out io.Write
 			}
 			if s.takeInterrupted() {
 				return -1, ErrInterrupted
+			}
+			if errors.Is(err, errShellResponseTooLong) {
+				return -1, err
 			}
 			return -1, fmt.Errorf("agent: read command output: %w", err)
 		}
