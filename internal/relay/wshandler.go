@@ -36,6 +36,11 @@ type AuditWriter interface {
 // HandlerConfig tunes handshake timeouts, audit delivery and auth failure
 // limits. Zero values select the documented defaults.
 type HandlerConfig struct {
+	// Audit is the durable audit sink. Production always injects one
+	// (cmd/server wires the console AuditLog); a handler without one refuses
+	// every audit frame (cmd-error audit-unavailable) instead of
+	// acknowledging a record that was never persisted, so an unaudited
+	// command or file operation cannot run.
 	Audit             AuditSink
 	Now               func() time.Time
 	HandshakeTimeout  time.Duration
@@ -857,12 +862,17 @@ const (
 	auditResult
 )
 
+// errNoAuditSink reports an audit frame that reached a handler without an
+// audit sink. The record is refused (the host pauses on the cmd-error)
+// instead of being acknowledged as if it had been persisted.
+var errNoAuditSink = errors.New("relay: no audit sink configured")
+
 // persistAudit writes one record through the configured sink. It has no
 // internal locking; callers hold auditMu when ordering against finishSession
 // matters.
 func (h *Handler) persistAudit(phase auditPhase, kind, sessionID string, raw json.RawMessage) error {
 	if h.cfg.Audit == nil {
-		return nil
+		return errNoAuditSink
 	}
 	switch {
 	case kind == auditKindFile && phase == auditStart:

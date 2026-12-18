@@ -657,6 +657,40 @@ func TestAuditWriteFailureWithholdsAck(t *testing.T) {
 	}
 }
 
+// TestNilAuditSinkRefusesFrames pins the fail-closed contract for a handler
+// built without an audit sink: an audit start frame gets a cmd-error
+// (audit-unavailable) and no ack, so an unaudited command cannot run, instead
+// of the record being acknowledged without being persisted.
+func TestNilAuditSinkRefusesFrames(t *testing.T) {
+	st := NewStore(Config{
+		SessionTTL:    time.Minute,
+		TokenTTL:      time.Minute,
+		ExternalURL:   "https://relay.example.test",
+		RegisterBurst: 100,
+	})
+	defer st.Stop()
+	_, mux := newHandler(st, HandlerConfig{})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	rig := &testRig{store: st, srv: srv}
+	host, reg := rig.registerHost(t, wsHostPubkey)
+	defer host.close()
+	token := rig.approve(t, reg)
+	agent, _ := rig.connectAgent(t, token)
+	defer agent.close()
+	_ = readFrame(t, host)
+
+	writeJSON(t, host.fc, proto.FrameCmd, auditPayload{Phase: "start", ID: 5, Text: "echo hi"})
+	f := readFrame(t, host)
+	if f.Type != proto.FrameCmdError {
+		t.Fatalf("nil audit sink start got %q, want cmd-error (no ack without persistence)", f.Type)
+	}
+	var cmdErr map[string]string
+	if err := json.Unmarshal(f.JSON, &cmdErr); err != nil || cmdErr["reason"] != "audit-unavailable" {
+		t.Fatalf("cmd-error payload = %+v (err %v), want reason audit-unavailable", cmdErr, err)
+	}
+}
+
 func TestAuditResultFailureWithholdsAck(t *testing.T) {
 	rig := newTestRig(t)
 	rig.audit.setFailResult(true)
