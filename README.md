@@ -69,7 +69,7 @@ flowchart LR
 | flag | 环境变量 | 默认 | 说明 |
 | --- | --- | --- | --- |
 | `--port` | `PORT` | 8080 | 明文 HTTP/WS 监听端口。`PORT` 非数字或不在 1–65535 时启动失败，不再静默回落到 8080；显式 `--port` 优先（此时不解析 `PORT`），同样校验范围。监听失败（端口被占用、特权端口无权限）以退出码 1 结束，systemd 等监督器能识别为启动失败 |
-| `--external-url` | `QUICKRELAY_EXTERNAL_URL` | 必填 | 对外基地址，用于生成远程链接；`https://` 时控制台 cookie 带 Secure，`http://` 仅建议内网使用 |
+| `--external-url` | `QUICKRELAY_EXTERNAL_URL` | 必填 | 对外基地址，用于生成远程链接；校验与 host/发布门禁同走 `internal/serverurl`（拒绝 userinfo、越界端口、空白/控制/格式字符、非 ASCII 主机名与坏百分号转义，允许带 fragment），不合规启动失败；`https://` 时控制台 cookie 带 Secure，`http://` 仅建议内网使用 |
 | — | `ADMIN_PASSWORD` | 必填 | 控制台管理员口令（argon2id 校验）。只从环境变量读取，没有同名 flag，避免口令出现在 `ps` 的命令行里 |
 | `--downloads-dir` | `QUICKRELAY_DOWNLOADS_DIR` | 空 | 客户端二进制目录，提供下载页与 SHA-256 |
 | `--data-dir` | `QUICKRELAY_DATA_DIR` | `data` | 审计 JSON Lines 落盘目录。不存在时以 0700 创建；已存在时启动收紧到 0700，只改目录本身，不递归改里面的文件 |

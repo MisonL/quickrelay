@@ -12,7 +12,6 @@ import (
 	"log"
 	"net"
 	"net/http"
-	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -23,6 +22,7 @@ import (
 
 	"github.com/MisonL/quickrelay/internal/console"
 	"github.com/MisonL/quickrelay/internal/relay"
+	"github.com/MisonL/quickrelay/internal/serverurl"
 )
 
 // Documented defaults for the three TTLs. They are flags only (no QUICKRELAY_*
@@ -558,22 +558,17 @@ func startupLogger(trustedHeader string, out io.Writer) *log.Logger {
 // validateExternalURL rejects a base URL the server cannot use: the scheme
 // must be http or https because it decides the console cookie's Secure
 // attribute, and a host is required because every remote link is built from
-// this base. Failing at startup beats silently weakening cookies or handing
-// out links that cannot work.
+// this base. It runs the same parser as the host and the release gate
+// (internal/serverurl), so an external base URL that passes startup is also a
+// value a host could dial: no userinfo, no out-of-range port, no whitespace
+// or control/format characters, no bad percent escapes, ASCII host. Failing
+// at startup beats silently weakening cookies or handing out links that
+// cannot work. The shared parser allows a fragment; a base URL with one is
+// odd but cannot weaken the cookie or the link builder (linkFor appends the
+// token fragment after the base).
 func validateExternalURL(raw string) error {
-	u, err := url.Parse(raw)
-	if err != nil {
-		return fmt.Errorf("malformed URL: %w", err)
-	}
-	switch strings.ToLower(u.Scheme) {
-	case "http", "https":
-	default:
-		return fmt.Errorf("scheme %q must be http or https", u.Scheme)
-	}
-	if u.Host == "" {
-		return fmt.Errorf("missing host")
-	}
-	return nil
+	_, err := serverurl.Parse(raw, "http", "https")
+	return err
 }
 
 func fatal(msg string) {

@@ -61,6 +61,9 @@ func TestValidateExternalURL(t *testing.T) {
 		"https://relay.example.com",
 		"HTTPS://relay.example.com",
 		"http://192.0.2.10:8080",
+		"https://relay.example.com:8443/base?x=1",
+		"https://[::1]:8443/path",
+		"https://relay.example.com/#fragment", // the shared parser allows a fragment
 	}
 	for _, raw := range valid {
 		if err := validateExternalURL(raw); err != nil {
@@ -75,10 +78,27 @@ func TestValidateExternalURL(t *testing.T) {
 		"https:/relay.example.com",
 		"https://",
 		"://relay.example.com",
+		// The shared parser's rules now apply to the base URL too: a value
+		// with userinfo, an out-of-range port, whitespace/control characters,
+		// a non-ASCII host or a bad escape would be concatenated into every
+		// remote link by linkFor.
+		"https://user:pass@relay.example.com",
+		"https://u@relay.example.com",
+		"https://relay.example.com:0",
+		"https://relay.example.com:65536",
+		"https://relay.example.com/a b",
+		"https://relay.example.com/\x01",
+		"https://例え.jp",
+		`https://relay.example.com\bad`,
+		"https://relay.example.com/%zz",
 	}
 	for _, raw := range invalid {
-		if err := validateExternalURL(raw); err == nil {
+		err := validateExternalURL(raw)
+		if err == nil {
 			t.Fatalf("validateExternalURL(%q) accepted an unusable base URL", raw)
+		}
+		if strings.Contains(err.Error(), "user:pass") {
+			t.Fatalf("validateExternalURL(%q) error echoes credentials: %v", raw, err)
 		}
 	}
 }
