@@ -234,3 +234,77 @@ func BenchmarkPasswordVerify(b *testing.B) {
 		}
 	}
 }
+
+// TestSourceLockoutEscalatesAcrossRounds pins the per-source backoff: after a
+// lockout elapses the source gets a fresh attempt window, but the failure
+// history is kept, so a source that keeps failing is locked longer each round
+// (doubling up to BackoffMax) instead of dropping back to the base delay.
+func TestSourceLockoutEscalatesAcrossRounds(t *testing.T) {
+	now := time.Unix(1700000000, 0)
+	g := newLoginGuard(AuthConfig{
+		MaxSourceFailures: 3,
+		MaxGlobalFailures: 100000,
+		BackoffBase:       time.Second,
+		BackoffMax:        8 * time.Second,
+		Now:               func() time.Time { return now },
+	})
+	const key = "192.0.2.10"
+
+	sourceUntil := func() time.Time {
+		g.mu.Lock()
+		defer g.mu.Unlock()
+		return g.source[key].until
+	}
+
+	rounds := []time.Duration{time.Second, 2 * time.Second, 4 * time.Second, 8 * time.Second, 8 * time.Second}
+	for round, wantLock := range rounds {
+		// Every round starts with the full attempt budget again.
+		for attempt := 0; attempt < 3; attempt++ {
+			if !g.allowed(key) {
+				t.Fatalf("round %d attempt %d: source locked before the budget ran out", round+1, attempt+1)
+			}
+			g.failure(key)
+		}
+		if g.allowed(key) {
+			t.Fatalf("round %d: source accepted a login after a full failure budget", round+1)
+		}
+		until := sourceUntil()
+		if got := until.Sub(now); got != wantLock {
+			t.Fatalf("round %d lockout = %s, want %s", round+1, got, wantLock)
+		}
+		// Still locked one tick before the lockout ends.
+		now = until.Add(-time.Millisecond)
+		if g.allowed(key) {
+			t.Fatalf("round %d: source unlocked before its lockout ended", round+1)
+		}
+		now = until
+	}
+}
+
+// TestSourceBudgetDoesNotLeakIntoNextRound checks the other half of the window
+// reset: a single failure after a lockout expires must not lock the source
+// again on its own.
+func TestSourceBudgetDoesNotLeakIntoNextRound(t *testing.T) {
+	now := time.Unix(1700000000, 0)
+	g := newLoginGuard(AuthConfig{
+		MaxSourceFailures: 2,
+		MaxGlobalFailures: 100000,
+		BackoffBase:       time.Second,
+		BackoffMax:        8 * time.Second,
+		Now:               func() time.Time { return now },
+	})
+	const key = "192.0.2.20"
+	g.failure(key)
+	g.failure(key)
+	g.mu.Lock()
+	until := g.source[key].until
+	g.mu.Unlock()
+	now = until
+	if !g.allowed(key) {
+		t.Fatal("source still locked at the end of its lockout")
+	}
+	g.failure(key)
+	if !g.allowed(key) {
+		t.Fatal("one failure after the window reset locked the source again")
+	}
+}
