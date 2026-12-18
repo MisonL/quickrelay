@@ -10,9 +10,12 @@
 # --deploytag is appended to every artifact name so a deployment can pin the
 # exact build it ships.
 #
-# OUT overrides the output directory (default dist). It is resolved before any
-# deletion and must stay inside the repository: an empty value, /, $HOME, the
-# repo root, .git or any path outside the tree is refused.
+# OUT overrides the output directory (default dist). It is resolved and
+# validated before any deletion: an empty value, /, $HOME, the repo root, .git
+# or any path outside the tree is refused, and an existing in-repo directory is
+# only accepted when its name is a dedicated artifact directory (dist*, out*,
+# artifacts*, release*) that holds no files tracked by git. A path that does
+# not exist yet is created fresh and needs no name check.
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -29,7 +32,7 @@ while [ $# -gt 0 ]; do
     --deploytag) DEPLOYTAG="${2:-}"; shift 2 ;;
     --version) VERSION="${2:-}"; shift 2 ;;
     -h|--help)
-      sed -n '2,15p' "$0"
+      sed -n '2,18p' "$0"
       exit 0
       ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
@@ -71,6 +74,25 @@ case "$OUT_ABS" in
   *) refuse_out "resolves outside the repository (${OUT_ABS}); OUT must stay inside ${REPO_ROOT}" ;;
 esac
 OUT="$OUT_ABS"
+
+# An OUT that already exists is deleted by the rm -rf below, so an existing
+# directory must be a dedicated artifact directory: a dist*/out*/artifacts*/
+# release* name that holds no files tracked by git. Otherwise OUT=cmd or
+# OUT=internal would wipe real source trees inside the repository. A path that
+# does not exist yet is created fresh and needs no name check.
+if [ -e "$OUT" ]; then
+  case "${OUT##*/}" in
+    dist | dist-* | out | out-* | artifacts | artifacts-* | release | release-*) ;;
+    *)
+      refuse_out "${OUT} already exists but is not a dedicated artifact directory (dist*, out*, artifacts*, release*); OUT may not name a source tree"
+      ;;
+  esac
+  if command -v git >/dev/null 2>&1 && git rev-parse --git-dir >/dev/null 2>&1; then
+    if [ -n "$(git ls-files -- "$OUT")" ]; then
+      refuse_out "${OUT} contains files tracked by git; refusing to delete checked-in content"
+    fi
+  fi
+fi
 
 if [ -z "$SERVER_URL" ]; then
   echo "warning: no --server-url baked; the host binary will refuse to start" >&2

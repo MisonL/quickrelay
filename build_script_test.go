@@ -253,3 +253,87 @@ func TestBuildScriptRejectsUnsafeOut(t *testing.T) {
 		}
 	})
 }
+
+// TestBuildScriptRefusesExistingNonArtifactOut pins the second half of the OUT
+// guard: an OUT that resolves inside the repository is still deleted with
+// rm -rf, so an existing directory that is not a dedicated artifact directory
+// (OUT=cmd, OUT=build, OUT=internal, or any other tracked/checked-in tree)
+// must be refused before the deletion. A dist-style name may be wiped, and so
+// may a path that does not exist yet; a dist-style name that git reports as
+// tracked is refused as well.
+func TestBuildScriptRefusesExistingNonArtifactOut(t *testing.T) {
+	t.Run("source subdirectory", func(t *testing.T) {
+		// The sandbox only ships build/; cmd/ and internal/ are created here so
+		// each case deletes a directory that really exists in the tree.
+		for _, dir := range []string{"cmd", "build", "internal"} {
+			sb := newBuildScriptSandbox(t)
+			marker := sb.placeMarker(filepath.Join(sb.repo, dir))
+			combined, code := sb.run("OUT=" + dir)
+			if code == 0 || !strings.Contains(combined, "refusing OUT") {
+				t.Fatalf("OUT=%s was not refused (exit %d):\n%s", dir, code, combined)
+			}
+			if _, err := os.Stat(marker); err != nil {
+				t.Fatalf("OUT=%s deleted %s despite the refusal: %v", dir, marker, err)
+			}
+		}
+	})
+
+	t.Run("tracked directory under an artifact name", func(t *testing.T) {
+		sb := newBuildScriptSandbox(t)
+		// Stub git so the tracked-file probe reports dist/SHA256SUMS as
+		// checked-in, which an artifact-name allowlist alone would let through.
+		sb.writeStub("git", "#!/bin/sh\n"+
+			"case \"$1\" in\n"+
+			"  rev-parse) exit 0 ;;\n"+
+			"  ls-files) printf '%s\\n' \"$QSTUB_TRACKED\" ;;\n"+
+			"esac\n")
+		if err := os.MkdirAll(filepath.Join(sb.repo, "dist"), 0o755); err != nil {
+			t.Fatalf("mkdir dist: %v", err)
+		}
+		combined, code := sb.run("OUT=dist", "QSTUB_TRACKED=dist/checked-in.txt")
+		if code == 0 || !strings.Contains(combined, "refusing OUT") {
+			t.Fatalf("tracked OUT=dist was not refused (exit %d):\n%s", code, combined)
+		}
+		if _, err := os.Stat(filepath.Join(sb.repo, "dist")); err != nil {
+			t.Fatalf("tracked OUT=dist was deleted: %v", err)
+		}
+	})
+
+	t.Run("existing untracked non-artifact name", func(t *testing.T) {
+		sb := newBuildScriptSandbox(t)
+		marker := sb.placeMarker(filepath.Join(sb.repo, "scratch"))
+		combined, code := sb.run("OUT=scratch")
+		if code == 0 || !strings.Contains(combined, "refusing OUT") {
+			t.Fatalf("existing non-artifact OUT=scratch was not refused (exit %d):\n%s", code, combined)
+		}
+		if _, err := os.Stat(marker); err != nil {
+			t.Fatalf("OUT=scratch deleted an existing directory: %v", err)
+		}
+	})
+
+	t.Run("artifact names still work", func(t *testing.T) {
+		for _, out := range []string{"dist", "dist-v1.2.3", "out"} {
+			sb := newBuildScriptSandbox(t)
+			if out == "dist" {
+				// An existing dist holds stale artifacts and must still be
+				// replaced by this run.
+				marker := sb.placeMarker(filepath.Join(sb.repo, "dist"))
+				combined, code := sb.run("OUT=" + out)
+				if code != 43 {
+					t.Fatalf("OUT=%s: exit %d, want the stub build (43)\n%s", out, code, combined)
+				}
+				if _, err := os.Stat(marker); !os.IsNotExist(err) {
+					t.Fatalf("OUT=%s kept stale artifacts: %s", out, marker)
+				}
+				continue
+			}
+			combined, code := sb.run("OUT=" + out)
+			if strings.Contains(combined, "refusing OUT") {
+				t.Fatalf("artifact-name OUT=%s was refused\n%s", out, combined)
+			}
+			if code != 43 {
+				t.Fatalf("OUT=%s: exit %d, want the stub build (43)\n%s", out, code, combined)
+			}
+		}
+	})
+}
