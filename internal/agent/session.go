@@ -111,19 +111,20 @@ type Session struct {
 	streams *proto.Dispatch
 	stream  net.Conn
 	client  *ssh.Client
-	sftp    *sftp.Client
 
 	// Fresh makes every exec use a one-shot process instead of the
 	// persistent shell.
 	Fresh bool
 
-	mu      sync.Mutex
-	seq     uint64
-	usedIDs map[uint64]struct{}
-	sessErr error
-	stop    sync.Once
-	ended   chan struct{}
-	endOnce sync.Once
+	mu       sync.Mutex
+	seq      uint64
+	usedIDs  map[uint64]struct{}
+	sessErr  error
+	stop     sync.Once
+	ended    chan struct{}
+	endOnce  sync.Once
+	runEnded chan struct{}
+	runOnce  sync.Once
 
 	// shellMu guards the current shell channel. Closing it is how an interrupt
 	// unblocks an in-flight command, and the next exec re-opens it.
@@ -133,6 +134,15 @@ type Session struct {
 	reader      *bufio.Reader
 	executing   bool
 	interrupted bool
+
+	// sftpMu guards the SFTP subsystem used by push/pull. Closing the
+	// subsystem's SSH session is how an interrupt unblocks an in-flight
+	// transfer, and the next transfer re-opens it.
+	sftpMu              sync.Mutex
+	sftp                *sftp.Client
+	sftpSess            *ssh.Session
+	transferring        bool
+	transferInterrupted bool
 
 	terminated atomic.Bool
 	closing    atomic.Bool
@@ -288,51 +298,56 @@ func Connect(ctx context.Context, remoteURL string) (*Session, error) {
 	}
 	client := ssh.NewClient(sshConn, chans, reqs)
 
-	sftpClient, err := sftp.NewClient(client)
+	sftpClient, sftpSess, err := openSFTP(client)
 	if err != nil {
 		client.Close()
-		return nil, fmt.Errorf("agent: start sftp subsystem: %w", err)
+		return nil, err
+	}
+	closeSFTP := func() {
+		sftpSess.Close()
+		sftpClient.Close()
 	}
 
 	shell, err := client.NewSession()
 	if err != nil {
-		sftpClient.Close()
+		closeSFTP()
 		client.Close()
 		return nil, fmt.Errorf("agent: open shell session: %w", err)
 	}
 	stdin, err := shell.StdinPipe()
 	if err != nil {
 		shell.Close()
-		sftpClient.Close()
+		closeSFTP()
 		client.Close()
 		return nil, fmt.Errorf("agent: shell stdin: %w", err)
 	}
 	stdoutPipe, err := shell.StdoutPipe()
 	if err != nil {
 		shell.Close()
-		sftpClient.Close()
+		closeSFTP()
 		client.Close()
 		return nil, fmt.Errorf("agent: shell stdout: %w", err)
 	}
 	if err := shell.Shell(); err != nil {
 		shell.Close()
-		sftpClient.Close()
+		closeSFTP()
 		client.Close()
 		return nil, fmt.Errorf("agent: request shell: %w", err)
 	}
 
 	owned = true
 	s := &Session{
-		fc:      fc,
-		streams: dispatch,
-		stream:  stream,
-		client:  client,
-		sftp:    sftpClient,
-		shell:   shell,
-		in:      stdin,
-		reader:  bufio.NewReader(stdoutPipe),
-		usedIDs: make(map[uint64]struct{}),
-		ended:   make(chan struct{}),
+		fc:       fc,
+		streams:  dispatch,
+		stream:   stream,
+		client:   client,
+		sftp:     sftpClient,
+		sftpSess: sftpSess,
+		shell:    shell,
+		in:       stdin,
+		reader:   bufio.NewReader(stdoutPipe),
+		usedIDs:  make(map[uint64]struct{}),
+		ended:    make(chan struct{}),
 	}
 	// The control consumer drains heartbeat pings (P2-9) and turns a relay
 	// FrameClose into a session end (P2-8), even while the REPL is blocked on
@@ -533,15 +548,55 @@ func (s *Session) openShellLocked() error {
 	return nil
 }
 
-// Interrupt aborts the in-flight command, if any, and keeps the session open.
-// Ctrl-C in a terminal lands here. With no command running it does nothing, so
-// an idle session keeps its shell (and its current directory).
+// openSFTP starts one SFTP subsystem on the SSH connection and returns its
+// client together with the session that carries it. The session is kept because
+// closing it is what unblocks an in-flight request: pkg/sftp's Client.Close only
+// closes the subsystem's stdin and then waits for the server, and a host wedged
+// inside a file operation never answers.
+func openSFTP(client *ssh.Client) (*sftp.Client, *ssh.Session, error) {
+	sess, err := client.NewSession()
+	if err != nil {
+		return nil, nil, fmt.Errorf("agent: start sftp subsystem: %w", err)
+	}
+	stdin, err := sess.StdinPipe()
+	if err != nil {
+		sess.Close()
+		return nil, nil, fmt.Errorf("agent: sftp subsystem stdin: %w", err)
+	}
+	stdoutPipe, err := sess.StdoutPipe()
+	if err != nil {
+		sess.Close()
+		return nil, nil, fmt.Errorf("agent: sftp subsystem stdout: %w", err)
+	}
+	if err := sess.RequestSubsystem("sftp"); err != nil {
+		sess.Close()
+		return nil, nil, fmt.Errorf("agent: start sftp subsystem: %w", err)
+	}
+	cl, err := sftp.NewClientPipe(stdoutPipe, stdin)
+	if err != nil {
+		sess.Close()
+		return nil, nil, fmt.Errorf("agent: start sftp subsystem: %w", err)
+	}
+	return cl, sess, nil
+}
+
+// Interrupt aborts the in-flight command or transfer, if any, and keeps the
+// session open. Ctrl-C in a terminal lands here. With nothing running it does
+// nothing, so an idle session keeps its shell (and its current directory).
 func (s *Session) Interrupt() { s.interruptCurrent() }
 
 // interruptCurrent closes the current shell channel so a blocked read in
-// execWithID returns; the next command re-opens the channel. The host kills the
-// closed channel's process tree, so the running command stops.
+// execWithID returns, and closes the SFTP subsystem the same way when a
+// transfer is in flight. The host kills the closed channel's process tree, so
+// the running command stops.
 func (s *Session) interruptCurrent() {
+	s.interruptExec()
+	s.interruptTransfer()
+}
+
+// interruptExec closes the current shell channel so a blocked read in
+// execWithID returns; the next command re-opens the channel.
+func (s *Session) interruptExec() {
 	s.shellMu.Lock()
 	if !s.executing || s.shell == nil {
 		s.shellMu.Unlock()
@@ -554,6 +609,34 @@ func (s *Session) interruptCurrent() {
 	_ = shell.Close()
 }
 
+// interruptTransfer marks the in-flight transfer interrupted and drops its
+// subsystem. Both closes run in their own goroutine: the channel close can block
+// behind a wedged transport, and an interrupt must never wait for the thing it
+// is trying to stop.
+func (s *Session) interruptTransfer() {
+	s.sftpMu.Lock()
+	if !s.transferring {
+		s.sftpMu.Unlock()
+		return
+	}
+	s.transferInterrupted = true
+	cl, sess := s.sftp, s.sftpSess
+	s.sftp, s.sftpSess = nil, nil
+	s.sftpMu.Unlock()
+	if cl == nil && sess == nil {
+		// The subsystem was still opening; beginTransfer drops it.
+		return
+	}
+	go func() {
+		if sess != nil {
+			_ = sess.Close()
+		}
+		if cl != nil {
+			_ = cl.Close()
+		}
+	}()
+}
+
 // takeInterrupted consumes the interrupt flag left by Interrupt.
 func (s *Session) takeInterrupted() bool {
 	s.shellMu.Lock()
@@ -563,14 +646,83 @@ func (s *Session) takeInterrupted() bool {
 	return was
 }
 
+// beginTransfer marks a push/pull in flight and returns the SFTP subsystem to
+// use, re-opening it after an earlier interrupt closed it.
+func (s *Session) beginTransfer() (*sftp.Client, error) {
+	s.sftpMu.Lock()
+	s.transferring = true
+	s.transferInterrupted = false
+	cl := s.sftp
+	if cl != nil {
+		s.sftpMu.Unlock()
+		return cl, nil
+	}
+	if s.terminated.Load() || s.closing.Load() {
+		s.sftpMu.Unlock()
+		return nil, ErrTerminated
+	}
+	s.sftpMu.Unlock()
+
+	opened, sess, err := openSFTP(s.client)
+	if err != nil {
+		return nil, err
+	}
+	s.sftpMu.Lock()
+	if s.transferInterrupted {
+		// An interrupt landed while the subsystem was opening: drop it and
+		// report the interrupt instead of starting the transfer.
+		s.sftpMu.Unlock()
+		go func() {
+			_ = sess.Close()
+			_ = opened.Close()
+		}()
+		return nil, ErrInterrupted
+	}
+	s.sftp, s.sftpSess = opened, sess
+	s.sftpMu.Unlock()
+	return opened, nil
+}
+
+// endTransfer clears the in-flight flag and reports whether an interrupt landed
+// while the transfer was running.
+func (s *Session) endTransfer() bool {
+	s.sftpMu.Lock()
+	defer s.sftpMu.Unlock()
+	s.transferring = false
+	was := s.transferInterrupted
+	s.transferInterrupted = false
+	return was
+}
+
+// transfer runs one push or pull with the interrupt plumbing: an interrupt
+// during the transfer aborts it, and SIGTERM reports the termination instead.
+func (s *Session) transfer(op func(*sftp.Client) error) error {
+	p, err := s.beginTransfer()
+	if err == nil {
+		err = op(p)
+	}
+	interrupted := s.endTransfer()
+	if interrupted && err != nil {
+		if s.terminated.Load() {
+			return ErrTerminated
+		}
+		return ErrInterrupted
+	}
+	return err
+}
+
 // Push uploads one file to the host.
 func (s *Session) Push(local, remote string, force bool) error {
-	return PushWithOptions(s.sftp, local, remote, TransferOptions{Force: force})
+	return s.transfer(func(p *sftp.Client) error {
+		return PushWithOptions(p, local, remote, TransferOptions{Force: force})
+	})
 }
 
 // Pull downloads one file from the host.
 func (s *Session) Pull(remote, local string, force bool) error {
-	return PullWithOptions(s.sftp, remote, local, TransferOptions{Force: force})
+	return s.transfer(func(p *sftp.Client) error {
+		return PullWithOptions(p, remote, local, TransferOptions{Force: force})
+	})
 }
 
 func (s *Session) setSessionErr(err error) {
@@ -601,8 +753,8 @@ func (s *Session) sendBye() {
 
 // Terminate ends the session on SIGTERM: it sends a best-effort bye (so the
 // relay records agent-quit rather than agent-lost), interrupts any in-flight
-// command and wakes Run, which returns ErrTerminated for a normal exit. It is
-// bounded so a dead transport cannot wedge the exit path.
+// command or transfer and wakes Run, which returns ErrTerminated for a normal
+// exit. It is bounded so a dead transport cannot wedge the exit path.
 func (s *Session) Terminate() {
 	s.terminated.Store(true)
 	s.sendBye()
@@ -610,9 +762,32 @@ func (s *Session) Terminate() {
 	s.endSession()
 }
 
-// Done is closed once the session loop has ended. main uses it to bound the
-// SIGTERM force-exit timer.
+// Done is closed once the session has ended, whether the REPL loop has returned
+// or not. Terminate closes it itself, so it cannot be used to tell whether the
+// loop stopped: main waits on RunDone for that.
 func (s *Session) Done() <-chan struct{} { return s.ended }
+
+// RunDone is closed once the REPL loop (Run) has returned. It bounds the SIGTERM
+// force-exit: a loop wedged inside an operation the transport cannot unblock
+// must still take the process down.
+func (s *Session) RunDone() <-chan struct{} { return s.runDoneChan() }
+
+// runDoneChan creates the loop-returned channel on first use, so a hand-built
+// Session cannot panic in markRunEnded.
+func (s *Session) runDoneChan() chan struct{} {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.runEnded == nil {
+		s.runEnded = make(chan struct{})
+	}
+	return s.runEnded
+}
+
+// markRunEnded records that Run returned. It is safe to call more than once and
+// on a session that never ran.
+func (s *Session) markRunEnded() {
+	s.runOnce.Do(func() { close(s.runDoneChan()) })
+}
 
 // Close tears down the SSH client, sftp client and relay connection.
 func (s *Session) Close() {
@@ -625,8 +800,15 @@ func (s *Session) Close() {
 		if shell != nil {
 			_ = shell.Close()
 		}
-		if s.sftp != nil {
-			_ = s.sftp.Close()
+		s.sftpMu.Lock()
+		cl, sess := s.sftp, s.sftpSess
+		s.sftp, s.sftpSess = nil, nil
+		s.sftpMu.Unlock()
+		if sess != nil {
+			_ = sess.Close()
+		}
+		if cl != nil {
+			_ = cl.Close()
 		}
 		if s.client != nil {
 			_ = s.client.Close()
