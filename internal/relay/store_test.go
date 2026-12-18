@@ -1206,3 +1206,25 @@ func TestLinkTTLCappedBySessionTTL(t *testing.T) {
 		})
 	}
 }
+
+// TestRegisterSanitizesDisplayFields pins the store-level cleanup: even a
+// caller that hands Register an unclean HostInfo (bypassing the hello ingress)
+// gets the same folded, format-character-free display fields the console
+// approval list, reissue page and audit record render.
+func TestRegisterSanitizesDisplayFields(t *testing.T) {
+	st := NewStore(testConfig())
+	defer st.Stop()
+
+	info := (&infoBuilder{}).next()
+	info.Hostname = "PC‮evil"
+	info.OS = "win‮dows"
+	info.Arch = "amd‮64"
+	info.Version = "v1‮0"
+	sess := mustRegister(t, st, info)
+	if sess.Hostname != "PCevil" || sess.OS != "windows" || sess.Arch != "amd64" || sess.Version != "v10" {
+		t.Fatalf("stored display fields = %q/%q/%q/%q, want the format characters dropped", sess.Hostname, sess.OS, sess.Arch, sess.Version)
+	}
+	if got, ok := st.Get(sess.ID); !ok || strings.Contains(got.Hostname, "‮") {
+		t.Fatalf("Get hostname = %q, want sanitized text", got.Hostname)
+	}
+}

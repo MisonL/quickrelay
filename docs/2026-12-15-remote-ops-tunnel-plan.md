@@ -347,6 +347,7 @@
     - R1 评审修复只清洗了 hello 的 hostname（F5）：同一 hello 的 `os`/`arch`（及 `version`）仍原样进 `Store.Register`，而控制台「系统」列的 `platformLabel` 在未知组合时回退 `goos+"/"+goarch` 原样输出，`hostHelloProblem` 只查字段长度——恶意 host 可把控制字符与 bidi 覆盖符塞进 os/arch/version，在待批准列表里视觉伪装。
     - 现在 F5 的清洗函数改名导出为 `relay.SanitizeDisplayText`，hello 的 hostname/os/arch/version 四个展示字段在入库前统一走它；控制台的 `platformLabel` 在匹配与回退之前对 os/arch 再调一次同函数（幂等），使旧版本入库的脏值也进不了页面。
     - 测试：relay 侧 hello 带 U+202E/控制字符的 os/arch/version → 入库值为清洗后文本；console 侧直接以脏 os/arch 入库并渲染待批准列表 → 页面不含 U+202E，标签按清洗后的值显示（去掉任一层清洗，对应用例变红）。
+    - 2026-12-19 P3 批（A2）：清洗下沉——`Store.Register` 对四个展示字段再清洗一次（幂等，绕过 hello 入口直接调 store 也得到干净值）；console `AuditLog.apply`（载入）与 `Sessions()`（渲染）对 `Hostname` 再清洗一次，升级前写入 audit.jsonl 的脏 hostname 不再进审计页。测试：`TestRegisterSanitizesDisplayFields`、`TestAuditPageSanitizesLegacyDirtyHostname`（去掉任一层清洗对应用例变红）。
 
 20. **被中断的传输当场补记 unknown 结果**（2026-12-19，路线 3 复评 N2；与第 13 条对命令侧的同类修复）：
     - 此前 `fileTransfer.finish()` 的 interrupted 分支只调 `AbandonFile` 释放 host 侧槽位、不发 file result，relay 的在途记录要留到会话关闭才由清扫补 unknown；同一会话内累计 64 次中断传输后，relay 的每会话 file 在途上限会拒绝后续所有 file 类 start，进而触发 host 的暂停路径。

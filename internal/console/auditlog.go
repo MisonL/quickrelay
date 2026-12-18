@@ -297,7 +297,11 @@ func (a *AuditLog) apply(line auditLine) {
 	case "session":
 		rec := a.sessions[line.SessionID]
 		rec.SessionID = line.SessionID
-		rec.Hostname = line.Hostname
+		// The hostname load path repeats the relay's ingress cleanup: a record
+		// written by an older relay (before the cleanup existed, or by any
+		// other writer of the file) must not put format characters such as a
+		// bidi override on the audit page.
+		rec.Hostname = relay.SanitizeDisplayText(line.Hostname)
 		rec.State = relay.SessionState(line.State)
 		if rec.CreatedAt == "" {
 			rec.CreatedAt = line.TS
@@ -614,10 +618,14 @@ func (a *AuditLog) Reclaim(now time.Time) {
 }
 
 // Sessions returns persisted session records merged with live store state.
+// The hostname is run through the relay's display cleanup on the way out as
+// well (idempotent), so the audit page cannot receive a format character from
+// any record that predates the load-path cleanup.
 func (a *AuditLog) Sessions() []AuditRecord {
 	a.mu.Lock()
 	records := make([]AuditRecord, 0, len(a.sessions))
 	for _, rec := range a.sessions {
+		rec.Hostname = relay.SanitizeDisplayText(rec.Hostname)
 		records = append(records, rec)
 	}
 	live := a.store
@@ -637,7 +645,7 @@ func (a *AuditLog) Sessions() []AuditRecord {
 			}
 			rec := AuditRecord{
 				SessionID: sess.ID,
-				Hostname:  sess.Hostname,
+				Hostname:  relay.SanitizeDisplayText(sess.Hostname),
 				State:     sess.State,
 				CreatedAt: sess.CreatedAt.UTC().Format(time.RFC3339),
 			}

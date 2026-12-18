@@ -1756,3 +1756,50 @@ func TestConsolePlatformLabelSanitisesUntrustedFields(t *testing.T) {
 		t.Fatalf("pending list lost the platform label: %s", redactedPage(page))
 	}
 }
+
+// TestAuditPageSanitizesLegacyDirtyHostname pins the render/load fallback for
+// the dirty-value window: an audit.jsonl written before the ingress cleanup
+// carried a hostname with a bidi override must not put that character on the
+// audit page.
+func TestAuditPageSanitizesLegacyDirtyHostname(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.jsonl")
+	legacy := `{"kind":"session","session_id":"s1","hostname":"PC‮evil","state":"closed","event":"registered","ts":"2026-12-15T12:00:00Z"}` + "\n"
+	if err := os.WriteFile(path, []byte(legacy), 0o600); err != nil {
+		t.Fatalf("write audit: %v", err)
+	}
+	clock := newFakeClock()
+	st := relay.NewStore(relay.Config{
+		SessionTTL:      time.Hour,
+		TokenTTL:        time.Hour,
+		ExternalURL:     consoleExternalURL,
+		RegisterBurst:   100,
+		JanitorInterval: time.Hour,
+		Now:             clock.Now,
+	})
+	defer st.Stop()
+	audit, err := OpenAuditLog(path, st)
+	if err != nil {
+		t.Fatalf("OpenAuditLog: %v", err)
+	}
+	defer audit.Close()
+	if records := audit.Sessions(); len(records) != 1 || strings.Contains(records[0].Hostname, "‮") {
+		t.Fatalf("loaded sessions = %+v, want the dirty hostname cleaned", records)
+	}
+	m := NewMux(st, audit, AuthConfig{Password: testConsolePassword, Now: clock.Now})
+	srv := httptest.NewTLSServer(m)
+	t.Cleanup(srv.Close)
+	rig := &consoleRig{srv: srv, store: st, clock: clock}
+	client := rig.client(t)
+	login(t, rig, client)
+	resp, err := client.Get(rig.srv.URL + "/console/audit")
+	if err != nil {
+		t.Fatalf("GET audit: %v", err)
+	}
+	page := body(t, resp)
+	if strings.Contains(page, "‮") {
+		t.Fatal("audit page carries U+202E from the legacy audit.jsonl")
+	}
+	if !strings.Contains(page, "PCevil") {
+		t.Fatal("audit page does not render the cleaned hostname")
+	}
+}

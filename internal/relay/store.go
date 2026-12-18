@@ -409,12 +409,16 @@ func (s *Store) Register(info HostInfo) (*Session, error) {
 		return nil, ErrRateLimited
 	}
 
+	// The display fields are cleaned here as well as at the hello ingress, so
+	// every caller that reaches the store yields a value the console approval
+	// list, the reissue page and the audit record can render safely. The
+	// cleanup is idempotent, so an already-clean hello value is unchanged.
 	sess := &Session{
 		ID:            newSessionID(),
-		Hostname:      info.Hostname,
-		OS:            info.OS,
-		Arch:          info.Arch,
-		Version:       info.Version,
+		Hostname:      SanitizeDisplayText(info.Hostname),
+		OS:            SanitizeDisplayText(info.OS),
+		Arch:          SanitizeDisplayText(info.Arch),
+		Version:       SanitizeDisplayText(info.Version),
 		HostPubkey:    info.HostPubkey,
 		RemoteIP:      info.RemoteIP,
 		State:         StatePending,
