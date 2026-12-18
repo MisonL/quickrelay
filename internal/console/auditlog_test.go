@@ -432,6 +432,9 @@ func TestAuditOpenSettlesRunningRecords(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reopen: %v", err)
 	}
+	// Deferred so failing assertions below still close the handle before
+	// TempDir cleanup: on Windows an open audit.jsonl fails RemoveAll.
+	defer reopened.Close()
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatalf("read audit: %v", err)
@@ -488,9 +491,6 @@ func TestAuditOpenSettlesRunningRecords(t *testing.T) {
 	}
 	if !found || closed.State != relay.StateClosed || closed.CloseReason != "relay-restart" {
 		t.Fatalf("session after restart = %+v, want closed/relay-restart", closed)
-	}
-	if err := reopened.Close(); err != nil {
-		t.Fatalf("close reopened: %v", err)
 	}
 
 	// A second open must not append duplicate settlements.
