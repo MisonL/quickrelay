@@ -15,6 +15,15 @@ RESOURCE_DIR_ENTRY = 2  # index of the resource directory in the data directorie
 PE32 = 0x10B
 PE32_PLUS = 0x20B
 
+DIR_HEADER_SIZE = 16    # IMAGE_RESOURCE_DIRECTORY header
+DIR_ENTRY_SIZE = 8      # IMAGE_RESOURCE_DIRECTORY_ENTRY
+DATA_ENTRY_SIZE = 16    # IMAGE_RESOURCE_DATA_ENTRY
+SUBDIRECTORY_FLAG = 0x80000000
+# The resource tree is exactly three levels: type, name/id, language. Anything
+# nested below the language level is not a resource directory as Windows
+# defines it, and following it turns the walk into unbounded work.
+MAX_DIR_DEPTH = 3
+
 
 class ResourceError(Exception):
     """A file whose PE resource directory cannot be walked."""
@@ -83,29 +92,72 @@ def directory_counts(data, off):
 
 
 def resources_of_type(data, sections, rsrc_rva, rsrc_size, type_id):
-    """Every body of the given resource type in the file, in tree order."""
+    """Every body of the given resource type in the file, in tree order.
+
+    The walk is bounded: directories live inside the .rsrc section, the tree
+    is at most three levels deep (type, name, language) and each directory
+    may be visited once. A directory edge that points back at itself or at an
+    already-visited directory, a directory below the language level, and any
+    offset or entry count that runs past the .rsrc section are malformed and
+    raise ResourceError instead of recursing, fanning out exponentially or
+    reading bytes that belong to something else in the image.
+    """
     if rsrc_rva == 0 or rsrc_size == 0:
         raise ResourceError("the binary declares no resource directory (.rsrc)")
     root = rva_to_offset(data, sections, rsrc_rva, rsrc_size)
+    root_end = root + rsrc_size
     found = []
+    visited = set()
+
+    def open_directory(off):
+        if off < root or off + DIR_HEADER_SIZE > root_end:
+            raise ResourceError(
+                f"resource directory at .rsrc+0x{off - root:x} lies outside the .rsrc section"
+            )
+        if off in visited:
+            raise ResourceError(
+                f"resource directory at .rsrc+0x{off - root:x} is referenced more than once "
+                "(a cycle or a shared subtree)"
+            )
+        visited.add(off)
+        counts = directory_counts(data, off)
+        if off + DIR_HEADER_SIZE + counts * DIR_ENTRY_SIZE > root_end:
+            raise ResourceError(
+                f"resource directory at .rsrc+0x{off - root:x} declares {counts} entries, "
+                "which run past the .rsrc section"
+            )
+        return counts
 
     def walk(off, depth):
-        for i in range(directory_counts(data, off)):
-            entry = off + 16 + i * 8
+        counts = open_directory(off)
+        for i in range(counts):
+            entry = off + DIR_HEADER_SIZE + i * DIR_ENTRY_SIZE
             name_or_id = u32(data, entry)
             sub = u32(data, entry + 4)
             if depth == 0:
                 # Level 0 entries are resource types: only type_id matters.
-                if name_or_id & 0x80000000 or name_or_id != type_id:
+                if name_or_id & SUBDIRECTORY_FLAG or name_or_id != type_id:
                     continue
-            if sub & 0x80000000:
-                # Another directory: resource ids (depth 1) then languages.
-                walk(root + (sub & 0x7FFFFFFF), depth + 1)
+            if sub & SUBDIRECTORY_FLAG:
+                if depth + 1 >= MAX_DIR_DEPTH:
+                    raise ResourceError(
+                        f"resource directory at .rsrc+0x{off - root:x} nests deeper than "
+                        "type/name/language"
+                    )
+                walk(root + (sub & ~SUBDIRECTORY_FLAG), depth + 1)
                 continue
             if depth == 0:
                 continue  # a matching type that is not a directory: malformed
+            if sub == 0:
+                raise ResourceError(
+                    f"resource entry in directory at .rsrc+0x{off - root:x} points at a null data entry"
+                )
             # IMAGE_RESOURCE_DATA_ENTRY (16 bytes): OffsetToData RVA, Size, ...
             data_entry = root + sub
+            if data_entry < root or data_entry + DATA_ENTRY_SIZE > root_end:
+                raise ResourceError(
+                    f"resource data entry at .rsrc+0x{sub:x} lies outside the .rsrc section"
+                )
             data_rva = u32(data, data_entry)
             size = u32(data, data_entry + 4)
             if size == 0:
