@@ -218,6 +218,69 @@ func TestManifestCheckRejectsNonElevatedManifests(t *testing.T) {
 	}
 }
 
+// manifestWithReplacement edits the checked-in manifest by replacing one exact
+// substring, so a namespace or hierarchy mutation test breaks when the file is
+// reworded instead of silently testing nothing.
+func manifestWithReplacement(t *testing.T, old, replacement string) []byte {
+	t.Helper()
+	src := string(validManifest(t))
+	if !strings.Contains(src, old) {
+		t.Fatalf("build/windows-manifest.xml no longer contains %s", old)
+	}
+	return []byte(strings.Replace(src, old, replacement, 1))
+}
+
+// TestManifestCheckRejectsWrongNamespaceOrPath pins the structural check: the
+// elevation level only counts when it sits at
+// assembly(asm.v1)/trustInfo/security/requestedPrivileges/requestedExecutionLevel
+// (asm.v3). A requireAdministrator element anywhere else, or under another
+// namespace, is a decoy a substring-or-local-name match would accept.
+func TestManifestCheckRejectsWrongNamespaceOrPath(t *testing.T) {
+	const trustInfoOpen = `<trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">`
+	cases := []struct {
+		name string
+		xml  string
+	}{
+		{
+			name: "trustInfo in the asm.v2 namespace",
+			xml:  string(manifestWithReplacement(t, trustInfoOpen, `<trustInfo xmlns="urn:schemas-microsoft-com:asm.v2">`)),
+		},
+		{
+			name: "trustInfo without a namespace (inherits asm.v1)",
+			xml:  string(manifestWithReplacement(t, trustInfoOpen, "<trustInfo>")),
+		},
+		{
+			name: "requestedExecutionLevel carries a foreign namespace",
+			xml: string(manifestWithReplacement(t,
+				`<requestedExecutionLevel level="requireAdministrator" uiAccess="false"/>`,
+				`<requestedExecutionLevel xmlns="urn:schemas-microsoft-com:asm.v2" level="requireAdministrator" uiAccess="false"/>`)),
+		},
+		{
+			name: "element sits directly under assembly",
+			xml: `<?xml version="1.0"?><assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">` +
+				`<requestedExecutionLevel level="requireAdministrator" uiAccess="false"/></assembly>`,
+		},
+		{
+			name: "broken ancestor name",
+			xml: `<?xml version="1.0"?><assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">` +
+				`<trustInfo xmlns="urn:schemas-microsoft-com:asm.v3"><security>` +
+				`<privileges><requestedExecutionLevel level="requireAdministrator" uiAccess="false"/>` +
+				`</privileges></security></trustInfo></assembly>`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			out, code := runManifestCheck(t, buildSyntheticPE([][]byte{[]byte(tc.xml)}, nil))
+			if code == 0 {
+				t.Fatalf("check_manifest.py accepted a manifest with %s:\n%s", tc.name, out)
+			}
+			if !strings.Contains(out, "requestedPrivileges") {
+				t.Fatalf("output %q does not report the required element path", out)
+			}
+		})
+	}
+}
+
 func TestManifestCheckRejectsMissingResource(t *testing.T) {
 	// A PE with no resource directory at all.
 	pe := buildSyntheticPE(nil, []byte("requireAdministrator"))

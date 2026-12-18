@@ -25,6 +25,19 @@ PE32_PLUS = 0x20B
 
 FORBIDDEN_LEVELS = ("asInvoker", "highestAvailable")
 
+ASM_V1 = "urn:schemas-microsoft-com:asm.v1"
+ASM_V3 = "urn:schemas-microsoft-com:asm.v3"
+# The only accepted location for the elevation request: the manifest root is
+# <assembly> in the asm.v1 namespace, and trustInfo/security/
+# requestedPrivileges/requestedExecutionLevel all live in asm.v3.
+EXECUTION_PATH = (
+    ("assembly", ASM_V1),
+    ("trustInfo", ASM_V3),
+    ("security", ASM_V3),
+    ("requestedPrivileges", ASM_V3),
+    ("requestedExecutionLevel", ASM_V3),
+)
+
 
 class ManifestError(Exception):
     """A file that cannot be shown to require administrator."""
@@ -146,10 +159,49 @@ def decode_manifest(raw):
     raise ManifestError("an embedded manifest is not parseable XML")
 
 
+def split_tag(tag):
+    """Return (namespace, local_name) for an ElementTree Clark-notation tag."""
+    if tag.startswith("{"):
+        ns, _, local = tag[1:].partition("}")
+        return ns, local
+    return "", tag
+
+
+def on_execution_path(el, parents):
+    """True when el sits at the exact assembly/trustInfo/security/
+    requestedPrivileges/requestedExecutionLevel path with the asm v1/v3
+    namespaces; local-name matching alone would accept a decoy level placed
+    anywhere in the document."""
+    chain = []
+    node = el
+    while node is not None:
+        chain.append(node)
+        node = parents.get(node)
+    chain.reverse()
+    if len(chain) != len(EXECUTION_PATH):
+        return False
+    for node, (want_local, want_ns) in zip(chain, EXECUTION_PATH):
+        ns, local = split_tag(node.tag)
+        if local != want_local or ns != want_ns:
+            return False
+    return True
+
+
 def check_manifest(raw, index):
     root, text = decode_manifest(raw)
-    levels = [el for el in root.iter() if el.tag.rpartition("}")[2] == "requestedExecutionLevel"]
+    parents = {}
+    for parent in root.iter():
+        for child in parent:
+            parents[child] = parent
+    candidates = [el for el in root.iter() if split_tag(el.tag)[1] == "requestedExecutionLevel"]
+    levels = [el for el in candidates if on_execution_path(el, parents)]
     if not levels:
+        if candidates:
+            raise ManifestError(
+                f"manifest resource {index} has no requestedExecutionLevel under "
+                "assembly/trustInfo/security/requestedPrivileges in the "
+                f"{ASM_V3} namespace; found one outside that path"
+            )
         raise ManifestError(f"manifest resource {index} has no requestedExecutionLevel element")
     for el in levels:
         level = el.get("level") or ""
