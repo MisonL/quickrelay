@@ -1079,7 +1079,7 @@ func beginFileWithAck(t *testing.T, gate *auditGate, fc *fakeFC, path string) ui
 		id, err := gate.BeginFile(context.Background(), "push", path)
 		done <- result{id, err}
 	}()
-	deadline := time.Now().Add(time.Second)
+	deadline := time.Now().Add(10 * time.Second)
 	for len(fc.snapshot()) == before && time.Now().Before(deadline) {
 		time.Sleep(time.Millisecond)
 	}
@@ -1308,14 +1308,22 @@ func beginFileCmdAcked(t *testing.T, gate *auditGate, fc *fakeFC, op, path strin
 		id, err := gate.BeginFileCmd(context.Background(), op, path, "")
 		done <- res{id: id, err: err}
 	}()
-	deadline := time.Now().Add(2 * time.Second)
+	// The deadline is generous on purpose: CI runners share the box with the
+	// other package suites under -race, and a scheduling stall must not be
+	// reported as a missing start frame.
+	deadline := time.Now().Add(10 * time.Second)
 	before := len(fc.snapshot())
 	for len(fc.snapshot()) <= before && time.Now().Before(deadline) {
 		time.Sleep(time.Millisecond)
 	}
 	frames := fc.snapshot()
 	if len(frames) <= before {
-		t.Fatalf("BeginFileCmd sent no start frame")
+		select {
+		case r := <-done:
+			t.Fatalf("BeginFileCmd sent no start frame (it returned %v)", r.err)
+		default:
+			t.Fatalf("BeginFileCmd sent no start frame")
+		}
 	}
 	start := decodeAudit(t, frames[len(frames)-1])
 	gate.ack(auditKindFile, start.ID, "start")
@@ -1400,14 +1408,14 @@ func finishFileCmdAcked(t *testing.T, gate *auditGate, fc *fakeFC, id uint64, op
 // unpaused, and the next start is admitted normally.
 func TestStartRefusalDoesNotPauseSession(t *testing.T) {
 	conn, fc := newAuditTestConn()
-	gate := newAuditGate(conn, 500*time.Millisecond)
+	gate := newAuditGate(conn, 10*time.Second)
 
 	res := make(chan error, 1)
 	go func() {
 		_, err := gate.BeginFileCmd(context.Background(), "remove", "/srv/one-too-many", "")
 		res <- err
 	}()
-	deadline := time.Now().Add(time.Second)
+	deadline := time.Now().Add(10 * time.Second)
 	for len(fc.snapshot()) == 0 && time.Now().Before(deadline) {
 		time.Sleep(time.Millisecond)
 	}
@@ -1422,7 +1430,7 @@ func TestStartRefusalDoesNotPauseSession(t *testing.T) {
 		if !errors.Is(err, errAuditRefused) {
 			t.Fatalf("refused begin error = %v, want errAuditRefused", err)
 		}
-	case <-time.After(time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("begin did not return after the start refusal")
 	}
 	if gate.paused || gate.hardPaused {
@@ -1502,7 +1510,7 @@ func beginOnePath(t *testing.T, gate *auditGate, fc *fakeFC, done chan beginOutc
 		_, err := gate.BeginFileCmd(context.Background(), "remove", p, "")
 		done <- beginOutcome{path: p, err: err}
 	}()
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(10 * time.Second)
 	for len(fc.snapshot()) <= before && time.Now().Before(deadline) {
 		time.Sleep(time.Millisecond)
 	}
@@ -1535,7 +1543,7 @@ func TestConcurrentStartRefusalsWakeEveryWaiter(t *testing.T) {
 	for round := 0; round < 6; round++ {
 		t.Run(fmt.Sprintf("round%d", round), func(t *testing.T) {
 			conn, fc := newAuditTestConn()
-			const ackTimeout = 2 * time.Second
+			const ackTimeout = 5 * time.Second
 			gate := newAuditGate(conn, ackTimeout)
 			done := make(chan beginOutcome, 3)
 
@@ -1594,7 +1602,7 @@ func TestStartRefusalWakesOwnerAmongOtherWaiters(t *testing.T) {
 	for round := 0; round < 6; round++ {
 		t.Run(fmt.Sprintf("round%d", round), func(t *testing.T) {
 			conn, fc := newAuditTestConn()
-			const ackTimeout = 2 * time.Second
+			const ackTimeout = 5 * time.Second
 			gate := newAuditGate(conn, ackTimeout)
 			done := make(chan beginOutcome, 3)
 
