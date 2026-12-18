@@ -53,7 +53,7 @@ flowchart LR
 
 审计文件是 `<data-dir>/audit.jsonl`（默认 `data/audit.jsonl`），每行一个 JSON 对象，按 `kind` 区分：
 
-- `session`：会话生命周期事件 `registered` / `approved` / `closed`，带会话 ID、机器名和状态；关闭事件带 `reason`：`code-expired`、`ttl`、`agent-quit`（运维端正常退出）、`agent-lost`（运维端异常断开）、`host-lost`（host 断开）、`stream-backpressure`（输出洪峰超过 relay 流缓冲预算）、`control-overflow` / `control-send-overflow`（控制通道过载），以及 relay 停机与重启时的 `relay-shutdown` / `relay-restart`。
+- `session`：会话生命周期事件 `registered` / `approved` / `closed`，带会话 ID、机器名和状态；关闭事件带 `reason`：`code-expired`、`ttl`、`agent-quit`（运维端正常退出）、`agent-lost`（运维端异常断开）、`host-lost`（host 断开）、`stream-backpressure`（输出洪峰超过 relay 流缓冲预算）、`control-overflow` / `control-send-overflow`（控制通道过载），以及 relay 停机与重启时的 `relay-shutdown` / `relay-restart`。机器名在 host hello 入库前清洗：控制字符与 `Cf` 类格式字符（含 bidi 覆盖符 U+202E 等）剔除，空白与行/段分隔符折叠为单个空格，可见字符（ASCII、中文、标点）原样保留；控制台、审计页与 `audit.jsonl` 使用同一份清洗后的值。
 - `command-start`：命令开始，带会话 ID、命令 ID、命令文本 `text` 与全文 `text_sha256`。`text` 在 JSON 转义后超过控制帧预算时截断（约 62 KiB 纯文本以内全文记录，引号/反斜杠等转义字符会提前触顶；截断保留约 8 KiB 前缀和截断标记），`text_sha256` 始终是全文哈希。写盘并 fsync 成功后才回 ack，未确认前 host 不执行。
 - `command-result`：命令结果，带命令 ID 和退出码 `exit`；成功命令也显式写 `"exit":0`，结果回报前会话断开时记 `status` 为 `unknown`，这条记录没有 `exit`。旧日志里 `completed` 结果缺 `exit` 时按 0 读取。
 - `file-start`：文件传输或破坏性文件操作开始。`dir` 是方向或操作：`push`（上传）/ `pull`（下载），以及 `remove`、`rmdir`、`rename`、`truncate`（带 Size 的 `Setstat`）、`symlink`、`link`；`path` 是远端路径，改名与链接另记 `target`。随机读写的句柄记 `rw`，其中带 create/truncate 标志的（pkg/sftp 客户端的 `Create()`）按 `push` 记。写盘并 fsync 成功后才返回文件句柄或执行操作，未确认前不传输、不改文件系统。

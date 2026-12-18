@@ -7,9 +7,11 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 
 	"github.com/coder/websocket"
 
@@ -327,6 +329,34 @@ const (
 	maxHelloField  = 64
 )
 
+// sanitizeHostname cleans a hello hostname before it reaches the store, so the
+// console approval list, the audit page and the audit JSONL all show the same
+// value and no host can disguise its machine name with control characters or
+// Unicode format (Cf) characters such as bidi overrides. Control and format
+// characters are dropped; whitespace and line/paragraph separators collapse to
+// a single ASCII space; ordinary visible characters (ASCII, CJK, punctuation)
+// pass through unchanged.
+func sanitizeHostname(name string) string {
+	var b strings.Builder
+	b.Grow(len(name))
+	space := false
+	for _, r := range name {
+		switch {
+		case unicode.IsControl(r), unicode.Is(unicode.Cf, r):
+			continue
+		case unicode.IsSpace(r), r == '\u2028', r == '\u2029':
+			space = true
+			continue
+		}
+		if space && b.Len() > 0 {
+			b.WriteByte(' ')
+		}
+		space = false
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
 func hostHelloProblem(h hostHello) string {
 	switch {
 	case h.HostPubkey == "":
@@ -474,7 +504,7 @@ func (h *Handler) handleHost(w http.ResponseWriter, r *http.Request) {
 	}
 	p.requiresPong = proto.HasCapability(hello.Capabilities, proto.CapabilityPong)
 	sess, err := h.st.Register(HostInfo{
-		Hostname:   hello.Hostname,
+		Hostname:   sanitizeHostname(hello.Hostname),
 		OS:         hello.OS,
 		Arch:       hello.Arch,
 		Version:    hello.Version,

@@ -2013,3 +2013,64 @@ func TestTeardownSettlesPendingWithoutRequestHandlers(t *testing.T) {
 		t.Fatalf("file unknown ids after second teardown = %v, want [9]", got)
 	}
 }
+
+// TestHostnameControlAndBidiStripped pins the hello hostname sanitisation at
+// ingress: control characters and Unicode format (Cf) characters such as bidi
+// overrides would let a hostile host visually disguise its machine name in the
+// console approval list, the audit page and the audit JSONL. The stored value
+// (which feeds all three) must be the sanitised form, while ordinary visible
+// characters survive unchanged.
+func TestHostnameControlAndBidiStripped(t *testing.T) {
+	rig := newTestRig(t)
+	host := dialWS(t, wsURL(rig.srv, "/ws/host"))
+	defer host.close()
+	writeJSON(t, host.fc, proto.FrameHello, helloPayload{
+		Hostname:   "web‮01\nFAKE\t​中 文",
+		OS:         "windows",
+		Arch:       "amd64",
+		HostPubkey: wsHostPubkey,
+	})
+	f := readFrame(t, host)
+	if f.Type != proto.FrameRegistered {
+		t.Fatalf("hello with control/bidi hostname got %q, want registered", f.Type)
+	}
+	var reg registeredPayload
+	if err := json.Unmarshal(f.JSON, &reg); err != nil {
+		t.Fatalf("decode registered: %v", err)
+	}
+	sess, ok := rig.store.Get(reg.SessionID)
+	if !ok {
+		t.Fatal("hello did not register a session")
+	}
+	const want = "web01FAKE中 文"
+	if sess.Hostname != want {
+		t.Fatalf("stored hostname = %q, want sanitised %q", sess.Hostname, want)
+	}
+}
+
+// TestHostnameVisibleCharactersPreserved keeps the sanitiser from being a
+// blanket whitelist that mangles ordinary hostnames (ASCII, CJK, dots, dashes).
+func TestHostnameVisibleCharactersPreserved(t *testing.T) {
+	const name = "DESKTOP-ABC_123.中 文.example"
+	rig := newTestRig(t)
+	host := dialWS(t, wsURL(rig.srv, "/ws/host"))
+	defer host.close()
+	writeJSON(t, host.fc, proto.FrameHello, helloPayload{
+		Hostname:   name,
+		OS:         "windows",
+		Arch:       "amd64",
+		HostPubkey: wsHostPubkey,
+	})
+	f := readFrame(t, host)
+	if f.Type != proto.FrameRegistered {
+		t.Fatalf("hello got %q, want registered", f.Type)
+	}
+	var reg registeredPayload
+	if err := json.Unmarshal(f.JSON, &reg); err != nil {
+		t.Fatalf("decode registered: %v", err)
+	}
+	sess, _ := rig.store.Get(reg.SessionID)
+	if sess.Hostname != name {
+		t.Fatalf("stored hostname = %q, want unchanged %q", sess.Hostname, name)
+	}
+}
