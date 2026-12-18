@@ -108,3 +108,38 @@ func TestReleaseSchemesReturnsFreshCopy(t *testing.T) {
 		t.Fatal("Parse with default schemes accepted ws after a returned copy was mutated")
 	}
 }
+
+// TestParseErrorsDoNotEchoValueFragments pins that rejected URLs never copy
+// the raw value or a token-shaped fragment of it into the error text that
+// reaches CI logs: net/url's own port error echoes the ":token" tail, the
+// scheme check used to echo the scheme prefix, and the dangling-colon check
+// echoed the host.
+func TestParseErrorsDoNotEchoValueFragments(t *testing.T) {
+	const marker = "ghpSECRETISHVALUE"
+	for _, raw := range []string{
+		"https://relay.example.test:" + marker, // net/url: invalid port ":<token>" after host
+		marker + "://relay.example.test",       // scheme prefix must not be echoed
+		"https://" + marker + ":",              // dangling colon host must not be echoed
+		"https://relay.example.test/%zz" + marker,
+	} {
+		_, err := Parse(raw)
+		if err == nil {
+			t.Fatalf("Parse(%q) = nil, want an error", raw)
+		}
+		if strings.Contains(strings.ToLower(err.Error()), strings.ToLower(marker)) {
+			t.Errorf("Parse(%q) error echoes the value fragment: %v", raw, err)
+		}
+	}
+	// The sanitized messages still say what was wrong.
+	for raw, want := range map[string]string{
+		"https://relay.example.test:" + marker:    "invalid port",
+		marker + "://relay.example.test":          "unsupported server URL scheme",
+		"https://" + marker + ":":                 "ends in a colon",
+		"https://relay.example.test/%zz" + marker: "URL escape",
+	} {
+		_, err := Parse(raw)
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("Parse(%q) error = %v, want it to mention %q", raw, err, want)
+		}
+	}
+}

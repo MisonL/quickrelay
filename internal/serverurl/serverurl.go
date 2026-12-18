@@ -54,15 +54,20 @@ func Parse(raw string, schemes ...string) (*url.URL, error) {
 	u, err := url.Parse(raw)
 	if err != nil {
 		// Unwrap so the message says what is wrong instead of repeating the
-		// whole (already rejected) URL.
+		// whole (already rejected) URL. net/url's own text echoes the offending
+		// fragment (a port token such as ":password", the bad escape), which can
+		// be a piece of a credential pasted into the value, so it is reduced to
+		// a fixed category first.
 		var urlErr *url.Error
 		if errors.As(err, &urlErr) {
-			return nil, fmt.Errorf("server URL is not parseable: %v", urlErr.Err)
+			return nil, fmt.Errorf("server URL is not parseable: %s", safeURLError(urlErr.Err))
 		}
-		return nil, fmt.Errorf("server URL is not parseable: %w", err)
+		return nil, errors.New("server URL is not parseable")
 	}
 	if !slicesContains(schemes, u.Scheme) {
-		return nil, fmt.Errorf("unsupported server URL scheme %q (want %s)", u.Scheme, strings.Join(schemes, " or "))
+		// The scheme is not echoed: a pasted token like
+		// "ghpSECRET://host" would otherwise be copied into CI logs.
+		return nil, fmt.Errorf("unsupported server URL scheme (want %s)", strings.Join(schemes, " or "))
 	}
 	if u.Host == "" {
 		return nil, errors.New("server URL has no host")
@@ -77,7 +82,9 @@ func Parse(raw string, schemes ...string) (*url.URL, error) {
 		return nil, errors.New("server URL has an empty hostname")
 	}
 	if strings.HasSuffix(u.Host, ":") {
-		return nil, fmt.Errorf("server URL host %q ends in a colon with no port", u.Host)
+		// The host is not echoed: a colon-suffixed value can be a pasted
+		// "token:" fragment.
+		return nil, errors.New("server URL host ends in a colon with no port")
 	}
 	if port := u.Port(); port != "" {
 		n, err := strconv.Atoi(port)
@@ -95,6 +102,32 @@ func Parse(raw string, schemes ...string) (*url.URL, error) {
 		return nil, fmt.Errorf("server URL query has an invalid percent escape: %v", err)
 	}
 	return u, nil
+}
+
+// safeURLError reduces a net/url parse failure to a fixed category so the
+// error text never echoes the raw value or a fragment of it. Known net/url
+// shapes map to a readable category; anything unrecognized collapses to
+// "malformed URL".
+func safeURLError(err error) string {
+	var esc url.EscapeError
+	if errors.As(err, &esc) {
+		return "invalid URL escape"
+	}
+	msg := err.Error()
+	switch {
+	case strings.Contains(msg, "invalid control character"):
+		return "invalid control character in URL"
+	case strings.Contains(msg, "invalid port"):
+		return "invalid port"
+	case strings.Contains(msg, "missing protocol scheme"):
+		return "missing protocol scheme"
+	case strings.Contains(msg, "first path segment in URL cannot contain colon"):
+		return "first path segment cannot contain colon"
+	case strings.Contains(msg, "invalid character") && strings.Contains(msg, "in host name"):
+		return "invalid character in host name"
+	default:
+		return "malformed URL"
+	}
 }
 
 func slicesContains(list []string, want string) bool {
