@@ -9,10 +9,13 @@ package host
 // in-memory FS; this file verifies that the same decisions hold when the
 // requests reach a real SMB server.
 //
-// GitHub-hosted Windows runners run as administrators with UAC disabled, so
-// `net share` works there as well as on a real test machine. A share that
-// cannot be created fails the test with the command output instead of being
-// skipped, because a silent pass here would leave the real-UNC path untested.
+// The tests need an administrator process (net share requires administrator
+// rights) and a running Server (LanmanServer) service. That is the environment
+// of the real test machine; the same setup would let them run on an
+// administrator Windows CI runner if a windows job is enabled later. A share
+// that cannot be created fails the test with the command output instead of
+// being skipped, because a silent pass here would leave the real-UNC path
+// untested.
 
 import (
 	"bytes"
@@ -35,19 +38,45 @@ import (
 // between tests in this file and against a previous run that lost its share).
 var shareSeq atomic.Int64
 
-// createTestShare publishes dir as a temporary SMB share granting Everyone
-// full share permission; NTFS permissions still come from dir's own ACL (the
-// temp directory belongs to the test user). The share is removed in cleanup
-// before t.TempDir removes the directory, because t.Cleanup runs last-in
-// first-out.
+// shareIdentity returns the current process's Windows account in the
+// DOMAIN\name form that `net share /GRANT:` takes. The share is granted to
+// this account instead of Everyone: the Everyone group's display name is
+// localized (German is "Jeder"), so hardcoding "Everyone" would break on
+// non-English systems, while an account name resolved from the running
+// process matches every locale without a new system call. Granting one
+// identity also keeps the share no broader than the test needs.
+func shareIdentity(t *testing.T) string {
+	t.Helper()
+	out, err := exec.Command("whoami").Output()
+	if err == nil {
+		if name := strings.TrimSpace(string(out)); name != "" {
+			return name
+		}
+	}
+	if user := os.Getenv("USERNAME"); user != "" {
+		if domain := os.Getenv("USERDOMAIN"); domain != "" {
+			return domain + `\` + user
+		}
+		return user
+	}
+	t.Fatalf("resolve the current Windows account for the share grant: whoami failed: %v", err)
+	return ""
+}
+
+// createTestShare publishes dir as a temporary SMB share granting the current
+// account full share permission; NTFS permissions still come from dir's own
+// ACL (the temp directory belongs to the test user). The share is removed in
+// cleanup before t.TempDir removes the directory, because t.Cleanup runs
+// last-in first-out.
 func createTestShare(t *testing.T, dir string) string {
 	t.Helper()
 	name := fmt.Sprintf("qrunctest%d_%d", os.Getpid(), shareSeq.Add(1))
-	out, err := exec.Command("net", "share", name+"="+dir, "/GRANT:Everyone,FULL").CombinedOutput()
+	grant := shareIdentity(t)
+	out, err := exec.Command("net", "share", name+"="+dir, "/GRANT:"+grant+",FULL").CombinedOutput()
 	if err != nil {
-		t.Fatalf("create SMB share %q for %q: %v\nnet share output:\n%s\n"+
+		t.Fatalf("create SMB share %q for %q granted to %q: %v\nnet share output:\n%s\n"+
 			"these tests need an elevated process (net share requires administrator rights) "+
-			"and a running Server (LanmanServer) service", name, dir, err, out)
+			"and a running Server (LanmanServer) service", name, dir, grant, err, out)
 	}
 	t.Cleanup(func() {
 		out, err := exec.Command("net", "share", name, "/delete", "/y").CombinedOutput()
@@ -82,9 +111,9 @@ func requireShareRoot(t *testing.T, server, share string) string {
 // branch, the client's MkdirAll and real SMB directory creation.
 //
 // The request server cleans every client path with
-// filepath.ToSlash(filepath.Clean(path)) (pkg/sftp v1.13.6 cleanPathWithBase,
-// request-server.go line 331, and request.go line 174 for per-request paths).
-// On Windows filepath.Clean keeps `\\server\share` as the volume prefix
+// filepath.ToSlash(filepath.Clean(path)) through pkg/sftp's cleanPathWithBase
+// (v1.13.13, the version go.mod pins), for every path a request carries. On
+// Windows filepath.Clean keeps `\\server\share` as the volume prefix
 // (internal/filepathlite/path_windows.go volumeNameLen), so a native request
 // `\\server\share\newdir\a\b\file` reaches the handlers, and the audit, as
 // `//server/share/newdir/a/b/file`. localPath maps that back to the native
@@ -312,6 +341,12 @@ func TestSFTPWindowsUNCWriteDeniedDirPushFails(t *testing.T) {
 	}
 	if result.Reason == "" {
 		t.Fatal("failed push recorded no reason")
+	}
+	// auditReason rewrites the native path inside the SMB error text back to
+	// the SFTP spelling; the rewrite must fire on the real error message, so
+	// the reason names the full audited path.
+	if !strings.Contains(result.Reason, wantPath) {
+		t.Fatalf("reason = %q, want it to name the audited SFTP path %q", result.Reason, wantPath)
 	}
 	assertSingleLineReason(t, result.Reason, wantPath)
 	// The reason names the SFTP spelling, never the native UNC path; the
