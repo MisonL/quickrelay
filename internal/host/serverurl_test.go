@@ -46,6 +46,9 @@ func TestWSEndpointAcceptsUsableServerURLs(t *testing.T) {
 		{"https://[::1]:8443/path", "wss://[::1]:8443/path/ws/host"},
 		{"wss://relay.example.test", "wss://relay.example.test/ws/host"},
 		{"HTTPS://relay.example.test", "wss://relay.example.test/ws/host"},
+		// The query keeps its unencoded semicolon, exactly as net/url parsed it.
+		{"https://relay.example.test/base?x=a;b", "wss://relay.example.test/base/ws/host?x=a;b"},
+		{"http://127.0.0.1:8080/base?a=1;b=2&c=3", "ws://127.0.0.1:8080/base/ws/host?a=1;b=2&c=3"},
 	} {
 		end, err := wsEndpoint(tc.server, "/ws/host")
 		if err != nil {

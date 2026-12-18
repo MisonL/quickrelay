@@ -329,6 +329,9 @@ func TestReleaseWorkflowRequiresServerURL(t *testing.T) {
 			"http://relay.example.com:8080",
 			"https://[::1]:8443/path",
 			"HTTPS://relay.example.com",
+			// An unencoded semicolon in the query is legal in a URL; the host
+			// dials it as-is, so the gate must accept it too.
+			"https://relay.example.com/base?x=a;b",
 		} {
 			env := map[string]string{
 				"GITHUB_REF_TYPE":       "tag",

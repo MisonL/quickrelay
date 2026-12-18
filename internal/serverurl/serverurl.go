@@ -83,9 +83,12 @@ func Parse(raw string, schemes ...string) (*url.URL, error) {
 	}
 	// url.Parse checks escapes in the path and fragment but leaves the query
 	// raw; a bad percent escape there would only surface when the query is
-	// read.
-	if _, err := url.ParseQuery(u.RawQuery); err != nil {
-		return nil, fmt.Errorf("server URL query is malformed: %v", err)
+	// read. Check the escapes only: url.ParseQuery parses form key/value pairs
+	// and rejects unencoded semicolons since Go 1.17, but a semicolon is legal
+	// in a URL query and the host passes it through to the dial request
+	// unchanged. QueryUnescape's result is discarded; RawQuery stays verbatim.
+	if _, err := url.QueryUnescape(u.RawQuery); err != nil {
+		return nil, fmt.Errorf("server URL query has an invalid percent escape: %v", err)
 	}
 	return u, nil
 }

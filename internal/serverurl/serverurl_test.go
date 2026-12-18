@@ -35,6 +35,7 @@ func TestParseRejectsWhatHostCannotDial(t *testing.T) {
 		"https://relay.example.com/\x01x",     // control character in the path
 		"\x01https://relay.example.com",       // control character before the scheme
 		"https://relay.example.com/p?x=%zz",   // bad percent escape in the query
+		"https://relay.example.com/p?x=%2",    // truncated percent escape
 		"https://relay.example.com/ x",        // non-ASCII space in the path
 	}
 	for _, raw := range bad {
@@ -53,6 +54,12 @@ func TestParseAcceptsUsableServerURLs(t *testing.T) {
 		"HTTPS://relay.example.com", // net/url lowercases the scheme
 		"https://relay.example.com:1",
 		"https://relay.example.com:65535",
+		// An unencoded semicolon in the query is legal in a URL (net/url.Parse
+		// passes it through to http.NewRequest unchanged); only form-value
+		// parsing rejects it, so the validator must not.
+		"https://relay.example.test/base?x=a;b",
+		"https://relay.example.test/base?a=1;b=2&c=3",
+		"https://relay.example.com/p?sig=a%2Bb&x=1", // encoded value stays valid
 	}
 	for _, raw := range good {
 		if _, err := Parse(raw); err != nil {
