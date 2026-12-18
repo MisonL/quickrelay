@@ -17,6 +17,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/coder/websocket"
 
@@ -1544,6 +1545,99 @@ func readAck(t *testing.T, p wsPair) ackPayload {
 		t.Fatalf("decode ack: %v", err)
 	}
 	return ack
+}
+
+// TestSanitizeAuditReason pins the shared bound for host-reported failure
+// reasons: format characters such as a bidi override are dropped, whitespace
+// collapses to single spaces, and an over-long reason is cut on a rune
+// boundary inside maxAuditReasonBytes with the truncation marker. The result
+// is idempotent, so the console applying the same rule again cannot change a
+// reason the relay already cleaned.
+func TestSanitizeAuditReason(t *testing.T) {
+	if got := SanitizeAuditReason("传输‮失败"); got != "传输 失败" {
+		t.Fatalf("bidi override reason = %q, want it folded to a space (host basis)", got)
+	}
+	if got := SanitizeAuditReason("disk\n\tfull\x01 now "); got != "disk full now" {
+		t.Fatalf("folded reason = %q, want %q", got, "disk full now")
+	}
+	long := strings.Repeat("文件不存在", 200)
+	got := SanitizeAuditReason(long)
+	if len(got) > maxAuditReasonBytes {
+		t.Fatalf("truncated reason = %d bytes, want <= %d", len(got), maxAuditReasonBytes)
+	}
+	if !strings.HasSuffix(got, auditReasonTruncatedMark) {
+		t.Fatalf("truncated reason = %q, want the marker %q", got, auditReasonTruncatedMark)
+	}
+	if !utf8.ValidString(got) {
+		t.Fatalf("truncated reason = %q, want valid UTF-8 without a half rune", got)
+	}
+	if again := SanitizeAuditReason(got); again != got {
+		t.Fatalf("sanitize is not idempotent: %q -> %q", got, again)
+	}
+}
+
+// TestSanitizeAuditFrameReasonKeepsOtherFields pins that the entry rewrite
+// only replaces the reason value: fields the relay does not model (target)
+// must still reach the audit sink, because the sink parses the raw frame.
+func TestSanitizeAuditFrameReasonKeepsOtherFields(t *testing.T) {
+	reason := "改名‮失败"
+	raw := json.RawMessage(`{"kind":"file","phase":"result","id":4,"dir":"rename","path":"/a","target":"/b","status":"failed","reason":"` + reason + `"}`)
+	out := sanitizeAuditFrameReason(raw, reason)
+	var decoded map[string]any
+	if err := json.Unmarshal(out, &decoded); err != nil {
+		t.Fatalf("decode rewritten frame: %v", err)
+	}
+	if decoded["target"] != "/b" || decoded["dir"] != "rename" || decoded["path"] != "/a" {
+		t.Fatalf("rewritten frame lost fields: %v", decoded)
+	}
+	if decoded["reason"] != "改名 失败" {
+		t.Fatalf("rewritten reason = %v, want cleaned text", decoded["reason"])
+	}
+	// A clean reason leaves the frame untouched.
+	clean := json.RawMessage(`{"reason":"传输未完成"}`)
+	if got := sanitizeAuditFrameReason(clean, "传输未完成"); !bytes.Equal(got, clean) {
+		t.Fatalf("clean frame rewritten: %s", got)
+	}
+}
+
+// TestAuditReasonSanitizedAtRelayEntry pins the wire path: a (potentially
+// modified) host that reports an oversized reason carrying a bidi override
+// must not get it into the audit sink. The console renders the same value it
+// stores, so the sink boundary is the page boundary.
+func TestAuditReasonSanitizedAtRelayEntry(t *testing.T) {
+	rig := newTestRig(t)
+	host, reg := rig.registerHost(t, wsHostPubkey)
+	defer host.close()
+	token := rig.approve(t, reg)
+	agent, _ := rig.connectAgent(t, token)
+	defer agent.close()
+	_ = readFrame(t, host)
+
+	dirty := strings.Repeat("长", 300) + "‮"
+	writeJSON(t, host.fc, proto.FrameCmd, auditPayload{Phase: "start", ID: 21, Text: "echo hi"})
+	if ack := readAck(t, host); ack.Phase != "start" {
+		t.Fatalf("start ack = %+v", ack)
+	}
+	writeJSON(t, host.fc, proto.FrameCmd, auditPayload{Phase: "result", ID: 21, Status: "unknown", Reason: dirty})
+	if ack := readAck(t, host); ack.Phase != "result" {
+		t.Fatalf("result ack = %+v", ack)
+	}
+
+	rig.audit.mu.Lock()
+	defer rig.audit.mu.Unlock()
+	if len(rig.audit.results) != 1 {
+		t.Fatalf("sink results = %d, want 1", len(rig.audit.results))
+	}
+	got := rig.audit.results[0].Reason
+	if strings.Contains(got, "‮") {
+		t.Fatalf("sink reason carries the bidi override: %q", got)
+	}
+	if len(got) > maxAuditReasonBytes {
+		t.Fatalf("sink reason = %d bytes, want <= %d", len(got), maxAuditReasonBytes)
+	}
+	if !strings.HasSuffix(got, auditReasonTruncatedMark) {
+		t.Fatalf("sink reason = %q, want the truncation marker", got)
+	}
 }
 
 func TestFileAuditKeepsSeparateIDSpace(t *testing.T) {

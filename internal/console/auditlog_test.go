@@ -876,3 +876,83 @@ func TestAuditCommandUnknownResultWithReason(t *testing.T) {
 		t.Fatal("completed result after an unknown result was accepted")
 	}
 }
+
+// TestAuditSinkSanitizesHostReason pins the sink-side fallback for the
+// host-reported reason: even a payload that reached the sink without the
+// relay's entry cleanup is stored with format characters dropped and the text
+// bounded to the shared 200-byte budget, in both the JSONL line and the
+// in-memory record the console renders.
+func TestAuditSinkSanitizesHostReason(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.jsonl")
+	audit, err := OpenAuditLog(path, nil)
+	if err != nil {
+		t.Fatalf("OpenAuditLog: %v", err)
+	}
+	defer audit.Close()
+
+	if err := audit.RecordCommandStart("s1", startPayload(t, 1, "echo hi")); err != nil {
+		t.Fatalf("command start: %v", err)
+	}
+	cmdReason := "disk\n\tfail‮" + strings.Repeat("x", 300)
+	cmdResult, err := json.Marshal(map[string]any{"id": 1, "status": "unknown", "reason": cmdReason})
+	if err != nil {
+		t.Fatalf("marshal command result: %v", err)
+	}
+	if err := audit.RecordCommandResult("s1", cmdResult); err != nil {
+		t.Fatalf("command result: %v", err)
+	}
+
+	if err := audit.RecordFileStart("s1", fileStartPayload(t, 2, "push", "/srv/x")); err != nil {
+		t.Fatalf("file start: %v", err)
+	}
+	fileReason := "传输‮失败" + strings.Repeat("y", 300)
+	fileResult, err := json.Marshal(map[string]any{"id": 2, "dir": "push", "path": "/srv/x", "status": "failed", "reason": fileReason})
+	if err != nil {
+		t.Fatalf("marshal file result: %v", err)
+	}
+	if err := audit.RecordFileResult("s1", fileResult); err != nil {
+		t.Fatalf("file result: %v", err)
+	}
+
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read audit: %v", err)
+	}
+	got := map[string]string{}
+	for _, line := range strings.Split(string(raw), "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		var rec map[string]any
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			t.Fatalf("decode line: %v", err)
+		}
+		reason, _ := rec["reason"].(string)
+		switch rec["kind"] {
+		case "command-result":
+			got["command"] = reason
+		case "file-result":
+			got["file"] = reason
+		}
+	}
+	for name, reason := range got {
+		if strings.Contains(reason, "‮") || strings.ContainsAny(reason, "\n\t") {
+			t.Fatalf("%s reason = %q, want format/control characters dropped", name, reason)
+		}
+		if len(reason) > 200 || !strings.HasSuffix(reason, "…（已截断）") {
+			t.Fatalf("%s reason = %q, want the 200-byte truncated text", name, reason)
+		}
+	}
+	if _, ok := got["command"]; !ok {
+		t.Fatal("command-result line missing")
+	}
+	if _, ok := got["file"]; !ok {
+		t.Fatal("file-result line missing")
+	}
+	if cmds := audit.Commands("s1"); len(cmds) != 1 || strings.Contains(cmds[0].Reason, "‮") || len(cmds[0].Reason) > 200 {
+		t.Fatalf("in-memory command reason = %+v, want the sanitized text", cmds)
+	}
+	if files := audit.Files("s1"); len(files) != 1 || strings.Contains(files[0].Reason, "‮") || len(files[0].Reason) > 200 {
+		t.Fatalf("in-memory file reason = %+v, want the sanitized text", files)
+	}
+}

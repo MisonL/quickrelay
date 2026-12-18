@@ -360,6 +360,113 @@ func SanitizeDisplayText(name string) string {
 	return b.String()
 }
 
+// Audit failure reasons travel from the host into the audit file and the
+// console page. The host folds and truncates them before sending
+// (internal/host/audit_reason.go), but the relay cannot take a well-behaved
+// host for granted: a modified or buggy host could send a reason carrying
+// bidi overrides or filling the record. The relay applies the same bound at
+// the frame boundary, before the record reaches the audit sink, and the
+// console applies it again when writing a record, so neither side depends on
+// the other having done it.
+const (
+	maxAuditReasonBytes      = 200
+	auditReasonTruncatedMark = "…（已截断）"
+)
+
+// SanitizeAuditReason folds a host-reported failure reason into one safe
+// line and caps it at maxAuditReasonBytes with the same rule the host applies
+// before sending (internal/host/audit_reason.go): runs of whitespace, control
+// characters and Unicode format (Cf) characters such as bidi overrides fold
+// into one ASCII space, both ends are trimmed, and an over-long text is cut
+// on a rune boundary with the truncation marker inside the budget. A clean
+// host-sent reason is unchanged, so applying the rule at the relay and again
+// in the console is idempotent.
+func SanitizeAuditReason(reason string) string {
+	return truncateAuditReason(foldAuditReason(reason))
+}
+
+// foldAuditReason keeps the host's foldAuditReason basis: every run of
+// spaces and control or format characters becomes one space, and leading or
+// trailing runs are dropped. Text holding nothing else folds to an empty
+// string.
+func foldAuditReason(text string) string {
+	var b strings.Builder
+	b.Grow(len(text))
+	space := false
+	for _, r := range text {
+		if unicode.IsSpace(r) || unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
+			space = true
+			continue
+		}
+		if space && b.Len() > 0 {
+			b.WriteByte(' ')
+		}
+		space = false
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
+// truncateAuditReason mirrors the host's budget: the marker and the space in
+// front of it count against maxAuditReasonBytes, and a multi-byte rune is
+// never split.
+func truncateAuditReason(text string) string {
+	if len(text) <= maxAuditReasonBytes {
+		return text
+	}
+	budget := maxAuditReasonBytes - len(auditReasonTruncatedMark) - 1
+	if budget < 0 {
+		budget = 0
+	}
+	cut := strings.TrimRight(truncateAuditRunes(text, budget), " ")
+	if cut == "" {
+		return auditReasonTruncatedMark
+	}
+	return cut + " " + auditReasonTruncatedMark
+}
+
+// truncateAuditRunes cuts s to at most max bytes without splitting a UTF-8
+// rune.
+func truncateAuditRunes(s string, max int) string {
+	if len(s) <= max {
+		return s
+	}
+	cut := 0
+	for i := range s {
+		if i > max {
+			break
+		}
+		cut = i
+	}
+	return s[:cut]
+}
+
+// sanitizeAuditFrameReason rewrites the reason field of one raw audit frame
+// when it differs from its sanitized form. The whole frame is kept: only the
+// reason value is replaced, so fields the relay does not model still reach
+// the audit sink unchanged. The frame is forwarded as-is when the reason is
+// already clean (the common case for a compliant host).
+func sanitizeAuditFrameReason(raw json.RawMessage, reason string) json.RawMessage {
+	clean := SanitizeAuditReason(reason)
+	if clean == reason {
+		return raw
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return raw
+	}
+	encoded, err := json.Marshal(clean)
+	if err != nil {
+		return raw
+	}
+	fields["reason"] = encoded
+	out, err := json.Marshal(fields)
+	if err != nil {
+		return raw
+	}
+	return out
+}
+
 func hostHelloProblem(h hostHello) string {
 	switch {
 	case h.HostPubkey == "":
@@ -698,6 +805,10 @@ func (h *Handler) handleAuditFrame(sessionID string, p *peer, ctx context.Contex
 	if kind != auditKindCommand && kind != auditKindFile {
 		return
 	}
+	// The reason field is host-controlled text that lands in the audit file
+	// and on the console page; bound and fold it here, before the record is
+	// routed to the sink.
+	raw = sanitizeAuditFrameReason(raw, rec.Reason)
 	switch rec.Phase {
 	case "start":
 		closed, err := h.beginAuditRecord(sessionID, kind, rec.ID, raw)

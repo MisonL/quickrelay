@@ -393,9 +393,13 @@ func (a *AuditLog) RecordCommandResult(sessionID string, payload json.RawMessage
 		return fmt.Errorf("console: malformed command-result payload: %w", err)
 	}
 	unknown := cmd.Status == "unknown"
+	// The reason is host-reported text. The relay bounds it at the frame
+	// boundary, but the sink is the last place before the file, so it applies
+	// the same rule again (idempotent for an already-clean reason).
+	reason := relay.SanitizeAuditReason(cmd.Reason)
 	outcome := commandOutcome{exit: cmd.Exit, status: "completed"}
 	if unknown {
-		outcome = commandOutcome{status: "unknown", reason: cmd.Reason}
+		outcome = commandOutcome{status: "unknown", reason: reason}
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -488,6 +492,8 @@ func (a *AuditLog) RecordFileResult(sessionID string, payload json.RawMessage) e
 	if err := json.Unmarshal(payload, &rec); err != nil {
 		return fmt.Errorf("console: malformed file-result payload: %w", err)
 	}
+	// Same sink-side bound as RecordCommandResult: the reason is host text.
+	rec.Reason = relay.SanitizeAuditReason(rec.Reason)
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if existing := a.transfers[sessionID][rec.ID]; existing != nil && existing.Status != "running" {
