@@ -498,7 +498,7 @@ func (s *stubAuditor) FinishFileCmd(_ context.Context, id uint64, op, path, targ
 	return !s.failFinish
 }
 
-func (s *stubAuditor) AbandonFile(uint64) {}
+func (s *stubAuditor) AbandonFile(context.Context, uint64, string, string, string) {}
 
 func TestLocalPath(t *testing.T) {
 	cases := []struct{ in, windows string }{
@@ -1658,4 +1658,95 @@ func suffixOf(s string, n int) string {
 		return s
 	}
 	return s[len(s)-n:]
+}
+
+// TestInterruptedTransferReportsUnknownWhileSessionAlive pins the audit
+// outcome of a transfer whose SFTP connection dropped while the session is
+// still alive: the host must report an unknown result naming the interruption,
+// so the relay clears the pending record instead of holding it until the
+// session closes. Left holding, every interrupt consumed one of the relay's 64
+// per-session pending file records until every later file start was refused.
+func TestInterruptedTransferReportsUnknownWhileSessionAlive(t *testing.T) {
+	conn, fc := newAuditTestConn()
+	gate := newAuditGate(conn, 2*time.Second)
+	id := beginFileWithAck(t, gate, fc, "/srv/drop.bin")
+
+	tr := newFileTransfer(context.Background(), gate, "push", true, "/srv/drop.bin", localPath("/srv/drop.bin"), id, nil, nil)
+	tr.TransferError(errors.New("connection dropped"))
+
+	done := make(chan error, 1)
+	go func() { done <- tr.Close() }()
+
+	deadline := time.Now().Add(2 * time.Second)
+	var result auditFrame
+	for result.Phase == "" {
+		for _, f := range fc.snapshot() {
+			a := decodeAudit(t, f)
+			if a.Phase == "result" && a.ID == id {
+				result = a
+			}
+		}
+		if result.Phase != "" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("interrupted transfer wrote no result frame")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if result.Kind != auditKindFile || result.Status != "unknown" || result.Reason != "传输被中断" {
+		t.Fatalf("interrupted result = %+v, want kind file, status unknown, reason 传输被中断", result)
+	}
+	if result.Dir != "push" || result.Path != "/srv/drop.bin" {
+		t.Fatalf("interrupted result lost dir/path: %+v", result)
+	}
+	if result.Bytes != 0 || result.SHA256 != "" {
+		t.Fatalf("interrupted result must not claim bytes or a checksum: %+v", result)
+	}
+	gate.ack(auditKindFile, id, "result")
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Close did not return after the result ack")
+	}
+	if got := gate.openTransfers.Load(); got != 0 {
+		t.Fatalf("open transfers = %d, want 0 after the interrupted transfer", got)
+	}
+	gate.mu.Lock()
+	paused := gate.paused || gate.hardPaused
+	gate.mu.Unlock()
+	if paused {
+		t.Fatal("reporting an interrupted transfer paused the gate")
+	}
+	// The next transfer is admitted normally.
+	_ = beginFileWithAck(t, gate, fc, "/srv/next.bin")
+}
+
+// TestInterruptedTransferAtSessionEndLeavesResultToSweep keeps the other half
+// of the rule: when the session itself is ending the close sweep owns the
+// unknown record, so the host writes no result and only frees its slot.
+func TestInterruptedTransferAtSessionEndLeavesResultToSweep(t *testing.T) {
+	conn, fc := newAuditTestConn()
+	gate := newAuditGate(conn, time.Second)
+	id := beginFileWithAck(t, gate, fc, "/srv/dying.bin")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	tr := newFileTransfer(ctx, gate, "pull", true, "/srv/dying.bin", localPath("/srv/dying.bin"), id, nil, nil)
+	tr.TransferError(errors.New("connection dropped"))
+	if err := tr.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	for _, f := range fc.snapshot() {
+		a := decodeAudit(t, f)
+		if a.Phase == "result" && a.ID == id {
+			t.Fatalf("a session that is ending wrote its own result: %+v", a)
+		}
+	}
+	if got := gate.openTransfers.Load(); got != 0 {
+		t.Fatalf("open transfers = %d, want 0", got)
+	}
 }

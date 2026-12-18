@@ -1106,6 +1106,25 @@ func beginFileWithAck(t *testing.T, gate *auditGate, fc *fakeFC, path string) ui
 	}
 }
 
+// waitFileResult polls the fake relay until a result frame with the given id
+// shows up, returning it decoded.
+func waitFileResult(t *testing.T, fc *fakeFC, id uint64) auditFrame {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		for _, f := range fc.snapshot() {
+			a := decodeAudit(t, f)
+			if a.Phase == "result" && a.ID == id {
+				return a
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("no result frame for id %d", id)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
 // TestInterruptedTransfersReleaseOpenSlots covers dropped transfers: each one
 // releases its per-session slot, so repeated disconnects do not permanently
 // exhaust the open-transfer limit.
@@ -1121,8 +1140,19 @@ func TestInterruptedTransfersReleaseOpenSlots(t *testing.T) {
 		id := beginFileWithAck(t, gate, fc, fmt.Sprintf("/srv/drop-%d.bin", i))
 		tr := newFileTransfer(context.Background(), gate, "push", true, "/srv/remote", "/srv/local", id, nil, nil)
 		tr.TransferError(errors.New("connection dropped"))
-		if err := tr.Close(); err != nil {
-			t.Fatalf("Close interrupted transfer: %v", err)
+		// The session is alive here, so Close reports the transfer as unknown and
+		// waits for that record's ack; ack it as the relay would.
+		closed := make(chan error, 1)
+		go func() { closed <- tr.Close() }()
+		waitFileResult(t, fc, id)
+		gate.ack(auditKindFile, id, "result")
+		select {
+		case err := <-closed:
+			if err != nil {
+				t.Fatalf("Close interrupted transfer: %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("Close did not return after the unknown result ack")
 		}
 	}
 	if got := gate.openTransfers.Load(); got != 0 {

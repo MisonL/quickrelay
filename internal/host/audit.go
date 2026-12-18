@@ -58,10 +58,13 @@ type FileAuditor interface {
 	// FinishFileCmd records the FileCmd outcome (completed/failed). reason
 	// carries the one-line failure text and is empty for a completed command.
 	FinishFileCmd(ctx context.Context, id uint64, op, path, target, status, reason string) bool
-	// AbandonFile releases the local per-session slot of a transfer that ended
-	// without a result. The relay marks it unknown when the session closes;
-	// this writes nothing.
-	AbandonFile(id uint64)
+	// AbandonFile settles a transfer that ended without an outcome. While the
+	// session is still alive it writes an unknown result carrying the reason, so
+	// the relay clears that pending record; leaving it open costs one of the 64
+	// per-session pending file records per interrupt, until every later file
+	// start is refused. When the session is ending it only releases the local
+	// slot and the relay's close sweep writes the unknown record instead.
+	AbandonFile(ctx context.Context, id uint64, dir, path, reason string)
 }
 
 // Sentinel errors for a refused audit gate.
@@ -670,10 +673,28 @@ func (g *auditGate) FinishFileCmd(ctx context.Context, id uint64, op, path, targ
 	return g.resultKindAfterRelease(ctx, auditKindFile, id, payload, g.releaseTransferSlot)
 }
 
-// AbandonFile releases the open-transfer slot for a dropped transfer without
-// writing a result; the relay's close sweep owns the unknown record.
-func (g *auditGate) AbandonFile(uint64) {
-	g.releaseTransferSlot()
+// AbandonFile settles a dropped transfer: an unknown result with the reason
+// while the session is alive (same contract as the interrupted command in
+// resultAbortedAfterRelease), or only the slot release when the session is
+// ending, where the relay's close sweep owns the unknown record. The return
+// value of the result write is deliberately ignored: the transfer is already
+// over, and an unconfirmed result takes the gate's existing pause path.
+func (g *auditGate) AbandonFile(ctx context.Context, id uint64, dir, path, reason string) {
+	if ctx.Err() != nil {
+		g.releaseTransferSlot()
+		return
+	}
+	path, _ = auditFilePaths(path, "")
+	payload, _ := json.Marshal(auditFrame{
+		Kind:   auditKindFile,
+		Phase:  "result",
+		ID:     id,
+		Dir:    dir,
+		Path:   path,
+		Status: "unknown",
+		Reason: reason,
+	})
+	g.resultKindAfterRelease(ctx, auditKindFile, id, payload, g.releaseTransferSlot)
 }
 
 // MaxOpenFileTransfers bounds how many audited file handles one session may

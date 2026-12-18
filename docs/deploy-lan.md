@@ -356,7 +356,11 @@ sudo ss -ltnp | grep ':18080'         # 换成实际 --port；示例用 18080
 - 运维端 Ctrl-C 对在途传输（push/pull）同样生效：agent 关闭 SFTP 子系统所在的 SSH
   通道，被阻塞的传输请求随即报错并输出「当前传输已中断」响应，会话保持可用；下一次
   传输重新打开 SFTP 子系统。SIGTERM 时先发 `bye` 并打断在途命令与传输，若 REPL 循环
-  在 3 秒内没有返回（例如阻塞在写输出上），agent 进程强制退出（退出码 1）。
+  在 3 秒内没有返回（例如阻塞在写输出上），agent 进程强制退出（退出码 1）。被中断的
+  传输在会话仍存活期间由 host 当场回报一条 `status: unknown`、`reason: 传输被中断`
+  的 file result 记录（不带 `bytes`/`sha256`），relay 落盘后清除该传输的在途审计记录；
+  否则每次中断留一条在途记录，累计 64 次后 relay 会拒绝后续所有文件传输。会话整体
+  断开时仍由 relay 在会话关闭时补记 `status: unknown`。
 - 重签链接是两步确认：点「重签链接」先进入确认页（不撤销旧链接），确认后才撤销并签发新
   链接；页面不依赖内联脚本（控制台 CSP 为 `default-src 'none'`，没有 `script-src`）。
 - 心跳默认每 30s 发 ping、每次 ping 写与等 pong 各 10s 上限（`--heartbeat-interval` /

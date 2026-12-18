@@ -348,4 +348,9 @@
     - 现在 F5 的清洗函数改名导出为 `relay.SanitizeDisplayText`，hello 的 hostname/os/arch/version 四个展示字段在入库前统一走它；控制台的 `platformLabel` 在匹配与回退之前对 os/arch 再调一次同函数（幂等），使旧版本入库的脏值也进不了页面。
     - 测试：relay 侧 hello 带 U+202E/控制字符的 os/arch/version → 入库值为清洗后文本；console 侧直接以脏 os/arch 入库并渲染待批准列表 → 页面不含 U+202E，标签按清洗后的值显示（去掉任一层清洗，对应用例变红）。
 
+20. **被中断的传输当场补记 unknown 结果**（2026-12-19，路线 3 复评 N2；与第 13 条对命令侧的同类修复）：
+    - 此前 `fileTransfer.finish()` 的 interrupted 分支只调 `AbandonFile` 释放 host 侧槽位、不发 file result，relay 的在途记录要留到会话关闭才由清扫补 unknown；同一会话内累计 64 次中断传输后，relay 的每会话 file 在途上限会拒绝后续所有 file 类 start，进而触发 host 的暂停路径。
+    - 现在 `AbandonFile(ctx, id, dir, path, reason)` 在会话仍存活（ctx 未取消）时与 `FinishFile` 同路发送 `kind:"file"`、`phase:"result"`、`status:"unknown"`、`reason:"传输被中断"` 的记录（不带 `bytes`/`sha256`，路径按既有口径截断），relay 落盘确认（ack）后清掉该传输的在途记录；会话本身已结束（ctx 已取消）时只释放本地槽位，仍由 relay 的关闭清扫补 unknown。
+    - 测试：`TestInterruptedTransferReportsUnknownWhileSessionAlive`（中断后必须写出 status unknown / reason 传输被中断的 result 帧、槽位释放、门控不暂停、下一条传输可被接纳）、`TestInterruptedTransferAtSessionEndLeavesResultToSweep`（ctx 已取消时不写结果帧、只释放槽位）；`TestInterruptedTransfersReleaseOpenSlots` 改为按 relay 行为 ack 掉 unknown 结果。
+
 本备案为冻结计划的正式组成部分，实现以备案后语义为准。

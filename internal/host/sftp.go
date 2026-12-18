@@ -337,11 +337,12 @@ func (t *fileTransfer) Close() error {
 func (t *fileTransfer) finish() error {
 	closeErr := closeTransferFiles(t.wr, t.rd)
 	if t.interrupted.Load() {
-		// The relay records the unfinished record as unknown when the
-		// session closes; never fabricate a result for a dropped transfer.
-		// Release the local slot so the end of a dropped transfer does not
-		// count against the session's open-transfer limit.
-		t.audit.AbandonFile(t.id)
+		// A dropped transfer must still settle its audit record: while the
+		// session lives the host reports it as unknown with the interruption
+		// reason, so the relay clears the pending record instead of holding one
+		// slot per interrupt. When the session itself is ending, the relay's
+		// close sweep owns the unknown record and only the local slot is freed.
+		t.audit.AbandonFile(t.ctx, t.id, t.dir, t.remote, "传输被中断")
 		return nil
 	}
 
