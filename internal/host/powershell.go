@@ -123,10 +123,22 @@ func psWrapCommand(command, sentinel string) string {
 // stdin reader and shell state persists in the persistent mode. A parse error
 // or throw is caught and reported as a non-terminating error, so the epilogue
 // yields exit 1 while the shell stays alive.
+//
+// The command runs with [Console]::In replaced by the null reader and restored
+// afterwards. Without that, a command that reads its standard input
+// (for example [Console]::In.ReadToEnd()) consumes the wrapper's own following
+// lines — the epilogue and the sentinel — because the persistent shell takes
+// its script from the same stdin pipe the host writes commands to; the command
+// then never reports and every later command on the session hangs. The null
+// reader is the PowerShell counterpart of the POSIX wrapper's `</dev/null`.
+// Residual gap, same shape as the documented POSIX caveat: a native child
+// process inherits the real handle and can still read the pipe, and shell
+// internals that captured [Console]::In before the swap are unaffected.
 func psDecodedCommandLine(command string) string {
 	encoded := base64.StdEncoding.EncodeToString([]byte(command))
-	return "try { $__qr_sb = [scriptblock]::Create([System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('" +
-		encoded + "'))); . $__qr_sb } catch { Write-Error -ErrorRecord $_ }"
+	return "try { $__qr_in = [Console]::In; [Console]::SetIn([System.IO.TextReader]::Null); " +
+		"try { $__qr_sb = [scriptblock]::Create([System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('" +
+		encoded + "'))); . $__qr_sb } finally { [Console]::SetIn($__qr_in) } } catch { Write-Error -ErrorRecord $_ }"
 }
 
 // psFreshWrapper is the one-shot framing script delivered through

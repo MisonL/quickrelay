@@ -88,6 +88,14 @@ func TestWindowsPersistentPowerShellEncodingAndExitCodes(t *testing.T) {
 		{name: "shell survives syntax error", command: "echo recovered", wantOut: "recovered", wantExit: 0},
 		{name: "throw exits one", command: `throw "boom"`, wantExit: 1},
 		{name: "shell survives throw", command: "echo alive", wantOut: "alive", wantExit: 0},
+		// A command that reads stdin must not consume the wrapper's own
+		// following lines: the command block runs with [Console]::In swapped to
+		// the null reader (POSIX wrapper's `</dev/null` counterpart), and the
+		// host's own stdin reader keeps working after the restore.
+		{name: "clean command reading stdin still reports sentinel", command: "[Console]::In.ReadToEnd() | Out-Null; Write-Output hi", wantOut: "hi", wantExit: 0},
+		{name: "command reading stdin sees EOF", command: `$x = [Console]::In.ReadToEnd(); Write-Output ("len=" + $x.Length)`, wantOut: "len=0", wantExit: 0},
+		{name: "failing command reading stdin exits one", command: "Write-Error boom; [Console]::In.ReadToEnd() | Out-Null", wantExit: 1},
+		{name: "shell still usable after a stdin read", command: "echo after-stdin", wantOut: "after-stdin", wantExit: 0},
 	}
 	for i, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -124,6 +132,10 @@ func TestWindowsFreshPowerShellUTF8AndExitCodes(t *testing.T) {
 		{name: "here-string runs", command: "$s = @'\nline one\n中文行\n'@\nWrite-Output $s", wantOut: "中文行", wantExit: 0},
 		{name: "exit N is the process exit code", command: "exit 7", wantExit: 7},
 		{name: "native non-zero exit passes through", command: "cmd /c exit 7; Write-Output done", wantOut: "done", wantExit: 7},
+		// The -EncodedCommand framing drains stdin before the command runs, so a
+		// command reading stdin cannot swallow the exit-code epilogue.
+		{name: "clean command reading stdin exits zero", command: "[Console]::In.ReadToEnd() | Out-Null; Write-Output read-ok", wantOut: "read-ok", wantExit: 0},
+		{name: "failing command reading stdin still exits one", command: "Write-Error boom; [Console]::In.ReadToEnd() | Out-Null", wantExit: 1},
 		// The command text alone is near the 60 KiB protocol cap; as a
 		// -Command argument it would blow the 32767-character CreateProcess
 		// limit and powershell.exe would not start at all.

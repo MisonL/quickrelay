@@ -268,7 +268,7 @@ func TestPowerShellWrapCommandIsASCII(t *testing.T) {
 	for _, want := range []string{
 		"$global:LASTEXITCODE = $null",
 		"$Error.Clear()",
-		"try { $__qr_sb = [scriptblock]::Create([System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('" + encoded + "'))); . $__qr_sb } catch { Write-Error -ErrorRecord $_ }",
+		"try { $__qr_in = [Console]::In; [Console]::SetIn([System.IO.TextReader]::Null); try { $__qr_sb = [scriptblock]::Create([System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('" + encoded + "'))); . $__qr_sb } finally { [Console]::SetIn($__qr_in) } } catch { Write-Error -ErrorRecord $_ }",
 		"$__qr_ok = $?",
 		"$__qr_native = $LASTEXITCODE",
 		"Write-Output (\"`n\" + \"" + sentinel + "\" + $__qr_exit)",
@@ -387,6 +387,14 @@ func TestPowerShellPersistentProtocolUTF8(t *testing.T) {
 		{name: "shell survives syntax error", command: "echo recovered", wantOut: "recovered", wantExit: 0},
 		{name: "throw exits one", command: `throw "boom"`, wantExit: 1},
 		{name: "shell survives throw", command: "echo alive", wantOut: "alive", wantExit: 0},
+		// A command that reads stdin must not consume the wrapper's own
+		// following lines (epilogue plus sentinel): the command block runs with
+		// [Console]::In swapped to the null reader, like the POSIX wrapper's
+		// `</dev/null`.
+		{name: "clean command reading stdin still reports sentinel", command: "[Console]::In.ReadToEnd() | Out-Null; Write-Output hi", wantOut: "hi", wantExit: 0},
+		{name: "command reading stdin sees EOF", command: `$x = [Console]::In.ReadToEnd(); Write-Output ("len=" + $x.Length)`, wantOut: "len=0", wantExit: 0},
+		{name: "failing command reading stdin exits one", command: "Write-Error boom; [Console]::In.ReadToEnd() | Out-Null", wantExit: 1},
+		{name: "shell still usable after a stdin read", command: "echo after-stdin", wantOut: "after-stdin", wantExit: 0},
 	}
 	if _, bashErr := exec.LookPath("bash"); bashErr == nil {
 		cases = append(cases,
