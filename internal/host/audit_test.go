@@ -1303,6 +1303,11 @@ func beginFileCmdAcked(t *testing.T, gate *auditGate, fc *fakeFC, op, path strin
 		id  uint64
 		err error
 	}
+	// Sample the frame baseline before the goroutine starts: sampling after
+	// the launch can already include the start frame it just wrote, and the
+	// wait below would then be for one more frame that never comes (same
+	// reason beginFileWithAck samples first).
+	before := len(fc.snapshot())
 	done := make(chan res, 1)
 	go func() {
 		id, err := gate.BeginFileCmd(context.Background(), op, path, "")
@@ -1312,7 +1317,6 @@ func beginFileCmdAcked(t *testing.T, gate *auditGate, fc *fakeFC, op, path strin
 	// other package suites under -race, and a scheduling stall must not be
 	// reported as a missing start frame.
 	deadline := time.Now().Add(10 * time.Second)
-	before := len(fc.snapshot())
 	for len(fc.snapshot()) <= before && time.Now().Before(deadline) {
 		time.Sleep(time.Millisecond)
 	}
