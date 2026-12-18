@@ -1493,18 +1493,21 @@ func TestOversizedAuditFrameFailsOperationOnly(t *testing.T) {
 // first parked waiter, so a decoy begun first is the one that eats it.
 func beginOnePath(t *testing.T, gate *auditGate, fc *fakeFC, done chan beginOutcome, path string) uint64 {
 	t.Helper()
+	// Baseline before the launch: sampling after it can already include the
+	// frame the goroutine just wrote, and then the wait is for one more frame
+	// that never comes (same reason beginFileWithAck samples first).
+	before := len(fc.snapshot())
 	p := path
 	go func() {
 		_, err := gate.BeginFileCmd(context.Background(), "remove", p, "")
 		done <- beginOutcome{path: p, err: err}
 	}()
-	deadline := time.Now().Add(2 * time.Second)
-	want := len(fc.snapshot()) + 1
-	for len(fc.snapshot()) < want && time.Now().Before(deadline) {
+	deadline := time.Now().Add(5 * time.Second)
+	for len(fc.snapshot()) <= before && time.Now().Before(deadline) {
 		time.Sleep(time.Millisecond)
 	}
 	frames := fc.snapshot()
-	if len(frames) < want {
+	if len(frames) <= before {
 		t.Fatalf("BeginFileCmd for %s sent no start frame", path)
 	}
 	start := decodeAudit(t, frames[len(frames)-1])
