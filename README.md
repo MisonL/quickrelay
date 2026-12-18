@@ -138,7 +138,7 @@ gofmt -l .
 ./dist/host_darwin_amd64-v0.1.0 --print-server   # 回显烧录的 URL
 ```
 
-`build.sh` 交叉编译五个平台（Windows amd64、macOS arm64/amd64、Linux amd64/arm64）的 host 与 agent、Linux amd64 的 server，写入 `dist/` 并生成 `SHA256SUMS`；构建使用 `-trimpath`、固定依赖与无 cgo，可复现。manifest 校验按 UTF-16LE 感知的方式扫描 PE 资源，普通字符串搜索不可靠。`OUT` 环境变量可覆盖输出目录（默认 `dist`），解析真实路径后必须位于仓库内，且不能是空值、`/`、`$HOME`、仓库根、`.git` 或指向仓库外的软链，否则在删除任何东西之前直接报错退出。
+`build.sh` 交叉编译五个平台（Windows amd64、macOS arm64/amd64、Linux amd64/arm64）的 host 与 agent、Linux amd64 的 server，写入 `dist/` 并生成 `SHA256SUMS`；构建使用 `-trimpath`、固定依赖与无 cgo，可复现。manifest 校验由 `build/check_manifest.py` 解析 PE 资源目录里的 `RT_MANIFEST` 资源并按 XML 校对：`requestedExecutionLevel` 必须是 `level="requireAdministrator" uiAccess="false"`，且 manifest 里不得出现 `asInvoker`/`highestAvailable`（只做子串扫描不可靠：二进制里任何一处 `requireAdministrator` 字样都会让它误过，也看不出它是否在 `requestedExecutionLevel` 元素里）。版本资源仍要求精确的 `RAW_VERSION` UTF-16LE 字符串。`OUT` 环境变量可覆盖输出目录（默认 `dist`），解析真实路径后必须位于仓库内，且不能是空值、`/`、`$HOME`、仓库根、`.git` 或指向仓库外的软链，否则在删除任何东西之前直接报错退出。
 
 发布工作流（`.github/workflows/release.yml`）从仓库变量 `QUICKRELAY_SERVER_URL` 取服务端地址：tag 触发时该变量为空会让工作流在构建前失败（避免产出启动即退出的 host）；`workflow_dispatch` 手动验证构建允许为空，但产物名会带 `noserverurl` 标记、运行摘要标注「未烧录服务端地址，不可交付」，且 Release 发布步骤以 `has_server_url == 'true'` 为前提，未烧录地址的构建不会发布 Release。
 

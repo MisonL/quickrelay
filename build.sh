@@ -163,20 +163,20 @@ build linux   arm64 ./cmd/agent "agent_linux_arm64${suffix}"
 
 build linux amd64 ./cmd/server "server_linux_amd64${suffix}"
 
-# Verify the Windows UAC manifest and version resource with a UTF-16LE aware
-# scan. Plain "strings | grep" misses the resources because they are stored as
-# UTF-16LE. The version check requires the exact RAW_VERSION string in UTF-16LE
-# (an ASCII hit would only prove -ldflags, not the resource).
+# Verify the Windows UAC manifest and version resource. The manifest is checked
+# by walking the PE resource directory (build/check_manifest.py) and parsing
+# each embedded RT_MANIFEST as XML: the requestedExecutionLevel must be exactly
+# requireAdministrator with uiAccess="false" and no asInvoker may be declared.
+# A substring scan is not enough: "requireAdministrator" anywhere in the binary
+# (or an asInvoker manifest next to it) would pass it. The version check
+# requires the exact RAW_VERSION string in UTF-16LE (an ASCII hit would only
+# prove -ldflags, not the resource).
 WINDOWS_HOST="${OUT}/host_windows_amd64${suffix}.exe"
 if [ -f "$WINDOWS_HOST" ]; then
+  python3 build/check_manifest.py "$WINDOWS_HOST"
   python3 - "$WINDOWS_HOST" "$VERSIONINFO_CHECK" <<'PY'
 import sys
 raw = open(sys.argv[1], "rb").read()
-needles = ["requireAdministrator"]
-for needle in needles:
-    utf16 = needle.encode("utf-16le")
-    if utf16 not in raw and needle.encode() not in raw:
-        raise SystemExit(f"manifest check failed: {needle} not found in {sys.argv[1]}")
 if len(sys.argv) < 3 or not sys.argv[2]:
     raise SystemExit(f"version check failed: no expected version for {sys.argv[1]}")
 version = sys.argv[2]

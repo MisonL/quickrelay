@@ -67,6 +67,13 @@ func newBuildScriptSandbox(t *testing.T) *buildScriptSandbox {
 	if err := os.WriteFile(filepath.Join(sb.repo, "build", "versioninfo.json"), info, 0o644); err != nil {
 		t.Fatalf("copy versioninfo.json: %v", err)
 	}
+	manifestCheck, err := os.ReadFile(filepath.Join("build", "check_manifest.py"))
+	if err != nil {
+		t.Fatalf("read build/check_manifest.py: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(sb.repo, "build", "check_manifest.py"), manifestCheck, 0o644); err != nil {
+		t.Fatalf("copy check_manifest.py: %v", err)
+	}
 	sb.writeStub("go", "#!/bin/sh\n"+
 		"case \"$1\" in\n"+
 		"  env) echo /nonexistent ;;\n"+

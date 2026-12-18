@@ -338,4 +338,9 @@
     - 边界（已写进 README）：SFTP 打开请求不携带期望大小，host 无法发现「客户端本打算写 N 字节、只写 M 字节即正常关闭」；这类句柄仍按实际到达内容记 `completed`（bytes/sha256 为实际内容）。短传核对覆盖的是存在参照的大小不一致：pull 对照磁盘文件、覆盖写对照文件现有大小。
     - 测试：raw SFTP 客户端对 100 字节文件 `OpenFile(O_RDWR|O_CREATE)` 写 50 字节即 Close，修复前记 completed/bytes=50，修复后记 failed/「传输未完成」；`TestPushOpensWriteOnly` 断言 push 的 SSH_FXP_OPEN pflags 为 WRITE|CREAT|TRUNC 且不带 READ（修复前 0x1b 带 READ）。
 
+18. **build.sh 的 manifest 校验改为解析 PE 资源 + XML 校对**（2026-12-19，R1 全量评审修复 F18）：
+    - 此前只对整份可执行文件做 `requireAdministrator` 的 ASCII/UTF-16 子串扫描：二进制里任何一处该字符串（Go 字符串常量、注释、旧资源）都能让它通过，无法证明它位于 `requestedExecutionLevel` 元素里，也查不出并存的 `asInvoker`。
+    - 现在由 `build/check_manifest.py` 解析 PE 头与 `.rsrc` 资源目录树，取每个 `RT_MANIFEST`（type 24）资源体，按 XML 解析后要求每个 `requestedExecutionLevel` 都是 `level="requireAdministrator"` 且 `uiAccess="false"`，且资源文本中不出现 `asInvoker`/`highestAvailable`；没有 `RT_MANIFEST` 资源或解析失败直接报错。版本资源校验（精确 `RAW_VERSION` UTF-16LE）保持不变。
+    - 测试：`build_manifest_test.go` 合成 PE fixture 覆盖合法 manifest、asInvoker + 干扰字符串、UTF-16LE 干扰串、`uiAccess="true"`、`highestAvailable`、多份 manifest 之一为 asInvoker、缺元素、非 XML、无资源目录、非 PE；另有真实 goversioninfo + `go build` 生成的产物（工具缺失时 skip）。本机注入实测：manifest 改成 `asInvoker`（附 `<!-- requireAdministrator -->` 注释）后 `build.sh` 以「manifest resource 1 requests level="asInvoker"」退出 1，同一产物跑旧子串检查仍通过；还原后 `build.sh` 输出 `manifest ok` 并通过。
+
 本备案为冻结计划的正式组成部分，实现以备案后语义为准。
