@@ -343,4 +343,9 @@
     - 现在由 `build/check_manifest.py` 解析 PE 头与 `.rsrc` 资源目录树，取每个 `RT_MANIFEST`（type 24）资源体，按 XML 解析后要求每个 `requestedExecutionLevel` 都是 `level="requireAdministrator"` 且 `uiAccess="false"`，且资源文本中不出现 `asInvoker`/`highestAvailable`；没有 `RT_MANIFEST` 资源或解析失败直接报错。版本资源校验（精确 `RAW_VERSION` UTF-16LE）保持不变。
     - 测试：`build_manifest_test.go` 合成 PE fixture 覆盖合法 manifest、asInvoker + 干扰字符串、UTF-16LE 干扰串、`uiAccess="true"`、`highestAvailable`、多份 manifest 之一为 asInvoker、缺元素、非 XML、无资源目录、非 PE；另有真实 goversioninfo + `go build` 生成的产物（工具缺失时 skip）。本机注入实测：manifest 改成 `asInvoker`（附 `<!-- requireAdministrator -->` 注释）后 `build.sh` 以「manifest resource 1 requests level="asInvoker"」退出 1，同一产物跑旧子串检查仍通过；还原后 `build.sh` 输出 `manifest ok` 并通过。
 
+19. **hello 的 os/arch/version 与 hostname 同口径清洗，控制台渲染再兜一层**（2026-12-19，R1 复评 N1）：
+    - R1 评审修复只清洗了 hello 的 hostname（F5）：同一 hello 的 `os`/`arch`（及 `version`）仍原样进 `Store.Register`，而控制台「系统」列的 `platformLabel` 在未知组合时回退 `goos+"/"+goarch` 原样输出，`hostHelloProblem` 只查字段长度——恶意 host 可把控制字符与 bidi 覆盖符塞进 os/arch/version，在待批准列表里视觉伪装。
+    - 现在 F5 的清洗函数改名导出为 `relay.SanitizeDisplayText`，hello 的 hostname/os/arch/version 四个展示字段在入库前统一走它；控制台的 `platformLabel` 在匹配与回退之前对 os/arch 再调一次同函数（幂等），使旧版本入库的脏值也进不了页面。
+    - 测试：relay 侧 hello 带 U+202E/控制字符的 os/arch/version → 入库值为清洗后文本；console 侧直接以脏 os/arch 入库并渲染待批准列表 → 页面不含 U+202E，标签按清洗后的值显示（去掉任一层清洗，对应用例变红）。
+
 本备案为冻结计划的正式组成部分，实现以备案后语义为准。

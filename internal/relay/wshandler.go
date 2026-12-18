@@ -329,14 +329,17 @@ const (
 	maxHelloField  = 64
 )
 
-// sanitizeHostname cleans a hello hostname before it reaches the store, so the
-// console approval list, the audit page and the audit JSONL all show the same
-// value and no host can disguise its machine name with control characters or
-// Unicode format (Cf) characters such as bidi overrides. Control and format
+// SanitizeDisplayText cleans the host-reported display strings from hello
+// (hostname, os, arch, version) before they reach the store or any rendering,
+// so the console approval list, the audit page and the audit JSONL all show
+// the same value and no host can disguise what it is with control characters
+// or Unicode format (Cf) characters such as bidi overrides. Control and format
 // characters are dropped; whitespace and line/paragraph separators collapse to
 // a single ASCII space; ordinary visible characters (ASCII, CJK, punctuation)
-// pass through unchanged.
-func sanitizeHostname(name string) string {
+// pass through unchanged. The console applies the same function again when
+// rendering the platform column, so a value stored before this cleanup cannot
+// reach the page either.
+func SanitizeDisplayText(name string) string {
 	var b strings.Builder
 	b.Grow(len(name))
 	space := false
@@ -504,10 +507,10 @@ func (h *Handler) handleHost(w http.ResponseWriter, r *http.Request) {
 	}
 	p.requiresPong = proto.HasCapability(hello.Capabilities, proto.CapabilityPong)
 	sess, err := h.st.Register(HostInfo{
-		Hostname:   sanitizeHostname(hello.Hostname),
-		OS:         hello.OS,
-		Arch:       hello.Arch,
-		Version:    hello.Version,
+		Hostname:   SanitizeDisplayText(hello.Hostname),
+		OS:         SanitizeDisplayText(hello.OS),
+		Arch:       SanitizeDisplayText(hello.Arch),
+		Version:    SanitizeDisplayText(hello.Version),
 		HostPubkey: hello.HostPubkey,
 		RemoteIP:   ip,
 	})

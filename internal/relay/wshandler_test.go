@@ -2088,3 +2088,41 @@ func TestHostnameVisibleCharactersPreserved(t *testing.T) {
 		t.Fatalf("stored hostname = %q, want unchanged %q", sess.Hostname, name)
 	}
 }
+
+// TestHelloOSArchVersionSanitised extends the hostname hygiene to the other
+// hello display fields: os, arch and version come from the same untrusted
+// host, reach the store as-is, and os/arch is rendered by the console's
+// 系统 column. They must go through the same control/Cf cleanup as hostname.
+func TestHelloOSArchVersionSanitised(t *testing.T) {
+	rig := newTestRig(t)
+	host := dialWS(t, wsURL(rig.srv, "/ws/host"))
+	defer host.close()
+	writeJSON(t, host.fc, proto.FrameHello, helloPayload{
+		Hostname:   "PC-BIDI",
+		OS:         "windows‮\nFAKE",
+		Arch:       "amd64 \t",
+		Version:    "1.2.3​\r\n",
+		HostPubkey: wsHostPubkey,
+	})
+	f := readFrame(t, host)
+	if f.Type != proto.FrameRegistered {
+		t.Fatalf("hello with control/bidi os/arch/version got %q, want registered", f.Type)
+	}
+	var reg registeredPayload
+	if err := json.Unmarshal(f.JSON, &reg); err != nil {
+		t.Fatalf("decode registered: %v", err)
+	}
+	sess, ok := rig.store.Get(reg.SessionID)
+	if !ok {
+		t.Fatal("hello did not register a session")
+	}
+	if sess.OS != "windowsFAKE" {
+		t.Fatalf("stored os = %q, want sanitised %q", sess.OS, "windowsFAKE")
+	}
+	if sess.Arch != "amd64" {
+		t.Fatalf("stored arch = %q, want sanitised %q", sess.Arch, "amd64")
+	}
+	if sess.Version != "1.2.3" {
+		t.Fatalf("stored version = %q, want sanitised %q", sess.Version, "1.2.3")
+	}
+}

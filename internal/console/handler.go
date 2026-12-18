@@ -279,8 +279,13 @@ func tokenTTLText(d time.Duration) string {
 
 // platformLabel renders a host's GOOS/GOARCH pair in a readable platform
 // label (Windows x64 / Linux x86_64 / macOS arm64) instead of the raw Go
-// values. Unknown pairs keep the raw "os/arch" form.
+// values. os and arch come from the host hello, so both are run through the
+// same control/Cf cleanup as the relay ingress before matching or display:
+// the unknown-pair fallback must not pass bidi overrides or control characters
+// into the pending approval list.
 func platformLabel(goos, goarch string) string {
+	goos = relay.SanitizeDisplayText(goos)
+	goarch = relay.SanitizeDisplayText(goarch)
 	var osLabel string
 	switch goos {
 	case "windows":
