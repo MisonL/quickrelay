@@ -517,3 +517,70 @@ func TestWindowsPowerShellRealErrorSurvivesNativeStderrFlood(t *testing.T) {
 		}
 	})
 }
+
+// TestWindowsPowerShellErrorCountSurvivesAUserAssignment pins J1 on the
+// real powershell.exe: the exit-code rules read a global counter, and a
+// command can assign to it. The persistent wrapper recomputes that counter
+// from the error records it collected after the command ran, so the
+// assignment cannot reach the next command of the session - and it cannot
+// fail the command that made it either.
+func TestWindowsPowerShellErrorCountSurvivesAUserAssignment(t *testing.T) {
+	// No console code page preparation: this case is about the exit code.
+	svc := &sshService{}
+	sh, err := startPersistentShell()
+	if err != nil {
+		t.Fatalf("startPersistentShell: %v", err)
+	}
+	defer svc.stopPersistentShell(sh)
+	go func() { _, _ = io.Copy(io.Discard, sh.stderr) }()
+
+	for i, assign := range []string{
+		"$global:__qr_real_errors = 5",
+		"$global:__qr_caught = 5",
+	} {
+		res := runShellCommandWithin(t, sh, "win-assign", uint64(i*2+1), assign, 30*time.Second)
+		if res.exit != 0 {
+			t.Fatalf("the assigning command exited %d, want 0 (output %q)", res.exit, res.output)
+		}
+		clean := runShellCommandWithin(t, sh, "win-assign", uint64(i*2+2), "Write-Output clean", 30*time.Second)
+		if clean.exit != 0 {
+			t.Fatalf("the command after the assignment exited %d, want 0 (output %q)", clean.exit, clean.output)
+		}
+	}
+}
+
+// TestWindowsPowerShellNativeStderrFloodsTheErrorBuffer pins the premise the
+// exit-code rules rest on: on Windows PowerShell 5.1 the native command's
+// stderr becomes NativeCommandError records in $Error, and $Error keeps only
+// the last 256 of them. A real error that came before the flood is therefore
+// no longer in the buffer - which is why the wrapper counts the real errors
+// where they happen instead of reading $Error at the end.
+//
+// The command below records a real error, floods the buffer with the native
+// command's stderr and then records whether the real error is still in
+// $Error. The wrapper's own count still sees it, so the command fails.
+func TestWindowsPowerShellNativeStderrFloodsTheErrorBuffer(t *testing.T) {
+	// No console code page preparation: this case is about the exit code.
+	svc := &sshService{}
+	sh, err := startPersistentShell()
+	if err != nil {
+		t.Fatalf("startPersistentShell: %v", err)
+	}
+	defer svc.stopPersistentShell(sh)
+	go func() { _, _ = io.Copy(io.Discard, sh.stderr) }()
+
+	flooding := `Write-Error "real-boom"; cmd /c "for /l %i in (1,1,300) do @echo noise 1>&2"; ` +
+		`$global:__qr_still_there = @($Error | Where-Object { $_.Exception.Message -eq 'real-boom' }).Count`
+	res := runShellCommandWithin(t, sh, "win-flood", 1, flooding, 60*time.Second)
+	if res.exit != 1 {
+		t.Fatalf("the flooding command exited %d, want 1 (output %q)", res.exit, res.output)
+	}
+	// The next command reports whether the real error is still in $Error.
+	report := runShellCommandWithin(t, sh, "win-flood", 2, `Write-Output ("still=" + $global:__qr_still_there)`, 30*time.Second)
+	if report.exit != 0 {
+		t.Fatalf("the reporting command exited %d, want 0 (output %q)", report.exit, report.output)
+	}
+	if !strings.Contains(report.output, "still=0") {
+		t.Fatalf("the real error is still in $Error after the flood: %q", report.output)
+	}
+}

@@ -153,6 +153,11 @@ func psFreshCommand(exe, command string) *exec.Cmd {
 // ignored failure after a successful native command stays a success - still
 // holds. An error that -ErrorAction SilentlyContinue swallowed is collected
 // and lands in $Error as well, which is the same verdict either way.
+// psErrorCount computes the number of real PowerShell errors from the
+// records the wrapper collected. Only error records count: a command that
+// assigns to the collected list itself must not turn into a failure.
+const psErrorCount = "$global:__qr_real_errors = @($global:__qr_caught | Where-Object { $_ -is [System.Management.Automation.ErrorRecord] -and $_.FullyQualifiedErrorId -notlike 'NativeCommandError*' }).Count\n"
+
 const psErrorCaptureStart = "$global:__qr_caught = @()\n" +
 	"$global:__qr_prev_errvar = $PSDefaultParameterValues['*:ErrorVariable']\n" +
 	"$PSDefaultParameterValues['*:ErrorVariable'] = '+global:__qr_caught'\n"
@@ -160,7 +165,7 @@ const psErrorCaptureStart = "$global:__qr_caught = @()\n" +
 const psErrorCaptureEnd = "if ($PSDefaultParameterValues['*:ErrorVariable'] -eq '+global:__qr_caught') { " +
 	"if ($null -eq $global:__qr_prev_errvar) { $PSDefaultParameterValues.Remove('*:ErrorVariable') } " +
 	"else { $PSDefaultParameterValues['*:ErrorVariable'] = $global:__qr_prev_errvar } }\n" +
-	"$global:__qr_real_errors = @($global:__qr_caught | Where-Object { $_.FullyQualifiedErrorId -notlike 'NativeCommandError*' }).Count\n"
+	psErrorCount
 
 // psExitScript frames one command with the error-set reset and the exit-code
 // epilogue. $Error.Clear() runs inside the same statement sequence as the
@@ -234,12 +239,12 @@ func psDecodedCommandLine(command string) string {
 // $Error's 256-entry rolling buffer (see psExitPrelude). A native command's
 // stderr diagnostics are counted apart: they are not PowerShell errors.
 const psFreshErrorText = "$ProgressPreference = 'SilentlyContinue'\n" +
-	"$global:__qr_real_errors = 0\n" +
+	"$global:__qr_caught = @()\n" +
 	"try { $__qr_sb = [scriptblock]::Create($__qr_cmd); . $__qr_sb 2>&1 | " +
 	"ForEach-Object { if ($_ -is [System.Management.Automation.ErrorRecord]) { " +
-	"if ($_.FullyQualifiedErrorId -notlike 'NativeCommandError*') { $global:__qr_real_errors = $global:__qr_real_errors + 1 }; " +
+	"if ($_.FullyQualifiedErrorId -notlike 'NativeCommandError*') { $global:__qr_caught = $global:__qr_caught + @($_) }; " +
 	"[Console]::Error.WriteLine($_.ToString()) } else { $_ } } } " +
-	"catch { $global:__qr_real_errors = $global:__qr_real_errors + 1; [Console]::Error.WriteLine($_.ToString()) }"
+	"catch { $global:__qr_caught = $global:__qr_caught + @($_); [Console]::Error.WriteLine($_.ToString()) }"
 
 // psFreshWrapper is the one-shot framing script delivered through
 // -EncodedCommand: it switches the output encoding to UTF-8 (on Chinese
@@ -257,6 +262,7 @@ const psFreshWrapper = psUTF8OutputStatement + "\n" +
 	"$Error.Clear()\n" +
 	psFreshErrorText + "\n" +
 	"$__qr_ok = $?\n" +
+	psErrorCount +
 	psExitPrelude +
 	"exit $__qr_exit\n"
 

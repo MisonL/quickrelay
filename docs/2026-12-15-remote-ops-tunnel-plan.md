@@ -618,4 +618,12 @@
     - 变异检查：把 persistent 的捕获去掉（回到 HEAD 的包装），persistent 那一侧实测红（`exit = 0, want 1`，stderr 里有 real-boom）。
     - 更正：第 56 条（H6）的提交信息里那句「persistent 包装不变……那里不存在这个竞争」不成立，本条更正；该结论以本条为准。
 
+64. **退出码判据用的计数器不再受用户赋值影响（J1）**（2026-12-20，PR #33 四轮 delta 复评）：
+    - 现象：运维在持久会话里执行 `$global:__qr_real_errors = 5` → 该命令自己退出 1，之后**同会话每条命令**都退出 1，直到 shell 重启。
+    - **I2 之后这条已经关掉了**（核实结论与依据）：persistent 包装现在每条命令都用 `-ErrorVariable` 收集错误记录，并在命令结束后**重算** `$global:__qr_real_errors`（capture 起点还把 `$global:__qr_caught` 重置为空），所以用户对计数器的赋值在命令结束时被覆盖，进不到下一条命令——同会话里下一条干净命令实测退出 0。
+    - 还剩两处残留（本次补掉）：用户给 `$global:__qr_caught` 赋值时，capture 结束的重算把那个值当成了错误记录（过滤器只排 `NativeCommandError*`），于是**赋值的那条命令自己**退出 1；fresh 包装的计数器是命令执行期间累加的，用户在命令里给 `$global:__qr_real_errors` 赋值会让它被当成错误计数，那条命令退出 1（fresh 是一次性进程，不会污染后续会话）。
+    - 现在两处都只数真的错误记录：重算时用 `$_ -is [System.Management.Automation.ErrorRecord]` 过滤；fresh 包装改成把记录收进列表、命令结束后再算次数，与 persistent 一致。
+    - 测试：跨平台 `TestPowerShellErrorCountSurvivesAUserAssignment`（persistent 与 fresh 两条路径 × 两个赋值：赋值的那条命令退出 0、下一条干净命令退出 0）；Windows `TestWindowsPowerShellErrorCountSurvivesAUserAssignment`（真实 powershell.exe 的持久会话，同一形状）。
+    - 变异检查：回到 I2 的实现，fresh 的 `$global:__qr_real_errors = 5` 与 persistent 的 `$global:__qr_caught = 5` 两条实测红（都是退出 1）。
+
 本备案为冻结计划的正式组成部分，实现以备案后语义为准。

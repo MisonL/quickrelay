@@ -299,7 +299,7 @@ func TestPowerShellWrapCommandIsASCII(t *testing.T) {
 		// command, independent of the rolling $Error buffer (H9 复评 I2).
 		"$global:__qr_caught = @()",
 		"$PSDefaultParameterValues['*:ErrorVariable'] = '+global:__qr_caught'",
-		"$global:__qr_real_errors = @($global:__qr_caught | Where-Object { $_.FullyQualifiedErrorId -notlike 'NativeCommandError*' }).Count",
+		"$global:__qr_real_errors = @($global:__qr_caught | Where-Object { $_ -is [System.Management.Automation.ErrorRecord] -and $_.FullyQualifiedErrorId -notlike 'NativeCommandError*' }).Count",
 		"$__qr_native = $LASTEXITCODE",
 		// The native command's own stderr diagnostics must not count as
 		// PowerShell errors: they are not failures (G6).
@@ -1024,6 +1024,58 @@ func TestPowerShellQuotedTempPath(t *testing.T) {
 			}
 			if exit != tc.want {
 				t.Fatalf("exit = %d, want %d\n%s", exit, tc.want, out)
+			}
+		})
+	}
+}
+
+// TestPowerShellErrorCountSurvivesAUserAssignment pins J1: the exit-code
+// rules read a global counter, and a command can assign to it. Both
+// wrappers recompute that counter from the error records they collected
+// after the command ran, so an assignment cannot reach the next command of
+// the session - and it cannot fail the command that made it either.
+func TestPowerShellErrorCountSurvivesAUserAssignment(t *testing.T) {
+	pwsh, err := exec.LookPath("pwsh")
+	if err != nil {
+		t.Skip("pwsh not installed; PowerShell semantics are covered on Windows")
+	}
+	assignments := []string{
+		"$global:__qr_real_errors = 5",
+		"$global:__qr_caught = 5",
+	}
+	for _, assign := range assignments {
+		t.Run("persistent/"+assign, func(t *testing.T) {
+			// Both commands run in one session: the assignment must not
+			// reach the command after it.
+			script := psWrapCommand(assign, "__QR_ASSIGN__") + "\n" +
+				psWrapCommand("Write-Output clean", "__QR_CLEAN__")
+			cmd := exec.Command(pwsh, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script)
+			cmd.Env = append(os.Environ(), "TERM=dumb")
+			var outBuf, errBuf bytes.Buffer
+			cmd.Stdout = &outBuf
+			cmd.Stderr = &errBuf
+			if err := cmd.Run(); err != nil {
+				t.Fatalf("pwsh failed: %v (stdout %q stderr %q)", err, outBuf.String(), errBuf.String())
+			}
+			assignExit, ok := sentinelExit(outBuf.String(), "__QR_ASSIGN__")
+			if !ok {
+				t.Fatalf("no sentinel for the assigning command:\n%s", outBuf.String())
+			}
+			if assignExit != 0 {
+				t.Fatalf("the assigning command exited %d, want 0 (stdout %q stderr %q)", assignExit, outBuf.String(), errBuf.String())
+			}
+			cleanExit, ok := sentinelExit(outBuf.String(), "__QR_CLEAN__")
+			if !ok {
+				t.Fatalf("no sentinel for the clean command:\n%s", outBuf.String())
+			}
+			if cleanExit != 0 {
+				t.Fatalf("the command after the assignment exited %d, want 0 (stdout %q stderr %q)", cleanExit, outBuf.String(), errBuf.String())
+			}
+		})
+		t.Run("fresh/"+assign, func(t *testing.T) {
+			stdout, stderr, exit := runFreshCapture(t, pwsh, assign)
+			if exit != 0 {
+				t.Fatalf("exit = %d, want 0 (stdout %q stderr %q)", exit, stdout, stderr)
 			}
 		})
 	}
