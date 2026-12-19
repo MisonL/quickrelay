@@ -3,6 +3,7 @@ package host
 import (
 	"context"
 	"errors"
+	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -191,12 +192,19 @@ func TestPathGateNeverAdmitsTwoHolders(t *testing.T) {
 func TestWriteLockKeyCanonicalizesPaths(t *testing.T) {
 	// The key is a native path, so the expectations follow the platform's
 	// separator and case rules: Clean folds "..", the trailing separator and
-	// the separator style, and Windows folds case as well.
+	// the separator style, the parent directory is resolved, and the
+	// platforms whose filesystems are case-insensitive by default fold case
+	// as well.
+	dir := t.TempDir()
 	sep := string(filepath.Separator)
-	clean := sep + "srv" + sep + "b.tar"
-	messy := sep + "srv" + sep + "a" + sep + ".." + sep + "b.tar"
-	want := filepath.Clean(messy)
-	if runtime.GOOS == "windows" {
+	clean := filepath.Join(dir, "b.tar")
+	messy := filepath.Join(dir, "a") + sep + ".." + sep + "b.tar"
+	resolvedDir, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		resolvedDir = dir
+	}
+	want := filepath.Join(resolvedDir, "b.tar")
+	if foldPathCase {
 		want = strings.ToLower(want)
 	}
 	if got := writeLockKey(messy); got != want {
@@ -205,9 +213,71 @@ func TestWriteLockKeyCanonicalizesPaths(t *testing.T) {
 	if got := writeLockKey(clean + sep); got != writeLockKey(clean) {
 		t.Fatalf("writeLockKey with a trailing separator = %q, want %q", got, writeLockKey(clean))
 	}
-	if runtime.GOOS == "windows" {
+	if foldPathCase {
 		if got := writeLockKey(strings.ToUpper(clean)); got != writeLockKey(clean) {
 			t.Fatalf("writeLockKey(upper case) = %q, want %q", got, writeLockKey(clean))
 		}
+	}
+}
+
+// TestWriteLockKeyFoldsCaseAliases pins F9: two spellings of one path must
+// share one write slot on the platforms whose filesystems are case-insensitive
+// by default (Windows, macOS), and must not on Linux, where they are two
+// different files and folding case would refuse a writer for no reason.
+func TestWriteLockKeyFoldsCaseAliases(t *testing.T) {
+	dir := t.TempDir()
+	upper := filepath.Join(dir, "Payload.bin")
+	lower := filepath.Join(dir, "payload.bin")
+
+	if got, want := writeLockKeyFor(upper, true), writeLockKeyFor(lower, true); got != want {
+		t.Fatalf("case-folded keys differ: %q vs %q", got, want)
+	}
+	if got, want := writeLockKeyFor(upper, false), writeLockKeyFor(lower, false); got == want {
+		t.Fatalf("case-sensitive keys are equal (%q), want two different keys", got)
+	}
+
+	// The platform decides which rule applies: Windows and macOS fold case
+	// by default, Linux does not.
+	folded := writeLockKey(upper) == writeLockKey(lower)
+	if folded != foldPathCase {
+		t.Fatalf("writeLockKey folds case = %v, want %v on this platform", folded, foldPathCase)
+	}
+	switch runtime.GOOS {
+	case "windows", "darwin":
+		if !folded {
+			t.Fatal("writeLockKey does not fold case on a case-insensitive platform")
+		}
+	case "linux":
+		if folded {
+			t.Fatal("writeLockKey folds case on a case-sensitive platform")
+		}
+	}
+}
+
+// TestWriteLockKeyResolvesSymlinkAliases pins F9: two paths that reach one
+// file through a symbolic link must share one write slot, including when the
+// target does not exist yet (a push creates it) and only the parent directory
+// is a link.
+func TestWriteLockKeyResolvesSymlinkAliases(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "target.bin")
+	if err := os.WriteFile(target, []byte("x"), 0o600); err != nil {
+		t.Fatalf("write fixture: %v", err)
+	}
+	link := filepath.Join(dir, "link.bin")
+	if err := os.Symlink(target, link); err != nil {
+		t.Skipf("symlinks are not available here: %v", err)
+	}
+	if got, want := writeLockKey(link), writeLockKey(target); got != want {
+		t.Fatalf("writeLockKey(link) = %q, want the resolved target %q", got, want)
+	}
+
+	dirLink := filepath.Join(dir, "dirlink")
+	if err := os.Symlink(dir, dirLink); err != nil {
+		t.Skipf("symlinks are not available here: %v", err)
+	}
+	missing := filepath.Join(dirLink, "new.bin")
+	if got, want := writeLockKey(missing), writeLockKey(filepath.Join(dir, "new.bin")); got != want {
+		t.Fatalf("writeLockKey(%q) = %q, want %q", missing, got, want)
 	}
 }

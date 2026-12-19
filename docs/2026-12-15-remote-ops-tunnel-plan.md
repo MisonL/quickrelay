@@ -412,4 +412,11 @@
     - 破坏性 FileCmd（remove/rename/truncate 等）同理：开始阶段用子系统 ctx，通道已死就不再执行操作；操作已经执行的结算用会话 ctx。
     - 测试：`TestCancelledPushDoesNotOpenTargetFile`（会话 ctx 取消时不打开、不截断、槽位归还；去掉开始阶段后的 ctx 复查实测红）、`TestSFTPDroppedChannelDoesNotTruncateTarget`（整链：审计确认一直不回来时对端丢掉 SFTP 通道，子系统必须及时返回且目标文件内容不变、槽位归还；去掉通道级取消实测红：子系统 10s 不返回）。
 
+31. **写路径闸门按路径归一识别同一个文件（大小写、软链接）**（2026-12-19，PR #33 首轮 delta 复评 F9；修订第 23 条的闸门口径）：
+    - 闸门的键原先只做字面归一（`filepath.Clean` + Windows 小写）。别名因此绕过了互斥：同一路径的大小写写法（`/srv/Data` 与 `/srv/data`）在 macOS 上是同一个文件（APFS 与 HFS+ 卷默认大小写不敏感，除非卷被格式化成大小写敏感），却拿到两个槽位，两个写句柄照样互相踩；经软链接指向同一个文件的两条路径同理。
+    - 现在键先解析符号链接：目标存在时用 `filepath.EvalSymlinks` 解析整条路径；目标还不存在时（push 会创建目标）解析父目录、保留 basename，父目录里的软链接照样被解析。解析之后再按平台折叠大小写：Windows 与 macOS 折叠（大小写不敏感是它们的默认卷格式），Linux 不折叠（大小写敏感，折叠会把两个不同文件当成同一个，白白拒绝一个写句柄）。
+    - 边界（已写进代码注释与 README「已知限制」）：Windows 的短文件名（8.3，如 `PROGRA~1`）与硬链接是同一个文件的另两种别名，靠路径字面无法归一——要归一得拿到文件索引而不是名字。经这类别名写同一个文件的两个写句柄不会被这把锁互斥，只剩操作系统自身的共享规则挡着。
+    - 取舍：macOS 上若卷被格式化成大小写敏感，`a.txt` 与 `A.txt` 是两个文件，但闸门仍按同一个键处理——宁可误拒一次写，也不放两个写句柄去踩同一个文件。
+    - 测试：`TestWriteLockKeyFoldsCaseAliases`（折叠规则按平台：Windows/darwin 折叠、Linux 不折叠；用 `writeLockKeyFor` 把规则做成参数，任何平台都能钉住三种平台的期望）、`TestWriteLockKeyResolvesSymlinkAliases`（软链接与目标同键；父目录是软链接且目标尚不存在时同键）、`TestWriteLockKeyCanonicalizesPaths`（同步更新为新规则）。三条用例在改前实测红。
+
 本备案为冻结计划的正式组成部分，实现以备案后语义为准。
