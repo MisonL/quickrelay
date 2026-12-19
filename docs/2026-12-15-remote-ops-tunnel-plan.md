@@ -581,4 +581,12 @@
     - 测试：`TestCancelledBeginReleasesPathSlotBeforeSettlingTheRecord`（`internal/host/sftp_test.go`）。用一个 Done 永不关闭、但 `Err()` 报取消的上下文（`cancelErrCtx`）：路径闸门靠 `context.AfterFunc` 归还写锁，而该回调只在 Done 关闭时才触发，所以测试里闸门自身的归还不会发生，观察到的只有 `begin()` 自己那次显式 `release()`。审计器在 `AbandonFile` 里阻塞（模拟 relay 确认慢），在它阻塞期间另一次对同一路径的 `begin` 必须成功拿到写锁。
     - 变异检查：把 `release()` 放回 `AbandonFile` 之后，该用例实测红（后续写入被拒：`同一路径正在被写入，请稍后重试`）。
 
+59. **自检（stat/sha256）期间通道或会话结束的传输按 unknown 回报，不带 sha256**（2026-12-20，PR #33 三轮 delta 复评 H9）：
+    - 路径写锁的自动归还是挂在**通道上下文**上的（`pathgate.tryAcquire` 里的 `context.AfterFunc`）：通道或会话一结束，闸门就把写锁还回去，哪怕这次传输的数据句柄还开着、正在算 sha256。于是算哈希的这段时间里，同路径的后来写者可以拿锁、截断文件；算出来的 sha256 描述的是**后来写者**的字节，不是本次传输的字节，而记录仍写 `completed`——审计记录与盘上的文件对不上（这是 H1 修好之后剩下的另一半：H1 保证哈希在写锁持有期间算，H9 保证算哈希期间写锁不会被通道结束悄悄拿走）。
+    - 现在 `fileTransfer` 带着通道上下文（`channelCtx`，只有持写锁的 `push`/`rw` 有；只读 `pull` 不持写锁，通道结束不改变它读到的内容），`finish()` 在自检**之前**与自检**之后**各判一次：判据是上下文的 Done 通道关没关（不是 `Err()`——闸门的归还回调也只看 Done，`Err()` 报了错但 Done 没关的上下文并没有把写锁还回去，文件仍是本次传输的）。任一次判定为「写锁已归还」就把结果按 `status: unknown`、`reason: 会话或通道已结束，结果无法核实` 回报（不带 `bytes`/`sha256`），而不是当成 `completed`。
+    - 与既有中断路径合并成同一个判据（`unverifiedReason`）：`interrupted`（连接断了、句柄还开着）先判，其次判写锁是否已归还；两条路都走 `abandon()`：先归还写锁、再 `AbandonFile` 回报 unknown，避免像 H8 那样拿着写锁等 relay 确认。
+    - 只读 `pull` 不受影响：它不持写锁，`slotLost()` 对它恒为 false；`pull` 的未知结果仍只由 `interrupted` 触发。
+    - 测试（`internal/host/sftp_test.go`）：`TestChannelEndDuringChecksumKeepsResultUnverified`（用可替换的 `hashFile` 钩子让哈希阻塞到通道结束，断言不产生 `completed` 记录、只产生一条带该 reason 的 unknown）、`TestChannelEndBeforeChecksumKeepsResultUnverified`（通道在自检前就结束，断言按该 reason 回报 unknown 且校验和根本没去算）、`TestNormalCompletionKeepsItsChecksum`（通道健在的传输仍记 `completed` 与正确的 sha256）。
+    - 变异检查：两处判定各自都有用例能红——只去掉 `finish()` 开头那处（`unverifiedReason` 里的 `slotLost`），`TestChannelEndBeforeChecksumKeepsResultUnverified` 实测红（通道已结束仍去算了校验和）；只去掉自检之后那处，`TestChannelEndDuringChecksumKeepsResultUnverified` 实测红（记录成了 `completed`，sha256 是后来写者文件的哈希）；两处都去掉，两条用例同时红；`TestNormalCompletionKeepsItsChecksum` 在三种变异下都绿。
+
 本备案为冻结计划的正式组成部分，实现以备案后语义为准。

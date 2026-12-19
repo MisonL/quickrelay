@@ -2707,3 +2707,162 @@ func TestCancelledBeginReleasesPathSlotBeforeSettlingTheRecord(t *testing.T) {
 		t.Fatalf("abandoned records = %d, want 1", inner.abandoned)
 	}
 }
+
+// TestChannelEndDuringChecksumKeepsResultUnverified pins H9: the path's
+// write slot is handed back to the gate through a context callback, so the
+// channel ending while the checksum runs leaves the file open to a later
+// writer. The checksum would then describe that writer's bytes rather than
+// this transfer's, so the result must not be a completed transfer with a
+// checksum.
+func TestChannelEndDuringChecksumKeepsResultUnverified(t *testing.T) {
+	dir := t.TempDir()
+	local := filepath.Join(dir, "channel-end.bin")
+	remote := realPath(local)
+
+	channelCtx, endChannel := context.WithCancel(context.Background())
+	auditor := &stubAuditor{}
+	h := &transferHandler{ctx: channelCtx, sessionCtx: context.Background(), audit: auditor, fs: localFileSystem{}}
+	open := func() (io.WriterAt, io.ReaderAt, error) {
+		f, err := os.OpenFile(local, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+		return f, nil, err
+	}
+	tr, err := h.begin("push", true, sftp.NewRequest("Put", remote), open)
+	if err != nil {
+		t.Fatalf("begin: %v", err)
+	}
+	if _, err := tr.WriteAt([]byte("payload"), 0); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+
+	// The checksum blocks until the channel ends: the gate hands the path's
+	// write slot back with the channel, so a later writer may replace the
+	// file while the checksum is still running.
+	hashing := make(chan struct{})
+	tr.hashFile = func(string) (string, string) {
+		close(hashing)
+		<-channelCtx.Done()
+		// A checksum of bytes this transfer never wrote.
+		return "0000000000000000000000000000000000000000000000000000000000000000", ""
+	}
+
+	closed := make(chan error, 1)
+	go func() { closed <- tr.Close() }()
+
+	select {
+	case <-hashing:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the checksum never started")
+	}
+	endChannel()
+
+	if err := <-closed; err != nil {
+		t.Fatalf("close: %v", err)
+	}
+
+	if len(auditor.finished) != 0 {
+		t.Fatalf("the transfer produced %d result records, want none: %+v", len(auditor.finished), auditor.finished)
+	}
+	if auditor.abandoned != 1 {
+		t.Fatalf("abandoned records = %d, want 1", auditor.abandoned)
+	}
+	if !strings.Contains(auditor.abandonedPaths[0], reasonUnverified) {
+		t.Fatalf("abandoned reason = %q, want it to name %q", auditor.abandonedPaths[0], reasonUnverified)
+	}
+}
+
+// TestChannelEndBeforeChecksumKeepsResultUnverified pins the other side of
+// the same race: the channel is already gone when the transfer starts its
+// self-check, so the path's write slot went back with it and the file on
+// disk may already belong to a later writer. The transfer must not report a
+// verified result either.
+func TestChannelEndBeforeChecksumKeepsResultUnverified(t *testing.T) {
+	dir := t.TempDir()
+	local := filepath.Join(dir, "channel-gone.bin")
+	remote := realPath(local)
+
+	channelCtx, endChannel := context.WithCancel(context.Background())
+	auditor := &stubAuditor{}
+	h := &transferHandler{ctx: channelCtx, sessionCtx: context.Background(), audit: auditor, fs: localFileSystem{}}
+	open := func() (io.WriterAt, io.ReaderAt, error) {
+		f, err := os.OpenFile(local, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+		return f, nil, err
+	}
+	tr, err := h.begin("push", true, sftp.NewRequest("Put", remote), open)
+	if err != nil {
+		t.Fatalf("begin: %v", err)
+	}
+	if _, err := tr.WriteAt([]byte("payload"), 0); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+
+	endChannel()
+
+	// The checksum must not run at all: the file on disk may already belong
+	// to a later writer, so hashing it would produce a checksum that says
+	// nothing about this transfer.
+	hashed := false
+	tr.hashFile = func(string) (string, string) {
+		hashed = true
+		return "", ""
+	}
+
+	if err := tr.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	if hashed {
+		t.Fatal("the checksum ran although the channel was already gone")
+	}
+
+	if len(auditor.finished) != 0 {
+		t.Fatalf("the transfer produced %d result records, want none: %+v", len(auditor.finished), auditor.finished)
+	}
+	if auditor.abandoned != 1 {
+		t.Fatalf("abandoned records = %d, want 1", auditor.abandoned)
+	}
+	if !strings.Contains(auditor.abandonedPaths[0], reasonUnverified) {
+		t.Fatalf("abandoned reason = %q, want it to name %q", auditor.abandonedPaths[0], reasonUnverified)
+	}
+}
+
+// TestNormalCompletionKeepsItsChecksum is the other side of the H9 rule: a
+// transfer whose channel is still alive when it verifies its own result
+// keeps its completed status and its checksum. The channel-end checks must
+// not turn ordinary transfers into unknown results.
+func TestNormalCompletionKeepsItsChecksum(t *testing.T) {
+	dir := t.TempDir()
+	local := filepath.Join(dir, "normal.bin")
+	remote := realPath(local)
+
+	auditor := &stubAuditor{}
+	h := &transferHandler{ctx: context.Background(), sessionCtx: context.Background(), audit: auditor, fs: localFileSystem{}}
+	open := func() (io.WriterAt, io.ReaderAt, error) {
+		f, err := os.OpenFile(local, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+		return f, nil, err
+	}
+	tr, err := h.begin("push", true, sftp.NewRequest("Put", remote), open)
+	if err != nil {
+		t.Fatalf("begin: %v", err)
+	}
+	content := []byte("payload")
+	if _, err := tr.WriteAt(content, 0); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	if err := tr.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+
+	if len(auditor.finished) != 1 {
+		t.Fatalf("the transfer produced %d result records, want 1: %+v", len(auditor.finished), auditor.finished)
+	}
+	result := auditor.finished[0]
+	if result.Status != "completed" {
+		t.Fatalf("result = %+v, want completed", result)
+	}
+	want := sha256.Sum256(content)
+	if result.SHA256 != hex.EncodeToString(want[:]) {
+		t.Fatalf("result checksum = %q, want %q", result.SHA256, hex.EncodeToString(want[:]))
+	}
+	if auditor.abandoned != 0 {
+		t.Fatalf("abandoned records = %d, want 0", auditor.abandoned)
+	}
+}
