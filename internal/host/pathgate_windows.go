@@ -17,6 +17,10 @@ import (
 // the gate compares keys: a file reached through the short name and through
 // the long one is one file, so both spellings have to land on one key.
 //
+// A component whose name holds a wildcard is left alone: FindFirstFile takes
+// a pattern, so the lookup would match some other file and report that
+// file's name - the key of one path would then be the key of another path.
+//
 // The lookup is a FindFirstFile, which reports the long name of the entry it
 // finds - the same source filepath.EvalSymlinks uses for the paths that
 // exist. It reports false when the component does not exist yet (a push
@@ -28,6 +32,9 @@ import (
 // long is therefore resolved by listing the parent directory (os.ReadDir
 // applies the prefix itself).
 func canonicalComponent(path string) (string, bool) {
+	if strings.ContainsAny(pathBase(path), "*?") {
+		return "", false
+	}
 	if name, ok := findFirstFileName(path); ok {
 		return name, true
 	}
@@ -75,4 +82,12 @@ func readDirEntryName(path string) (string, bool) {
 // an API without the prefix).
 func isLongPath(path string) bool {
 	return len(path) >= 248
+}
+
+// pathBase returns the last component of the path.
+func pathBase(path string) string {
+	if i := strings.LastIndexAny(path, `\/`); i >= 0 {
+		return path[i+1:]
+	}
+	return path
 }
