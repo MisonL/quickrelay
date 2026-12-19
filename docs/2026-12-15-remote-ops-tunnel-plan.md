@@ -386,7 +386,7 @@
 26. **fresh 一次性 PowerShell 的 stderr 保持人类可读文本（-OutputFormat Text）**（2026-12-19，PR #33 首轮 delta 复评 F4）：
     - fresh 模式改用 `-EncodedCommand` 传框架脚本后，失败命令的 stderr 变成 CLIXML：PowerShell 把错误记录以 `#< CLIXML` / `<Objs ...>` 的形式序列化进 stderr 流，运维端看到的是一段 XML 包裹的错误，而不是错误文本。`-Command -`（stdin 脚本）与 `-Command <文本>` 不会这样，只有 `-EncodedCommand` 会。
     - 现在 `psFreshCommand` 显式加 `-OutputFormat Text`，同样的错误记录以纯文本到达 stderr。退出码口径不变：`$?`、`$LASTEXITCODE`、`$Error` 计数与 `-EncodedCommand` 时相同（已实测 `exit 7` 仍为 7、`Write-Error`/throw/语法错误仍为 1、成功仍为 0）。
-    - 兜底：若目标环境的 PowerShell 不认 `-OutputFormat`，可在 wrapper 的 catch 分支用 `[Console]::Error.WriteLine($_.ToString())` 文本化（不用 `Write-Error`，否则又回到 CLIXML 路径）。本机 pwsh 7.5 实测 `-OutputFormat Text` 生效，故未走兜底。
+    - 兜底已实际启用：Windows PowerShell 5.1 上 `-OutputFormat` 只覆盖成功流，错误流照样被序列化成 CLIXML，所以包装脚本自己把错误写成文本（见第 38 条）。
     - 测试：跨平台 `TestPowerShellFreshFailureStderrIsReadableText`（pwsh 7：断言 stderr 不以 `#< CLIXML` 开头、不含 `<Objs`、含可读错误文本，并断言 fresh 调用参数里带 `-OutputFormat Text`；修复前实测红）；Windows CI 的 `TestWindowsFreshPowerShellFailureStderrIsReadableText` 用真实 powershell.exe 5.1 覆盖同一组断言。
 
 27. **relay 的在途文件记录在结果落盘后归零（补结算断言）**（2026-12-19，PR #33 首轮 delta 复评 F5；补强第 20 条与 C11 整链用例）：
@@ -452,5 +452,11 @@
     - `internal/agent/session.go` 的 `Close` 原先按顺序同步关闭 shell → sftp 会话 → sftp 客户端 → SSH 客户端 → streams → relay 连接。shell 通道在传输卡死时 `Close()` 会永久阻塞（中断路径正因为如此才把 shell 的关闭丢进 goroutine，见 `interruptExec`），而 `Close` 正在退出路径上：`cmd/agent/main.go` 的 `defer sess.Close()` 与 SIGTERM 看门狗都会走到它。结果就是：会话已经结束了，进程却退不出去，而且排在 shell 之后的 relay 连接根本没机会关闭。
     - 现在拆除整体放到后台，且每一项各自一个 goroutine：一个卡死的关闭既不挡住其它句柄，也不把 relay 连接留在身上。`Close` 只等 `closeGrace`（3 秒，与 `cmd/agent` 的 SIGTERM 看门狗 `signalGrace` 同值；做成变量便于测试缩短），到点就返回并结束会话；后台的拆除继续跑完，资源最终都会释放。
     - 测试：`TestCloseDoesNotWaitForeverOnShellClose`（shell 的 `Close` 卡住时 `Close` 仍按时返回、会话被标记结束、relay 连接照样被关、放开卡点后 shell 的关闭完成；改回原来的同步顺序关闭实测红：Close waited for the wedged shell channel）。
+
+38. **F4 的 stderr 文本化补上 Windows PowerShell 5.1 路径（包装脚本自己写文本）**（2026-12-19，PR #33 首轮 delta 复评 F4 复评后的 CI 回环）：
+    - 第 26 条只加了 `-OutputFormat Text`。本机 pwsh 7 实测有效，但 Windows CI 的 `powershell.exe` 5.1 仍然把错误序列化成 CLIXML（CI 实红：write-error / throw / cmdlet failure 三个子用例全挂）：5.1 上 `-OutputFormat` 只管成功流，错误流（以及首次加载模块的进度记录）照旧进 CLIXML 信封。
+    - 现在包装脚本自己负责文本化，不再依赖宿主开关：用 `2>&1` 把命令的错误流并进管道，逐条 `ErrorRecord` 以 `[Console]::Error.WriteLine($_.ToString())` 写到 stderr，非错误对象原样流到 stdout；catch 分支同样直接写文本（`Write-Error -ErrorRecord` 正是被序列化的那条流）；进度记录关掉（`$ProgressPreference = 'SilentlyContinue'`）——5.1 会把它们放进同一个信封，而进度条本来就无法通过行协议呈现。
+    - 退出码口径不变：`$Error` 照常被写入（重定向不影响它），`$LASTEXITCODE` 分支不变；本机 pwsh 7 的 fresh 行为用例（native 非零退出透传、`exit N`、stdin、多行、here-string、中文输出）全部照旧通过。
+    - 测试：跨平台用例补上包装脚本形状断言（必须有 `2>&1` 与 `Console::Error` 文本写入、必须不再用 `Write-Error -ErrorRecord`、必须关进度、非错误输出必须原样透传），并新增「成功命令的 stderr 也是纯文本」子用例（5.1 上进度记录会打脸这一条）；Windows CI 的用例同步加成功命令子用例，用真实 `powershell.exe` 5.1 验证。
 
 本备案为冻结计划的正式组成部分，实现以备案后语义为准。
