@@ -86,53 +86,124 @@ func writeLockKeyFor(path string, foldCase bool) string {
 }
 
 // maxSymlinkDepth bounds how many link hops the key resolution follows. A
-// symlink loop makes EvalSymlinks fail with ELOOP; the cap keeps the
-// resolution from walking it forever.
+// symlink loop makes the walk revisit the same link forever; the cap stops
+// it.
 const maxSymlinkDepth = 8
 
 // resolvePathAliases resolves the symbolic links of a path.
 //
-// EvalSymlinks resolves the whole path when it exists. A push creates its
-// target, so the target often does not exist yet and EvalSymlinks fails; then
-// the parent directory is resolved and the base name is kept.
+// EvalSymlinks resolves the whole path when it exists, and it resolves it
+// exactly the way the filesystem does. A push creates its target, so the
+// target often does not exist yet and EvalSymlinks fails; then the path is
+// walked component by component.
 //
-// The case that needs more than that is a dangling symlink: /tmp/upload.bin
-// pointing at /tmp/data.bin, which the push is about to create. The link and
-// its target name one file, so they have to produce one key - otherwise two
-// write handles reach the same file through the two spellings and interleave
-// their bytes. So when the last component is a symlink, its target is read
-// and resolved instead (a relative target is relative to the link's own
-// directory), recursively and with a depth cap.
+// The walk matters because the filesystem resolves a path in components, not
+// lexically: /tmp/alias/jump/../target.bin expands alias first (its target
+// is jump/../target.bin), then jump (-> real/sub), and only then the "..",
+// which steps back out of real/sub to real. Cleaning the name up front
+// would compute /tmp/target.bin instead of /tmp/real/target.bin - two keys
+// for one file, so two write handles could reach the same file and
+// interleave their bytes.
+//
+// A component that is not a symlink is kept as it is, including one that
+// does not exist yet: the key of a file the push is about to create is the
+// path as written.
 func resolvePathAliases(path string) string {
-	return resolvePathAliasesDepth(path, 0)
-}
-
-func resolvePathAliasesDepth(path string, depth int) string {
-	if depth > maxSymlinkDepth {
-		return path
-	}
 	if resolved, err := filepath.EvalSymlinks(path); err == nil {
 		return resolved
 	}
-	dir, base := filepath.Split(path)
-	dir = filepath.Clean(dir)
-	if target, err := os.Readlink(path); err == nil {
-		// The last component is a symlink whose target does not exist (or
-		// cannot be resolved): follow it, so the link and the target share
-		// one key.
-		if !filepath.IsAbs(target) {
-			target = filepath.Join(dir, target)
+	return resolvePathComponents(path, 0)
+}
+
+// resolvePathComponents walks a path component by component, expanding the
+// symlinks it finds. It is the fallback for a path that does not exist yet,
+// where EvalSymlinks cannot help.
+func resolvePathComponents(path string, hops int) string {
+	if hops > maxSymlinkDepth {
+		// A link loop: keep the path as written rather than walking it
+		// forever.
+		return path
+	}
+	root, comps := splitPathComponents(path)
+	resolved := make([]string, 0, len(comps))
+	queue := comps
+	for len(queue) > 0 {
+		comp := queue[0]
+		queue = queue[1:]
+		switch comp {
+		case "", ".":
+			continue
+		case "..":
+			if len(resolved) > 0 {
+				resolved = resolved[:len(resolved)-1]
+				continue
+			}
+			if root != "" {
+				// The filesystem clamps ".." at the root.
+				continue
+			}
+			// A relative path cannot step above its own directory without
+			// the working directory, so the ".." stays as it is.
+			resolved = append(resolved, comp)
+			continue
 		}
-		return resolvePathAliasesDepth(filepath.Clean(target), depth+1)
+		candidate := pathComponent(root, resolved, comp)
+		target, err := os.Readlink(candidate)
+		if err != nil {
+			// Not a symlink, or not there yet: keep the name.
+			resolved = append(resolved, comp)
+			continue
+		}
+		hops++
+		if hops > maxSymlinkDepth {
+			return path
+		}
+		if filepath.IsAbs(target) {
+			// An absolute target restarts the walk at the root.
+			root = string(filepath.Separator)
+			resolved = resolved[:0]
+		}
+		// A relative target is relative to the directory that holds the
+		// link, which is the resolved prefix.
+		_, targetComps := splitPathComponents(target)
+		queue = append(targetComps, queue...)
 	}
-	if dir == "." {
-		return path
+	return joinPathComponents(root, resolved)
+}
+
+// splitPathComponents splits a path into its root and its components. The
+// ".." components are kept: they are resolved against the resolved prefix,
+// not lexically.
+func splitPathComponents(path string) (root string, comps []string) {
+	volume := filepath.VolumeName(path)
+	rest := path[len(volume):]
+	root = volume
+	if filepath.IsAbs(path) {
+		root += string(filepath.Separator)
+		rest = strings.TrimPrefix(rest, string(filepath.Separator))
 	}
-	resolved, err := filepath.EvalSymlinks(dir)
-	if err != nil {
-		return path
+	return root, strings.FieldsFunc(rest, func(r rune) bool { return os.IsPathSeparator(byte(r)) })
+}
+
+// pathComponent joins a root, its components and one more component.
+func pathComponent(root string, comps []string, comp string) string {
+	joined := joinPathComponents(root, comps)
+	if joined == "" {
+		return comp
 	}
-	return filepath.Join(resolved, base)
+	return joined + string(filepath.Separator) + comp
+}
+
+// joinPathComponents joins a root and its components back into a path.
+func joinPathComponents(root string, comps []string) string {
+	if len(comps) == 0 {
+		return root
+	}
+	joined := strings.Join(comps, string(filepath.Separator))
+	if root == "" {
+		return joined
+	}
+	return root + joined
 }
 
 // tryAcquire takes the write slot for key without blocking. It returns

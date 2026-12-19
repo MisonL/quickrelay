@@ -2537,3 +2537,65 @@ func TestTransferChecksumIsComputedUnderThePathLock(t *testing.T) {
 		t.Fatalf("recorded sha256 = %q, want the sha256 of the transferred bytes (%q)", result.SHA256, hex.EncodeToString(want[:]))
 	}
 }
+
+// TestConcurrentPushThroughNestedAliasIsRefusedBusy pins H4 at the handler
+// level: a write handle opened through the nested alias (alias ->
+// jump/../target.bin, jump -> real/sub) and one opened through the file's
+// real name are the same file, so the second must be refused with
+// errPathGateBusy instead of interleaving bytes.
+//
+// The first handle computes its key before the file exists - that is the
+// moment the ".." has to be resolved the way the filesystem resolves it.
+func TestConcurrentPushThroughNestedAliasIsRefusedBusy(t *testing.T) {
+	dir := t.TempDir()
+	real := filepath.Join(dir, "real")
+	if err := os.MkdirAll(filepath.Join(real, "sub"), 0o700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	jump := filepath.Join(dir, "jump")
+	if err := os.Symlink(filepath.Join("real", "sub"), jump); err != nil {
+		t.Skipf("symlinks are not available here: %v", err)
+	}
+	alias := filepath.Join(dir, "alias")
+	// The target keeps the ".." as it is: filepath.Join would clean it
+	// away, and the whole point is that the filesystem resolves it after
+	// the jump link.
+	aliasTarget := "jump" + string(filepath.Separator) + ".." + string(filepath.Separator) + "target.bin"
+	if err := os.Symlink(aliasTarget, alias); err != nil {
+		t.Skipf("symlinks are not available here: %v", err)
+	}
+	target := filepath.Join(real, "target.bin")
+
+	auditor := &stubAuditor{}
+	h := &transferHandler{ctx: context.Background(), audit: auditor, fs: localFileSystem{}}
+	open := func(path string) func() (io.WriterAt, io.ReaderAt, error) {
+		return func() (io.WriterAt, io.ReaderAt, error) {
+			f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+			return f, nil, err
+		}
+	}
+	tr1, err := h.begin("push", true, sftp.NewRequest("Put", realPath(alias)), open(alias))
+	if err != nil {
+		t.Fatalf("first begin through the alias: %v", err)
+	}
+
+	opened := false
+	tr2, err := h.begin("push", true, sftp.NewRequest("Put", realPath(target)), func() (io.WriterAt, io.ReaderAt, error) {
+		opened = true
+		f, err := os.OpenFile(target, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+		return f, nil, err
+	})
+	if tr2 != nil {
+		_ = tr2.Close()
+		t.Fatal("second begin through the real target succeeded while the alias handle was open")
+	}
+	if !errors.Is(err, errPathGateBusy) {
+		t.Fatalf("second begin = %v, want errPathGateBusy", err)
+	}
+	if opened {
+		t.Fatal("contended begin opened (and truncated) the target file")
+	}
+	if err := tr1.Close(); err != nil {
+		t.Fatalf("first close: %v", err)
+	}
+}

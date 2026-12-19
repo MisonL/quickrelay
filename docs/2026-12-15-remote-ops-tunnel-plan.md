@@ -547,4 +547,10 @@
     - 选「写进文档」而不是收紧：唯一剩下的信号是最后一条语句的成功状态（`$?`），而 Windows PowerShell 5.1 会因原生命令的 stderr 诊断翻转 `$?`；拿 `$?` 当失败信号，会把「只打印了一条诊断、退出码 0」的成功命令报成失败，正好破坏 G6 的既有语义。fresh 路径能看见原生命令的诊断（错误流并进了管道），persistent 路径看不见（诊断直接进了进程的 stderr），两条路径也就无法用同一条规则收紧。
     - README 的退出码口径补一句边界：先跑过原生命令且其退出码为 0 时，后续语句的失败若没有写进 `$Error`（例如 `-ErrorAction Ignore`）不计入失败判定，这条命令仍报 0。
     - 测试：`TestPowerShellSilentlyIgnoredFailureAfterNativeSuccess`（pwsh 7：原生命令成功 + `-ErrorAction Ignore` 的失败 → 退出码 0、stderr 里没有那条被忽略的错误文本）；`TestWindowsPowerShellSilentlyIgnoredFailureAfterNativeSuccess`（真实 powershell.exe 5.1 同一条边界）。
+
+54. **写锁的路径键按文件系统的顺序逐段解析（嵌套软链接里的 `..`）**（2026-12-19，PR #33 三轮 delta 复评 H4）：
+    - G2 的键解析在软链接目标里遇到相对路径时先 `filepath.Clean` 再递归。真实文件系统不这么干：`alias -> jump/../target.bin`、`jump -> real/sub` 时，内核先展开 alias（目标是 jump/../target.bin），再展开 jump（→ real/sub），最后才处理 `..`（从 real/sub 退回 real）——文件是 `real/target.bin`。提前 Clean 把键算成了根目录下的 `target.bin`，与真实目标的键不同 → 经 alias 与经真实目标两个写句柄都获准并打开同一文件，可截断/交错写。
+    - 现在 `resolvePathAliases` 改成逐个路径分量按 symlink 语义处理：遇到软链就把它替换成目标继续走（相对目标相对链接所在目录、绝对目标从根重来），`..` 作用在**已解析**的前缀上而不是名字上；路径已存在时仍走 `filepath.EvalSymlinks`（它就是文件系统的语义），不存在时走新的逐段 walk。深度上限（8 跳）与防环保留。
+    - 测试：`TestPathGateNestedAliasWithDotDotSharesSlot`（键级：alias 与真实目标同键、闸门拒绝第二个写者）、`TestConcurrentPushThroughNestedAliasIsRefusedBusy`（handler 级：经 alias 打开的句柄还在时，经真实目标的第二次 begin 立刻 busy 且不打开目标）。把旧的 Clean-then-recurse 实现还原做变异检查，两条用例实测红（键算成 `<dir>/target.bin` 而不是 `<dir>/real/target.bin`；第二个 begin 成功）。
+    - README 补一句：归一按文件系统的顺序逐段进行（先解析分量里的软链接，再处理 `..`）。
 本备案为冻结计划的正式组成部分，实现以备案后语义为准。

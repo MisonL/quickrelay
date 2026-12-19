@@ -433,3 +433,53 @@ func TestPathGateStopsTheContextRegistrationOnRelease(t *testing.T) {
 		t.Fatalf("context holds %d AfterFunc registrations after a duplicate release, want 0", got)
 	}
 }
+
+// TestPathGateNestedAliasWithDotDotSharesSlot pins H4: a symlink whose
+// target contains ".." has to be resolved the way the filesystem resolves
+// it - component by component, so the ".." applies to the resolved target
+// and not to the link's own name.
+//
+// alias -> jump/../target.bin, jump -> real/sub. The filesystem resolves
+// alias (its target is jump/../target.bin), then jump (-> real/sub), and
+// only then the "..", which steps back out of real/sub to real: the file is
+// real/target.bin. Cleaning the name up front computes target.bin instead -
+// a different key for the same file, so two write handles could reach it and
+// interleave their bytes.
+func TestPathGateNestedAliasWithDotDotSharesSlot(t *testing.T) {
+	dir := t.TempDir()
+	real := filepath.Join(dir, "real")
+	if err := os.MkdirAll(filepath.Join(real, "sub"), 0o700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	jump := filepath.Join(dir, "jump")
+	if err := os.Symlink(filepath.Join("real", "sub"), jump); err != nil {
+		t.Skipf("symlinks are not available here: %v", err)
+	}
+	alias := filepath.Join(dir, "alias")
+	// The target keeps the ".." as it is: filepath.Join would clean it
+	// away, and the whole point is that the filesystem resolves it after
+	// the jump link.
+	aliasTarget := "jump" + string(filepath.Separator) + ".." + string(filepath.Separator) + "target.bin"
+	if err := os.Symlink(aliasTarget, alias); err != nil {
+		t.Skipf("symlinks are not available here: %v", err)
+	}
+	// The file the alias really names.
+	target := filepath.Join(real, "target.bin")
+
+	aliasKey := writeLockKey(alias)
+	targetKey := writeLockKey(target)
+	if aliasKey != targetKey {
+		t.Fatalf("writeLockKey(alias) = %q, writeLockKey(target) = %q, want the same key", aliasKey, targetKey)
+	}
+
+	// The gate must refuse the second writer of that one file.
+	g := &pathGate{held: map[string]struct{}{}}
+	release, err := g.tryAcquire(context.Background(), aliasKey)
+	if err != nil {
+		t.Fatalf("tryAcquire through the alias: %v", err)
+	}
+	defer release()
+	if _, err := g.tryAcquire(context.Background(), targetKey); !errors.Is(err, errPathGateBusy) {
+		t.Fatalf("tryAcquire through the target = %v, want errPathGateBusy", err)
+	}
+}
