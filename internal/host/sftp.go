@@ -199,9 +199,7 @@ func (h *filePutHandler) OpenFile(r *sftp.Request) (sftp.WriterAtReaderAt, error
 	})
 }
 
-// errPathGateCanceled refuses a write handle that could not get the path it
-// targets because the session ended while another writer held it.
-var errPathGateCanceled = errors.New("会话结束，等待同一路径上的写入完成被取消")
+// errPathGateBusy is defined with the gate itself (pathgate.go).
 
 // begin audits the start record before the transfer is opened, so no data
 // moves until the record is durable. A failed open is still recorded as a
@@ -210,8 +208,10 @@ var errPathGateCanceled = errors.New("会话结束，等待同一路径上的写
 // Write-intent handles (push and read-write) first take the per-path gate
 // (writePaths): two concurrent writers of one path would otherwise both open
 // with truncate and interleave their bytes without any OS error, on Windows as
-// much as on POSIX. The gate is released when the handle closes. A transfer
-// that is still waiting has taken no audit slot and written no start record.
+// much as on POSIX. The gate is released when the handle closes. A contended
+// path refuses this handle at once with errPathGateBusy, before any audit slot
+// or start record: the request handler must never block waiting for another
+// handle to close (see writePaths).
 func (h *transferHandler) begin(dir string, verifySize bool, r *sftp.Request, open func() (io.WriterAt, io.ReaderAt, error)) (*fileTransfer, error) {
 	if h.audit == nil {
 		return nil, errFileAuditUnavailable
@@ -219,9 +219,9 @@ func (h *transferHandler) begin(dir string, verifySize bool, r *sftp.Request, op
 	local := localPath(r.Filepath)
 	release := func() {}
 	if dir == "push" || dir == "rw" {
-		acquired, err := writePaths.acquire(h.ctx, writeLockKey(local))
+		acquired, err := writePaths.tryAcquire(writeLockKey(local))
 		if err != nil {
-			return nil, fmt.Errorf("%w: %v", errPathGateCanceled, err)
+			return nil, fmt.Errorf("%w（%s）", err, r.Filepath)
 		}
 		release = acquired
 	}

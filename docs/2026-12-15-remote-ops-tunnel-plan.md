@@ -366,4 +366,10 @@
     - trim 后的原值输出给 Build 步骤不变：带端口+路径+查询串（`https://relay.example.com:8443/base?x=1`）、IPv6 字面量、大写 scheme 照常通过。
     - 测试：`release_workflow_test.go` 在 TestReleaseWorkflowRequiresServerURL 追加 5 类反例（反斜杠 authority、路径 `%zz`、路径控制字符、前缀控制字符、查询 `%zz`，修复前全部 exit 0 实红）、合法例补大写 scheme、并断言元数据块确实调用 `go run ./cmd/checkurl`（helper 改为从仓库根运行以匹配 GitHub 的 cwd）；`internal/serverurl` 与 `internal/host/serverurl_test.go` 覆盖全部拒绝/接受面与 host `wsEndpoint` 的接入（第四轮复评补分号查询串正例 `?x=a;b`、`?a=1;b=2&c=3`、截断转义 `%2` 负例，`release_workflow_test.go` 合法例补 `https://relay.example.com/base?x=a;b`；修复前三层实测均红）（其中拨号侧实测：旧 host 放行 userinfo、端口 65536、路径空白并会拼出 `wss://user:pass@…`，现在与门禁同样拒绝；控制字符、反斜杠、`%zz` 旧 host 本就被 `net/url.Parse` 拒绝，现在错误信息不含原串）。
 
+23. **同一路径的写句柄改为立即拒绝，不在 SFTP 请求处理函数里等锁**（2026-12-19，PR #33 首轮 delta 复评 F1；此前该闸门只在 README「已知限制」有口径，本条补备案并改写其语义）：
+    - host 的写路径闸门 `writePaths` 原先在 `transferHandler.begin` 里同步等待令牌。pkg/sftp 每条连接只有一个顺序命令 worker（OPEN/CLOSE/REMOVE/STAT 共用一个队列，READ/WRITE 另走 worker），所以同一子系统里第二个冲突 OPEN 会把该连接的 CLOSE 一起堵死：令牌只能由 CLOSE 释放，而释放令牌的 CLOSE 又排在被堵的 worker 后面，形成没有出口的循环（客户端此时连已经打开的句柄都关不掉）。跨子系统等待同样不安全：两条连接各持一个路径、各等对方的路径时会互相锁死（AB-BA）。
+    - 现在闸门改成 try-lock：同一本地路径同一时刻仍只有一个写句柄（进程级互斥不变），冲突的写打开**立即**返回「同一路径正在被写入，请稍后重试」（`errPathGateBusy`），发生在申请审计槽位与打开文件之前，因此不写 start 记录、不截断目标文件；前一个句柄关闭后该路径重新可用。release 由 `sync.Once` 保护，重复释放不会误放开后来者的槽位（取代原先的双释放 panic）。
+    - 取舍：跨子系统也选立即 busy，不选「可取消的等待」。等待需要 ctx 全程可控，而 `begin` 里在等待前后还要走审计握手（可长达 10s），任何在请求处理函数里的阻塞都会把该连接的命令队列停住；busy 让运维端自己重试，代价是同路径并发推送从排队变成报错，已在 README「已知限制」写明。
+    - 测试：`TestSFTPConflictWriteOpenIsBusyNotDeadlock` 用真实 `sftp.NewRequestServer` + `sftp.NewClientPipe`（net.Pipe）跑 OPEN A → 同路径 OPEN（必须立刻 busy、无新增审计帧）→ CLOSE A 成功 → 同路径再次 OPEN 可写、通道仍可用；修复前该用例在 5s 处实测红（第二个 OPEN 不返回）。`TestConcurrentPushSamePathIsRefusedBusy` 覆盖同一子系统与另一子系统两个 handler 的冲突口径与「不截断、不写 start」；`internal/host/pathgate_test.go` 改为断言 busy/幂等释放/同时最多一个持有者。
+
 本备案为冻结计划的正式组成部分，实现以备案后语义为准。

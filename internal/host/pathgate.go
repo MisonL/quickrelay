@@ -1,46 +1,52 @@
 package host
 
 import (
-	"context"
+	"errors"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
 )
 
-// writePaths serialises write-intent SFTP handles that target the same local
-// path, process-wide. Go opens files on Windows with FILE_SHARE_READ|
-// FILE_SHARE_WRITE, and POSIX imposes no mandatory lock either, so two
+// writePaths keeps write-intent SFTP handles that target the same local path
+// mutually exclusive, process-wide. Go opens files on Windows with FILE_SHARE_
+// READ|FILE_SHARE_WRITE, and POSIX imposes no mandatory lock either, so two
 // concurrent pushes to one path do not conflict at the OS level: each handle
 // truncates the file on open and the writes interleave, leaving a mixture of
-// both transfers with no error to show it. The gate makes the second writer
-// wait until the first handle closes, so a path is written by one transfer at
-// a time and its final content is that transfer's.
+// both transfers with no error to show it. A path therefore has at most one
+// write handle at a time and its final content is that handle's.
+//
+// Contending writers are refused at once, never queued. pkg/sftp serves every
+// non-READ/WRITE packet of a connection (OPEN, CLOSE, REMOVE, STAT) on one
+// sequential worker, so a write OPEN that blocked in the gate would also block
+// the CLOSE that frees the slot held by another handle on the same connection:
+// the two waits form a cycle no client can break. Waiting across subsystems is
+// not safe either: two connections each holding one path and asking for the
+// other's would wedge both the same way. So the gate is a try-lock, and a
+// refused OPEN returns errPathGateBusy before any audit record or file open.
 //
 // The gate is process-level rather than per-connection because the same host
 // can serve several SFTP subsystems (channels) that point at one file. Only
 // write handles take it; read-only pulls and the destructive FileCmd
 // operations are unaffected (a truncate or remove racing a live push stays a
 // client-sequencing concern, as documented).
-var writePaths = &pathGate{slots: map[string]*pathSlot{}}
+var writePaths = &pathGate{held: map[string]struct{}{}}
 
-// pathGate maps a canonical path to a held-or-waitable slot.
+// errPathGateBusy refuses a write handle whose path is already being written.
+// The message tells the operator what to do, because the SFTP client surfaces
+// it verbatim.
+var errPathGateBusy = errors.New("同一路径正在被写入，请稍后重试")
+
+// pathGate holds the set of keys with a live write handle. There are no
+// waiters: an entry exists exactly while its holder has not released it.
 type pathGate struct {
-	mu    sync.Mutex
-	slots map[string]*pathSlot
-}
-
-// pathSlot is one path's token channel plus the number of transfers that hold
-// or are waiting for it. The token lives in the channel while the path is
-// free; refs keeps the map entry alive only as long as someone cares about it.
-type pathSlot struct {
-	token chan struct{}
-	refs  int
+	mu   sync.Mutex
+	held map[string]struct{}
 }
 
 // writeLockKey canonicalises a local path for the gate. Windows paths are
-// case-insensitive, so \\\\srv\\A and \\\\srv\\a must share one slot; Clean
-// folds separators and trailing slashes that spell the same file.
+// case-insensitive, so \\srv\A and \\srv\a must share one slot; Clean folds
+// separators and trailing slashes that spell the same file.
 func writeLockKey(path string) string {
 	key := filepath.Clean(path)
 	if runtime.GOOS == "windows" {
@@ -49,71 +55,37 @@ func writeLockKey(path string) string {
 	return key
 }
 
-// acquire takes the write slot for key, blocking until the previous writer
-// releases it or ctx ends. The returned release function must be called exactly
-// once when the handle is done with the file. A cancelled wait never leaves the
-// slot held: the token stays in the channel for the next writer.
-func (g *pathGate) acquire(ctx context.Context, key string) (release func(), err error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
+// tryAcquire takes the write slot for key without blocking. It returns
+// errPathGateBusy when another handle holds the slot; otherwise it returns the
+// release function, which must be called when the handle is done with the
+// file. The release is idempotent: a second call cannot free the slot after a
+// later writer has taken it.
+func (g *pathGate) tryAcquire(key string) (release func(), err error) {
 	g.mu.Lock()
-	slot := g.slots[key]
-	if slot == nil {
-		slot = &pathSlot{token: make(chan struct{}, 1)}
-		slot.token <- struct{}{}
-		g.slots[key] = slot
+	if _, busy := g.held[key]; busy {
+		g.mu.Unlock()
+		return nil, errPathGateBusy
 	}
-	slot.refs++
+	g.held[key] = struct{}{}
 	g.mu.Unlock()
 
-	select {
-	case <-slot.token:
-		return func() { g.release(key, slot) }, nil
-	case <-ctx.Done():
-		// The token was not taken (the channel arm did not fire), so the path
-		// stays available; only this waiter's registration goes away.
-		g.abandon(key, slot)
-		return nil, ctx.Err()
-	}
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			g.mu.Lock()
+			delete(g.held, key)
+			g.mu.Unlock()
+		})
+	}, nil
 }
 
-// release hands the token back and drops the slot when nobody holds or waits
-// on it any more.
-func (g *pathGate) release(key string, slot *pathSlot) {
-	select {
-	case slot.token <- struct{}{}:
-	default:
-		// Already released twice: a programming error, and silently re-adding a
-		// token would let two writers hold one path. Panic is the loud option
-		// the rest of the audit code uses for protocol violations.
-		panic("host: double release of a path write slot")
-	}
-	g.mu.Lock()
-	slot.refs--
-	if slot.refs == 0 && g.slots[key] == slot {
-		delete(g.slots, key)
-	}
-	g.mu.Unlock()
-}
-
-// abandon drops one waiter's registration without touching the token.
-func (g *pathGate) abandon(key string, slot *pathSlot) {
-	g.mu.Lock()
-	slot.refs--
-	if slot.refs == 0 && g.slots[key] == slot {
-		delete(g.slots, key)
-	}
-	g.mu.Unlock()
-}
-
-// waiting reports how many transfers hold or wait for key's slot. Tests use it
-// to prove the map is reclaimed once a path is idle.
+// waiting reports whether key's slot is held. Tests use it to prove the map
+// is reclaimed once a path is idle.
 func (g *pathGate) waiting(key string) int {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if slot := g.slots[key]; slot != nil {
-		return slot.refs
+	if _, held := g.held[key]; held {
+		return 1
 	}
 	return 0
 }

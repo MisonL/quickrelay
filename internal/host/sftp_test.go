@@ -464,12 +464,15 @@ type stubAuditor struct {
 	failFinish bool
 	cmdStarts  []auditFrame
 	finished   []auditFrame
+	fileStarts int
+	abandoned  int
 }
 
 func (s *stubAuditor) BeginFile(context.Context, string, string) (uint64, error) {
 	if s.beginErr != nil {
 		return 0, s.beginErr
 	}
+	s.fileStarts++
 	return 7, nil
 }
 
@@ -498,7 +501,9 @@ func (s *stubAuditor) FinishFileCmd(_ context.Context, id uint64, op, path, targ
 	return !s.failFinish
 }
 
-func (s *stubAuditor) AbandonFile(context.Context, uint64, string, string, string) {}
+func (s *stubAuditor) AbandonFile(context.Context, uint64, string, string, string) {
+	s.abandoned++
+}
 
 func TestLocalPath(t *testing.T) {
 	cases := []struct{ in, windows string }{
@@ -1751,25 +1756,28 @@ func TestInterruptedTransferAtSessionEndLeavesResultToSweep(t *testing.T) {
 	}
 }
 
-// TestConcurrentPushSamePathIsSerialized pins the per-path write gate on the
-// transfer path: while one write handle for a local path is open, a second
-// push to the same path must not open (and therefore must not truncate) it
-// yet. Without the gate both handles open with O_TRUNC and their writes can
-// interleave; with it the second transfer starts only after the first handle
-// closes and the final content is the second transfer's alone.
-func TestConcurrentPushSamePathIsSerialized(t *testing.T) {
+// TestConcurrentPushSamePathIsRefusedBusy pins the per-path write gate on the
+// transfer path after F1: while one write handle for a local path is open, a
+// second push to the same path (from the same subsystem or another one in the
+// same host process) is refused at once with errPathGateBusy, without opening
+// (and therefore without truncating) the file and without writing an audit
+// start record. Once the first handle closes, the path is open again.
+func TestConcurrentPushSamePathIsRefusedBusy(t *testing.T) {
 	dir := t.TempDir()
 	local := filepath.Join(dir, "target.bin")
 	remote := realPath(local)
 	key := writeLockKey(local)
 	auditor := &stubAuditor{}
-	h := &transferHandler{ctx: context.Background(), audit: auditor, fs: localFileSystem{}}
+	h1 := &transferHandler{ctx: context.Background(), audit: auditor, fs: localFileSystem{}}
+	// A second handler stands in for another SFTP subsystem (channel) of the
+	// same host process: the gate is process-wide, so it contends too.
+	h2 := &transferHandler{ctx: context.Background(), audit: auditor, fs: localFileSystem{}}
 
 	open := func() (io.WriterAt, io.ReaderAt, error) {
 		f, err := os.OpenFile(local, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
 		return f, nil, err
 	}
-	tr1, err := h.begin("push", true, sftp.NewRequest("Put", remote), open)
+	tr1, err := h1.begin("push", true, sftp.NewRequest("Put", remote), open)
 	if err != nil {
 		t.Fatalf("first begin: %v", err)
 	}
@@ -1777,50 +1785,52 @@ func TestConcurrentPushSamePathIsSerialized(t *testing.T) {
 		t.Fatalf("first write: %v", err)
 	}
 
-	opened := make(chan struct{})
-	done := make(chan error, 1)
-	go func() {
-		tr2, err := h.begin("push", true, sftp.NewRequest("Put", remote), func() (io.WriterAt, io.ReaderAt, error) {
-			close(opened)
+	for _, tc := range []struct {
+		name string
+		h    *transferHandler
+	}{{"same subsystem", h1}, {"other subsystem", h2}} {
+		opened := false
+		tr2, err := tc.h.begin("push", true, sftp.NewRequest("Put", remote), func() (io.WriterAt, io.ReaderAt, error) {
+			opened = true
 			return open()
 		})
-		if err != nil {
-			done <- err
-			return
+		if tr2 != nil {
+			_ = tr2.Close()
+			t.Fatalf("%s: second begin succeeded while the first handle was open", tc.name)
 		}
-		if _, err := tr2.WriteAt([]byte("BB"), 0); err != nil {
-			done <- err
-			return
+		if !errors.Is(err, errPathGateBusy) {
+			t.Fatalf("%s: second begin = %v, want errPathGateBusy", tc.name, err)
 		}
-		done <- tr2.Close()
-	}()
-
-	// Wait until the second writer registered on the slot, then prove it is
-	// parked: one holder plus one waiter and no free token means the second
-	// acquire has not returned.
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) && writePaths.waiting(key) < 2 {
-		time.Sleep(time.Millisecond)
+		if opened {
+			t.Fatalf("%s: contended begin opened (and truncated) the file", tc.name)
+		}
 	}
-	if writePaths.waiting(key) < 2 {
-		t.Fatalf("second writer never registered for %q", key)
+	if got := writePaths.waiting(key); got != 1 {
+		t.Fatalf("path gate refs = %d with one holder and refused contenders, want 1", got)
 	}
-	select {
-	case <-opened:
-		t.Fatal("second writer opened the same path while the first handle was still open")
-	default:
+	if got := auditor.fileStarts; got != 1 {
+		t.Fatalf("audit starts = %d, want only the first handle's start record", got)
+	}
+	if got := auditor.abandoned; got != 0 {
+		t.Fatalf("audit abandon count = %d, want 0", got)
 	}
 
 	if err := tr1.Close(); err != nil {
 		t.Fatalf("first close: %v", err)
 	}
-	select {
-	case <-opened:
-	case <-time.After(10 * time.Second):
-		t.Fatal("second writer did not proceed after the first closed")
+	if got := writePaths.waiting(key); got != 0 {
+		t.Fatalf("path slot still has %d refs after the handle closed", got)
 	}
-	if err := <-done; err != nil {
-		t.Fatalf("second transfer: %v", err)
+
+	tr3, err := h2.begin("push", true, sftp.NewRequest("Put", remote), open)
+	if err != nil {
+		t.Fatalf("begin after the first handle closed: %v", err)
+	}
+	if _, err := tr3.WriteAt([]byte("BB"), 0); err != nil {
+		t.Fatalf("second transfer write: %v", err)
+	}
+	if err := tr3.Close(); err != nil {
+		t.Fatalf("second transfer close: %v", err)
 	}
 	raw, err := os.ReadFile(local)
 	if err != nil {
@@ -1828,9 +1838,6 @@ func TestConcurrentPushSamePathIsSerialized(t *testing.T) {
 	}
 	if string(raw) != "BB" {
 		t.Fatalf("final content = %q, want the second transfer alone (no interleaving)", raw)
-	}
-	if got := writePaths.waiting(key); got != 0 {
-		t.Fatalf("path slot still has %d refs after both handles closed", got)
 	}
 }
 
@@ -1857,5 +1864,127 @@ func TestReadOnlyPullDoesNotTakePathGate(t *testing.T) {
 	defer tr.Close()
 	if got := writePaths.waiting(key); got != 0 {
 		t.Fatalf("pull registered on the write gate: %d refs", got)
+	}
+}
+
+// startAuditAutoAck acknowledges every audit frame the fake relay receives, so
+// an auditGate driven over a real SFTP connection behaves like a healthy
+// relay. The returned function stops the pump.
+func startAuditAutoAck(t *testing.T, gate *auditGate, fc *fakeFC) func() {
+	t.Helper()
+	stop := make(chan struct{})
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		pumped := 0
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			frames := fc.snapshot()
+			for ; pumped < len(frames); pumped++ {
+				var a auditFrame
+				if err := json.Unmarshal(frames[pumped].JSON, &a); err == nil && a.ID != 0 {
+					gate.ack(a.Kind, a.ID, a.Phase)
+				}
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}()
+	return func() {
+		close(stop)
+		<-stopped
+	}
+}
+
+// TestSFTPConflictWriteOpenIsBusyNotDeadlock is the F1 wire-level regression,
+// run through the real pkg/sftp request server and client. pkg/sftp serves
+// every non-READ/WRITE packet (OPEN, CLOSE, REMOVE, STAT) on one sequential
+// command worker per connection, so a write OPEN that blocked inside the path
+// gate also blocked the very CLOSE that would free the gate: the second OPEN of
+// a contended path wedged the whole channel instead of failing, and the client
+// could not even close the handle it already had. The gate must refuse a
+// contended write OPEN immediately and leave the channel usable.
+func TestSFTPConflictWriteOpenIsBusyNotDeadlock(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "contended.bin")
+	remote := realPath(target)
+
+	conn, fc := newAuditTestConn()
+	gate := newAuditGate(conn, 5*time.Second)
+	stopAck := startAuditAutoAck(t, gate, fc)
+	defer stopAck()
+
+	serverSide, clientSide := net.Pipe()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		_ = SFTPSubsystem(ctx, &pipeChannel{Conn: serverSide, stderr: discardReadWriter{}}, gate)
+	}()
+	client, err := sftp.NewClientPipe(clientSide, clientSide)
+	if err != nil {
+		t.Fatalf("sftp client pipe: %v", err)
+	}
+	defer client.Close()
+
+	first, err := client.Create(remote)
+	if err != nil {
+		t.Fatalf("first Create: %v", err)
+	}
+	if _, err := first.Write([]byte("AAAA")); err != nil {
+		t.Fatalf("first write: %v", err)
+	}
+
+	// Nothing here releases the slot before the CLOSE below, so a gate that
+	// waits in the handler never returns from this OPEN.
+	refused := make(chan error, 1)
+	go func() {
+		f, err := client.Create(remote)
+		if f != nil {
+			_ = f.Close()
+		}
+		refused <- err
+	}()
+	framesBefore := len(fc.snapshot())
+	select {
+	case err := <-refused:
+		if err == nil || !strings.Contains(err.Error(), "同一路径正在被写入") {
+			t.Fatalf("contended Create = %v, want the busy refusal", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("contended Create did not return: the write gate blocks inside the SFTP request handler")
+	}
+	if got := len(fc.snapshot()); got != framesBefore {
+		t.Fatalf("contended Create wrote %d audit frames, want 0: it must be refused before the start record", got-framesBefore)
+	}
+
+	// CLOSE is dispatched by the same worker that just refused the OPEN; a
+	// parked worker would hang here instead.
+	if err := first.Close(); err != nil {
+		t.Fatalf("close first handle: %v", err)
+	}
+	if got := writePaths.waiting(writeLockKey(target)); got != 0 {
+		t.Fatalf("path slot has %d refs after the handle closed, want 0", got)
+	}
+
+	// The channel and the path both stay usable.
+	second, err := client.Create(remote)
+	if err != nil {
+		t.Fatalf("Create after the first handle closed: %v", err)
+	}
+	if _, err := second.Write([]byte("BB")); err != nil {
+		t.Fatalf("second write: %v", err)
+	}
+	if err := second.Close(); err != nil {
+		t.Fatalf("second close: %v", err)
+	}
+	raw, err := os.ReadFile(target)
+	if err != nil {
+		t.Fatalf("read final content: %v", err)
+	}
+	if string(raw) != "BB" {
+		t.Fatalf("final content = %q, want the second transfer alone", raw)
 	}
 }

@@ -1,7 +1,6 @@
 package host
 
 import (
-	"context"
 	"errors"
 	"path/filepath"
 	"runtime"
@@ -9,135 +8,123 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
-	"time"
 )
 
 func TestPathGateSerializesSameKey(t *testing.T) {
-	g := &pathGate{slots: map[string]*pathSlot{}}
-	ctx := context.Background()
+	g := &pathGate{held: map[string]struct{}{}}
 
-	rel1, err := g.acquire(ctx, "k")
+	rel1, err := g.tryAcquire("k")
 	if err != nil {
-		t.Fatalf("first acquire: %v", err)
-	}
-	g.mu.Lock()
-	slot := g.slots["k"]
-	g.mu.Unlock()
-	if slot == nil {
-		t.Fatal("acquire did not register a slot")
-	}
-	if n := len(slot.token); n != 0 {
-		t.Fatalf("slot token length = %d while held, want 0", n)
+		t.Fatalf("first tryAcquire: %v", err)
 	}
 	if got := g.waiting("k"); got != 1 {
 		t.Fatalf("waiting = %d while held, want 1", got)
 	}
 
 	rel1()
-	if n := len(slot.token); n != 1 {
-		t.Fatalf("slot token length = %d after release, want 1", n)
-	}
 	if got := g.waiting("k"); got != 0 {
 		t.Fatalf("waiting = %d after release, want 0", got)
 	}
-	if g.slots["k"] != nil {
-		t.Fatal("released slot was not reclaimed from the map")
-	}
-	// A fresh acquire after release must succeed without blocking.
-	rel2, err := g.acquire(ctx, "k")
+	// A fresh acquire after release must succeed.
+	rel2, err := g.tryAcquire("k")
 	if err != nil {
-		t.Fatalf("second acquire after release: %v", err)
+		t.Fatalf("second tryAcquire after release: %v", err)
 	}
 	rel2()
+	if got := g.waiting("k"); got != 0 {
+		t.Fatalf("waiting = %d after second release, want 0", got)
+	}
 }
 
 // TestPathGateDifferentKeysDoNotBlock pins that unrelated paths are
 // independent: a held slot for one key never stops another key.
 func TestPathGateDifferentKeysDoNotBlock(t *testing.T) {
-	g := &pathGate{slots: map[string]*pathSlot{}}
-	relA, err := g.acquire(context.Background(), "a")
+	g := &pathGate{held: map[string]struct{}{}}
+	relA, err := g.tryAcquire("a")
 	if err != nil {
 		t.Fatalf("acquire a: %v", err)
 	}
 	defer relA()
-	relB, err := g.acquire(context.Background(), "b")
+	relB, err := g.tryAcquire("b")
 	if err != nil {
 		t.Fatalf("acquire b while a held: %v", err)
 	}
 	relB()
 }
 
-// TestPathGateWaiterGetsSlotOnRelease pins the handoff: a blocked waiter
-// receives the slot once the holder releases it.
-func TestPathGateWaiterGetsSlotOnRelease(t *testing.T) {
-	g := &pathGate{slots: map[string]*pathSlot{}}
-	ctx := context.Background()
-	rel1, err := g.acquire(ctx, "p")
+// TestPathGateContendedAcquireIsRefused pins the F1 semantics: a contended
+// acquire fails immediately with errPathGateBusy and registers nothing, and
+// the slot becomes available again only once the holder releases it.
+func TestPathGateContendedAcquireIsRefused(t *testing.T) {
+	g := &pathGate{held: map[string]struct{}{}}
+	rel1, err := g.tryAcquire("p")
 	if err != nil {
-		t.Fatalf("first acquire: %v", err)
+		t.Fatalf("first tryAcquire: %v", err)
 	}
-	waiterDone := make(chan func(), 1)
-	go func() {
-		rel, err := g.acquire(ctx, "p")
-		if err != nil {
-			t.Errorf("waiter acquire: %v", err)
-			return
-		}
-		waiterDone <- rel
-	}()
-	// Wait until the waiter is registered (an observable state, not a
-	// duration verdict), then prove it is parked rather than holding the slot.
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) && g.waiting("p") < 2 {
-		time.Sleep(time.Millisecond)
+	if _, err := g.tryAcquire("p"); !errors.Is(err, errPathGateBusy) {
+		t.Fatalf("contended tryAcquire = %v, want errPathGateBusy", err)
 	}
-	if g.waiting("p") < 2 {
-		t.Fatal("waiter never registered on the slot")
+	if !strings.Contains(errPathGateBusy.Error(), "同一路径正在被写入") {
+		t.Fatalf("errPathGateBusy text = %q, want an operator-readable message", errPathGateBusy)
 	}
-	if n := len(g.slots["p"].token); n != 0 {
-		t.Fatalf("slot token length = %d with one holder and one waiter, want 0", n)
+	if got := g.waiting("p"); got != 1 {
+		t.Fatalf("waiting = %d after a refused acquire, want just the holder (1)", got)
 	}
 	rel1()
-	select {
-	case rel2 := <-waiterDone:
-		rel2()
-	case <-time.After(5 * time.Second):
-		t.Fatal("waiter did not receive the slot after release")
+	rel2, err := g.tryAcquire("p")
+	if err != nil {
+		t.Fatalf("tryAcquire after release: %v", err)
 	}
+	rel2()
 	if got := g.waiting("p"); got != 0 {
-		t.Fatalf("waiting = %d after both released, want 0", got)
+		t.Fatalf("waiting = %d after release, want 0", got)
 	}
 }
 
-// TestPathGateCanceledAcquireLeavesNoSlot pins that a canceled context never
-// takes or leaks the slot.
-func TestPathGateCanceledAcquireLeavesNoSlot(t *testing.T) {
-	g := &pathGate{slots: map[string]*pathSlot{}}
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	if _, err := g.acquire(ctx, "gone"); !errors.Is(err, context.Canceled) {
-		t.Fatalf("acquire with canceled ctx = %v, want context.Canceled", err)
+// TestPathGateReleaseIsIdempotent pins the safety net replacing the old
+// double-release panic: calling the release of a finished handle a second time
+// must not free the slot a later writer has taken in the meantime.
+func TestPathGateReleaseIsIdempotent(t *testing.T) {
+	g := &pathGate{held: map[string]struct{}{}}
+	rel1, err := g.tryAcquire("q")
+	if err != nil {
+		t.Fatalf("first tryAcquire: %v", err)
 	}
-	if g.waiting("gone") != 0 || g.slots["gone"] != nil {
-		t.Fatal("canceled acquire left a slot behind")
+	rel1()
+	rel2, err := g.tryAcquire("q")
+	if err != nil {
+		t.Fatalf("second tryAcquire: %v", err)
 	}
+	rel1() // stale second release of the first handle
+	if got := g.waiting("q"); got != 1 {
+		t.Fatalf("waiting = %d after a stale duplicate release, want the new holder to still own the slot", got)
+	}
+	if _, err := g.tryAcquire("q"); !errors.Is(err, errPathGateBusy) {
+		t.Fatalf("tryAcquire while new holder lives = %v, want errPathGateBusy", err)
+	}
+	rel2()
 }
 
 // TestPathGateNeverAdmitsTwoHolders runs many contending acquires on one key
 // and asserts at most one holder is ever inside the critical section.
 func TestPathGateNeverAdmitsTwoHolders(t *testing.T) {
-	g := &pathGate{slots: map[string]*pathSlot{}}
+	g := &pathGate{held: map[string]struct{}{}}
 	const workers = 16
-	var holders, maxHolders atomic.Int32
+	var holders, maxHolders, refusals atomic.Int32
 	var wg sync.WaitGroup
 	wg.Add(workers)
 	for i := 0; i < workers; i++ {
 		go func() {
 			defer wg.Done()
 			for j := 0; j < 50; j++ {
-				rel, err := g.acquire(context.Background(), "hot")
+				rel, err := g.tryAcquire("hot")
+				if errors.Is(err, errPathGateBusy) {
+					refusals.Add(1)
+					j--
+					continue
+				}
 				if err != nil {
-					t.Errorf("acquire: %v", err)
+					t.Errorf("tryAcquire: %v", err)
 					return
 				}
 				n := holders.Add(1)
