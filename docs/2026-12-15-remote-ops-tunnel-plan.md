@@ -459,4 +459,8 @@
     - 退出码口径不变：`$Error` 照常被写入（重定向不影响它），`$LASTEXITCODE` 分支不变；本机 pwsh 7 的 fresh 行为用例（native 非零退出透传、`exit N`、stdin、多行、here-string、中文输出）全部照旧通过。
     - 测试：跨平台用例补上包装脚本形状断言（必须有 `2>&1` 与 `Console::Error` 文本写入、必须不再用 `Write-Error -ErrorRecord`、必须关进度、非错误输出必须原样透传），并新增「成功命令的 stderr 也是纯文本」子用例（5.1 上进度记录会打脸这一条）；Windows CI 的用例同步加成功命令子用例，用真实 `powershell.exe` 5.1 验证。
 
+39. **Windows CI 的 shutdown 握手用例预算放宽（消除与 F1–F15 无关的偶发红）**（2026-12-19，F1–F15 提交后的 CI 回环）：
+    - `TestShutdownAbortsIdleHandshake` 给 `shutdown()` 只有 2 秒预算，但被关闭的对端不读关闭帧，优雅关闭本身可能耗满 websocket 的 5 秒握手上限；同一份代码在 Windows CI 上偶发红（shutdown waited for the handshake timeout instead of aborting the idle connection），在 Linux 与同一 head 的另一次 CI 运行里都绿。该用例不在 F1–F15 范围内，本批也没有动它依赖的关闭逻辑。
+    - 现在预算放宽到 15 秒（覆盖 websocket 优雅关闭上限 + 余量），要证明的东西不变：用例随后断言活跃 handler 数归零。把 `Handler.Shutdown()` 的中断去掉做变异检查，用例仍在 5 秒后红（active handlers after shutdown = 1, want 0）——「等待握手超时」这个回归仍被钉住。
+
 本备案为冻结计划的正式组成部分，实现以备案后语义为准。

@@ -1172,9 +1172,17 @@ func TestShutdownAbortsIdleHandshake(t *testing.T) {
 		shutdown(context.Background(), srv, st, wsHandler, nil, "relay-shutdown")
 		close(shutdownDone)
 	}()
+	// The budget here is generous on purpose. What this test checks is that
+	// the idle connection is aborted - the handler count below - not how long
+	// the shutdown's own close handshake takes: the peer never answers the
+	// close frame, so the graceful websocket close can sit on its 5-second
+	// ceiling, and a 2-second budget turned that into an intermittent
+	// failure on a loaded Windows runner. A regression (the idle handshake
+	// not being aborted) still fails this test: the shutdown would return
+	// only after the 5-second drain budget with the handler still running.
 	select {
 	case <-shutdownDone:
-	case <-time.After(2 * time.Second):
+	case <-time.After(15 * time.Second):
 		t.Fatal("shutdown waited for the handshake timeout instead of aborting the idle connection")
 	}
 	if got := wsHandler.ActiveHandlers(); got != 0 {
