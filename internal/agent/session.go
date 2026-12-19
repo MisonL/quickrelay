@@ -178,11 +178,19 @@ type Session struct {
 	in          io.WriteCloser
 	reader      *bufio.Reader
 	executing   bool
-	// opening is true while beginExec is opening a shell with shellMu
-	// released. An interrupt that lands then is recorded in interrupted and
-	// the opener drops the shell it gets.
+	// opening is true from the moment a shell open starts until the shell is
+	// installed (or dropped). An interrupt that lands in that window is
+	// recorded in interrupted: the opener either drops the shell it gets or
+	// finds the command already interrupted. The window has to cover the
+	// installation too - a state where the session looks idle (no opening,
+	// no executing command) while an open is in flight would swallow the
+	// interrupt and let the command run as if it had never been pressed.
 	opening     bool
 	interrupted bool
+	// openShellFn opens a fresh shell channel. It is nil in production, where
+	// openShell does the work; tests set it to drive the moment between "the
+	// open finished" and "the shell is installed".
+	openShellFn func() (shellCloser, io.WriteCloser, *bufio.Reader, error)
 
 	// sftpMu guards the SFTP subsystem used by push/pull. Closing the
 	// subsystem's SSH session is how an interrupt unblocks an in-flight
@@ -641,27 +649,37 @@ func (s *Session) beginExec() (io.WriteCloser, *bufio.Reader, error) {
 	s.interrupted = false
 	s.shellMu.Unlock()
 
-	shell, stdin, reader, err := s.openShell()
+	open := s.openShellFn
+	if open == nil {
+		open = s.openShell
+	}
+	shell, stdin, reader, err := open()
 
+	// Reading the interrupt flag and installing the shell happen in one
+	// critical section: an interrupt that lands between the open finishing
+	// and the installation would otherwise find the session idle - the
+	// opening state is gone and no command is running yet - and be dropped.
+	// The command would then run as if the interrupt had never been pressed.
 	s.shellMu.Lock()
-	s.opening = false
 	interrupted := s.interrupted
 	s.interrupted = false
 	closing := s.closing.Load() || s.terminated.Load()
-	s.shellMu.Unlock()
+	s.opening = false
 	switch {
 	case err != nil:
+		s.shellMu.Unlock()
 		return nil, nil, err
 	case interrupted:
 		// An interrupt landed while the shell was opening: drop it and
 		// report the interrupt instead of running the command.
+		s.shellMu.Unlock()
 		go func() { _ = shell.Close() }()
 		return nil, nil, ErrInterrupted
 	case closing:
+		s.shellMu.Unlock()
 		go func() { _ = shell.Close() }()
 		return nil, nil, ErrTerminated
 	}
-	s.shellMu.Lock()
 	s.shell, s.in, s.reader = shell, stdin, reader
 	s.executing = true
 	s.shellMu.Unlock()

@@ -534,4 +534,11 @@
     - README 口径同步：「数据句柄关闭时该路径的写锁即归还」→「传输自校验（stat/sha256）结束后该路径的写锁即归还」，并写明为什么不能更早。
     - 测试：`TestTransferChecksumIsComputedUnderThePathLock`（48 MiB push；第二个写者轮询抢槽位并一拿到就 `O_TRUNC`；断言第一条记录的 status=completed、bytes=48 MiB、sha256 等于内容哈希）。把 `releasePathSlot()` 挪回 `closeTransferFiles` 之后做变异检查，用例实测红（记录的 sha256 是前缀哈希 377c7b…，不是内容哈希 bb18a4…）。
     - G11 的用例改名为 `TestPathSlotIsFreedBeforeTheAuditResultIsConfirmed`（只改名字与注释以对齐新归还点）：阻塞 `FinishFile` 断言自校验结束后、审计结果未确认时槽位已归还且同路径立即重试不被拒——N6 的断言原样保留。
+
+52. **shell 打开与装上之间不再有吞掉中断的窗口**（2026-12-19，PR #33 三轮 delta 复评 H2）：
+    - `beginExec` 原先把「读中断标志 + 清除 opening 状态」和「把 shell 装上 + 置 executing」放在两段临界区之间。Ctrl-C 恰好落在两段之间时，会话看起来是空闲的（既不在 opening、也没有命令在执行），`interruptExec` 的守卫两个条件都不成立 → 中断既不记录也不关通道，这次 Ctrl-C 被吞掉，随后命令照常执行（运维以为中断了，命令却跑完了）。
+    - 现在两件事合成同一段临界区：读完 `interrupted`、判 `closing`、装上 `s.shell`/`s.in`/`s.reader`、置 `executing`、清 `opening` 全在一把锁里，`opening` 状态一直覆盖到 shell 装上为止。于是「打开在飞但会话看起来空闲」这个状态不再存在，中断要么被 opener 读到（命令被拒绝）、要么落在装好之后的 shell 上（通道被关、命令被打断）。
+    - 为了能测这个窗口，`Session` 加了一个测试接缝 `openShellFn`（生产环境为 nil，走 `openShell`）：用例用它伪造「shell 已经打开、还没装上」的时序。
+    - 测试：`TestInterruptWhileTheShellOpensIsNotSwallowed`（用例在会话看起来空闲的那一刻发中断，否则在装好之后发；断言中断被兑现——命令被拒绝或被记下——、shell 通道被关、装上的 shell 被摘掉）。把旧结构还原并在窗口里发一次中断（等价于窗口被放大到能稳定命中）做变异检查，用例实测红（the interrupt was swallowed: the session looked idle while the shell was opening）。
+    - README 补一句：命令正在打开 shell 时落下的 Ctrl-C 同样会被记住，这次命令不会照常执行。
 本备案为冻结计划的正式组成部分，实现以备案后语义为准。
