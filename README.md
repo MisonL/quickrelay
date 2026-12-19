@@ -30,7 +30,7 @@ go build -o agent ./cmd/agent && ./agent connect 'http://localhost:8080/#token=<
 
 批准后 Agent 进入 REPL：`exec <命令>`、`push <本地> <远程>`、`pull <远程> <本地>`、`quit`。一次性进程用连接级 `agent connect ... --fresh`，或在 JSON 请求里写 `{"op":"exec","fresh":true,"cmd":"..."}`；裸行糖不支持 `--fresh`。远程链接一次性有效，会话默认 30 分钟后自动拆除；任一端断线立即拆除，没有重连窗口。命令输出（stdout/stderr）以 JSON 行分批回传，单行超过 16 KiB 的输出按固定大小分块发送，不按换行累积缓冲，字节内容与顺序保持不变；agent 拒收超过 1 MiB 的单条响应行。JSON 请求可带 `id`：缺省时 agent 自增分配，显式 ID 在同一会话内去重，重复 ID 被拒绝执行（只记最近 1024 个请求 ID，更早的重复不再拦截）。
 
-Docker 自托管要提供下载页时，把 `build.sh` 生成的 `dist/` 挂到容器的 `/srv/downloads`：容器内 `QUICKRELAY_DOWNLOADS_DIR` 固定为 `/srv/downloads`，宿主机目录由 `QUICKRELAY_HOST_DOWNLOADS_DIR` 指定，`deploy/docker-compose.yml` 默认取仓库根目录的 `../dist`。
+Docker 自托管要提供下载页时，把 `build.sh` 生成的 `dist/` 挂到容器的 `/srv/downloads`：容器内的 `QUICKRELAY_DOWNLOADS_DIR=/srv/downloads` 由 `deploy/docker-compose.yml` 设置（`Dockerfile` 本身只设 `QUICKRELAY_DATA_DIR`），宿主机目录由 `QUICKRELAY_HOST_DOWNLOADS_DIR` 指定，`deploy/docker-compose.yml` 默认取仓库根目录的 `../dist`。
 
 局域网内想跳过 Docker 直接试跑，按 [`docs/deploy-lan.md`](docs/deploy-lan.md) 用 `build.sh` 构建、systemd 常驻，并把内网地址烧进 host；同一套步骤包含端口冲突处理与端到端验收清单。
 

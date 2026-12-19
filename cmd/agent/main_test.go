@@ -305,7 +305,7 @@ func TestConnectHelpPrintsUsage(t *testing.T) {
 				t.Fatalf("exit code = %d, want 2", code)
 			}
 			out := stderr.String()
-			for _, want := range []string{"用法: agent connect", "--fresh", "所有 exec 使用一次性进程", "持久 shell"} {
+			for _, want := range []string{"用法: agent connect", "--fresh", "所有 exec 使用一次性进程", "持久 shell", "push <本地> <远程> [--force]", "pull <远程> <本地> [--force]"} {
 				if !strings.Contains(out, want) {
 					t.Fatalf("connect %s usage missing %q: %q", help, want, out)
 				}

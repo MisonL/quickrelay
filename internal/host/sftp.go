@@ -455,9 +455,9 @@ func hashFileContent(path string) (string, string) {
 }
 
 // localFileSystem implements the request-server handlers on the real
-// filesystem. pkg/sftp v1.13.6 does not export one, so it lives here; the
-// semantics follow the library's built-in server (including the Setstat
-// attribute order).
+// filesystem. pkg/sftp v1.13.13 (the version go.mod pins) does not export
+// one, so it lives here; the semantics follow the library's built-in server
+// (including the Setstat attribute order).
 type localFileSystem struct{}
 
 func (localFileSystem) Fileread(r *sftp.Request) (io.ReaderAt, error) {
