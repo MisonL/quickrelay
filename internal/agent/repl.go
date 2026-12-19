@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -37,26 +38,20 @@ type response struct {
 //
 // Reading stdin runs in its own goroutine so Run also returns when the session
 // ends underneath it (a relay FrameClose or a transport failure) while the
-// REPL is idle on a blocked stdin read.
+// REPL is idle on a blocked stdin read. When Run returns, the reader is told
+// to stop, so buffered lines are not handed over to nobody and the goroutine
+// does not park on the line channel; a read already blocked inside in stays
+// blocked until in yields, because Run does not own in and does not close it.
 func (s *Session) Run(in io.Reader, out io.Writer) error {
 	defer s.markRunEnded()
-	lines := make(chan string, 1)
-	scanErr := make(chan error, 1)
-	go func() {
-		scanner := bufio.NewScanner(in)
-		scanner.Buffer(make([]byte, 0, 64*1024), 4<<20)
-		for scanner.Scan() {
-			lines <- scanner.Text()
-		}
-		scanErr <- scanner.Err()
-		close(lines)
-	}()
+	stdin := newStdinReader(in)
+	defer stdin.stopReading()
 
 	for {
 		select {
-		case line, ok := <-lines:
+		case line, ok := <-stdin.lines:
 			if !ok {
-				return s.finishEOF(scanErr)
+				return s.finishEOF(stdin.errc)
 			}
 			if s.handleLine(line, out) {
 				return s.finishQuit()
@@ -73,9 +68,9 @@ func (s *Session) Run(in io.Reader, out io.Writer) error {
 			// end and are answered first. An idle, blocked stdin produces
 			// nothing and the REPL ends with the session.
 			select {
-			case line, ok := <-lines:
+			case line, ok := <-stdin.lines:
 				if !ok {
-					return s.finishEOF(scanErr)
+					return s.finishEOF(stdin.errc)
 				}
 				if s.handleLine(line, out) {
 					return s.finishQuit()
@@ -88,6 +83,94 @@ func (s *Session) Run(in io.Reader, out io.Writer) error {
 			return s.sessionEnd()
 		}
 	}
+}
+
+// stdinReader scans REPL input on its own goroutine and hands lines to Run.
+// It exists so Run can return while a read on in is blocked (an idle
+// terminal). stopReading makes the scanner give up at its next hand-over, so
+// the goroutine ends as soon as the pending read returns; it cannot interrupt
+// a read already blocked inside in (that would need closing in, which the
+// caller owns), so it does not wait for the goroutine either.
+type stdinReader struct {
+	lines    chan string
+	errc     chan error
+	stop     chan struct{}
+	stopOnce sync.Once
+	// done is closed when the scan goroutine returns; tests wait on it to
+	// prove the reader does not linger.
+	done chan struct{}
+}
+
+func newStdinReader(in io.Reader) *stdinReader {
+	r := &stdinReader{
+		lines: make(chan string, 1),
+		errc:  make(chan error, 1),
+		stop:  make(chan struct{}),
+		done:  make(chan struct{}),
+	}
+	go r.scan(in)
+	return r
+}
+
+// stopReading asks the scan goroutine to stop at the next chance. Safe to
+// call more than once.
+func (r *stdinReader) stopReading() {
+	r.stopOnce.Do(func() { close(r.stop) })
+}
+
+func (r *stdinReader) scan(in io.Reader) {
+	defer close(r.done)
+	scanner := bufio.NewScanner(in)
+	scanner.Buffer(make([]byte, 0, 64*1024), 4<<20)
+	for scanner.Scan() {
+		select {
+		case r.lines <- scanner.Text():
+		case <-r.stop:
+			return
+		}
+	}
+	// Deliver the scan error before closing lines so Run's EOF path finds it.
+	select {
+	case r.errc <- scanner.Err():
+	case <-r.stop:
+		return
+	}
+	close(r.lines)
+}
+
+// maxUsedRequestIDs bounds the request-ID window the REPL remembers for its
+// duplicate refusal. IDs travel with individual requests and a retry arrives
+// soon after the original, so keeping the most recent IDs covers the real
+// retries while a long session's memory stays fixed. A retry of an ID that
+// has already fallen out of the window is executed again.
+const maxUsedRequestIDs = 1024
+
+// usedIDWindow is a bounded FIFO set of the most recently used request IDs.
+// The zero value is ready to use; callers hold Session.mu.
+type usedIDWindow struct {
+	ids  map[uint64]struct{}
+	ring []uint64
+	next int
+}
+
+// used reports whether id is in the window.
+func (w *usedIDWindow) used(id uint64) bool {
+	_, ok := w.ids[id]
+	return ok
+}
+
+// add records id, evicting the oldest entry once the window is full.
+func (w *usedIDWindow) add(id uint64) {
+	if w.ids == nil {
+		w.ids = make(map[uint64]struct{}, maxUsedRequestIDs)
+		w.ring = make([]uint64, maxUsedRequestIDs)
+	}
+	if len(w.ids) == maxUsedRequestIDs {
+		delete(w.ids, w.ring[w.next])
+	}
+	w.ids[id] = struct{}{}
+	w.ring[w.next] = id
+	w.next = (w.next + 1) % maxUsedRequestIDs
 }
 
 // sessionEndGrace bounds how long an ended session waits for an already-read
@@ -158,7 +241,9 @@ func (s *Session) sessionEnd() error {
 
 // dispatch handles one request. The agent assigns a missing id and refuses
 // an explicit id that was already used, so a client retry cannot silently
-// execute a command twice.
+// execute a command twice. The remembered ids are bounded (usedIDWindow): a
+// retry that arrives after more than maxUsedRequestIDs later requests is
+// executed again.
 func (s *Session) dispatch(req Request, out io.Writer) {
 	s.mu.Lock()
 	if req.ID == 0 {
@@ -167,12 +252,12 @@ func (s *Session) dispatch(req Request, out io.Writer) {
 	} else if req.ID > s.seq {
 		s.seq = req.ID
 	}
-	if _, used := s.usedIDs[req.ID]; used {
+	if s.usedIDs.used(req.ID) {
 		s.mu.Unlock()
 		writeResponse(out, response{ID: req.ID, Op: req.Op, Done: true, Error: "请求 ID 已使用，拒绝重复执行"})
 		return
 	}
-	s.usedIDs[req.ID] = struct{}{}
+	s.usedIDs.add(req.ID)
 	s.mu.Unlock()
 
 	switch req.Op {

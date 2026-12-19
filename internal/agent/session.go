@@ -151,7 +151,7 @@ type Session struct {
 
 	mu       sync.Mutex
 	seq      uint64
-	usedIDs  map[uint64]struct{}
+	usedIDs  usedIDWindow
 	sessErr  error
 	stop     sync.Once
 	ended    chan struct{}
@@ -430,7 +430,6 @@ func Connect(ctx context.Context, remoteURL string) (*Session, error) {
 		shell:    shell,
 		in:       stdin,
 		reader:   bufio.NewReader(stdoutPipe),
-		usedIDs:  make(map[uint64]struct{}),
 		ended:    make(chan struct{}),
 	}
 	// The control consumer drains heartbeat pings (P2-9) and turns a relay
