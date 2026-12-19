@@ -255,6 +255,51 @@ func parseRemoteLink(raw string) (endpoint, token string, err error) {
 	return u.String(), token, nil
 }
 
+// sshHandshakeTimeout bounds the SSH handshake over the relayed byte stream.
+// ClientConfig.Timeout only covers the TCP dial ssh.Dial performs before the
+// handshake; ssh.NewClientConn ignores it, so a peer that never sends its
+// banner would otherwise block Connect forever.
+const sshHandshakeTimeout = 10 * time.Second
+
+// sshHandshake runs the SSH handshake over stream under its own deadline:
+// the earlier of timeout and the ctx deadline, with ctx cancellation expiring
+// the stream deadline to wake a blocked read or write. After a successful
+// handshake the stream deadline is cleared so the SSH session keeps an
+// unbounded stream.
+func sshHandshake(ctx context.Context, stream net.Conn, cfg *ssh.ClientConfig, addr string, timeout time.Duration) (ssh.Conn, <-chan ssh.NewChannel, <-chan *ssh.Request, error) {
+	deadline := time.Now().Add(timeout)
+	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
+		deadline = d
+	}
+	if err := stream.SetDeadline(deadline); err != nil {
+		return nil, nil, nil, err
+	}
+	stop := context.AfterFunc(ctx, func() {
+		_ = stream.SetDeadline(time.Now())
+	})
+	conn, chans, reqs, err := ssh.NewClientConn(stream, addr, cfg)
+	if !stop() {
+		// The cancellation callback already ran (or is about to): it may
+		// expire the stream deadline at any moment, so the conn cannot be
+		// handed to a session even when the handshake just succeeded.
+		if err == nil {
+			_ = conn.Close()
+		}
+		return nil, nil, nil, ctx.Err()
+	}
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, nil, nil, ctxErr
+		}
+		return nil, nil, nil, err
+	}
+	if err := stream.SetDeadline(time.Time{}); err != nil {
+		_ = conn.Close()
+		return nil, nil, nil, err
+	}
+	return conn, chans, reqs, nil
+}
+
 // Connect redeems the remote link token with the first authentication frame
 // and starts the SSH client handshake over the relayed byte stream. The host
 // key is pinned to the key the relay forwarded.
@@ -327,9 +372,8 @@ func Connect(ctx context.Context, remoteURL string) (*Session, error) {
 			}
 			return nil
 		},
-		Timeout: 10 * time.Second,
 	}
-	sshConn, chans, reqs, err := ssh.NewClientConn(stream, "quickrelay", sshCfg)
+	sshConn, chans, reqs, err := sshHandshake(ctx, stream, sshCfg, "quickrelay", sshHandshakeTimeout)
 	if err != nil {
 		if errors.Is(err, ErrHostKeyMismatch) {
 			return nil, err
