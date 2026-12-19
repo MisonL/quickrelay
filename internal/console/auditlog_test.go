@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1047,5 +1048,82 @@ func TestAuditLogUnknownFileResultHasNoBytes(t *testing.T) {
 	files := audit.Files("s1")
 	if len(files) != 1 || files[0].BytesSet || files[0].BytesLabel() != "-" {
 		t.Fatalf("unknown file record = %+v, want no bytes set and label -", files)
+	}
+}
+
+// TestAuditSlowFlushDoesNotBlockOtherSessions pins the per-session audit
+// ordering: one session's fsync held in flight (a slow disk) must not stop
+// another session's record from being appended, fsynced and applied. The
+// sink's file lock only covers the write itself; each session waits for its
+// own flush.
+func TestAuditSlowFlushDoesNotBlockOtherSessions(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.jsonl")
+	a, err := OpenAuditLog(path, nil)
+	if err != nil {
+		t.Fatalf("OpenAuditLog: %v", err)
+	}
+	t.Cleanup(func() { _ = a.Close() })
+
+	// Only the first flush is held: that is session A's start record.
+	held := make(chan struct{})
+	release := make(chan struct{})
+	var flushes atomic.Int32
+	a.fsyncHook = func() {
+		if flushes.Add(1) != 1 {
+			return
+		}
+		close(held)
+		<-release
+	}
+
+	payloadA := startPayload(t, 1, "echo a")
+	payloadB := startPayload(t, 1, "echo b")
+	doneA := make(chan error, 1)
+	go func() { doneA <- a.RecordCommandStart("sess-a", payloadA) }()
+	select {
+	case <-held:
+	case <-time.After(3 * time.Second):
+		t.Fatal("session A never reached its flush")
+	}
+
+	doneB := make(chan error, 1)
+	go func() { doneB <- a.RecordCommandStart("sess-b", payloadB) }()
+	select {
+	case err := <-doneB:
+		if err != nil {
+			t.Fatalf("session B record: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		close(release)
+		t.Fatal("session B waited for session A's slow flush")
+	}
+
+	close(release)
+	select {
+	case err := <-doneA:
+		if err != nil {
+			t.Fatalf("session A record after release: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("session A's record never completed after the flush was released")
+	}
+
+	// Both records are in the file: session B's line was written and flushed
+	// while session A's flush was still held.
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read audit file: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("audit file holds %d lines, want 2: %q", len(lines), raw)
+	}
+	for i, want := range []string{`"session_id":"sess-a"`, `"session_id":"sess-b"`} {
+		if !strings.Contains(lines[i], want) {
+			t.Fatalf("audit line %d = %q, want it to contain %s", i, lines[i], want)
+		}
+		if !strings.Contains(lines[i], `"kind":"command-start"`) {
+			t.Fatalf("audit line %d = %q, want a command-start record", i, lines[i])
+		}
 	}
 }

@@ -47,7 +47,7 @@ flowchart LR
 - relay 与 Web 控制台是同一个进程，只监听明文 HTTP/WS，TLS 交给边缘终结，因此 Docker 自托管和免费 PaaS 都能部署。
 - host 在用户机内嵌 SSH server，通道内是管理员 shell；SSH 载荷在正常转发时端到端加密，relay 只做字节桥接，不解析命令内容。host 与 agent 各生成临时 ed25519 密钥：host 公钥在注册时绑定会话，agent 通过 `ready` 帧拿到并严格执行 HostKeyCallback，不匹配就不打开命令通道。
 - 授权链路：控制台管理员口令 -> 向用户索取其窗口上的配对码并输入批准（控制台列表不显示配对码）-> 一次性远程链接（短期 token，走首帧提交）-> Agent 零密钥接入。
-- 审计落在服务端 `data/audit.jsonl`（会话事件、控制台操作、命令 start/result、文件传输与破坏性文件操作的 start/result），写盘并 fsync 后才回 ack；未确认时 host 暂停执行命令与文件传输，断线中断的记录记为「结果未知」。relay 正常停机时按 `relay-shutdown` 关闭全部会话，重启时把上一进程遗留的 running 记录结算为 unknown、未关闭会话记 `relay-restart`。各类记录的字段、文件操作口径与已知边界见下文「审计记录」；用户机本地零残留。
+- 审计落在服务端 `data/audit.jsonl`（会话事件、控制台操作、命令 start/result、文件传输与破坏性文件操作的 start/result），写盘并 fsync 后才回 ack；未确认时 host 暂停执行命令与文件传输，断线中断的记录记为「结果未知」。命令/文件审计的锁按会话分：同一会话的 start/result 与其在途记录串在会话自己的一把锁上，不同会话的 fsync 互不等待（写盘本体共用一把单写者锁，只覆盖写入这一步，不等 fsync），慢盘只拖住它自己的会话。relay 正常停机时按 `relay-shutdown` 关闭全部会话，重启时把上一进程遗留的 running 记录结算为 unknown、未关闭会话记 `relay-restart`。各类记录的字段、文件操作口径与已知边界见下文「审计记录」；用户机本地零残留。
 
 ## 审计记录
 

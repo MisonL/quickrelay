@@ -129,6 +129,17 @@ type fakeAudit struct {
 	failFile     bool
 	startGate    chan struct{}
 	startEntered chan struct{}
+	// sessionGates holds per-session start blockers from blockStartFor, so a
+	// test can hold one session's durable write in flight while another
+	// session's audit path must keep moving.
+	sessionGates map[string]*startBlock
+}
+
+// startBlock is one held start write: entered is signalled when the record
+// reaches the sink, and the record waits for gate to close.
+type startBlock struct {
+	entered chan struct{}
+	gate    chan struct{}
 }
 
 // blockStart makes the next start record signal entry and then wait until
@@ -144,11 +155,34 @@ func (a *fakeAudit) blockStart() (entered <-chan struct{}, release func()) {
 	return enteredCh, func() { once.Do(func() { close(gate) }) }
 }
 
-func (a *fakeAudit) waitStartGate() {
+// blockStartFor is blockStart limited to one session: other sessions' start
+// records keep passing through.
+func (a *fakeAudit) blockStartFor(sessionID string) (entered <-chan struct{}, release func()) {
+	sb := &startBlock{entered: make(chan struct{}, 1), gate: make(chan struct{})}
+	a.mu.Lock()
+	if a.sessionGates == nil {
+		a.sessionGates = make(map[string]*startBlock)
+	}
+	a.sessionGates[sessionID] = sb
+	a.mu.Unlock()
+	var once sync.Once
+	return sb.entered, func() { once.Do(func() { close(sb.gate) }) }
+}
+
+func (a *fakeAudit) waitStartGate(sessionID string) {
 	a.mu.Lock()
 	entered := a.startEntered
 	gate := a.startGate
+	sb := a.sessionGates[sessionID]
 	a.mu.Unlock()
+	if sb != nil {
+		select {
+		case sb.entered <- struct{}{}:
+		default:
+		}
+		<-sb.gate
+		return
+	}
 	if entered != nil {
 		select {
 		case entered <- struct{}{}:
@@ -185,7 +219,7 @@ func (a *fakeAudit) setFailResult(fail bool) {
 }
 
 func (a *fakeAudit) RecordCommandStart(sessionID string, payload json.RawMessage) error {
-	a.waitStartGate()
+	a.waitStartGate(sessionID)
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.failStart {
@@ -217,7 +251,7 @@ func (a *fakeAudit) RecordCommandUnknown(sessionID string, commandID uint64) err
 }
 
 func (a *fakeAudit) RecordFileStart(sessionID string, payload json.RawMessage) error {
-	a.waitStartGate()
+	a.waitStartGate(sessionID)
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.failFile {
@@ -1911,6 +1945,98 @@ func TestAuditStartPersistedDuringCloseIsMarkedUnknown(t *testing.T) {
 			t.Fatalf("command audit = %d starts / %d results / %d unknown, want 1/0/1", starts, results, len(rig.audit.unknownIDs()))
 		})
 	}
+}
+
+// TestAuditRecordsOfDifferentSessionsDoNotBlockEachOther pins the per-session
+// audit lock: a start record held in the sink by one session (a slow disk
+// fsync, which is what the durable write costs in production) must not stop
+// another session's audit record from being persisted and acked. Sessions share
+// only the pending bookkeeping lock, which no sink call is made under.
+func TestAuditRecordsOfDifferentSessionsDoNotBlockEachOther(t *testing.T) {
+	st := NewStore(Config{
+		SessionTTL:    time.Minute,
+		TokenTTL:      time.Minute,
+		ExternalURL:   "https://relay.example.test",
+		RegisterBurst: 100,
+	})
+	t.Cleanup(st.Stop)
+	audit := &fakeAudit{}
+	h, _ := newHandler(st, HandlerConfig{Audit: audit})
+
+	sessA, err := st.Register(HostInfo{Hostname: "PC-A", OS: "windows", Arch: "amd64", Version: "test", HostPubkey: wsHostPubkey})
+	if err != nil {
+		t.Fatalf("Register A: %v", err)
+	}
+	sessB, err := st.Register(HostInfo{Hostname: "PC-B", OS: "windows", Arch: "amd64", Version: "test", HostPubkey: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOTHERKEY ws-host"})
+	if err != nil {
+		t.Fatalf("Register B: %v", err)
+	}
+
+	// Session A's start record reaches the sink and stays there, as a write
+	// waiting on a slow fsync would.
+	entered, release := audit.blockStartFor(sessA.ID)
+	type outcome struct {
+		closed bool
+		err    error
+	}
+	doneA := make(chan outcome, 1)
+	go func() {
+		closed, err := h.beginAuditRecord(sessA.ID, auditKindCommand, 1, mustAuditRaw(t, auditPayload{Kind: auditKindCommand, Phase: "start", ID: 1, Text: "echo a"}))
+		doneA <- outcome{closed, err}
+	}()
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("session A never reached the audit sink")
+	}
+
+	doneB := make(chan outcome, 1)
+	go func() {
+		closed, err := h.beginAuditRecord(sessB.ID, auditKindCommand, 1, mustAuditRaw(t, auditPayload{Kind: auditKindCommand, Phase: "start", ID: 1, Text: "echo b"}))
+		doneB <- outcome{closed, err}
+	}()
+	select {
+	case res := <-doneB:
+		if res.err != nil {
+			t.Fatalf("session B audit record: %v", res.err)
+		}
+		if res.closed {
+			t.Fatal("session B reported closed while its session is live")
+		}
+	case <-time.After(2 * time.Second):
+		release()
+		t.Fatal("session B waited for session A's blocked audit write")
+	}
+
+	release()
+	select {
+	case res := <-doneA:
+		if res.err != nil {
+			t.Fatalf("session A audit record after release: %v", res.err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("session A's record never completed after the sink was released")
+	}
+	if starts, _ := audit.counts(); starts != 2 {
+		t.Fatalf("audit sink holds %d starts, want 2", starts)
+	}
+	// The gates are refcounted: once the records settle the map holds no entry
+	// for either session, so long-running relays do not accumulate locks.
+	h.mu.Lock()
+	gates := len(h.auditGates)
+	h.mu.Unlock()
+	if gates != 0 {
+		t.Fatalf("audit gate map holds %d entries after both records finished, want 0", gates)
+	}
+}
+
+func mustAuditRaw(t *testing.T, p auditPayload) json.RawMessage {
+	t.Helper()
+	raw, err := json.Marshal(p)
+	if err != nil {
+		t.Fatalf("marshal audit payload: %v", err)
+	}
+	return raw
 }
 
 // TestAuditStartAfterSessionCloseIsUnknownWithoutAck pins the ordering that
