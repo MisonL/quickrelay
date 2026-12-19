@@ -747,9 +747,19 @@ func TestAuditResultRequiresStart(t *testing.T) {
 			if f.Type != proto.FrameCmdError {
 				t.Fatalf("result without start got %q, want cmd-error", f.Type)
 			}
-			var refused map[string]string
-			if err := json.Unmarshal(f.JSON, &refused); err != nil || refused["reason"] != "result-without-start" {
+			var refused struct {
+				Reason string `json:"reason"`
+				Kind   string `json:"kind"`
+				ID     uint64 `json:"id"`
+			}
+			if err := json.Unmarshal(f.JSON, &refused); err != nil || refused.Reason != "result-without-start" {
 				t.Fatalf("refusal = %+v (err %v), want reason result-without-start", refused, err)
+			}
+			// The refusal names the record so the host settles this one wait
+			// instead of treating the reply as an audit outage and hard-pausing
+			// the session (during teardown the record is already closed out).
+			if refused.Kind != tc.kind || refused.ID != 9 {
+				t.Fatalf("refusal names (%q, %d), want (%q, 9)", refused.Kind, refused.ID, tc.kind)
 			}
 			if tc.kind == auditKindFile {
 				if starts, results := rig.audit.fileCounts(); starts != 0 || results != 0 {

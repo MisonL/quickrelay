@@ -202,16 +202,20 @@ type Conn struct {
 	err       error
 	auditFail bool
 
-	// refusedStarts holds one refusal channel for each begin waiting on a
-	// start record, keyed by (kind, id): the relay's per-session pending-cap
-	// refusal closes exactly that begin's channel. Guarded by refusedMu.
-	refusedMu     sync.Mutex
-	refusedStarts map[startRefusalKey]chan struct{}
+	// refusedStarts and refusedResults hold one refusal channel for each
+	// begin waiting on a start record and each result waiting on its ack,
+	// keyed by (kind, id): a refusal that names the record closes exactly
+	// that waiter's channel. Guarded by refusedMu. The two maps are separate
+	// because the same (kind, id) is carried by a start and by its result.
+	refusedMu      sync.Mutex
+	refusedStarts  map[auditRefusalKey]chan struct{}
+	refusedResults map[auditRefusalKey]chan struct{}
 }
 
-// startRefusalKey identifies one start the relay refused because the session
-// already has the maximum number of pending audit records.
-type startRefusalKey struct {
+// auditRefusalKey identifies one audit record the relay refused: a start
+// because the session already has the maximum number of pending audit
+// records, or a result whose start is no longer pending.
+type auditRefusalKey struct {
 	kind string
 	id   uint64
 }
@@ -544,13 +548,22 @@ func (c *Conn) readLoop() {
 				ID     uint64 `json:"id"`
 			}
 			_ = json.Unmarshal(f.JSON, &cp)
-			// A per-session pending-cap refusal names the refused start. It is
-			// a refusal of that one operation, not an audit outage: the
+			// A refusal that names one record is not an audit outage: the
 			// channel is fine and the session must stay usable, so it is
-			// routed to the waiting begin instead of the hard-pause channel.
-			if cp.Reason == "too-many-pending" && cp.Kind != "" {
-				c.noteStartRefusal(cp.Kind, cp.ID)
-				continue
+			// routed to the waiting operation instead of the hard-pause
+			// channel. A per-session pending-cap refusal names the refused
+			// start; a result-without-start refusal names the result whose
+			// start is no longer pending (the close sweep already settled it
+			// as unknown during teardown).
+			if cp.Kind != "" {
+				switch cp.Reason {
+				case "too-many-pending":
+					c.noteStartRefusal(cp.Kind, cp.ID)
+					continue
+				case "result-without-start":
+					c.noteResultRefusal(cp.Kind, cp.ID)
+					continue
+				}
 			}
 			c.mu.Lock()
 			c.auditFail = true
@@ -679,16 +692,30 @@ func (c *Conn) AuditSeen() <-chan string { return c.auditSeen }
 // begin to sit out the audit timeout and soft-pause the whole session). The
 // caller removes the registration with unwatchStartRefusal when it returns.
 func (c *Conn) watchStartRefusal(kind string, id uint64) <-chan struct{} {
-	key := startRefusalKey{kind: kind, id: id}
+	return c.watchRefusal(&c.refusedStarts, kind, id)
+}
+
+// watchResultRefusal is watchStartRefusal for a result: it registers the
+// calling result's interest in the relay's refusal of exactly one result
+// (kind, id). The relay refuses a result whose start is no longer pending
+// (the session's close sweep already settled the record as unknown); naming
+// the record lets that one wait finish without pausing the whole session.
+func (c *Conn) watchResultRefusal(kind string, id uint64) <-chan struct{} {
+	return c.watchRefusal(&c.refusedResults, kind, id)
+}
+
+// watchRefusal registers one refusal watcher in the given map.
+func (c *Conn) watchRefusal(target *map[auditRefusalKey]chan struct{}, kind string, id uint64) <-chan struct{} {
+	key := auditRefusalKey{kind: kind, id: id}
 	c.refusedMu.Lock()
 	defer c.refusedMu.Unlock()
-	if c.refusedStarts == nil {
-		c.refusedStarts = make(map[startRefusalKey]chan struct{})
+	if *target == nil {
+		*target = make(map[auditRefusalKey]chan struct{})
 	}
-	ch, ok := c.refusedStarts[key]
+	ch, ok := (*target)[key]
 	if !ok {
 		ch = make(chan struct{})
-		c.refusedStarts[key] = ch
+		(*target)[key] = ch
 	}
 	return ch
 }
@@ -696,8 +723,19 @@ func (c *Conn) watchStartRefusal(kind string, id uint64) <-chan struct{} {
 // unwatchStartRefusal drops a begin's refusal registration once it has
 // returned (acknowledged, refused, timed out or cancelled).
 func (c *Conn) unwatchStartRefusal(kind string, id uint64) {
+	c.unwatchRefusal(&c.refusedStarts, kind, id)
+}
+
+// unwatchResultRefusal drops a result's refusal registration once it has
+// returned (acknowledged, refused, timed out or cancelled).
+func (c *Conn) unwatchResultRefusal(kind string, id uint64) {
+	c.unwatchRefusal(&c.refusedResults, kind, id)
+}
+
+// unwatchRefusal drops one refusal registration.
+func (c *Conn) unwatchRefusal(target *map[auditRefusalKey]chan struct{}, kind string, id uint64) {
 	c.refusedMu.Lock()
-	delete(c.refusedStarts, startRefusalKey{kind: kind, id: id})
+	delete(*target, auditRefusalKey{kind: kind, id: id})
 	c.refusedMu.Unlock()
 }
 
@@ -706,14 +744,26 @@ func (c *Conn) unwatchStartRefusal(kind string, id uint64) {
 // already returned) is dropped: nothing could consume it and the entry would
 // linger in the map.
 func (c *Conn) noteStartRefusal(kind string, id uint64) {
-	key := startRefusalKey{kind: kind, id: id}
+	c.noteRefusal(&c.refusedStarts, kind, id)
+}
+
+// noteResultRefusal records one refused result by closing the channel its
+// waiting result registered. A refusal for a result nobody waits on (the wait
+// already returned) is dropped.
+func (c *Conn) noteResultRefusal(kind string, id uint64) {
+	c.noteRefusal(&c.refusedResults, kind, id)
+}
+
+// noteRefusal closes the refusal channel registered for one record.
+func (c *Conn) noteRefusal(target *map[auditRefusalKey]chan struct{}, kind string, id uint64) {
+	key := auditRefusalKey{kind: kind, id: id}
 	c.refusedMu.Lock()
 	defer c.refusedMu.Unlock()
-	ch, ok := c.refusedStarts[key]
+	ch, ok := (*target)[key]
 	if !ok {
 		return
 	}
-	delete(c.refusedStarts, key)
+	delete(*target, key)
 	close(ch)
 }
 

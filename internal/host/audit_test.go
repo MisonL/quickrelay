@@ -1451,6 +1451,53 @@ func TestStartRefusalDoesNotPauseSession(t *testing.T) {
 	}
 }
 
+// TestResultRefusalSettlesWithoutPause pins the teardown-window case: the
+// relay refused a result by name because the record's start is no longer
+// pending (its close sweep already settled the record as unknown). That
+// refusal ends this result's wait without marking the channel failed or
+// hard-pausing the session: a host that is already finishing up must not show
+// an audit-outage pause it never needed.
+func TestResultRefusalSettlesWithoutPause(t *testing.T) {
+	conn, fc := newAuditTestConn()
+	gate := newAuditGate(conn, 10*time.Second)
+
+	done := make(chan bool, 1)
+	go func() { done <- gate.result(context.Background(), 7, 0) }()
+	deadline := time.Now().Add(10 * time.Second)
+	for len(fc.snapshot()) == 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if len(fc.snapshot()) == 0 {
+		t.Fatal("result frame was never sent")
+	}
+	conn.noteResultRefusal(auditKindCommand, 7)
+	select {
+	case ok := <-done:
+		if ok {
+			t.Fatal("refused result reported success")
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("result wait did not end after the result refusal")
+	}
+	if gate.paused || gate.hardPaused {
+		t.Fatal("a per-record result refusal paused the session")
+	}
+	if conn.AuditFailed() {
+		t.Fatal("a per-record result refusal marked the audit channel failed")
+	}
+	gate.mu.Lock()
+	pending := len(gate.pendingResults)
+	gate.mu.Unlock()
+	if pending != 0 {
+		t.Fatalf("pending results after the refusal = %d, want 0", pending)
+	}
+	// The session stays usable: the next start is admitted after its ack.
+	id := beginFileCmdAcked(t, gate, fc, "remove", "/srv/next")
+	if id == 0 {
+		t.Fatal("next start after a result refusal was not admitted")
+	}
+}
+
 // TestOversizedAuditFrameFailsOperationOnly covers the fallback for a frame
 // Dispatch refuses before sending (the file payloads are truncated to fit, so
 // this is defense in depth): because the frame never reaches the relay no ack

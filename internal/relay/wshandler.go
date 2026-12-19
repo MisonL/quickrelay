@@ -823,7 +823,7 @@ func (h *Handler) handleAuditFrame(sessionID string, p *peer, ctx context.Contex
 				// The per-session pending cap refused this start only; name the
 				// record so the host refuses this operation without treating it
 				// as an audit outage (which would hard-pause the whole session).
-				h.refuseAuditStart(p, ctx, kind, rec.ID, "too-many-pending")
+				h.refuseAuditRecord(p, ctx, kind, rec.ID, "too-many-pending")
 			} else {
 				h.refuseAudit(p, ctx)
 			}
@@ -841,8 +841,13 @@ func (h *Handler) handleAuditFrame(sessionID string, p *peer, ctx context.Contex
 				// A modified host must not be able to write an outcome with no
 				// command text or transfer path: the result is dropped and
 				// named in the relay log instead of reaching the audit file.
+				// The refusal names the record so the host settles this one
+				// wait instead of treating it as an audit outage: during a
+				// session's teardown window the close sweep has already
+				// recorded the record as unknown, and the host is only
+				// finishing up.
 				h.logger.Printf("relay: rejected audit result without a start for session %s kind %s id %d", Fingerprint(sessionID), kind, rec.ID)
-				h.refuseAuditReason(p, ctx, "result-without-start")
+				h.refuseAuditRecord(p, ctx, kind, rec.ID, "result-without-start")
 				return
 			}
 			h.logger.Printf("relay: audit result failed for session %s kind %s: %v", Fingerprint(sessionID), kind, err)
@@ -1024,10 +1029,11 @@ func (h *Handler) refuseAuditReason(p *peer, ctx context.Context, reason string)
 	_ = writePeer(ctx, p, proto.Frame{Type: proto.FrameCmdError, JSON: raw})
 }
 
-// refuseAuditStart refuses one start record that hit the per-session pending
-// cap, naming the (kind, id) so the host can fail just that operation instead
-// of pausing the session.
-func (h *Handler) refuseAuditStart(p *peer, ctx context.Context, kind string, id uint64, reason string) {
+// refuseAuditRecord refuses one audit record, naming its (kind, id) so the
+// host can settle just that operation instead of pausing the session: a start
+// refused by the per-session pending cap, or a result whose start is no
+// longer pending (the close sweep already settled it as unknown).
+func (h *Handler) refuseAuditRecord(p *peer, ctx context.Context, kind string, id uint64, reason string) {
 	raw, _ := json.Marshal(struct {
 		Reason string `json:"reason"`
 		Kind   string `json:"kind"`

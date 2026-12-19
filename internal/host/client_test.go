@@ -456,6 +456,56 @@ func TestReadLoopRoutesStartRefusals(t *testing.T) {
 	}
 }
 
+// TestReadLoopRoutesResultRefusals pins the host side of the relay's
+// result-without-start refusal: a cmd-error that names the (kind, id) is a
+// refusal of that one record (the relay already settled it as unknown), not an
+// audit outage. It must wake only that result's waiter, leave the audit channel
+// unfailed and never reach the hard-pause channel, because a session ending
+// would otherwise report a pause it never needed.
+func TestReadLoopRoutesResultRefusals(t *testing.T) {
+	conn, fc := newScriptedServeConn(t)
+
+	watched := conn.watchResultRefusal("file", 8)
+	otherKind := conn.watchResultRefusal("command", 7)
+	refused := conn.watchResultRefusal("command", 9)
+
+	fc.in <- proto.Frame{Type: proto.FrameCmdError, JSON: []byte(`{"reason":"result-without-start","kind":"command","id":9}`)}
+	select {
+	case <-refused:
+	case <-time.After(time.Second):
+		t.Fatal("result refusal was not routed to the waiting result")
+	}
+	if conn.AuditFailed() {
+		t.Fatal("result refusal marked the audit channel failed")
+	}
+	select {
+	case reason := <-conn.AuditSeen():
+		t.Fatalf("result refusal reached the hard-pause channel with %q", reason)
+	default:
+	}
+	for name, ch := range map[string]<-chan struct{}{"file/8": watched, "command/7": otherKind} {
+		select {
+		case <-ch:
+			t.Fatalf("refusal woke the unrelated waiter %s", name)
+		default:
+		}
+	}
+
+	// A refusal without a name (an older relay) keeps the outage path.
+	fc.in <- proto.Frame{Type: proto.FrameCmdError, JSON: []byte(`{"reason":"result-without-start"}`)}
+	select {
+	case reason := <-conn.AuditSeen():
+		if reason != "result-without-start" {
+			t.Fatalf("unnamed refusal reason = %q", reason)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("unnamed result refusal did not reach AuditSeen")
+	}
+	if !conn.AuditFailed() {
+		t.Fatal("unnamed result refusal did not mark the audit channel failed")
+	}
+}
+
 // refusalRelay accepts the host WebSocket, reads the hello frame and refuses
 // the registration with the given reason. The returned counter counts the
 // registration attempts the relay saw.

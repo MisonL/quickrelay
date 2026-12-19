@@ -596,6 +596,11 @@ func (g *auditGate) resultKindAfterRelease(ctx context.Context, kind string, id 
 	if release != nil {
 		release()
 	}
+	// Register for this result's refusal before the frame leaves, so the
+	// relay's refusal cannot arrive before there is a waiter to close. The
+	// channel is per (kind, id): no other result can take this wake-up.
+	refused := g.conn.watchResultRefusal(kind, id)
+	defer g.conn.unwatchResultRefusal(kind, id)
 
 	written := false
 	for attempt := 0; attempt < 2; attempt++ {
@@ -617,6 +622,14 @@ func (g *auditGate) resultKindAfterRelease(ctx context.Context, kind string, id 
 	select {
 	case <-ch:
 		return true
+	case <-refused:
+		// The relay refused this result by name: its start is no longer
+		// pending (the session's close sweep already settled the record as
+		// unknown), so no ack will come. The refusal names this record, so
+		// it is not an audit outage: end the wait without pausing the
+		// session.
+		g.settleRefusedResult(kind, id)
+		return false
 	case <-ctx.Done():
 		g.abortResult(kind, id)
 		return false
@@ -627,6 +640,15 @@ func (g *auditGate) resultKindAfterRelease(ctx context.Context, kind string, id 
 		g.hardPause(kind, id)
 		return false
 	}
+}
+
+// settleRefusedResult drops a result wait the relay refused by name without
+// pausing the gate: the channel is healthy, only this record is gone.
+func (g *auditGate) settleRefusedResult(kind string, id uint64) {
+	g.mu.Lock()
+	delete(g.pendingResults, ackKey{kind, id})
+	g.signalResultsClearedLocked()
+	g.mu.Unlock()
 }
 
 // BeginFileCmd audits one destructive FileCmd start. The id shares the file
