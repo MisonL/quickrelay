@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 	"unicode"
@@ -2352,6 +2353,100 @@ func TestPathSlotIsFreedWhenSFTPChannelEnds(t *testing.T) {
 	}
 	if err := tr2.Close(); err != nil {
 		t.Fatalf("close the second transfer: %v", err)
+	}
+	if got := writePaths.waiting(writeLockKey(local)); got != 0 {
+		t.Fatalf("path slot has %d refs after both transfers closed, want 0", got)
+	}
+}
+
+// blockingFinishAuditor holds the audit result back until the test releases
+// it: the shape of a relay that takes its time to acknowledge a result.
+type blockingFinishAuditor struct {
+	inner   FileAuditor
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (b *blockingFinishAuditor) BeginFile(ctx context.Context, dir, path string) (uint64, error) {
+	return b.inner.BeginFile(ctx, dir, path)
+}
+
+func (b *blockingFinishAuditor) FinishFile(ctx context.Context, id uint64, dir, path string, bytes int64, sha, skipped, status, reason string) bool {
+	b.once.Do(func() { close(b.entered) })
+	<-b.release
+	return b.inner.FinishFile(ctx, id, dir, path, bytes, sha, skipped, status, reason)
+}
+
+func (b *blockingFinishAuditor) BeginFileCmd(ctx context.Context, op, path, target string) (uint64, error) {
+	return b.inner.BeginFileCmd(ctx, op, path, target)
+}
+
+func (b *blockingFinishAuditor) FinishFileCmd(ctx context.Context, id uint64, op, path, target, status, reason string) bool {
+	return b.inner.FinishFileCmd(ctx, id, op, path, target, status, reason)
+}
+
+func (b *blockingFinishAuditor) AbandonFile(ctx context.Context, id uint64, dir, path, reason string) {
+	b.inner.AbandonFile(ctx, id, dir, path, reason)
+}
+
+// TestPathSlotIsFreedWhenTheDataHandleCloses pins G11: the write slot goes
+// back as soon as the data handle is closed, not after the relay has
+// acknowledged the audit result. With the slot held through the
+// acknowledgement, an immediate retry on the same path was refused with a
+// bogus "the path is being written" even though nothing was writing it any
+// more.
+func TestPathSlotIsFreedWhenTheDataHandleCloses(t *testing.T) {
+	dir := t.TempDir()
+	local := filepath.Join(dir, "slot.bin")
+	remote := realPath(local)
+
+	auditor := &blockingFinishAuditor{inner: &stubAuditor{}, entered: make(chan struct{}), release: make(chan struct{})}
+	var releaseOnce sync.Once
+	releaseAudit := func() { releaseOnce.Do(func() { close(auditor.release) }) }
+	t.Cleanup(releaseAudit)
+
+	h := &transferHandler{ctx: context.Background(), sessionCtx: context.Background(), audit: auditor, fs: localFileSystem{}}
+	open := func() (io.WriterAt, io.ReaderAt, error) {
+		f, err := os.OpenFile(local, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+		return f, nil, err
+	}
+	tr, err := h.begin("push", true, sftp.NewRequest("Put", remote), open)
+	if err != nil {
+		t.Fatalf("begin: %v", err)
+	}
+	closed := make(chan error, 1)
+	go func() { closed <- tr.Close() }()
+
+	// The close reached the audit result and waits for the acknowledgement.
+	select {
+	case <-auditor.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the audit result never started; the close did not get past the data handle")
+	}
+
+	// The data handle is closed by now, so the path slot must be free while
+	// the result is still pending.
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) && writePaths.waiting(writeLockKey(local)) != 0 {
+		time.Sleep(time.Millisecond)
+	}
+	if got := writePaths.waiting(writeLockKey(local)); got != 0 {
+		t.Fatalf("path slot has %d refs while the audit result is pending, want 0 (the data handle is closed)", got)
+	}
+
+	// An immediate retry on the same path must not be refused as busy.
+	other := &transferHandler{ctx: context.Background(), sessionCtx: context.Background(), audit: &stubAuditor{}, fs: localFileSystem{}}
+	tr2, err := other.begin("push", true, sftp.NewRequest("Put", remote), open)
+	if err != nil {
+		t.Fatalf("an immediate retry on the same path was refused: %v", err)
+	}
+	releaseAudit()
+	if err := <-closed; err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	if err := tr2.Close(); err != nil {
+		t.Fatalf("close the retry: %v", err)
 	}
 	if got := writePaths.waiting(writeLockKey(local)); got != 0 {
 		t.Fatalf("path slot has %d refs after both transfers closed, want 0", got)

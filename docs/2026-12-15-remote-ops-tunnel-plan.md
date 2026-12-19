@@ -506,4 +506,10 @@
     - README 原写「会话结束时（哪怕句柄还开着……）该路径的写锁一并归还」，实现却把锁挂在 SFTP 子系统上下文（通道）上：客户端只关掉 SFTP 通道（会话还在）、或连接断开导致通道结束，锁就已经归还；多通道会话里某个通道结束，也只归还该通道自己的句柄持有的锁。
     - 选 (b)：保持实现（通道结束即归还正是 F7/F8 要的语义——通道没了就没人再拥有那个写句柄），把 README 改成「SFTP 通道关闭或会话结束时（哪怕句柄还开着、收尾卡在内核 I/O 里）该路径的写锁一并归还」，并把「所以会话结束后」改成「所以此后」。
     - 测试：`TestPathSlotIsFreedWhenSFTPChannelEnds`（通道上下文结束、会话上下文仍活着：槽位归还、另一会话立刻能拿到；随后旧句柄的 Close 不会释放新持有者的槽位）。把 `tryAcquire` 的上下文换成 `sessionCtx` 做变异检查，用例实测红（path slot has 1 refs after the channel ended）。
+
+47. **路径写锁在数据句柄关闭时就归还，不再等审计结果确认**（2026-12-19，PR #33 二轮 delta 复评 G11）：
+    - 原实现把「归还写锁」放在 `Close()` 里 `finish()` 返回之后，也就是等 relay 确认了审计结果才归还。审计确认可能耗时（relay 慢、结果帧在途），而它与路径锁毫无关系：这期间数据句柄已经关了，没有任何写入会与这次传输交错，锁却还占着——同一路径的立即重试因此被拒成「同一路径正在被写入」，是一个假 busy。
+    - 现在 `releasePath` 挪进 `finish()`，紧跟 `closeTransferFiles` 之后：数据句柄一关就归还。释放仍是幂等的（闸门里的 `sync.Once`），所以通道/会话先结束时的 `context.AfterFunc` 释放与这里的释放不会双放。
+    - README 口径同步：「前一个句柄关闭后该路径可以再次写入」→ 「数据句柄关闭时该路径的写锁即归还，可以再次写入（不必等 relay 确认审计结果……）」。
+    - 测试：`TestPathSlotIsFreedWhenTheDataHandleCloses`（用阻塞的 `FinishFile` 卡住审计确认：数据句柄关闭后槽位已归零、同路径的立即重试不被拒）。把释放挪回 `finish()` 之后实测红（path slot has 1 refs while the audit result is pending）。
 本备案为冻结计划的正式组成部分，实现以备案后语义为准。

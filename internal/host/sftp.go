@@ -458,15 +458,22 @@ func (t *fileTransfer) TransferError(err error) {
 func (t *fileTransfer) Close() error {
 	t.closeOnce.Do(func() {
 		t.closeErr = t.finish()
-		if t.releasePath != nil {
-			t.releasePath()
-		}
 	})
 	return t.closeErr
 }
 
 func (t *fileTransfer) finish() error {
 	closeErr := closeTransferFiles(t.wr, t.rd)
+	// The data handle is closed: nothing can interleave with this transfer
+	// any more, so the path's write slot goes back right here - not after
+	// the audit result has been acknowledged. The acknowledgement has nothing
+	// to do with the path lock, and holding the slot until it arrives turns
+	// an immediate retry on the same path into a bogus "the path is being
+	// written". The release is idempotent, so a channel or session that ends
+	// in the meantime cannot free the slot twice.
+	if t.releasePath != nil {
+		t.releasePath()
+	}
 	if t.interrupted.Load() {
 		// A dropped transfer must still settle its audit record: while the
 		// session lives the host reports it as unknown with the interruption
