@@ -1803,3 +1803,41 @@ func TestAuditPageSanitizesLegacyDirtyHostname(t *testing.T) {
 		t.Fatal("audit page does not render the cleaned hostname")
 	}
 }
+
+// TestLinkForKeepsBasePathAndOverridesFragment pins the remote-link contract
+// (F2): the token fragment must replace whatever fragment the configured base
+// URL carries, because the agent requires the fragment to start with
+// "token=". Concatenating "#token=" after a base that already has a fragment
+// produced a link whose fragment was the base's, so the agent refused it.
+func TestLinkForKeepsBasePathAndOverridesFragment(t *testing.T) {
+	const token = "T0ken-Value_1"
+	cases := []struct {
+		external string
+		want     string
+	}{
+		{"https://relay.example.test", "https://relay.example.test/#token=" + token},
+		{"https://relay.example.test/#section", "https://relay.example.test/#token=" + token},
+		{"https://relay.example.test/relay#x", "https://relay.example.test/relay/#token=" + token},
+		{"https://relay.example.test/relay/", "https://relay.example.test/relay/#token=" + token},
+		{"https://relay.example.test:8443/base?x=1", "https://relay.example.test:8443/base/?x=1#token=" + token},
+		{"https://[::1]:8443/path", "https://[::1]:8443/path/#token=" + token},
+		{"https://relay.example.test/#a%20b", "https://relay.example.test/#token=" + token},
+		{"http://192.0.2.10:8080", "http://192.0.2.10:8080/#token=" + token},
+	}
+	for _, tc := range cases {
+		got := LinkFor(tc.external, token)
+		if got != tc.want {
+			t.Errorf("LinkFor(%q) = %q, want %q", tc.external, got, tc.want)
+		}
+		u, err := url.Parse(got)
+		if err != nil {
+			t.Fatalf("link for %q does not parse: %v", tc.external, err)
+		}
+		if u.Fragment != "token="+token {
+			t.Errorf("LinkFor(%q) fragment = %q, want %q", tc.external, u.Fragment, "token="+token)
+		}
+		if strings.Contains(got, "section") || strings.Contains(got, "%20") {
+			t.Errorf("LinkFor(%q) = %q still carries the base fragment", tc.external, got)
+		}
+	}
+}

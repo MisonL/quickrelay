@@ -21,6 +21,7 @@ import (
 
 	"github.com/coder/websocket"
 
+	"github.com/MisonL/quickrelay/internal/agent"
 	"github.com/MisonL/quickrelay/internal/console"
 	"github.com/MisonL/quickrelay/internal/proto"
 	"github.com/MisonL/quickrelay/internal/relay"
@@ -99,6 +100,41 @@ func TestValidateExternalURL(t *testing.T) {
 		}
 		if strings.Contains(err.Error(), "user:pass") {
 			t.Fatalf("validateExternalURL(%q) error echoes credentials: %v", raw, err)
+		}
+	}
+}
+
+// TestExternalURLLinkChainIsParsableByAgent is the F2 contract test across the
+// whole remote-link chain: startup validation (validateExternalURL), console
+// rendering (console.LinkFor) and the agent's parser (agent.ParseRemoteLink).
+// A base URL carrying its own fragment used to produce "#frag/#token=...",
+// which the agent rejects because the fragment does not start with "token=".
+func TestExternalURLLinkChainIsParsableByAgent(t *testing.T) {
+	const token = "chain-Token_01"
+	cases := []struct{ base, wantEndpoint string }{
+		{"https://relay.example.com", "wss://relay.example.com/ws/agent"},
+		{"https://relay.example.com/#stale", "wss://relay.example.com/ws/agent"},
+		{"https://relay.example.com/base#stale", "wss://relay.example.com/base/ws/agent"},
+		{"https://relay.example.com:8443/base?x=1", "wss://relay.example.com:8443/base/ws/agent"},
+		{"https://relay.example.com:8443/base?x=1#stale", "wss://relay.example.com:8443/base/ws/agent"},
+		{"http://192.0.2.10:8080/prefix#stale", "ws://192.0.2.10:8080/prefix/ws/agent"},
+		{"https://[::1]:8443/path#stale", "wss://[::1]:8443/path/ws/agent"},
+	}
+	for _, tc := range cases {
+		if err := validateExternalURL(tc.base); err != nil {
+			t.Fatalf("validateExternalURL(%q) = %v", tc.base, err)
+		}
+		// main() stores the configured base URL with trailing slashes trimmed.
+		link := console.LinkFor(strings.TrimRight(tc.base, "/"), token)
+		endpoint, got, err := agent.ParseRemoteLink(link)
+		if err != nil {
+			t.Fatalf("agent.ParseRemoteLink(link(%q) = %q) = %v", tc.base, link, err)
+		}
+		if got != token {
+			t.Fatalf("link(%q) = %q carries token %q, want %q", tc.base, link, got, token)
+		}
+		if endpoint != tc.wantEndpoint {
+			t.Fatalf("link(%q) = %q gives endpoint %q, want %q", tc.base, link, endpoint, tc.wantEndpoint)
 		}
 	}
 }

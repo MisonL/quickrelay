@@ -372,4 +372,10 @@
     - 取舍：跨子系统也选立即 busy，不选「可取消的等待」。等待需要 ctx 全程可控，而 `begin` 里在等待前后还要走审计握手（可长达 10s），任何在请求处理函数里的阻塞都会把该连接的命令队列停住；busy 让运维端自己重试，代价是同路径并发推送从排队变成报错，已在 README「已知限制」写明。
     - 测试：`TestSFTPConflictWriteOpenIsBusyNotDeadlock` 用真实 `sftp.NewRequestServer` + `sftp.NewClientPipe`（net.Pipe）跑 OPEN A → 同路径 OPEN（必须立刻 busy、无新增审计帧）→ CLOSE A 成功 → 同路径再次 OPEN 可写、通道仍可用；修复前该用例在 5s 处实测红（第二个 OPEN 不返回）。`TestConcurrentPushSamePathIsRefusedBusy` 覆盖同一子系统与另一子系统两个 handler 的冲突口径与「不截断、不写 start」；`internal/host/pathgate_test.go` 改为断言 busy/幂等释放/同时最多一个持有者。
 
+24. **`--external-url` 带 fragment 时远程链接仍然可用（链接改用 net/url 构造）**（2026-12-19，PR #33 首轮 delta 复评 F2）：
+    - 控制台原先用字符串拼接生成远程链接：`strings.TrimRight(external, "/") + "/#token=" + token`。`validateExternalURL` 允许基地址带 fragment（共享解析器 `internal/serverurl` 不禁），于是从文档页复制来的 `https://relay/#section` 会拼成 `https://relay/#section/#token=…`——整串只有第一个 fragment 有效，agent 的 `ParseRemoteLink` 要求 fragment 以 `token=` 开头，结果运维拿到的是一个必定报「无效远程链接」的链接。带查询串时同理会把 `/` 塞进 query 尾部。
+    - 现在 `console.LinkFor` 用 `net/url` 构造：保留基地址的 scheme/host/端口/路径前缀/查询串（路径按转义原样保留并规范成恰好一个结尾 `/`），**覆盖**基地址的 fragment 为 `token=…`（同时清 `RawFragment`）。链接形状对没有 fragment 的基地址不变（仍是 `…/#token=…`），只修掉带 fragment 的情况。
+    - agent 与 console 的两侧函数改为可导出调用（`agent.ParseRemoteLink`、`console.LinkFor`），以便一条契约测试跑完整链；解析规则本身不变。
+    - 测试：`cmd/server` 的 `TestExternalURLLinkChainIsParsableByAgent` 串起 `validateExternalURL → LinkFor → ParseRemoteLink`，覆盖带 fragment 的基地址、路径前缀、端口+查询串、IPv6，断言最终链接解析出的 token 与 `/ws/agent` 端点正确（修复前该用例实测红：`agent: invalid remote link`）；`internal/console` 的 `TestLinkForKeepsBasePathAndOverridesFragment` 钉住链接字符串形状。
+
 本备案为冻结计划的正式组成部分，实现以备案后语义为准。

@@ -714,9 +714,9 @@ func TestSessionClosedErrorNotices(t *testing.T) {
 // `token=<value>` fragment is accepted; arbitrary fragments such as `#foo`,
 // an empty fragment or `#token=` are invalid links.
 func TestParseRemoteLinkFragment(t *testing.T) {
-	endpoint, token, err := parseRemoteLink("https://relay.example.test/#token=synthetic")
+	endpoint, token, err := ParseRemoteLink("https://relay.example.test/#token=synthetic")
 	if err != nil || token != "synthetic" || endpoint != "wss://relay.example.test/ws/agent" {
-		t.Fatalf("parseRemoteLink(valid) = (%q, %q, %v)", endpoint, token, err)
+		t.Fatalf("ParseRemoteLink(valid) = (%q, %q, %v)", endpoint, token, err)
 	}
 	invalid := []string{
 		"https://relay.example.test/#foo",
@@ -727,8 +727,8 @@ func TestParseRemoteLinkFragment(t *testing.T) {
 		"https://relay.example.test/#Token=abc",
 	}
 	for _, raw := range invalid {
-		if _, _, err := parseRemoteLink(raw); !errors.Is(err, ErrInvalidRemoteLink) {
-			t.Fatalf("parseRemoteLink(%q) err = %v, want ErrInvalidRemoteLink", raw, err)
+		if _, _, err := ParseRemoteLink(raw); !errors.Is(err, ErrInvalidRemoteLink) {
+			t.Fatalf("ParseRemoteLink(%q) err = %v, want ErrInvalidRemoteLink", raw, err)
 		}
 	}
 }

@@ -222,9 +222,15 @@ type shellRequest struct {
 	Fresh bool   `json:"fresh,omitempty"`
 }
 
-// parseRemoteLink extracts the token from the display link fragment and
+// ParseRemoteLink extracts the token from the display link fragment and
 // derives the relay's /ws/agent endpoint. Nothing is fetched from the URL.
-func parseRemoteLink(raw string) (endpoint, token string, err error) {
+//
+// It is the counterpart of the console's LinkFor: the console builds the link
+// an operator copies, this turns it back into an endpoint plus a token. The
+// token must be the whole fragment, so a base URL that already carried a
+// fragment has to have it replaced rather than extended (see the chain test in
+// cmd/server).
+func ParseRemoteLink(raw string) (endpoint, token string, err error) {
 	// Errors never echo the input: a malformed link may still carry the
 	// one-time token in its path or fragment.
 	u, err := url.Parse(strings.TrimSpace(raw))
@@ -304,7 +310,7 @@ func sshHandshake(ctx context.Context, stream net.Conn, cfg *ssh.ClientConfig, a
 // and starts the SSH client handshake over the relayed byte stream. The host
 // key is pinned to the key the relay forwarded.
 func Connect(ctx context.Context, remoteURL string) (*Session, error) {
-	endpoint, token, err := parseRemoteLink(remoteURL)
+	endpoint, token, err := ParseRemoteLink(remoteURL)
 	if err != nil {
 		return nil, err
 	}

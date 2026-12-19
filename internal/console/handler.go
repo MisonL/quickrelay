@@ -11,6 +11,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -649,7 +650,7 @@ func (m *Mux) handleApprove(w http.ResponseWriter, r *http.Request) {
 	m.log.Printf("console: approved session %s token-fp %s", relay.Fingerprint(id), relay.Fingerprint(token))
 	m.emit("approve session " + relay.Fingerprint(id))
 	page := m.page("")
-	page.RemoteURL = linkFor(m.store.ExternalURL(), token)
+	page.RemoteURL = LinkFor(m.store.ExternalURL(), token)
 	m.writePage(w, http.StatusOK, "console.tmpl", page)
 }
 
@@ -704,7 +705,7 @@ func (m *Mux) handleReissueConfirm(w http.ResponseWriter, r *http.Request) {
 	m.log.Printf("console: reissued session %s token-fp %s", relay.Fingerprint(id), relay.Fingerprint(token))
 	m.emit("reissue session " + relay.Fingerprint(id))
 	page := m.page("")
-	page.RemoteURL = linkFor(m.store.ExternalURL(), token)
+	page.RemoteURL = LinkFor(m.store.ExternalURL(), token)
 	m.writePage(w, http.StatusOK, "console.tmpl", page)
 }
 
@@ -734,10 +735,31 @@ func (m *Mux) page(errMsg string) consolePage {
 	}
 }
 
-// linkFor builds the display-only remote link. Agents parse the token from
+// LinkFor builds the display-only remote link. Agents parse the token from
 // the fragment locally; the server never serves a token-bearing route.
-func linkFor(external, token string) string {
-	return strings.TrimRight(external, "/") + "/#token=" + token
+//
+// The link is built with net/url so that the token *replaces* any fragment the
+// base URL carries: an operator who copies --external-url out of a
+// documentation page gets one ending in "#section", and a concatenated
+// "#section/#token=…" is one fragment that does not start with "token=", which
+// the agent rejects. The base path (kept in its escaped form) and query
+// survive, normalised to exactly one trailing separator.
+func LinkFor(external, token string) string {
+	u, err := url.Parse(external)
+	if err != nil {
+		// Unreachable for a validated base URL; fall back to the plain
+		// concatenation rather than dropping the link.
+		return strings.TrimRight(external, "/") + "/#token=" + token
+	}
+	escaped := strings.TrimRight(u.EscapedPath(), "/") + "/"
+	if decoded, decErr := url.PathUnescape(escaped); decErr == nil {
+		u.Path, u.RawPath = decoded, escaped
+	} else {
+		u.Path, u.RawPath = escaped, ""
+	}
+	u.Fragment = "token=" + token
+	u.RawFragment = ""
+	return u.String()
 }
 
 // writePage sends a console page with the admin headers in place before the
