@@ -571,11 +571,7 @@ func (c *Conn) readLoop() {
 			if c.ui != nil {
 				c.ui.ShowStatus("审计通道不可用，已暂停执行新命令：" + cp.Reason)
 			}
-			select {
-			case c.auditSeen <- cp.Reason:
-			case <-c.ctx.Done():
-				return
-			}
+			c.noteAuditFailure(cp.Reason)
 		case proto.FrameClose:
 			var cp closePayload
 			_ = json.Unmarshal(f.JSON, &cp)
@@ -683,6 +679,28 @@ func (c *Conn) Err() error {
 // uses it to pause command execution after the relay fails to persist a
 // start record.
 func (c *Conn) AuditSeen() <-chan string { return c.auditSeen }
+
+// noteAuditFailure publishes an audit-outage reason to the audit gate without
+// ever blocking the read loop. The channel holds one unread reason; a newer
+// reason replaces it. A blocking hand-off here would stall the whole read
+// loop behind it (acks, the relay's close frame, the Dispatch control queue),
+// turning a dead audit channel into a dead connection.
+func (c *Conn) noteAuditFailure(reason string) {
+	select {
+	case c.auditSeen <- reason:
+		return
+	default:
+	}
+	// The slot still holds an unread reason: replace it with the newest one.
+	select {
+	case <-c.auditSeen:
+	default:
+	}
+	select {
+	case c.auditSeen <- reason:
+	default:
+	}
+}
 
 // watchStartRefusal registers the calling begin's interest in the refusal of
 // exactly one start (kind, id) and returns a channel closed when the relay

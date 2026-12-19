@@ -506,6 +506,75 @@ func TestReadLoopRoutesResultRefusals(t *testing.T) {
 	}
 }
 
+// TestReadLoopNeverBlocksOnAuditFailures pins that an audit outage can never
+// stall the host read loop. The audit channel holds one reason; with a
+// blocking hand-off, a second cmd-error while nobody (no waiting command)
+// consumes it parks the loop, and every frame behind it — the relay's acks and
+// its close frame — is head-blocked until the control queue overflows and ends
+// the session. The newest reason must still be the one the gate reads.
+func TestReadLoopNeverBlocksOnAuditFailures(t *testing.T) {
+	conn, fc := newScriptedServeConn(t)
+
+	// Nobody consumes AuditSeen here.
+	for _, reason := range []string{"audit-unavailable", "write-failed", "relay-shutdown"} {
+		raw, _ := json.Marshal(map[string]string{"reason": reason})
+		fc.in <- proto.Frame{Type: proto.FrameCmdError, JSON: raw}
+	}
+
+	// Frames are handled in order, so this ack reaching the gate proves the
+	// loop kept reading past the unread audit failures.
+	fc.in <- proto.Frame{Type: proto.FrameAck, JSON: []byte(`{"kind":"command","id":3,"phase":"start"}`)}
+	select {
+	case ack := <-conn.Acks():
+		if ack.ID != 3 || ack.Phase != "start" {
+			t.Fatalf("ack = %+v, want command/3 start", ack)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("read loop stopped consuming frames while AuditSeen was unread")
+	}
+
+	select {
+	case reason := <-conn.AuditSeen():
+		if reason != "relay-shutdown" {
+			t.Fatalf("AuditSeen = %q, want the newest reason relay-shutdown", reason)
+		}
+	default:
+		t.Fatal("AuditSeen holds no reason after the cmd-errors")
+	}
+
+	// The heartbeat still gets its answer while the audit failure is unread:
+	// a stalled read loop would stop the pong and the relay would drop the
+	// session as half-dead.
+	fc.in <- proto.Frame{Type: proto.FramePing}
+	deadline := time.Now().Add(5 * time.Second)
+	ponged := false
+	for !ponged && time.Now().Before(deadline) {
+		select {
+		case fr := <-fc.writes:
+			if fr.Type == proto.FramePong {
+				ponged = true
+			}
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+	if !ponged {
+		t.Fatal("no pong while an unread audit failure was pending")
+	}
+
+	// The close frame behind them is still processed: the loop is not
+	// head-blocked, so the host sees the relay's reason instead of a stall.
+	fc.in <- proto.Frame{Type: proto.FrameClose, JSON: []byte(`{"reason":"agent-lost"}`)}
+	select {
+	case <-conn.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("close frame was not processed after unread audit failures")
+	}
+	var closeErr *RelayCloseError
+	if err := conn.Err(); !errors.As(err, &closeErr) || closeErr.Reason != "agent-lost" {
+		t.Fatalf("Err() = %v, want RelayCloseError agent-lost", err)
+	}
+}
+
 // refusalRelay accepts the host WebSocket, reads the hello frame and refuses
 // the registration with the given reason. The returned counter counts the
 // registration attempts the relay saw.
