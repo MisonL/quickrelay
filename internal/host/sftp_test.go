@@ -1750,3 +1750,112 @@ func TestInterruptedTransferAtSessionEndLeavesResultToSweep(t *testing.T) {
 		t.Fatalf("open transfers = %d, want 0", got)
 	}
 }
+
+// TestConcurrentPushSamePathIsSerialized pins the per-path write gate on the
+// transfer path: while one write handle for a local path is open, a second
+// push to the same path must not open (and therefore must not truncate) it
+// yet. Without the gate both handles open with O_TRUNC and their writes can
+// interleave; with it the second transfer starts only after the first handle
+// closes and the final content is the second transfer's alone.
+func TestConcurrentPushSamePathIsSerialized(t *testing.T) {
+	dir := t.TempDir()
+	local := filepath.Join(dir, "target.bin")
+	remote := realPath(local)
+	key := writeLockKey(local)
+	auditor := &stubAuditor{}
+	h := &transferHandler{ctx: context.Background(), audit: auditor, fs: localFileSystem{}}
+
+	open := func() (io.WriterAt, io.ReaderAt, error) {
+		f, err := os.OpenFile(local, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+		return f, nil, err
+	}
+	tr1, err := h.begin("push", true, sftp.NewRequest("Put", remote), open)
+	if err != nil {
+		t.Fatalf("first begin: %v", err)
+	}
+	if _, err := tr1.WriteAt([]byte("AAAA"), 0); err != nil {
+		t.Fatalf("first write: %v", err)
+	}
+
+	opened := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		tr2, err := h.begin("push", true, sftp.NewRequest("Put", remote), func() (io.WriterAt, io.ReaderAt, error) {
+			close(opened)
+			return open()
+		})
+		if err != nil {
+			done <- err
+			return
+		}
+		if _, err := tr2.WriteAt([]byte("BB"), 0); err != nil {
+			done <- err
+			return
+		}
+		done <- tr2.Close()
+	}()
+
+	// Wait until the second writer registered on the slot, then prove it is
+	// parked: one holder plus one waiter and no free token means the second
+	// acquire has not returned.
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) && writePaths.waiting(key) < 2 {
+		time.Sleep(time.Millisecond)
+	}
+	if writePaths.waiting(key) < 2 {
+		t.Fatalf("second writer never registered for %q", key)
+	}
+	select {
+	case <-opened:
+		t.Fatal("second writer opened the same path while the first handle was still open")
+	default:
+	}
+
+	if err := tr1.Close(); err != nil {
+		t.Fatalf("first close: %v", err)
+	}
+	select {
+	case <-opened:
+	case <-time.After(10 * time.Second):
+		t.Fatal("second writer did not proceed after the first closed")
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("second transfer: %v", err)
+	}
+	raw, err := os.ReadFile(local)
+	if err != nil {
+		t.Fatalf("read final content: %v", err)
+	}
+	if string(raw) != "BB" {
+		t.Fatalf("final content = %q, want the second transfer alone (no interleaving)", raw)
+	}
+	if got := writePaths.waiting(key); got != 0 {
+		t.Fatalf("path slot still has %d refs after both handles closed", got)
+	}
+}
+
+// TestReadOnlyPullDoesNotTakePathGate pins that read-only pulls are not
+// serialised behind a write handle: only write-intent handles take the gate.
+func TestReadOnlyPullDoesNotTakePathGate(t *testing.T) {
+	dir := t.TempDir()
+	local := filepath.Join(dir, "read.bin")
+	if err := os.WriteFile(local, []byte("data"), 0o600); err != nil {
+		t.Fatalf("write fixture: %v", err)
+	}
+	remote := realPath(local)
+	key := writeLockKey(local)
+	auditor := &stubAuditor{}
+	h := &transferHandler{ctx: context.Background(), audit: auditor, fs: localFileSystem{}}
+
+	tr, err := h.begin("pull", true, sftp.NewRequest("Get", remote), func() (io.WriterAt, io.ReaderAt, error) {
+		f, err := os.Open(local)
+		return nil, f, err
+	})
+	if err != nil {
+		t.Fatalf("pull begin: %v", err)
+	}
+	defer tr.Close()
+	if got := writePaths.waiting(key); got != 0 {
+		t.Fatalf("pull registered on the write gate: %d refs", got)
+	}
+}

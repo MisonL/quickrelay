@@ -199,15 +199,35 @@ func (h *filePutHandler) OpenFile(r *sftp.Request) (sftp.WriterAtReaderAt, error
 	})
 }
 
+// errPathGateCanceled refuses a write handle that could not get the path it
+// targets because the session ended while another writer held it.
+var errPathGateCanceled = errors.New("会话结束，等待同一路径上的写入完成被取消")
+
 // begin audits the start record before the transfer is opened, so no data
 // moves until the record is durable. A failed open is still recorded as a
 // failed transfer.
+//
+// Write-intent handles (push and read-write) first take the per-path gate
+// (writePaths): two concurrent writers of one path would otherwise both open
+// with truncate and interleave their bytes without any OS error, on Windows as
+// much as on POSIX. The gate is released when the handle closes. A transfer
+// that is still waiting has taken no audit slot and written no start record.
 func (h *transferHandler) begin(dir string, verifySize bool, r *sftp.Request, open func() (io.WriterAt, io.ReaderAt, error)) (*fileTransfer, error) {
 	if h.audit == nil {
 		return nil, errFileAuditUnavailable
 	}
+	local := localPath(r.Filepath)
+	release := func() {}
+	if dir == "push" || dir == "rw" {
+		acquired, err := writePaths.acquire(h.ctx, writeLockKey(local))
+		if err != nil {
+			return nil, fmt.Errorf("%w: %v", errPathGateCanceled, err)
+		}
+		release = acquired
+	}
 	id, err := h.audit.BeginFile(h.ctx, dir, r.Filepath)
 	if err != nil {
+		release()
 		if errors.Is(err, errAuditBackpressure) {
 			// Wrap the concrete error so its message keeps the wait bound.
 			return nil, fmt.Errorf("%w，本次传输被拒", err)
@@ -221,13 +241,16 @@ func (h *transferHandler) begin(dir string, verifySize bool, r *sftp.Request, op
 	}
 	wr, rd, openErr := open()
 	if openErr != nil {
-		reason := auditReason(openErr, auditPathPair{native: localPath(r.Filepath), sftp: r.Filepath})
+		release()
+		reason := auditReason(openErr, auditPathPair{native: local, sftp: r.Filepath})
 		if !h.audit.FinishFile(h.ctx, id, dir, r.Filepath, 0, "", "", "failed", reason) {
 			return nil, fmt.Errorf("%w（%v）", errFileAuditResult, openErr)
 		}
 		return nil, openErr
 	}
-	return newFileTransfer(h.ctx, h.audit, dir, verifySize, r.Filepath, localPath(r.Filepath), id, wr, rd), nil
+	tr := newFileTransfer(h.ctx, h.audit, dir, verifySize, r.Filepath, local, id, wr, rd)
+	tr.releasePath = release
+	return tr, nil
 }
 
 // fileTransfer counts transferred bytes and finalises the audit record when
@@ -259,6 +282,9 @@ type fileTransfer struct {
 
 	closeOnce sync.Once
 	closeErr  error
+	// releasePath hands back the writePaths slot taken for write-intent
+	// handles. It is a no-op for read-only transfers.
+	releasePath func()
 }
 
 // transferIOError boxes an I/O error so it can be kept in an atomic.Pointer.
@@ -266,7 +292,7 @@ type fileTransfer struct {
 type transferIOError struct{ err error }
 
 func newFileTransfer(ctx context.Context, audit FileAuditor, dir string, verifySize bool, remote, local string, id uint64, wr io.WriterAt, rd io.ReaderAt) *fileTransfer {
-	return &fileTransfer{ctx: ctx, audit: audit, dir: dir, verifySize: verifySize, remote: remote, local: local, id: id, wr: wr, rd: rd}
+	return &fileTransfer{ctx: ctx, audit: audit, dir: dir, verifySize: verifySize, remote: remote, local: local, id: id, wr: wr, rd: rd, releasePath: func() {}}
 }
 
 func (t *fileTransfer) ReadAt(p []byte, off int64) (int, error) {
@@ -330,6 +356,9 @@ func (t *fileTransfer) TransferError(err error) {
 func (t *fileTransfer) Close() error {
 	t.closeOnce.Do(func() {
 		t.closeErr = t.finish()
+		if t.releasePath != nil {
+			t.releasePath()
+		}
 	})
 	return t.closeErr
 }
