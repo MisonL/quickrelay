@@ -162,7 +162,7 @@ type Session struct {
 	// shellMu guards the current shell channel. Closing it is how an interrupt
 	// unblocks an in-flight command, and the next exec re-opens it.
 	shellMu     sync.Mutex
-	shell       *ssh.Session
+	shell       shellCloser
 	in          io.WriteCloser
 	reader      *bufio.Reader
 	executing   bool
@@ -179,6 +179,13 @@ type Session struct {
 
 	terminated atomic.Bool
 	closing    atomic.Bool
+}
+
+// shellCloser is the part of *ssh.Session the session needs from the shell
+// channel: closing it is how an interrupt unblocks an in-flight command. The
+// interface lets tests substitute a closer that blocks.
+type shellCloser interface {
+	Close() error
 }
 
 type readyPayload struct {
@@ -631,7 +638,9 @@ func (s *Session) interruptCurrent() {
 }
 
 // interruptExec closes the current shell channel so a blocked read in
-// execWithID returns; the next command re-opens the channel.
+// execWithID returns; the next command re-opens the channel. The close runs in
+// its own goroutine: the channel close can block behind a wedged transport,
+// and an interrupt must never wait for the thing it is trying to stop.
 func (s *Session) interruptExec() {
 	s.shellMu.Lock()
 	if !s.executing || s.shell == nil {
@@ -642,7 +651,7 @@ func (s *Session) interruptExec() {
 	shell := s.shell
 	s.shell, s.in, s.reader = nil, nil, nil
 	s.shellMu.Unlock()
-	_ = shell.Close()
+	go func() { _ = shell.Close() }()
 }
 
 // interruptTransfer marks the in-flight transfer interrupted and drops its
