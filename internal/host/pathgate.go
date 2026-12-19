@@ -66,11 +66,15 @@ var foldPathCase = runtime.GOOS == "windows" || runtime.GOOS == "darwin"
 //     parent directory is resolved and the base name is kept, and a dangling
 //     symlink is followed to the file it points at (see resolvePathAliases).
 //
-// Boundary (Windows): short names (8.3, e.g. PROGRA~1) and hard links are
-// further aliases of one file that a path key cannot fold — resolving them
-// needs the file index, not the name. Two writers that reach one file through
-// such aliases are not serialised by this gate; only the OS sharing rules are
-// left between them.
+//   - Short names (Windows, 8.3): one name has two spellings, PROGRA~1 and
+//     Programs, and both name one file. Every component that exists is
+//     spelled the way the filesystem spells it, so both spellings land on
+//     one key.
+//
+// Boundary (Windows): hard links are further aliases of one file that a path
+// key cannot fold — resolving them needs the file index, not the name. Two
+// writers that reach one file through such aliases are not serialised by this
+// gate; only the OS sharing rules are left between them.
 func writeLockKey(path string) string {
 	return writeLockKeyFor(path, foldPathCase)
 }
@@ -150,7 +154,16 @@ func resolvePathComponents(path string, hops int) string {
 		candidate := pathComponent(root, resolved, comp)
 		target, err := os.Readlink(candidate)
 		if err != nil {
-			// Not a symlink, or not there yet: keep the name.
+			// Not a symlink, or not there yet: keep the name, but ask the
+			// filesystem which spelling it uses for this component. On
+			// Windows a name has two spellings - the 8.3 short name and the
+			// long one - and the short one would give one file two keys:
+			// the gate would then let two writers of it slip past each
+			// other.
+			if canonical, ok := canonicalComponent(candidate); ok {
+				resolved = append(resolved, canonical)
+				continue
+			}
 			resolved = append(resolved, comp)
 			continue
 		}
@@ -159,8 +172,11 @@ func resolvePathComponents(path string, hops int) string {
 			return path
 		}
 		if filepath.IsAbs(target) {
-			// An absolute target restarts the walk at the root.
-			root = string(filepath.Separator)
+			// An absolute target restarts the walk at its own root: the
+			// drive on Windows, the filesystem root elsewhere. The volume
+			// has to be kept - dropping it gives the same file two keys,
+			// one per spelling of the link that led to it.
+			root = absoluteRoot(target)
 			resolved = resolved[:0]
 		}
 		// A relative target is relative to the directory that holds the
@@ -169,6 +185,16 @@ func resolvePathComponents(path string, hops int) string {
 		queue = append(targetComps, queue...)
 	}
 	return joinPathComponents(root, resolved)
+}
+
+// absoluteRoot returns the root an absolute path restarts the walk at: the
+// volume and its separator on Windows ("C:\"), the filesystem root
+// elsewhere ("/").
+func absoluteRoot(path string) string {
+	if volume := filepath.VolumeName(path); volume != "" {
+		return volume + string(filepath.Separator)
+	}
+	return string(filepath.Separator)
 }
 
 // splitPathComponents splits a path into its root and its components. The

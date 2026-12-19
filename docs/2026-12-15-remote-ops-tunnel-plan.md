@@ -589,6 +589,14 @@
     - 测试（`internal/host/sftp_test.go`）：`TestChannelEndDuringChecksumKeepsResultUnverified`（用可替换的 `hashFile` 钩子让哈希阻塞到通道结束，断言不产生 `completed` 记录、只产生一条带该 reason 的 unknown）、`TestChannelEndBeforeChecksumKeepsResultUnverified`（通道在自检前就结束，断言按该 reason 回报 unknown 且校验和根本没去算）、`TestNormalCompletionKeepsItsChecksum`（通道健在的传输仍记 `completed` 与正确的 sha256）。
     - 变异检查：两处判定各自都有用例能红——只去掉 `finish()` 开头那处（`unverifiedReason` 里的 `slotLost`），`TestChannelEndBeforeChecksumKeepsResultUnverified` 实测红（通道已结束仍去算了校验和）；只去掉自检之后那处，`TestChannelEndDuringChecksumKeepsResultUnverified` 实测红（记录成了 `completed`，sha256 是后来写者文件的哈希）；两处都去掉，两条用例同时红；`TestNormalCompletionKeepsItsChecksum` 在三种变异下都绿。
 
+60. **写锁的路径键在 Windows 上按文件系统的拼写归一（H4 的 Windows 回归）**（2026-12-20，PR #33 三轮 delta 复评）：
+    - H4 的逐段 walk 有两处只在 Windows 上犯的错，症状都是「同一个文件算出两个键」，闸门因此把两个写者放进了同一个文件：
+      - **8.3 短名**：Windows 上 CI 的临时目录是 `C:\Users\RUNNER~1\...`（`runneradmin` 的短名）。`filepath.EvalSymlinks` 会把每一段换成文件系统用的拼写（它内部用 `FindFirstFile`），但它要求整条路径都存在，而推送的目标文件恰恰还不存在，于是落到逐段 walk；walk 只认软链接、不查拼写，短名留了下来 → 同一条路径在「文件还不存在」与「文件已经存在」两种状态下算出两个键 → 闸门以为两个写者写的是两个文件，第二个写者被放行。
+      - **软链目标的盘符**：Windows 的 `os.Readlink` 返回的是 NT 路径（`\??\C:\...` 归一化成 `C:\...`），旧代码遇到绝对目标时把根重置成 `string(filepath.Separator)`（`\`），盘符被丢掉 → 经软链到达的路径键变成 `\users\...`，和直达路径的 `c:\users\...` 不是同一个键。
+    - 现在：逐段 walk 在每一段不是软链接时问一次文件系统这段的拼写（Windows 用 `FindFirstFile` 取长名与真实大小写，POSIX 没有第二个拼写，保持原样）；绝对目标按它自己的根重来（Windows 保留盘符 `C:\`，POSIX 是 `/`）。
+    - 测试：`TestWriteLockKeyDoesNotDependOnTheFileExisting`（文件出现前后键不变）、`TestWriteLockKeyFoldsTheParentOfAMissingFile`（经软链目录与经真实目录，文件存在前后都同键）。这两条在 macOS 上本来就绿（那里没有第二个拼写），是把「键不随文件是否存在而变」这条不变量钉住；Windows CI 上没有这次修复时，两条连同 H4 之前的 8 条用例实测红（见下）。
+    - README 的「已知限制」相应收窄：8.3 短名现在能归一（键取长名），剩下归不了的是硬链接（要归一得拿文件索引而不是名字）。
+
 61. **中断命令的审计记录按命令 id 匹配，不按记录顺序**（2026-12-20，PR #33 三轮 delta 复评）：
     - `TestInterruptedCommandsClearAuditPending` 断言前 64 条命令结果都是 `status: unknown`，用的是记录在列表里的位置。每个被中断的命令跑在自己的通道上，host 在通道关闭时才回报结果，所以后一条命令的结果完全可能先写进列表——CI 上实测红过一次（列表里第 64 条是第 65 条命令的结果 `id:65`）。
     - 现在按命令 id（记录里的 `id` 字段就是协议的命令 id）匹配：id 1..64 各自都要有一条 unknown 结果，缺一条就报错。顺序不再被当成语义。
