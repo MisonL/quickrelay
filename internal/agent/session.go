@@ -137,6 +137,13 @@ func TokenRejectedNotice(reason string) string {
 	}
 }
 
+// closeGrace bounds how long Close waits for the teardown it started. The
+// value matches the SIGTERM watchdog in cmd/agent (signalGrace): long enough
+// for a healthy transport to finish every channel close, short enough that a
+// wedged one cannot keep the agent process alive. It is a variable so tests
+// can shorten the wait.
+var closeGrace = 3 * time.Second
+
 // Session is one connected operator session: an SSH client over the relay
 // bridge plus the persistent shell channel it drives.
 type Session struct {
@@ -151,7 +158,7 @@ type Session struct {
 
 	mu       sync.Mutex
 	seq      uint64
-	usedIDs  map[uint64]struct{}
+	usedIDs  usedIDWindow
 	sessErr  error
 	stop     sync.Once
 	ended    chan struct{}
@@ -162,7 +169,7 @@ type Session struct {
 	// shellMu guards the current shell channel. Closing it is how an interrupt
 	// unblocks an in-flight command, and the next exec re-opens it.
 	shellMu     sync.Mutex
-	shell       *ssh.Session
+	shell       shellCloser
 	in          io.WriteCloser
 	reader      *bufio.Reader
 	executing   bool
@@ -179,6 +186,13 @@ type Session struct {
 
 	terminated atomic.Bool
 	closing    atomic.Bool
+}
+
+// shellCloser is the part of *ssh.Session the session needs from the shell
+// channel: closing it is how an interrupt unblocks an in-flight command. The
+// interface lets tests substitute a closer that blocks.
+type shellCloser interface {
+	Close() error
 }
 
 type readyPayload struct {
@@ -215,9 +229,15 @@ type shellRequest struct {
 	Fresh bool   `json:"fresh,omitempty"`
 }
 
-// parseRemoteLink extracts the token from the display link fragment and
+// ParseRemoteLink extracts the token from the display link fragment and
 // derives the relay's /ws/agent endpoint. Nothing is fetched from the URL.
-func parseRemoteLink(raw string) (endpoint, token string, err error) {
+//
+// It is the counterpart of the console's LinkFor: the console builds the link
+// an operator copies, this turns it back into an endpoint plus a token. The
+// token must be the whole fragment, so a base URL that already carried a
+// fragment has to have it replaced rather than extended (see the chain test in
+// cmd/server).
+func ParseRemoteLink(raw string) (endpoint, token string, err error) {
 	// Errors never echo the input: a malformed link may still carry the
 	// one-time token in its path or fragment.
 	u, err := url.Parse(strings.TrimSpace(raw))
@@ -248,11 +268,56 @@ func parseRemoteLink(raw string) (endpoint, token string, err error) {
 	return u.String(), token, nil
 }
 
+// sshHandshakeTimeout bounds the SSH handshake over the relayed byte stream.
+// ClientConfig.Timeout only covers the TCP dial ssh.Dial performs before the
+// handshake; ssh.NewClientConn ignores it, so a peer that never sends its
+// banner would otherwise block Connect forever.
+const sshHandshakeTimeout = 10 * time.Second
+
+// sshHandshake runs the SSH handshake over stream under its own deadline:
+// the earlier of timeout and the ctx deadline, with ctx cancellation expiring
+// the stream deadline to wake a blocked read or write. After a successful
+// handshake the stream deadline is cleared so the SSH session keeps an
+// unbounded stream.
+func sshHandshake(ctx context.Context, stream net.Conn, cfg *ssh.ClientConfig, addr string, timeout time.Duration) (ssh.Conn, <-chan ssh.NewChannel, <-chan *ssh.Request, error) {
+	deadline := time.Now().Add(timeout)
+	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
+		deadline = d
+	}
+	if err := stream.SetDeadline(deadline); err != nil {
+		return nil, nil, nil, err
+	}
+	stop := context.AfterFunc(ctx, func() {
+		_ = stream.SetDeadline(time.Now())
+	})
+	conn, chans, reqs, err := ssh.NewClientConn(stream, addr, cfg)
+	if !stop() {
+		// The cancellation callback already ran (or is about to): it may
+		// expire the stream deadline at any moment, so the conn cannot be
+		// handed to a session even when the handshake just succeeded.
+		if err == nil {
+			_ = conn.Close()
+		}
+		return nil, nil, nil, ctx.Err()
+	}
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, nil, nil, ctxErr
+		}
+		return nil, nil, nil, err
+	}
+	if err := stream.SetDeadline(time.Time{}); err != nil {
+		_ = conn.Close()
+		return nil, nil, nil, err
+	}
+	return conn, chans, reqs, nil
+}
+
 // Connect redeems the remote link token with the first authentication frame
 // and starts the SSH client handshake over the relayed byte stream. The host
 // key is pinned to the key the relay forwarded.
 func Connect(ctx context.Context, remoteURL string) (*Session, error) {
-	endpoint, token, err := parseRemoteLink(remoteURL)
+	endpoint, token, err := ParseRemoteLink(remoteURL)
 	if err != nil {
 		return nil, err
 	}
@@ -320,9 +385,8 @@ func Connect(ctx context.Context, remoteURL string) (*Session, error) {
 			}
 			return nil
 		},
-		Timeout: 10 * time.Second,
 	}
-	sshConn, chans, reqs, err := ssh.NewClientConn(stream, "quickrelay", sshCfg)
+	sshConn, chans, reqs, err := sshHandshake(ctx, stream, sshCfg, "quickrelay", sshHandshakeTimeout)
 	if err != nil {
 		if errors.Is(err, ErrHostKeyMismatch) {
 			return nil, err
@@ -379,7 +443,6 @@ func Connect(ctx context.Context, remoteURL string) (*Session, error) {
 		shell:    shell,
 		in:       stdin,
 		reader:   bufio.NewReader(stdoutPipe),
-		usedIDs:  make(map[uint64]struct{}),
 		ended:    make(chan struct{}),
 	}
 	// The control consumer drains heartbeat pings (P2-9) and turns a relay
@@ -631,7 +694,9 @@ func (s *Session) interruptCurrent() {
 }
 
 // interruptExec closes the current shell channel so a blocked read in
-// execWithID returns; the next command re-opens the channel.
+// execWithID returns; the next command re-opens the channel. The close runs in
+// its own goroutine: the channel close can block behind a wedged transport,
+// and an interrupt must never wait for the thing it is trying to stop.
 func (s *Session) interruptExec() {
 	s.shellMu.Lock()
 	if !s.executing || s.shell == nil {
@@ -642,7 +707,7 @@ func (s *Session) interruptExec() {
 	shell := s.shell
 	s.shell, s.in, s.reader = nil, nil, nil
 	s.shellMu.Unlock()
-	_ = shell.Close()
+	go func() { _ = shell.Close() }()
 }
 
 // interruptTransfer marks the in-flight transfer interrupted and drops its
@@ -826,6 +891,15 @@ func (s *Session) markRunEnded() {
 }
 
 // Close tears down the SSH client, sftp client and relay connection.
+//
+// The teardown runs in the background and Close waits for it up to
+// closeGrace. Closing a channel whose transport is wedged blocks forever (the
+// same reason the interrupt path closes the shell in its own goroutine, see
+// interruptExec), and Close sits on the exit path of the REPL and of the
+// SIGTERM watchdog: it must not become the thing that keeps the agent alive.
+// Every handle closes on its own goroutine, so one wedged close neither holds
+// up the others nor keeps the relay connection open, and the teardown keeps
+// running past the wait, so the resources are released eventually.
 func (s *Session) Close() {
 	s.stop.Do(func() {
 		s.closing.Store(true)
@@ -833,27 +907,44 @@ func (s *Session) Close() {
 		shell := s.shell
 		s.shell = nil
 		s.shellMu.Unlock()
-		if shell != nil {
-			_ = shell.Close()
-		}
 		s.sftpMu.Lock()
 		cl, sess := s.sftp, s.sftpSess
 		s.sftp, s.sftpSess = nil, nil
 		s.sftpMu.Unlock()
-		if sess != nil {
-			_ = sess.Close()
-		}
-		if cl != nil {
-			_ = cl.Close()
-		}
-		if s.client != nil {
-			_ = s.client.Close()
-		}
-		if s.streams != nil {
-			_ = s.streams.Close()
-		}
-		if s.fc != nil {
-			_ = s.fc.Close("agent-exit")
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			var wg sync.WaitGroup
+			closeOne := func(f func()) {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					f()
+				}()
+			}
+			if shell != nil {
+				closeOne(func() { _ = shell.Close() })
+			}
+			if sess != nil {
+				closeOne(func() { _ = sess.Close() })
+			}
+			if cl != nil {
+				closeOne(func() { _ = cl.Close() })
+			}
+			if s.client != nil {
+				closeOne(func() { _ = s.client.Close() })
+			}
+			if s.streams != nil {
+				closeOne(func() { _ = s.streams.Close() })
+			}
+			if s.fc != nil {
+				closeOne(func() { _ = s.fc.Close("agent-exit") })
+			}
+			wg.Wait()
+		}()
+		select {
+		case <-done:
+		case <-time.After(closeGrace):
 		}
 		s.endSession()
 	})

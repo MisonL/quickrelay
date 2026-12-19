@@ -498,3 +498,28 @@ func TestBuildScriptUsesVersionResourceCheck(t *testing.T) {
 		t.Fatalf("build.sh still contains the whole-file UTF-16LE substring scan")
 	}
 }
+
+// TestVersionResourceCheckRejectsDeepNestingWithoutTraceback pins the
+// recursion guard: the VS_VERSIONINFO node grammar is recursive on its own, so
+// a crafted resource nested deeper than Python's recursion limit must fail
+// with the same one-line reason as every other rejection instead of a
+// traceback in the build log.
+func TestVersionResourceCheckRejectsDeepNestingWithoutTraceback(t *testing.T) {
+	deep := versionStringEntry("X", "")
+	for i := 0; i < 2000; i++ {
+		deep = versionNode("V", 0, nil, deep)
+	}
+	if len(deep) >= 1<<16 {
+		t.Fatalf("deep fixture is %d bytes; wLength is 16-bit", len(deep))
+	}
+	out, code := runVersionCheck(t, versionPE(versionBody(fixedFileInfo(), deep), nil), "1.2.3")
+	if code == 0 {
+		t.Fatalf("check_version.py accepted a deeply nested resource:\n%s", out)
+	}
+	if strings.Contains(out, "Traceback (most recent call last)") {
+		t.Fatalf("deep nesting leaked a traceback:\n%s", out)
+	}
+	if !strings.Contains(out, "version check failed") || !strings.Contains(out, "nests too deep") {
+		t.Fatalf("output = %q, want a one-line failure naming the nesting", out)
+	}
+}

@@ -2,8 +2,10 @@ package host
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/binary"
 	"fmt"
 	"io"
 	"os"
@@ -14,6 +16,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf16"
 
 	"github.com/MisonL/quickrelay/internal/proto"
 )
@@ -147,23 +150,51 @@ func TestPowerShellCommandArgs(t *testing.T) {
 	if got := cmd.Args[len(cmd.Args)-1]; got != "-" {
 		t.Fatalf("persistent psCommand script = %q, want -", got)
 	}
-	// The fresh invocation must take the same stdin route and carry the
-	// literal encoding switch (not a copy of the production constant).
+	// The fresh invocation carries its framing in -EncodedCommand and the
+	// command over stdin (one base64 line); the decoded wrapper must switch
+	// the output encoding first.
 	fresh := psFreshCommand("powershell.exe", "echo hi")
-	if got := fresh.Args[len(fresh.Args)-1]; got != "-" {
-		t.Fatalf("fresh psCommand script = %q, want -", got)
+	if len(fresh.Args) < 4 || fresh.Args[len(fresh.Args)-2] != "-EncodedCommand" {
+		t.Fatalf("fresh psCommand args = %v, want a trailing -EncodedCommand pair", fresh.Args)
+	}
+	if got := fresh.Args[len(fresh.Args)-4 : len(fresh.Args)-2]; len(got) != 2 || got[0] != "-OutputFormat" || got[1] != "Text" {
+		t.Fatalf("fresh psCommand args = %v, want -OutputFormat Text before -EncodedCommand", fresh.Args)
+	}
+	if got := decodePowerShellEncoded(t, fresh.Args[len(fresh.Args)-1]); got != psFreshWrapper {
+		t.Fatalf("fresh -EncodedCommand script = %q, want the fresh wrapper", got)
 	}
 	if fresh.Stdin == nil {
 		t.Fatal("fresh psCommand has no stdin")
 	}
 	scriptBytes, err := io.ReadAll(fresh.Stdin)
 	if err != nil {
-		t.Fatalf("read fresh script: %v", err)
+		t.Fatalf("read fresh stdin: %v", err)
+	}
+	if got, want := string(scriptBytes), base64.StdEncoding.EncodeToString([]byte("echo hi"))+"\n"; got != want {
+		t.Fatalf("fresh stdin = %q, want the base64 command line %q", got, want)
 	}
 	const wantUTF8 = "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8;"
-	if !strings.HasPrefix(string(scriptBytes), wantUTF8+"\n") {
-		t.Fatalf("fresh script does not switch output encoding first:\n%s", scriptBytes)
+	if !strings.HasPrefix(psFreshWrapper, wantUTF8+"\n") {
+		t.Fatalf("fresh wrapper does not switch output encoding first:\n%s", psFreshWrapper)
 	}
+}
+
+// decodePowerShellEncoded decodes the base64 UTF-16LE payload of an
+// -EncodedCommand argument.
+func decodePowerShellEncoded(t *testing.T, encoded string) string {
+	t.Helper()
+	raw, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil {
+		t.Fatalf("decode -EncodedCommand: %v", err)
+	}
+	if len(raw)%2 != 0 {
+		t.Fatalf("-EncodedCommand payload has odd length %d, want UTF-16LE", len(raw))
+	}
+	units := make([]uint16, len(raw)/2)
+	for i := range units {
+		units[i] = binary.LittleEndian.Uint16(raw[i*2:])
+	}
+	return string(utf16.Decode(units))
 }
 
 // TestPowerShellScriptsSwitchConsoleToUTF8 checks the generated scripts carry
@@ -187,20 +218,26 @@ func TestPowerShellScriptsSwitchConsoleToUTF8(t *testing.T) {
 	if strings.Contains(strings.ToLower(psUTF8ConsolePreamble), "inputencoding") {
 		t.Fatalf("persistent preamble must not switch the console input encoding: %q", psUTF8ConsolePreamble)
 	}
-	fresh := psFreshScript(`Write-Output "你好"`)
+	fresh := psFreshWrapper
 	if !strings.HasPrefix(fresh, wantUTF8+"\n") {
-		t.Fatalf("fresh script does not switch output encoding first:\n%s", fresh)
+		t.Fatalf("fresh wrapper does not switch output encoding first:\n%s", fresh)
 	}
 	if strings.Count(fresh, wantUTF8) != 1 {
-		t.Fatalf("fresh script carries the encoding switch %d times, want exactly 1:\n%s", strings.Count(fresh, wantUTF8), fresh)
+		t.Fatalf("fresh wrapper carries the encoding switch %d times, want exactly 1:\n%s", strings.Count(fresh, wantUTF8), fresh)
 	}
 	// The switch must run before the error set is reset, so a failure to
 	// switch encoding can never count as a command error.
 	if strings.Index(fresh, wantUTF8) > strings.Index(fresh, "$Error.Clear()") {
-		t.Fatalf("fresh script switches encoding after the error-set reset:\n%s", fresh)
+		t.Fatalf("fresh wrapper switches encoding after the error-set reset:\n%s", fresh)
 	}
 	if !strings.Contains(fresh, "$global:LASTEXITCODE = $null") || !strings.HasSuffix(fresh, "exit $__qr_exit\n") {
-		t.Fatalf("fresh script lost its exit semantics:\n%s", fresh)
+		t.Fatalf("fresh wrapper lost its exit semantics:\n%s", fresh)
+	}
+	// The wrapper must drain stdin before the command runs: that is what
+	// keeps a stdin-reading command from consuming the framing.
+	readAt := strings.Index(fresh, "[Console]::In.ReadToEnd()")
+	if readAt < 0 || readAt > strings.Index(fresh, "$Error.Clear()") {
+		t.Fatalf("fresh wrapper does not read stdin to EOF before running the command:\n%s", fresh)
 	}
 }
 
@@ -235,7 +272,7 @@ func TestPowerShellWrapCommandIsASCII(t *testing.T) {
 	for _, want := range []string{
 		"$global:LASTEXITCODE = $null",
 		"$Error.Clear()",
-		"try { $__qr_sb = [scriptblock]::Create([System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('" + encoded + "'))); . $__qr_sb } catch { Write-Error -ErrorRecord $_ }",
+		"try { $__qr_in = [Console]::In; [Console]::SetIn([System.IO.TextReader]::Null); try { $__qr_sb = [scriptblock]::Create([System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('" + encoded + "'))); . $__qr_sb } finally { [Console]::SetIn($__qr_in) } } catch { Write-Error -ErrorRecord $_ }",
 		"$__qr_ok = $?",
 		"$__qr_native = $LASTEXITCODE",
 		"Write-Output (\"`n\" + \"" + sentinel + "\" + $__qr_exit)",
@@ -252,15 +289,24 @@ func TestPowerShellWrapCommandIsASCII(t *testing.T) {
 // failure itself is covered on a Windows machine.
 func TestPowerShellFreshScriptUTF8(t *testing.T) {
 	// A multi-line command must reach PowerShell as one encoded statement:
-	// `-Command -` executes stdin line by line, so raw command text would be
-	// split into partial statements.
-	script := psFreshScript("if ($true) {\nWrite-Output ml\n}")
-	if strings.Contains(script, "if ($true) {") {
-		t.Fatalf("fresh script embeds raw command text instead of base64:\n%s", script)
+	// the wrapper script is fixed and the command travels as base64 on stdin,
+	// so neither the -EncodedCommand argument nor stdin carries raw text that
+	// a line-oriented reader could split.
+	fresh := psFreshCommand("powershell.exe", "if ($true) {\nWrite-Output ml\n}")
+	wrapper := decodePowerShellEncoded(t, fresh.Args[len(fresh.Args)-1])
+	if strings.Contains(wrapper, "if ($true) {") {
+		t.Fatalf("fresh wrapper embeds the raw command text:\n%s", wrapper)
 	}
-	for i, line := range strings.Split(strings.TrimSuffix(script, "\n"), "\n") {
+	stdinBytes, err := io.ReadAll(fresh.Stdin)
+	if err != nil {
+		t.Fatalf("read fresh stdin: %v", err)
+	}
+	if strings.Contains(string(stdinBytes), "if ($true) {") || strings.Count(string(stdinBytes), "\n") != 1 {
+		t.Fatalf("fresh stdin is not one base64 line: %q", stdinBytes)
+	}
+	for i, line := range strings.Split(strings.TrimSuffix(wrapper, "\n"), "\n") {
 		if strings.TrimSpace(line) == "" {
-			t.Fatalf("fresh script line %d is empty:\n%s", i+1, script)
+			t.Fatalf("fresh wrapper line %d is empty:\n%s", i+1, wrapper)
 		}
 	}
 
@@ -345,6 +391,14 @@ func TestPowerShellPersistentProtocolUTF8(t *testing.T) {
 		{name: "shell survives syntax error", command: "echo recovered", wantOut: "recovered", wantExit: 0},
 		{name: "throw exits one", command: `throw "boom"`, wantExit: 1},
 		{name: "shell survives throw", command: "echo alive", wantOut: "alive", wantExit: 0},
+		// A command that reads stdin must not consume the wrapper's own
+		// following lines (epilogue plus sentinel): the command block runs with
+		// [Console]::In swapped to the null reader, like the POSIX wrapper's
+		// `</dev/null`.
+		{name: "clean command reading stdin still reports sentinel", command: "[Console]::In.ReadToEnd() | Out-Null; Write-Output hi", wantOut: "hi", wantExit: 0},
+		{name: "command reading stdin sees EOF", command: `$x = [Console]::In.ReadToEnd(); Write-Output ("len=" + $x.Length)`, wantOut: "len=0", wantExit: 0},
+		{name: "failing command reading stdin exits one", command: "Write-Error boom; [Console]::In.ReadToEnd() | Out-Null", wantExit: 1},
+		{name: "shell still usable after a stdin read", command: "echo after-stdin", wantOut: "after-stdin", wantExit: 0},
 	}
 	if _, bashErr := exec.LookPath("bash"); bashErr == nil {
 		cases = append(cases,
@@ -507,6 +561,107 @@ func TestPowerShellErrorBufferFullStillFails(t *testing.T) {
 	}
 }
 
+// runFreshCapture runs one fresh-mode command with stdout and stderr kept
+// apart, the way the host's exec path relays them.
+func runFreshCapture(t *testing.T, exe, command string) (stdout, stderr string, exit int) {
+	t.Helper()
+	cmd := psFreshCommand(exe, command)
+	cmd.Env = append(os.Environ(), "TERM=dumb")
+	var outBuf, errBuf bytes.Buffer
+	cmd.Stdout = &outBuf
+	cmd.Stderr = &errBuf
+	err := cmd.Run()
+	return outBuf.String(), errBuf.String(), exitCode(err)
+}
+
+// TestPowerShellFreshFailureStderrIsReadableText pins F4: after the fresh
+// invocation moved to -EncodedCommand, PowerShell serialized the error stream
+// written to a redirected stderr as CLIXML ("#< CLIXML" / "<Objs ..."), which
+// is unreadable for the operator. The fresh invocation must ask for text
+// output, and a failing command's stderr must carry the error message as plain
+// text. pwsh 7 is exercised here; Windows PowerShell 5.1 (powershell.exe) is
+// exercised by TestWindowsFreshPowerShellFailureStderrIsReadableText on the
+// Windows CI job.
+func TestPowerShellFreshFailureStderrIsReadableText(t *testing.T) {
+	cmd := psFreshCommand("powershell.exe", `Write-Error "boom"`)
+	found := false
+	for i := 0; i+1 < len(cmd.Args); i++ {
+		if cmd.Args[i] == "-OutputFormat" && cmd.Args[i+1] == "Text" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("fresh psCommand args %v lack -OutputFormat Text; stderr would come back as CLIXML", cmd.Args)
+	}
+	// -OutputFormat Text is not enough on Windows PowerShell 5.1, where it
+	// covers the success stream only: the wrapper has to route the error
+	// records to stderr as text itself, and must not push them back through
+	// the error stream (that is the stream 5.1 serializes).
+	wrapper := psFreshWrapper
+	if !strings.Contains(wrapper, "2>&1") {
+		t.Fatalf("fresh wrapper does not merge the command's error stream:\n%s", wrapper)
+	}
+	if !strings.Contains(wrapper, "[Console]::Error.WriteLine($_.ToString())") {
+		t.Fatalf("fresh wrapper does not write error records as text to stderr:\n%s", wrapper)
+	}
+	if strings.Contains(wrapper, "Write-Error -ErrorRecord") {
+		t.Fatalf("fresh wrapper still re-emits the caught error through the error stream:\n%s", wrapper)
+	}
+	if !strings.Contains(wrapper, "$ProgressPreference = 'SilentlyContinue'") {
+		t.Fatalf("fresh wrapper does not silence progress records (5.1 serializes them into the same CLIXML envelope):\n%s", wrapper)
+	}
+	if !strings.Contains(wrapper, "} else { $_ }") {
+		t.Fatalf("fresh wrapper does not pass non-error output through to stdout:\n%s", wrapper)
+	}
+
+	pwsh, err := exec.LookPath("pwsh")
+	if err != nil {
+		t.Skip("pwsh not installed; fresh PowerShell stderr is covered on Windows")
+	}
+	cases := []struct {
+		name       string
+		command    string
+		wantText   string
+		wantStdout string
+	}{
+		{name: "write-error", command: `Write-Error "boom-f4"`, wantText: "boom-f4"},
+		{name: "throw", command: `throw "thrown-f4"`, wantText: "thrown-f4"},
+		{name: "parse error", command: "if (", wantText: "if ("},
+		{name: "cmdlet failure", command: "Get-Item /quickrelay-missing-f4", wantText: "quickrelay-missing-f4"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			stdout, stderr, exit := runFreshCapture(t, pwsh, tc.command)
+			if exit != 1 {
+				t.Fatalf("exit = %d, want 1 (stdout %q stderr %q)", exit, stdout, stderr)
+			}
+			if strings.HasPrefix(stderr, "#< CLIXML") || strings.Contains(stderr, "<Objs") {
+				t.Fatalf("stderr is CLIXML-serialized:\n%s", stderr)
+			}
+			if !strings.Contains(stderr, tc.wantText) {
+				t.Fatalf("stderr lacks readable error text %q:\n%s", tc.wantText, stderr)
+			}
+		})
+	}
+
+	// A successful command must not produce a CLIXML envelope either: on
+	// Windows PowerShell 5.1 the progress records of the first module load
+	// reach the redirected stderr inside the same envelope.
+	t.Run("clean command keeps stderr plain", func(t *testing.T) {
+		stdout, stderr, exit := runFreshCapture(t, pwsh, "Write-Output ok-f4")
+		if exit != 0 {
+			t.Fatalf("exit = %d, want 0 (stdout %q stderr %q)", exit, stdout, stderr)
+		}
+		if strings.HasPrefix(stderr, "#< CLIXML") || strings.Contains(stderr, "<Objs") {
+			t.Fatalf("stderr of a clean command is CLIXML-serialized:\n%s", stderr)
+		}
+		if !strings.Contains(stdout, "ok-f4") {
+			t.Fatalf("stdout lacks the command output: %q", stdout)
+		}
+	})
+}
+
 // freshCommandOutput runs a one-shot PowerShell command through psFreshCommand,
 // the same helper the Windows fresh path uses, against a real PowerShell where
 // one is installed.
@@ -520,25 +675,32 @@ func freshCommandOutput(t *testing.T, exe, command string) (string, int) {
 
 // TestPowerShellFreshCommandRunsOverStdin pins the fresh-mode invocation shape:
 // a command may be up to proto.MaxCommandBytes (60 KiB), which cannot travel as
-// a CreateProcess command-line argument (32767 characters), so the script goes
-// to stdin with `-Command -` like the persistent shell. Multi-line and
-// non-ASCII commands must still run, because the command text reaches PowerShell
-// as one ASCII base64 line.
+// a CreateProcess command-line argument (32767 characters), so the command goes
+// to stdin as one ASCII base64 line while the fixed framing script rides
+// -EncodedCommand. Multi-line and non-ASCII commands must still run, and a
+// command that reads stdin must not disturb the exit code (the wrapper already
+// drained stdin to EOF).
 func TestPowerShellFreshCommandRunsOverStdin(t *testing.T) {
 	cmd := psFreshCommand("powershell.exe", "echo hi")
-	if cmd.Args[len(cmd.Args)-1] != "-" {
-		t.Fatalf("fresh psCommand script argument = %q, want - (stdin)", cmd.Args[len(cmd.Args)-1])
+	if len(cmd.Args) < 4 || cmd.Args[len(cmd.Args)-2] != "-EncodedCommand" {
+		t.Fatalf("fresh psCommand args = %v, want a trailing -EncodedCommand pair", cmd.Args)
+	}
+	if got := cmd.Args[len(cmd.Args)-4 : len(cmd.Args)-2]; len(got) != 2 || got[0] != "-OutputFormat" || got[1] != "Text" {
+		t.Fatalf("fresh psCommand args = %v, want -OutputFormat Text before -EncodedCommand", cmd.Args)
+	}
+	if len(cmd.Args[len(cmd.Args)-1]) > 32767 {
+		t.Fatalf("fresh -EncodedCommand argument is %d characters, want under the CreateProcess cap", len(cmd.Args[len(cmd.Args)-1]))
 	}
 	if cmd.Stdin == nil {
-		t.Fatal("fresh psCommand has no stdin; the script would have to ride the command line")
+		t.Fatal("fresh psCommand has no stdin; the command would have to ride the command line")
 	}
 	scriptBytes, err := io.ReadAll(cmd.Stdin)
 	if err != nil {
 		t.Fatalf("read fresh script stdin: %v", err)
 	}
 	encoded := base64.StdEncoding.EncodeToString([]byte("echo hi"))
-	if !strings.Contains(string(scriptBytes), encoded) {
-		t.Fatalf("fresh script does not carry the base64 command:\n%s", scriptBytes)
+	if strings.TrimSpace(string(scriptBytes)) != encoded {
+		t.Fatalf("fresh stdin = %q, want the base64 command %q", scriptBytes, encoded)
 	}
 
 	pwsh, err := exec.LookPath("pwsh")
@@ -559,6 +721,12 @@ func TestPowerShellFreshCommandRunsOverStdin(t *testing.T) {
 		{name: "write-error exits one", command: `Write-Error "boom"`, wantExit: 1},
 		{name: "cmdlet failure then success exits one", command: "Get-Item /definitely-missing-xyz; Write-Output ok", wantOut: "ok", wantExit: 1},
 		{name: "exit N ends the process with N", command: "exit 7", wantExit: 7},
+		// A command reading stdin must not be able to consume the framing: the
+		// wrapper drained stdin before executing it, so the read sees EOF and
+		// the exit code is still computed from the command alone.
+		{name: "clean command reading stdin exits zero", command: "[Console]::In.ReadToEnd() | Out-Null; Write-Output read-ok", wantOut: "read-ok", wantExit: 0},
+		{name: "failing command reading stdin still exits one", command: "Write-Error boom; [Console]::In.ReadToEnd() | Out-Null", wantExit: 1},
+		{name: "command reading stdin sees EOF", command: `$x = [Console]::In.ReadToEnd(); Write-Output ("len=" + $x.Length)`, wantOut: "len=0", wantExit: 0},
 	}
 	if _, bashErr := exec.LookPath("bash"); bashErr == nil {
 		cases = append(cases,

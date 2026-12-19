@@ -1,10 +1,13 @@
 package console
 
 import (
+	"bytes"
 	"encoding/json"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -508,6 +511,38 @@ func TestAuditOpenSettlesRunningRecords(t *testing.T) {
 	}
 }
 
+// TestAuditLoadSkipsOverlongLine pins that one over-long line in the append-only
+// audit file does not fail the whole load: the line is skipped (and logged),
+// the records around it still load, and the stream stays aligned to the next
+// record boundary.
+func TestAuditLoadSkipsOverlongLine(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.jsonl")
+	before := `{"kind":"command-start","session_id":"s1","id":1,"text":"echo before","ts":"2026-12-16T00:00:00Z"}` + "\n"
+	overlong := `{"kind":"command-start","session_id":"s1","id":2,"text":"` + strings.Repeat("x", maxAuditLineBytes) + `"}` + "\n"
+	after := `{"kind":"command-result","session_id":"s1","id":1,"status":"completed","exit":3,"ts":"2026-12-16T00:00:01Z"}` + "\n"
+	if err := os.WriteFile(path, []byte(before+overlong+after), 0o600); err != nil {
+		t.Fatalf("write audit: %v", err)
+	}
+	var logged bytes.Buffer
+	prev := log.Writer()
+	log.SetOutput(&logged)
+	t.Cleanup(func() { log.SetOutput(prev) })
+
+	audit, err := OpenAuditLog(path, nil)
+	if err != nil {
+		t.Fatalf("OpenAuditLog with an over-long line: %v", err)
+	}
+	defer audit.Close()
+
+	cmds := audit.Commands("s1")
+	if len(cmds) != 1 || cmds[0].ID != 1 || cmds[0].Status != "completed" || cmds[0].Exit != 3 {
+		t.Fatalf("commands after load = %+v, want only id 1 completed with exit 3", cmds)
+	}
+	if !strings.Contains(logged.String(), "skipped") {
+		t.Fatalf("over-long line was not logged as skipped: %q", logged.String())
+	}
+}
+
 // TestAuditLoadKeepsDirPathFromEarlyFileResult covers JSONL where a result is
 // loaded before its start (for example an out-of-order merge): the record must
 // still show the direction and path carried by the result line.
@@ -874,5 +909,277 @@ func TestAuditCommandUnknownResultWithReason(t *testing.T) {
 	}
 	if err := audit.RecordCommandResult("s1", resultPayload(t, 1, 0)); err == nil {
 		t.Fatal("completed result after an unknown result was accepted")
+	}
+}
+
+// TestAuditSinkSanitizesHostReason pins the sink-side fallback for the
+// host-reported reason: even a payload that reached the sink without the
+// relay's entry cleanup is stored with format characters dropped and the text
+// bounded to the shared 200-byte budget, in both the JSONL line and the
+// in-memory record the console renders.
+func TestAuditSinkSanitizesHostReason(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.jsonl")
+	audit, err := OpenAuditLog(path, nil)
+	if err != nil {
+		t.Fatalf("OpenAuditLog: %v", err)
+	}
+	defer audit.Close()
+
+	if err := audit.RecordCommandStart("s1", startPayload(t, 1, "echo hi")); err != nil {
+		t.Fatalf("command start: %v", err)
+	}
+	cmdReason := "disk\n\tfail‮" + strings.Repeat("x", 300)
+	cmdResult, err := json.Marshal(map[string]any{"id": 1, "status": "unknown", "reason": cmdReason})
+	if err != nil {
+		t.Fatalf("marshal command result: %v", err)
+	}
+	if err := audit.RecordCommandResult("s1", cmdResult); err != nil {
+		t.Fatalf("command result: %v", err)
+	}
+
+	if err := audit.RecordFileStart("s1", fileStartPayload(t, 2, "push", "/srv/x")); err != nil {
+		t.Fatalf("file start: %v", err)
+	}
+	fileReason := "传输‮失败" + strings.Repeat("y", 300)
+	fileResult, err := json.Marshal(map[string]any{"id": 2, "dir": "push", "path": "/srv/x", "status": "failed", "reason": fileReason})
+	if err != nil {
+		t.Fatalf("marshal file result: %v", err)
+	}
+	if err := audit.RecordFileResult("s1", fileResult); err != nil {
+		t.Fatalf("file result: %v", err)
+	}
+
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read audit: %v", err)
+	}
+	got := map[string]string{}
+	for _, line := range strings.Split(string(raw), "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		var rec map[string]any
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			t.Fatalf("decode line: %v", err)
+		}
+		reason, _ := rec["reason"].(string)
+		switch rec["kind"] {
+		case "command-result":
+			got["command"] = reason
+		case "file-result":
+			got["file"] = reason
+		}
+	}
+	for name, reason := range got {
+		if strings.Contains(reason, "‮") || strings.ContainsAny(reason, "\n\t") {
+			t.Fatalf("%s reason = %q, want format/control characters dropped", name, reason)
+		}
+		if len(reason) > 200 || !strings.HasSuffix(reason, "…（已截断）") {
+			t.Fatalf("%s reason = %q, want the 200-byte truncated text", name, reason)
+		}
+	}
+	if _, ok := got["command"]; !ok {
+		t.Fatal("command-result line missing")
+	}
+	if _, ok := got["file"]; !ok {
+		t.Fatal("file-result line missing")
+	}
+	if cmds := audit.Commands("s1"); len(cmds) != 1 || strings.Contains(cmds[0].Reason, "‮") || len(cmds[0].Reason) > 200 {
+		t.Fatalf("in-memory command reason = %+v, want the sanitized text", cmds)
+	}
+	if files := audit.Files("s1"); len(files) != 1 || strings.Contains(files[0].Reason, "‮") || len(files[0].Reason) > 200 {
+		t.Fatalf("in-memory file reason = %+v, want the sanitized text", files)
+	}
+}
+
+// TestAuditLogUnknownFileResultHasNoBytes covers B11: a host-reported unknown
+// file result (interrupted transfer) must be written without a bytes field,
+// matching RecordFileUnknown (relay-side settlement) and the README wording
+// ("不带 bytes/sha256"). Before the fix RecordFileResult stamped "bytes":0 on
+// any transfer-direction result, unknown included.
+func TestAuditLogUnknownFileResultHasNoBytes(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.jsonl")
+	audit, err := OpenAuditLog(path, nil)
+	if err != nil {
+		t.Fatalf("OpenAuditLog: %v", err)
+	}
+	defer audit.Close()
+
+	if err := audit.RecordFileStart("s1", fileStartPayload(t, 1, "push", "/srv/interrupted.bin")); err != nil {
+		t.Fatalf("file start: %v", err)
+	}
+	raw, err := json.Marshal(map[string]any{
+		"kind": "file", "phase": "result", "id": 1, "dir": "push", "path": "/srv/interrupted.bin",
+		"status": "unknown", "reason": "传输被中断",
+	})
+	if err != nil {
+		t.Fatalf("marshal payload: %v", err)
+	}
+	if err := audit.RecordFileResult("s1", raw); err != nil {
+		t.Fatalf("file result: %v", err)
+	}
+
+	content, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read audit: %v", err)
+	}
+	var line map[string]any
+	for _, l := range strings.Split(string(content), "\n") {
+		if strings.TrimSpace(l) == "" {
+			continue
+		}
+		var rec map[string]any
+		if err := json.Unmarshal([]byte(l), &rec); err != nil {
+			t.Fatalf("decode line: %v", err)
+		}
+		if rec["kind"] == "file-result" {
+			line = rec
+		}
+	}
+	if line == nil {
+		t.Fatal("file-result line missing")
+	}
+	if line["status"] != "unknown" || line["reason"] != "传输被中断" {
+		t.Fatalf("unknown result line = %v, want status unknown and the reason", line)
+	}
+	if _, ok := line["bytes"]; ok {
+		t.Fatalf("unknown result line carries bytes: %v", line["bytes"])
+	}
+	files := audit.Files("s1")
+	if len(files) != 1 || files[0].BytesSet || files[0].BytesLabel() != "-" {
+		t.Fatalf("unknown file record = %+v, want no bytes set and label -", files)
+	}
+}
+
+// TestAuditSlowFlushDoesNotBlockOtherSessions pins the per-session audit
+// ordering: one session's fsync held in flight (a slow disk) must not stop
+// another session's record from being appended, fsynced and applied. The
+// sink's file lock only covers the write itself; each session waits for its
+// own flush.
+func TestAuditSlowFlushDoesNotBlockOtherSessions(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.jsonl")
+	a, err := OpenAuditLog(path, nil)
+	if err != nil {
+		t.Fatalf("OpenAuditLog: %v", err)
+	}
+	t.Cleanup(func() { _ = a.Close() })
+
+	// Only the first flush is held: that is session A's start record.
+	held := make(chan struct{})
+	release := make(chan struct{})
+	var flushes atomic.Int32
+	a.fsyncHook = func() {
+		if flushes.Add(1) != 1 {
+			return
+		}
+		close(held)
+		<-release
+	}
+
+	payloadA := startPayload(t, 1, "echo a")
+	payloadB := startPayload(t, 1, "echo b")
+	doneA := make(chan error, 1)
+	go func() { doneA <- a.RecordCommandStart("sess-a", payloadA) }()
+	select {
+	case <-held:
+	case <-time.After(3 * time.Second):
+		t.Fatal("session A never reached its flush")
+	}
+
+	doneB := make(chan error, 1)
+	go func() { doneB <- a.RecordCommandStart("sess-b", payloadB) }()
+	select {
+	case err := <-doneB:
+		if err != nil {
+			t.Fatalf("session B record: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		close(release)
+		t.Fatal("session B waited for session A's slow flush")
+	}
+
+	close(release)
+	select {
+	case err := <-doneA:
+		if err != nil {
+			t.Fatalf("session A record after release: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("session A's record never completed after the flush was released")
+	}
+
+	// Both records are in the file: session B's line was written and flushed
+	// while session A's flush was still held.
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read audit file: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("audit file holds %d lines, want 2: %q", len(lines), raw)
+	}
+	for i, want := range []string{`"session_id":"sess-a"`, `"session_id":"sess-b"`} {
+		if !strings.Contains(lines[i], want) {
+			t.Fatalf("audit line %d = %q, want it to contain %s", i, lines[i], want)
+		}
+		if !strings.Contains(lines[i], `"kind":"command-start"`) {
+			t.Fatalf("audit line %d = %q, want a command-start record", i, lines[i])
+		}
+	}
+}
+
+// TestAuditSettleRunningDoesNotRewriteDirtyHostname pins F12: the load path
+// sanitises a legacy hostname in memory, but settleRunning rewrites each open
+// session as a close line. If the settlement copies rec.Hostname verbatim,
+// that dirty value lands in audit.jsonl again: the page test stays green
+// because render/sanitize runs again, yet every restart re-dirties the file
+// shipped to log collectors. Assert both the rewritten line and the in-memory
+// session after settlement.
+func TestAuditSettleRunningDoesNotRewriteDirtyHostname(t *testing.T) {
+	const dirty = "PC‮evil"
+	path := filepath.Join(t.TempDir(), "audit.jsonl")
+	legacy := `{"kind":"session","session_id":"s1","hostname":"` + dirty + `","state":"active","event":"registered","ts":"2026-12-15T12:00:00Z"}` + "\n"
+	if err := os.WriteFile(path, []byte(legacy), 0o600); err != nil {
+		t.Fatalf("write audit: %v", err)
+	}
+	audit, err := OpenAuditLog(path, nil)
+	if err != nil {
+		t.Fatalf("OpenAuditLog: %v", err)
+	}
+	defer audit.Close()
+
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read audit: %v", err)
+	}
+	var settled map[string]any
+	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+		var rec map[string]any
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			t.Fatalf("unmarshal line %q: %v", line, err)
+		}
+		if rec["kind"] == "session" && rec["event"] == "closed" && rec["reason"] == "relay-restart" {
+			settled = rec
+		}
+	}
+	if settled == nil {
+		t.Fatalf("no restart settlement line in %s", raw)
+	}
+	if got, _ := settled["hostname"].(string); got != "PCevil" {
+		t.Fatalf("settled hostname = %q, want the sanitised text", got)
+	}
+	// The settlement line must not be a new source of dirty text. The legacy
+	// input line is allowed to keep its original bytes (we do not rewrite
+	// history); every line written by this process must be clean.
+	var appended []byte
+	if idx := strings.Index(string(raw), "\n"); idx >= 0 {
+		appended = raw[idx+1:]
+	}
+	if strings.Contains(string(appended), "‮") {
+		t.Fatalf("restart settlement re-dirtied audit.jsonl: %s", appended)
+	}
+	sessions := audit.Sessions()
+	if len(sessions) != 1 || strings.Contains(sessions[0].Hostname, "‮") {
+		t.Fatalf("session after settlement = %+v, want the hostname sanitised in memory too", sessions)
 	}
 }

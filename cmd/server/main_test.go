@@ -21,6 +21,7 @@ import (
 
 	"github.com/coder/websocket"
 
+	"github.com/MisonL/quickrelay/internal/agent"
 	"github.com/MisonL/quickrelay/internal/console"
 	"github.com/MisonL/quickrelay/internal/proto"
 	"github.com/MisonL/quickrelay/internal/relay"
@@ -61,6 +62,9 @@ func TestValidateExternalURL(t *testing.T) {
 		"https://relay.example.com",
 		"HTTPS://relay.example.com",
 		"http://192.0.2.10:8080",
+		"https://relay.example.com:8443/base?x=1",
+		"https://[::1]:8443/path",
+		"https://relay.example.com/#fragment", // the shared parser allows a fragment
 	}
 	for _, raw := range valid {
 		if err := validateExternalURL(raw); err != nil {
@@ -75,10 +79,62 @@ func TestValidateExternalURL(t *testing.T) {
 		"https:/relay.example.com",
 		"https://",
 		"://relay.example.com",
+		// The shared parser's rules now apply to the base URL too: a value
+		// with userinfo, an out-of-range port, whitespace/control characters,
+		// a non-ASCII host or a bad escape would be concatenated into every
+		// remote link by linkFor.
+		"https://user:pass@relay.example.com",
+		"https://u@relay.example.com",
+		"https://relay.example.com:0",
+		"https://relay.example.com:65536",
+		"https://relay.example.com/a b",
+		"https://relay.example.com/\x01",
+		"https://例え.jp",
+		`https://relay.example.com\bad`,
+		"https://relay.example.com/%zz",
 	}
 	for _, raw := range invalid {
-		if err := validateExternalURL(raw); err == nil {
+		err := validateExternalURL(raw)
+		if err == nil {
 			t.Fatalf("validateExternalURL(%q) accepted an unusable base URL", raw)
+		}
+		if strings.Contains(err.Error(), "user:pass") {
+			t.Fatalf("validateExternalURL(%q) error echoes credentials: %v", raw, err)
+		}
+	}
+}
+
+// TestExternalURLLinkChainIsParsableByAgent is the F2 contract test across the
+// whole remote-link chain: startup validation (validateExternalURL), console
+// rendering (console.LinkFor) and the agent's parser (agent.ParseRemoteLink).
+// A base URL carrying its own fragment used to produce "#frag/#token=...",
+// which the agent rejects because the fragment does not start with "token=".
+func TestExternalURLLinkChainIsParsableByAgent(t *testing.T) {
+	const token = "chain-Token_01"
+	cases := []struct{ base, wantEndpoint string }{
+		{"https://relay.example.com", "wss://relay.example.com/ws/agent"},
+		{"https://relay.example.com/#stale", "wss://relay.example.com/ws/agent"},
+		{"https://relay.example.com/base#stale", "wss://relay.example.com/base/ws/agent"},
+		{"https://relay.example.com:8443/base?x=1", "wss://relay.example.com:8443/base/ws/agent"},
+		{"https://relay.example.com:8443/base?x=1#stale", "wss://relay.example.com:8443/base/ws/agent"},
+		{"http://192.0.2.10:8080/prefix#stale", "ws://192.0.2.10:8080/prefix/ws/agent"},
+		{"https://[::1]:8443/path#stale", "wss://[::1]:8443/path/ws/agent"},
+	}
+	for _, tc := range cases {
+		if err := validateExternalURL(tc.base); err != nil {
+			t.Fatalf("validateExternalURL(%q) = %v", tc.base, err)
+		}
+		// main() stores the configured base URL with trailing slashes trimmed.
+		link := console.LinkFor(strings.TrimRight(tc.base, "/"), token)
+		endpoint, got, err := agent.ParseRemoteLink(link)
+		if err != nil {
+			t.Fatalf("agent.ParseRemoteLink(link(%q) = %q) = %v", tc.base, link, err)
+		}
+		if got != token {
+			t.Fatalf("link(%q) = %q carries token %q, want %q", tc.base, link, got, token)
+		}
+		if endpoint != tc.wantEndpoint {
+			t.Fatalf("link(%q) = %q gives endpoint %q, want %q", tc.base, link, endpoint, tc.wantEndpoint)
 		}
 	}
 }
@@ -1116,9 +1172,17 @@ func TestShutdownAbortsIdleHandshake(t *testing.T) {
 		shutdown(context.Background(), srv, st, wsHandler, nil, "relay-shutdown")
 		close(shutdownDone)
 	}()
+	// The budget here is generous on purpose. What this test checks is that
+	// the idle connection is aborted - the handler count below - not how long
+	// the shutdown's own close handshake takes: the peer never answers the
+	// close frame, so the graceful websocket close can sit on its 5-second
+	// ceiling, and a 2-second budget turned that into an intermittent
+	// failure on a loaded Windows runner. A regression (the idle handshake
+	// not being aborted) still fails this test: the shutdown would return
+	// only after the 5-second drain budget with the handler still running.
 	select {
 	case <-shutdownDone:
-	case <-time.After(2 * time.Second):
+	case <-time.After(15 * time.Second):
 		t.Fatal("shutdown waited for the handshake timeout instead of aborting the idle connection")
 	}
 	if got := wsHandler.ActiveHandlers(); got != 0 {
@@ -1202,5 +1266,118 @@ func TestServerTTLFlagsRejectNonPositive(t *testing.T) {
 		if err := limits.validate(); err != nil {
 			t.Fatalf("flags %v rejected: %v", args, err)
 		}
+	}
+}
+
+// TestPortResolution pins the startup contract for the listen port: a
+// malformed PORT must fail instead of silently falling back to 8080, and the
+// effective port must be inside the TCP range whether it came from the flag
+// default or an explicit --port.
+func TestPortResolution(t *testing.T) {
+	for _, raw := range []string{"abc", "-1", "0", "65536", "80x", " 8080", "1e3"} {
+		if p, err := portFromEnv(func(string) string { return raw }, 8080); err == nil {
+			t.Errorf("PORT=%q resolved to %d, want a startup error", raw, p)
+		}
+	}
+	if p, err := portFromEnv(func(string) string { return "" }, 8080); err != nil || p != 8080 {
+		t.Errorf("unset PORT = %d (%v), want the documented default 8080", p, err)
+	}
+	if p, err := portFromEnv(func(string) string { return "9090" }, 8080); err != nil || p != 9090 {
+		t.Errorf("PORT=9090 = %d (%v), want 9090", p, err)
+	}
+	for _, port := range []int{0, -5, 65536, 70000} {
+		if err := validatePort(port, "--port"); err == nil {
+			t.Errorf("validatePort(%d) = nil, want an error", port)
+		}
+	}
+	for _, port := range []int{1, 8080, 65535} {
+		if err := validatePort(port, "--port"); err != nil {
+			t.Errorf("validatePort(%d) = %v, want nil", port, err)
+		}
+	}
+}
+
+// TestNewServerFlagSetCapturesMalformedPortEnv pins that a bad PORT is
+// reported through the options (so main can fail startup) while the flag
+// default still falls back to 8080, which keeps an explicit --port working
+// even with a stale malformed variable in the environment.
+func TestNewServerFlagSetCapturesMalformedPortEnv(t *testing.T) {
+	t.Setenv("PORT", "not-a-port")
+	_, opts := newServerFlagSet()
+	if opts.portEnvErr == nil {
+		t.Fatal("malformed PORT did not produce a startup error")
+	}
+	if opts.port != 8080 {
+		t.Fatalf("flag default with malformed PORT = %d, want 8080", opts.port)
+	}
+	t.Setenv("PORT", "9099")
+	_, opts = newServerFlagSet()
+	if opts.portEnvErr != nil || opts.port != 9099 {
+		t.Fatalf("PORT=9099 resolved to %d (%v), want 9099 with no error", opts.port, opts.portEnvErr)
+	}
+}
+
+// TestServeReportsListenFailure pins the exit-code path: a port that is
+// already bound makes ListenAndServe fail, and serve must return that error
+// (main turns it into exit code 1) instead of only logging it and stopping
+// with exit 0.
+func TestServeReportsListenFailure(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("occupy port: %v", err)
+	}
+	defer ln.Close()
+	var logs bytes.Buffer
+	server := newHTTPServer(ln.Addr().String(), http.NotFoundHandler())
+	err = serve(context.Background(), server, log.New(&logs, "", 0))
+	if err == nil {
+		t.Fatal("serve returned nil for a port that is already bound")
+	}
+	if !strings.Contains(logs.String(), "http server error") {
+		t.Fatalf("logs = %q, want the failure to stay visible in the log", logs.String())
+	}
+}
+
+// TestServeReturnsNilOnCleanShutdown pins the other half: a normal stop
+// (context canceled, then Shutdown) must not be reported as a failure.
+func TestServeReturnsNilOnCleanShutdown(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("pick free port: %v", err)
+	}
+	addr := ln.Addr().String()
+	if err := ln.Close(); err != nil {
+		t.Fatalf("release port: %v", err)
+	}
+	var logs bytes.Buffer
+	server := newHTTPServer(addr, http.NotFoundHandler())
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- serve(ctx, server, log.New(&logs, "", 0)) }()
+	// Readiness only: wait until the listener accepts a connection, then
+	// cancel; the verdict (nil vs error) is read from the channel, not timed.
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		conn, derr := net.DialTimeout("tcp", addr, 200*time.Millisecond)
+		if derr == nil {
+			_ = conn.Close()
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("server never started listening")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	cancel()
+	if err := server.Shutdown(context.Background()); err != nil {
+		t.Fatalf("shutdown: %v", err)
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("serve = %v, want nil on a clean stop", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("serve did not return after the context was canceled")
 	}
 }

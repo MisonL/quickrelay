@@ -1756,3 +1756,88 @@ func TestConsolePlatformLabelSanitisesUntrustedFields(t *testing.T) {
 		t.Fatalf("pending list lost the platform label: %s", redactedPage(page))
 	}
 }
+
+// TestAuditPageSanitizesLegacyDirtyHostname pins the render/load fallback for
+// the dirty-value window: an audit.jsonl written before the ingress cleanup
+// carried a hostname with a bidi override must not put that character on the
+// audit page.
+func TestAuditPageSanitizesLegacyDirtyHostname(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.jsonl")
+	legacy := `{"kind":"session","session_id":"s1","hostname":"PC‮evil","state":"closed","event":"registered","ts":"2026-12-15T12:00:00Z"}` + "\n"
+	if err := os.WriteFile(path, []byte(legacy), 0o600); err != nil {
+		t.Fatalf("write audit: %v", err)
+	}
+	clock := newFakeClock()
+	st := relay.NewStore(relay.Config{
+		SessionTTL:      time.Hour,
+		TokenTTL:        time.Hour,
+		ExternalURL:     consoleExternalURL,
+		RegisterBurst:   100,
+		JanitorInterval: time.Hour,
+		Now:             clock.Now,
+	})
+	defer st.Stop()
+	audit, err := OpenAuditLog(path, st)
+	if err != nil {
+		t.Fatalf("OpenAuditLog: %v", err)
+	}
+	defer audit.Close()
+	if records := audit.Sessions(); len(records) != 1 || strings.Contains(records[0].Hostname, "‮") {
+		t.Fatalf("loaded sessions = %+v, want the dirty hostname cleaned", records)
+	}
+	m := NewMux(st, audit, AuthConfig{Password: testConsolePassword, Now: clock.Now})
+	srv := httptest.NewTLSServer(m)
+	t.Cleanup(srv.Close)
+	rig := &consoleRig{srv: srv, store: st, clock: clock}
+	client := rig.client(t)
+	login(t, rig, client)
+	resp, err := client.Get(rig.srv.URL + "/console/audit")
+	if err != nil {
+		t.Fatalf("GET audit: %v", err)
+	}
+	page := body(t, resp)
+	if strings.Contains(page, "‮") {
+		t.Fatal("audit page carries U+202E from the legacy audit.jsonl")
+	}
+	if !strings.Contains(page, "PCevil") {
+		t.Fatal("audit page does not render the cleaned hostname")
+	}
+}
+
+// TestLinkForKeepsBasePathAndOverridesFragment pins the remote-link contract
+// (F2): the token fragment must replace whatever fragment the configured base
+// URL carries, because the agent requires the fragment to start with
+// "token=". Concatenating "#token=" after a base that already has a fragment
+// produced a link whose fragment was the base's, so the agent refused it.
+func TestLinkForKeepsBasePathAndOverridesFragment(t *testing.T) {
+	const token = "T0ken-Value_1"
+	cases := []struct {
+		external string
+		want     string
+	}{
+		{"https://relay.example.test", "https://relay.example.test/#token=" + token},
+		{"https://relay.example.test/#section", "https://relay.example.test/#token=" + token},
+		{"https://relay.example.test/relay#x", "https://relay.example.test/relay/#token=" + token},
+		{"https://relay.example.test/relay/", "https://relay.example.test/relay/#token=" + token},
+		{"https://relay.example.test:8443/base?x=1", "https://relay.example.test:8443/base/?x=1#token=" + token},
+		{"https://[::1]:8443/path", "https://[::1]:8443/path/#token=" + token},
+		{"https://relay.example.test/#a%20b", "https://relay.example.test/#token=" + token},
+		{"http://192.0.2.10:8080", "http://192.0.2.10:8080/#token=" + token},
+	}
+	for _, tc := range cases {
+		got := LinkFor(tc.external, token)
+		if got != tc.want {
+			t.Errorf("LinkFor(%q) = %q, want %q", tc.external, got, tc.want)
+		}
+		u, err := url.Parse(got)
+		if err != nil {
+			t.Fatalf("link for %q does not parse: %v", tc.external, err)
+		}
+		if u.Fragment != "token="+token {
+			t.Errorf("LinkFor(%q) fragment = %q, want %q", tc.external, u.Fragment, "token="+token)
+		}
+		if strings.Contains(got, "section") || strings.Contains(got, "%20") {
+			t.Errorf("LinkFor(%q) = %q still carries the base fragment", tc.external, got)
+		}
+	}
+}

@@ -36,6 +36,11 @@ type AuditWriter interface {
 // HandlerConfig tunes handshake timeouts, audit delivery and auth failure
 // limits. Zero values select the documented defaults.
 type HandlerConfig struct {
+	// Audit is the durable audit sink. Production always injects one
+	// (cmd/server wires the console AuditLog); a handler without one refuses
+	// every audit frame (cmd-error audit-unavailable) instead of
+	// acknowledging a record that was never persisted, so an unaudited
+	// command or file operation cannot run.
 	Audit             AuditSink
 	Now               func() time.Time
 	HandshakeTimeout  time.Duration
@@ -114,6 +119,7 @@ func newHandler(st *Store, cfg HandlerConfig) (*Handler, *http.ServeMux) {
 	h := &Handler{
 		st:             st,
 		cfg:            cfg,
+		auditGates:     make(map[string]*auditGate),
 		peers:          make(map[string]*sessionPeers),
 		pending:        make(map[string]map[pendingKey]struct{}),
 		failures:       make(map[string][]time.Time),
@@ -140,14 +146,18 @@ type Handler struct {
 	cfg HandlerConfig
 
 	mu sync.Mutex
-	// auditMu serializes durable audit writes and pending tracking against
-	// finishSession taking its snapshot, so a start record that is being
-	// persisted when the session closes cannot be missed by the unknown
-	// sweep. Network acks are sent outside it.
-	auditMu  sync.Mutex
-	peers    map[string]*sessionPeers
-	pending  map[string]map[pendingKey]struct{}
-	failures map[string][]time.Time
+	// auditGates holds one lock per session, guarded by mu and reference
+	// counted by its waiters. Each session's durable audit writes and pending
+	// tracking run under its own gate against finishSession taking that
+	// session's snapshot, so a start record that is being persisted when the
+	// session closes cannot be missed by the unknown sweep. The gate is
+	// per session on purpose: a durable write costs an fsync, so a global
+	// lock would let one slow disk stall every other session's audit path.
+	// Network acks are sent outside it.
+	auditGates map[string]*auditGate
+	peers      map[string]*sessionPeers
+	pending    map[string]map[pendingKey]struct{}
+	failures   map[string][]time.Time
 	// handshakes holds one in-flight budget per handshakeKind, indexed by the
 	// kind constant. Host and agent count into separate budgets so a flood of
 	// half-open upgrades on one endpoint never refuses the other.
@@ -358,6 +368,113 @@ func SanitizeDisplayText(name string) string {
 		b.WriteRune(r)
 	}
 	return b.String()
+}
+
+// Audit failure reasons travel from the host into the audit file and the
+// console page. The host folds and truncates them before sending
+// (internal/host/audit_reason.go), but the relay cannot take a well-behaved
+// host for granted: a modified or buggy host could send a reason carrying
+// bidi overrides or filling the record. The relay applies the same bound at
+// the frame boundary, before the record reaches the audit sink, and the
+// console applies it again when writing a record, so neither side depends on
+// the other having done it.
+const (
+	maxAuditReasonBytes      = 200
+	auditReasonTruncatedMark = "…（已截断）"
+)
+
+// SanitizeAuditReason folds a host-reported failure reason into one safe
+// line and caps it at maxAuditReasonBytes with the same rule the host applies
+// before sending (internal/host/audit_reason.go): runs of whitespace, control
+// characters and Unicode format (Cf) characters such as bidi overrides fold
+// into one ASCII space, both ends are trimmed, and an over-long text is cut
+// on a rune boundary with the truncation marker inside the budget. A clean
+// host-sent reason is unchanged, so applying the rule at the relay and again
+// in the console is idempotent.
+func SanitizeAuditReason(reason string) string {
+	return truncateAuditReason(foldAuditReason(reason))
+}
+
+// foldAuditReason keeps the host's foldAuditReason basis: every run of
+// spaces and control or format characters becomes one space, and leading or
+// trailing runs are dropped. Text holding nothing else folds to an empty
+// string.
+func foldAuditReason(text string) string {
+	var b strings.Builder
+	b.Grow(len(text))
+	space := false
+	for _, r := range text {
+		if unicode.IsSpace(r) || unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
+			space = true
+			continue
+		}
+		if space && b.Len() > 0 {
+			b.WriteByte(' ')
+		}
+		space = false
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
+// truncateAuditReason mirrors the host's budget: the marker and the space in
+// front of it count against maxAuditReasonBytes, and a multi-byte rune is
+// never split.
+func truncateAuditReason(text string) string {
+	if len(text) <= maxAuditReasonBytes {
+		return text
+	}
+	budget := maxAuditReasonBytes - len(auditReasonTruncatedMark) - 1
+	if budget < 0 {
+		budget = 0
+	}
+	cut := strings.TrimRight(truncateAuditRunes(text, budget), " ")
+	if cut == "" {
+		return auditReasonTruncatedMark
+	}
+	return cut + " " + auditReasonTruncatedMark
+}
+
+// truncateAuditRunes cuts s to at most max bytes without splitting a UTF-8
+// rune.
+func truncateAuditRunes(s string, max int) string {
+	if len(s) <= max {
+		return s
+	}
+	cut := 0
+	for i := range s {
+		if i > max {
+			break
+		}
+		cut = i
+	}
+	return s[:cut]
+}
+
+// sanitizeAuditFrameReason rewrites the reason field of one raw audit frame
+// when it differs from its sanitized form. The whole frame is kept: only the
+// reason value is replaced, so fields the relay does not model still reach
+// the audit sink unchanged. The frame is forwarded as-is when the reason is
+// already clean (the common case for a compliant host).
+func sanitizeAuditFrameReason(raw json.RawMessage, reason string) json.RawMessage {
+	clean := SanitizeAuditReason(reason)
+	if clean == reason {
+		return raw
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return raw
+	}
+	encoded, err := json.Marshal(clean)
+	if err != nil {
+		return raw
+	}
+	fields["reason"] = encoded
+	out, err := json.Marshal(fields)
+	if err != nil {
+		return raw
+	}
+	return out
 }
 
 func hostHelloProblem(h hostHello) string {
@@ -698,6 +815,10 @@ func (h *Handler) handleAuditFrame(sessionID string, p *peer, ctx context.Contex
 	if kind != auditKindCommand && kind != auditKindFile {
 		return
 	}
+	// The reason field is host-controlled text that lands in the audit file
+	// and on the console page; bound and fold it here, before the record is
+	// routed to the sink.
+	raw = sanitizeAuditFrameReason(raw, rec.Reason)
 	switch rec.Phase {
 	case "start":
 		closed, err := h.beginAuditRecord(sessionID, kind, rec.ID, raw)
@@ -707,7 +828,7 @@ func (h *Handler) handleAuditFrame(sessionID string, p *peer, ctx context.Contex
 				// The per-session pending cap refused this start only; name the
 				// record so the host refuses this operation without treating it
 				// as an audit outage (which would hard-pause the whole session).
-				h.refuseAuditStart(p, ctx, kind, rec.ID, "too-many-pending")
+				h.refuseAuditRecord(p, ctx, kind, rec.ID, "too-many-pending")
 			} else {
 				h.refuseAudit(p, ctx)
 			}
@@ -725,8 +846,13 @@ func (h *Handler) handleAuditFrame(sessionID string, p *peer, ctx context.Contex
 				// A modified host must not be able to write an outcome with no
 				// command text or transfer path: the result is dropped and
 				// named in the relay log instead of reaching the audit file.
+				// The refusal names the record so the host settles this one
+				// wait instead of treating it as an audit outage: during a
+				// session's teardown window the close sweep has already
+				// recorded the record as unknown, and the host is only
+				// finishing up.
 				h.logger.Printf("relay: rejected audit result without a start for session %s kind %s id %d", Fingerprint(sessionID), kind, rec.ID)
-				h.refuseAuditReason(p, ctx, "result-without-start")
+				h.refuseAuditRecord(p, ctx, kind, rec.ID, "result-without-start")
 				return
 			}
 			h.logger.Printf("relay: audit result failed for session %s kind %s: %v", Fingerprint(sessionID), kind, err)
@@ -746,12 +872,57 @@ const (
 	auditResult
 )
 
+// errNoAuditSink reports an audit frame that reached a handler without an
+// audit sink. The record is refused (the host pauses on the cmd-error)
+// instead of being acknowledged as if it had been persisted.
+var errNoAuditSink = errors.New("relay: no audit sink configured")
+
+// auditGate is one session's audit serialization lock. waiters counts the
+// goroutines holding or queueing on mu, all guarded by Handler.mu, so the
+// handler can drop the map entry once the session has no audit work left.
+type auditGate struct {
+	mu      sync.Mutex
+	waiters int
+}
+
+// lockAudit takes the gate that serializes one session's durable audit writes
+// and pending tracking. Only goroutines of that session wait on it: another
+// session's sink call (an fsync on a slow disk in production) cannot hold it
+// up. Handler.mu is released before blocking and is never held while waiting
+// on a gate. The caller must pair it with unlockAudit.
+func (h *Handler) lockAudit(sessionID string) *auditGate {
+	h.mu.Lock()
+	g := h.auditGates[sessionID]
+	if g == nil {
+		g = &auditGate{}
+		h.auditGates[sessionID] = g
+	}
+	g.waiters++
+	h.mu.Unlock()
+	g.mu.Lock()
+	return g
+}
+
+// unlockAudit releases a gate taken by lockAudit and removes the map entry
+// once no goroutine holds or waits for it, so finished sessions do not
+// accumulate locks. Removing the entry only at zero waiters is what keeps the
+// gate identity stable while any record of that session is in flight.
+func (h *Handler) unlockAudit(sessionID string, g *auditGate) {
+	g.mu.Unlock()
+	h.mu.Lock()
+	g.waiters--
+	if g.waiters == 0 && h.auditGates[sessionID] == g {
+		delete(h.auditGates, sessionID)
+	}
+	h.mu.Unlock()
+}
+
 // persistAudit writes one record through the configured sink. It has no
-// internal locking; callers hold auditMu when ordering against finishSession
-// matters.
+// internal locking; callers hold the session's audit gate when ordering
+// against finishSession matters.
 func (h *Handler) persistAudit(phase auditPhase, kind, sessionID string, raw json.RawMessage) error {
 	if h.cfg.Audit == nil {
-		return nil
+		return errNoAuditSink
 	}
 	switch {
 	case kind == auditKindFile && phase == auditStart:
@@ -784,10 +955,30 @@ const (
 var errTooManyPendingRecords = errors.New("在途审计记录过多")
 
 // beginAuditRecord persists a start record and tracks the pending id as one
-// step under auditMu. If the session ended before the record became durable,
-// the start is immediately followed by an unknown result and no ack is sent.
+// step under the session's audit gate. If the session ended before the record
+// became durable, the start is immediately followed by an unknown result and no
+// ack is sent.
 func (h *Handler) beginAuditRecord(sessionID, kind string, id uint64, raw json.RawMessage) (closed bool, err error) {
-	h.auditMu.Lock()
+	closed, err = h.recordStartLocked(sessionID, kind, id, raw)
+	if err != nil {
+		return false, err
+	}
+	if closed {
+		// Settle outside the gate: this write is a sink call too, and the
+		// session is already closed, so nothing later depends on its order.
+		h.recordUnknown(kind, sessionID, id)
+		return true, nil
+	}
+	return false, nil
+}
+
+// recordStartLocked is beginAuditRecord's durable step: the pending cap check,
+// the start persistence and the pending entry run under the session's gate so
+// finishSession's snapshot either sees the pending id or sees the session
+// already closed.
+func (h *Handler) recordStartLocked(sessionID, kind string, id uint64, raw json.RawMessage) (closed bool, err error) {
+	g := h.lockAudit(sessionID)
+	defer h.unlockAudit(sessionID, g)
 	h.mu.Lock()
 	pending := 0
 	for key := range h.pending[sessionID] {
@@ -801,20 +992,14 @@ func (h *Handler) beginAuditRecord(sessionID, kind string, id uint64, raw json.R
 		limit = maxPendingFilesPerSession
 	}
 	if pending >= limit {
-		h.auditMu.Unlock()
 		return false, errTooManyPendingRecords
 	}
 	if err := h.persistAudit(auditStart, kind, sessionID, raw); err != nil {
-		h.auditMu.Unlock()
 		return false, err
 	}
 	closed = h.sessionClosed(sessionID)
 	if !closed {
 		h.trackPending(sessionID, kind, id, true)
-	}
-	h.auditMu.Unlock()
-	if closed {
-		h.recordUnknown(kind, sessionID, id)
 	}
 	return closed, nil
 }
@@ -825,13 +1010,13 @@ func (h *Handler) beginAuditRecord(sessionID, kind string, id uint64, raw json.R
 var errResultWithoutStart = errors.New("relay: audit result without a start")
 
 // finishAuditRecord persists a result and clears the pending id under the
-// same lock. The id must have an open start: a result without one is refused
-// so the audit trail never holds an outcome without its command or transfer.
-// A failed write keeps the pending entry so the close sweep still records it
-// as unknown.
+// session's audit gate. The id must have an open start: a result without one is
+// refused so the audit trail never holds an outcome without its command or
+// transfer. A failed write keeps the pending entry so the close sweep still
+// records it as unknown.
 func (h *Handler) finishAuditRecord(sessionID, kind string, id uint64, raw json.RawMessage) error {
-	h.auditMu.Lock()
-	defer h.auditMu.Unlock()
+	g := h.lockAudit(sessionID)
+	defer h.unlockAudit(sessionID, g)
 	h.mu.Lock()
 	_, started := h.pending[sessionID][pendingKey{kind, id}]
 	h.mu.Unlock()
@@ -903,10 +1088,11 @@ func (h *Handler) refuseAuditReason(p *peer, ctx context.Context, reason string)
 	_ = writePeer(ctx, p, proto.Frame{Type: proto.FrameCmdError, JSON: raw})
 }
 
-// refuseAuditStart refuses one start record that hit the per-session pending
-// cap, naming the (kind, id) so the host can fail just that operation instead
-// of pausing the session.
-func (h *Handler) refuseAuditStart(p *peer, ctx context.Context, kind string, id uint64, reason string) {
+// refuseAuditRecord refuses one audit record, naming its (kind, id) so the
+// host can settle just that operation instead of pausing the session: a start
+// refused by the per-session pending cap, or a result whose start is no
+// longer pending (the close sweep already settled it as unknown).
+func (h *Handler) refuseAuditRecord(p *peer, ctx context.Context, kind string, id uint64, reason string) {
 	raw, _ := json.Marshal(struct {
 		Reason string `json:"reason"`
 		Kind   string `json:"kind"`
@@ -916,16 +1102,17 @@ func (h *Handler) refuseAuditStart(p *peer, ctx context.Context, kind string, id
 }
 
 // finishSession records interrupted commands and file transfers as unknown
-// and drops pending bookkeeping. The snapshot is taken under auditMu so a
-// record that was durable before the close is always included. Safe to call
-// more than once.
+// and drops pending bookkeeping. The snapshot is taken under the session's
+// audit gate so a record of that session that was durable before the close is
+// always included, while other sessions keep writing their own records. Safe to
+// call more than once.
 func (h *Handler) finishSession(sessionID string) {
-	h.auditMu.Lock()
+	g := h.lockAudit(sessionID)
 	h.mu.Lock()
 	keys := h.pending[sessionID]
 	delete(h.pending, sessionID)
 	h.mu.Unlock()
-	h.auditMu.Unlock()
+	h.unlockAudit(sessionID, g)
 	for key := range keys {
 		h.recordUnknown(key.kind, sessionID, key.id)
 	}

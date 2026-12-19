@@ -79,7 +79,7 @@ func decodeControlFrame(data []byte) (Frame, error) {
 	if wf.Type == FrameData {
 		return Frame{}, fmt.Errorf("proto: binary payload must not use the %q control type", FrameData)
 	}
-	return Frame{Type: wf.Type, Seq: wf.Seq, JSON: wf.Data}, nil
+	return Frame{Type: wf.Type, JSON: wf.Data}, nil
 }
 
 // WriteFrame sends one Frame as a WebSocket message.
@@ -98,7 +98,7 @@ func (c *wsFrameConn) WriteFrame(ctx context.Context, f Frame) error {
 	if f.Type == "" || f.Type == FrameData {
 		return fmt.Errorf("proto: control frame requires a non-empty type")
 	}
-	data, err := json.Marshal(wireFrame{Type: f.Type, Seq: f.Seq, Data: f.JSON})
+	data, err := json.Marshal(wireFrame{Type: f.Type, Data: f.JSON})
 	if err != nil {
 		return fmt.Errorf("proto: marshal control frame: %w", err)
 	}

@@ -347,6 +347,7 @@
     - R1 评审修复只清洗了 hello 的 hostname（F5）：同一 hello 的 `os`/`arch`（及 `version`）仍原样进 `Store.Register`，而控制台「系统」列的 `platformLabel` 在未知组合时回退 `goos+"/"+goarch` 原样输出，`hostHelloProblem` 只查字段长度——恶意 host 可把控制字符与 bidi 覆盖符塞进 os/arch/version，在待批准列表里视觉伪装。
     - 现在 F5 的清洗函数改名导出为 `relay.SanitizeDisplayText`，hello 的 hostname/os/arch/version 四个展示字段在入库前统一走它；控制台的 `platformLabel` 在匹配与回退之前对 os/arch 再调一次同函数（幂等），使旧版本入库的脏值也进不了页面。
     - 测试：relay 侧 hello 带 U+202E/控制字符的 os/arch/version → 入库值为清洗后文本；console 侧直接以脏 os/arch 入库并渲染待批准列表 → 页面不含 U+202E，标签按清洗后的值显示（去掉任一层清洗，对应用例变红）。
+    - 2026-12-19 P3 批（A2）：清洗下沉——`Store.Register` 对四个展示字段再清洗一次（幂等，绕过 hello 入口直接调 store 也得到干净值）；console `AuditLog.apply`（载入）与 `Sessions()`（渲染）对 `Hostname` 再清洗一次，升级前写入 audit.jsonl 的脏 hostname 不再进审计页。测试：`TestRegisterSanitizesDisplayFields`、`TestAuditPageSanitizesLegacyDirtyHostname`（去掉任一层清洗对应用例变红）。
 
 20. **被中断的传输当场补记 unknown 结果**（2026-12-19，路线 3 复评 N2；与第 13 条对命令侧的同类修复）：
     - 此前 `fileTransfer.finish()` 的 interrupted 分支只调 `AbandonFile` 释放 host 侧槽位、不发 file result，relay 的在途记录要留到会话关闭才由清扫补 unknown；同一会话内累计 64 次中断传输后，relay 的每会话 file 在途上限会拒绝后续所有 file 类 start，进而触发 host 的暂停路径。
@@ -364,5 +365,102 @@
     - 现在新增 `internal/serverurl` 包：基于 `net/url.Parse` 并补齐它自身宽松处——空白与 C0 控制字符（含非 ASCII 空白）拒绝、反斜杠拒绝、scheme 白名单、`Hostname()` 非空、userinfo 拒绝、悬空冒号端口拒绝、端口须 1–65535、查询串只校验 `%` 转义是否合法（2026-12-19 第四轮复评修正：不用 `url.ParseQuery` 做表单语义解析——它自 Go 1.17 起拒绝未编码分号，会误拒合法地址如 `https://relay.example.test/base?x=a;b`；改用 `url.QueryUnescape` 只验转义，分号、裸 `&` 原样放行，原始 `RawQuery` 不改写）；错误信息不回显含 userinfo 的原串。host 的 `wsEndpoint` 改走 `serverurl.Parse`（允许 http/https/ws/wss，把 http→ws、https→wss 的映射留在 host），因此 host 现在也会在拨号前拒绝 userinfo、越界端口、路径空白等「能解析但拨不通」的地址；发布门禁在元数据步骤改调 `go run ./cmd/checkurl "$url"`（`serverurl.Parse`，只允许 http/https），不再用 python 手写规则；校验失败时不再把原始 `QUICKRELAY_SERVER_URL` 值回显进日志（避免 userinfo 凭据进 CI 日志）。
     - trim 后的原值输出给 Build 步骤不变：带端口+路径+查询串（`https://relay.example.com:8443/base?x=1`）、IPv6 字面量、大写 scheme 照常通过。
     - 测试：`release_workflow_test.go` 在 TestReleaseWorkflowRequiresServerURL 追加 5 类反例（反斜杠 authority、路径 `%zz`、路径控制字符、前缀控制字符、查询 `%zz`，修复前全部 exit 0 实红）、合法例补大写 scheme、并断言元数据块确实调用 `go run ./cmd/checkurl`（helper 改为从仓库根运行以匹配 GitHub 的 cwd）；`internal/serverurl` 与 `internal/host/serverurl_test.go` 覆盖全部拒绝/接受面与 host `wsEndpoint` 的接入（第四轮复评补分号查询串正例 `?x=a;b`、`?a=1;b=2&c=3`、截断转义 `%2` 负例，`release_workflow_test.go` 合法例补 `https://relay.example.com/base?x=a;b`；修复前三层实测均红）（其中拨号侧实测：旧 host 放行 userinfo、端口 65536、路径空白并会拼出 `wss://user:pass@…`，现在与门禁同样拒绝；控制字符、反斜杠、`%zz` 旧 host 本就被 `net/url.Parse` 拒绝，现在错误信息不含原串）。
+
+23. **同一路径的写句柄改为立即拒绝，不在 SFTP 请求处理函数里等锁**（2026-12-19，PR #33 首轮 delta 复评 F1；此前该闸门只在 README「已知限制」有口径，本条补备案并改写其语义）：
+    - host 的写路径闸门 `writePaths` 原先在 `transferHandler.begin` 里同步等待令牌。pkg/sftp 每条连接只有一个顺序命令 worker（OPEN/CLOSE/REMOVE/STAT 共用一个队列，READ/WRITE 另走 worker），所以同一子系统里第二个冲突 OPEN 会把该连接的 CLOSE 一起堵死：令牌只能由 CLOSE 释放，而释放令牌的 CLOSE 又排在被堵的 worker 后面，形成没有出口的循环（客户端此时连已经打开的句柄都关不掉）。跨子系统等待同样不安全：两条连接各持一个路径、各等对方的路径时会互相锁死（AB-BA）。
+    - 现在闸门改成 try-lock：同一本地路径同一时刻仍只有一个写句柄（进程级互斥不变），冲突的写打开**立即**返回「同一路径正在被写入，请稍后重试」（`errPathGateBusy`），发生在申请审计槽位与打开文件之前，因此不写 start 记录、不截断目标文件；前一个句柄关闭后该路径重新可用。release 由 `sync.Once` 保护，重复释放不会误放开后来者的槽位（取代原先的双释放 panic）。
+    - 取舍：跨子系统也选立即 busy，不选「可取消的等待」。等待需要 ctx 全程可控，而 `begin` 里在等待前后还要走审计握手（可长达 10s），任何在请求处理函数里的阻塞都会把该连接的命令队列停住；busy 让运维端自己重试，代价是同路径并发推送从排队变成报错，已在 README「已知限制」写明。
+    - 测试：`TestSFTPConflictWriteOpenIsBusyNotDeadlock` 用真实 `sftp.NewRequestServer` + `sftp.NewClientPipe`（net.Pipe）跑 OPEN A → 同路径 OPEN（必须立刻 busy、无新增审计帧）→ CLOSE A 成功 → 同路径再次 OPEN 可写、通道仍可用；修复前该用例在 5s 处实测红（第二个 OPEN 不返回）。`TestConcurrentPushSamePathIsRefusedBusy` 覆盖同一子系统与另一子系统两个 handler 的冲突口径与「不截断、不写 start」；`internal/host/pathgate_test.go` 改为断言 busy/幂等释放/同时最多一个持有者。
+
+24. **`--external-url` 带 fragment 时远程链接仍然可用（链接改用 net/url 构造）**（2026-12-19，PR #33 首轮 delta 复评 F2）：
+    - 控制台原先用字符串拼接生成远程链接：`strings.TrimRight(external, "/") + "/#token=" + token`。`validateExternalURL` 允许基地址带 fragment（共享解析器 `internal/serverurl` 不禁），于是从文档页复制来的 `https://relay/#section` 会拼成 `https://relay/#section/#token=…`——整串只有第一个 fragment 有效，agent 的 `ParseRemoteLink` 要求 fragment 以 `token=` 开头，结果运维拿到的是一个必定报「无效远程链接」的链接。带查询串时同理会把 `/` 塞进 query 尾部。
+    - 现在 `console.LinkFor` 用 `net/url` 构造：保留基地址的 scheme/host/端口/路径前缀/查询串（路径按转义原样保留并规范成恰好一个结尾 `/`），**覆盖**基地址的 fragment 为 `token=…`（同时清 `RawFragment`）。链接形状对没有 fragment 的基地址不变（仍是 `…/#token=…`），只修掉带 fragment 的情况。
+    - agent 与 console 的两侧函数改为可导出调用（`agent.ParseRemoteLink`、`console.LinkFor`），以便一条契约测试跑完整链；解析规则本身不变。
+    - 测试：`cmd/server` 的 `TestExternalURLLinkChainIsParsableByAgent` 串起 `validateExternalURL → LinkFor → ParseRemoteLink`，覆盖带 fragment 的基地址、路径前缀、端口+查询串、IPv6，断言最终链接解析出的 token 与 `/ws/agent` 端点正确（修复前该用例实测红：`agent: invalid remote link`）；`internal/console` 的 `TestLinkForKeepsBasePathAndOverridesFragment` 钉住链接字符串形状。
+
+25. **REPL 的 stdin 读取在 stop 之后不再发起新的阻塞 Read**（2026-12-19，PR #33 首轮 delta 复评 F3；补强 F3 类修复）：
+    - `stdinReader.scan` 原先是 `for scanner.Scan() { select { lines <- / <-stop } }`：退出前已经 pending 的那次 Read 返回一行且被交给缓冲 channel 之后，循环会再调一次 `scanner.Scan()`，发起一次没有任何人会再释放的阻塞 Read，goroutine 与 stdin 句柄就那样挂到进程结束（stopReading 的语义是「到下一个交接点放弃」，没有覆盖到下一次读取）。
+    - 现在每次 `Scan` 之前先检查 stop（非阻塞 select），已停止就直接返回；pending 读返回的行仍会尝试交给 `lines`（有缓冲就交付），之后立即收尾。文档注释同步改为「下一次读取前后都会检查 stop」。
+    - 测试：`TestStdinReaderDoesNotReadAgainAfterStop` 用计数 reader——第一次 Read 阻塞，释放后返回一整行，之后的 Read 计数并继续阻塞；断言 goroutine 结束时 Read 调用次数恰为 1（修复前实测红：reads = 2，goroutine 5s 不结束）。
+
+26. **fresh 一次性 PowerShell 的 stderr 保持人类可读文本（-OutputFormat Text）**（2026-12-19，PR #33 首轮 delta 复评 F4）：
+    - fresh 模式改用 `-EncodedCommand` 传框架脚本后，失败命令的 stderr 变成 CLIXML：PowerShell 把错误记录以 `#< CLIXML` / `<Objs ...>` 的形式序列化进 stderr 流，运维端看到的是一段 XML 包裹的错误，而不是错误文本。`-Command -`（stdin 脚本）与 `-Command <文本>` 不会这样，只有 `-EncodedCommand` 会。
+    - 现在 `psFreshCommand` 显式加 `-OutputFormat Text`，同样的错误记录以纯文本到达 stderr。退出码口径不变：`$?`、`$LASTEXITCODE`、`$Error` 计数与 `-EncodedCommand` 时相同（已实测 `exit 7` 仍为 7、`Write-Error`/throw/语法错误仍为 1、成功仍为 0）。
+    - 兜底已实际启用：Windows PowerShell 5.1 上 `-OutputFormat` 只覆盖成功流，错误流照样被序列化成 CLIXML，所以包装脚本自己把错误写成文本（见第 38 条）。
+    - 测试：跨平台 `TestPowerShellFreshFailureStderrIsReadableText`（pwsh 7：断言 stderr 不以 `#< CLIXML` 开头、不含 `<Objs`、含可读错误文本，并断言 fresh 调用参数里带 `-OutputFormat Text`；修复前实测红）；Windows CI 的 `TestWindowsFreshPowerShellFailureStderrIsReadableText` 用真实 powershell.exe 5.1 覆盖同一组断言。
+
+27. **relay 的在途文件记录在结果落盘后归零（补结算断言）**（2026-12-19，PR #33 首轮 delta 复评 F5；补强第 20 条与 C11 整链用例）：
+    - relay 的每会话在途文件记录（`Handler.pending`，上限 64）在写结果时由 `finishAuditRecord` 里的 `trackPending(..., false)` 清掉。此前整链用例（C11）只能看到 audit.jsonl 里的 unknown 行，因此 relay 若忘了清在途记录，整链用例照样绿——而每会话 64 条的预算会被逐次耗尽，之后该会话的文件操作被拒。
+    - 现在补一条包内结算用例（`internal/relay`，可直接读 `Handler.pending`）：注册 host、批准、接入 agent，发一条 file start（断言在途计数为 1），再发一条 `status:"unknown"` 的 file result（中断传输的回报口径），断言该会话的在途记录归零。用例对「跳过 `trackPending(..., false)`」这一变异敏感：去掉该调用后实测红（pending records after the result = 1, want 0）。
+    - 整链用例的顺序不变：先断 SFTP 通道 → 观察 unknown → 最后释放 feed，feed 先放会让拷贝读到 EOF 正常结束，那是 completed 而不是 interrupted。
+
+28. **注册被拒的重试分类用例改为事件驱动 + 可注入 backoff**（2026-12-19，PR #33 首轮 delta 复评 F6）：
+    - 原用例用 `WakeBudget: 600ms` 并要求至少 2 次尝试，而生产首轮 backoff 是 500ms——只有「第一次尝试 + 500ms 退避」恰好塞进 600ms 才通过，机器稍慢即偶发失败。
+    - 现在 `host.Config` 增加不导出字段 `retryBackoff`（0 取生产默认 500ms），`Connect` 用它替代硬编码的 500ms；用例注入 10ms，并靠 relay 侧每次尝试发出的通道事件驱动等待第二次尝试（不再猜时间）。「可重试分类」拆成两条断言：一条看到第二次尝试（说明没被当成永久拒绝），一条在 300ms 预算耗尽后返回「服务端在…未唤醒」文案；「永久拒绝只尝试一次」的断言原样保留。
+    - 测试：`TestConnectRegistrationRefusalClassification`（可重试三种 reason 各自子用例）、`TestConnectRetryableRefusalEndsWithWakeBudgetMessage`；不再依赖真实 500ms 退避。
+
+29. **写路径闸门的槽位随会话结束归还**（2026-12-19，PR #33 首轮 delta 复评 F7；修订第 23 条的闸门口径）：
+    - 闸门的槽位原先只由句柄的 `Close` 归还。会话若在句柄还开着时结束（收尾卡在内核 I/O 里，如挂死的 NFS/SMB），这个槽位就永久占着：本进程内同一路径之后的每一次写打开都只会拿到 busy。
+    - 现在 `pathGate.tryAcquire` 接收会话 ctx，并用 `context.AfterFunc(ctx, release)` 兜底：会话一死，槽位立即归还。release 本身由 `sync.Once` 包住，正常 `Close` 与 ctx 取消两条路径谁先到都只归还一次，不会双释放、也不会误放后来者的槽位。
+    - 代价（已写进 README「已知限制」）：会话结束后，旧句柄若仍在内核 I/O 里，它的字节可能与新写入交错落盘——与「中断传输按 unknown 回报」是同一类权衡。
+    - 测试：`TestPathGateSlotIsFreedWhenSessionDies`（会话 ctx 取消后另一会话立刻拿到槽位；去掉 `context.AfterFunc` 后实测红：waiting = 1 after the session died）。
+
+30. **写打开前的等待可被通道结束取消，被取消的写入不截断目标文件**（2026-12-19，PR #33 首轮 delta 复评 F8；修订第 23 条与第 29 条的闸门口径）：
+    - SFTP 子系统原先拿的是会话级 ctx（`sshd.go` 把 `s.ctx` 传进 `SFTPSubsystem`）：通道断了、句柄还没打开，等待仍在跑。一个 push 的写打开带着 `O_TRUNC`，等它终于拿到闸门与审计确认时会把目标文件截断，而这时客户端早就不在了——文件被清空、内容却一个字节都没传。
+    - 现在子系统自己派生一层 ctx：`context.WithCancel` 出来的子系统 ctx 跟着通道走，通道一旦读不到东西（SSH 通道在缓冲区排空后才报 EOF，这就是最早的信号）就取消它，`server.Serve` 返回时也取消。请求处理函数等的是这层 ctx：审计握手被取消后立刻返回 `errPathGateCanceled`，不打开、不截断目标文件，闸门槽位也随之归还。
+    - 会话级 ctx 仍然用于「结算」：被切断的传输要向 relay 报 unknown 结果（会话还活着时由 host 报，会话结束时由 relay 的关闭清扫兜底）。因此 handlers 同时持有两层 ctx：`ctx` 是子系统 ctx（开始阶段等它），`sessionCtx` 是会话 ctx（结算阶段用它）。
+    - 破坏性 FileCmd（remove/rename/truncate 等）同理：开始阶段用子系统 ctx，通道已死就不再执行操作；操作已经执行的结算用会话 ctx。
+    - 测试：`TestCancelledPushDoesNotOpenTargetFile`（会话 ctx 取消时不打开、不截断、槽位归还；去掉开始阶段后的 ctx 复查实测红）、`TestSFTPDroppedChannelDoesNotTruncateTarget`（整链：审计确认一直不回来时对端丢掉 SFTP 通道，子系统必须及时返回且目标文件内容不变、槽位归还；去掉通道级取消实测红：子系统 10s 不返回）。
+
+31. **写路径闸门按路径归一识别同一个文件（大小写、软链接）**（2026-12-19，PR #33 首轮 delta 复评 F9；修订第 23 条的闸门口径）：
+    - 闸门的键原先只做字面归一（`filepath.Clean` + Windows 小写）。别名因此绕过了互斥：同一路径的大小写写法（`/srv/Data` 与 `/srv/data`）在 macOS 上是同一个文件（APFS 与 HFS+ 卷默认大小写不敏感，除非卷被格式化成大小写敏感），却拿到两个槽位，两个写句柄照样互相踩；经软链接指向同一个文件的两条路径同理。
+    - 现在键先解析符号链接：目标存在时用 `filepath.EvalSymlinks` 解析整条路径；目标还不存在时（push 会创建目标）解析父目录、保留 basename，父目录里的软链接照样被解析。解析之后再按平台折叠大小写：Windows 与 macOS 折叠（大小写不敏感是它们的默认卷格式），Linux 不折叠（大小写敏感，折叠会把两个不同文件当成同一个，白白拒绝一个写句柄）。
+    - 边界（已写进代码注释与 README「已知限制」）：Windows 的短文件名（8.3，如 `PROGRA~1`）与硬链接是同一个文件的另两种别名，靠路径字面无法归一——要归一得拿到文件索引而不是名字。经这类别名写同一个文件的两个写句柄不会被这把锁互斥，只剩操作系统自身的共享规则挡着。
+    - 取舍：macOS 上若卷被格式化成大小写敏感，`a.txt` 与 `A.txt` 是两个文件，但闸门仍按同一个键处理——宁可误拒一次写，也不放两个写句柄去踩同一个文件。
+    - 测试：`TestWriteLockKeyFoldsCaseAliases`（折叠规则按平台：Windows/darwin 折叠、Linux 不折叠；用 `writeLockKeyFor` 把规则做成参数，任何平台都能钉住三种平台的期望）、`TestWriteLockKeyResolvesSymlinkAliases`（软链接与目标同键；父目录是软链接且目标尚不存在时同键）、`TestWriteLockKeyCanonicalizesPaths`（同步更新为新规则）。三条用例在改前实测红。
+
+32. **README 的在途上限拒绝文案与代码对齐**（2026-12-19，PR #33 首轮 delta 复评 F10）：
+    - README 写的是英文 `too many open file transfers`，代码里的实际文案是 `internal/host/audit.go` 的 `errTooManyTransfers = errors.New("并发文件传输过多")`（这个错误会原样透给 SFTP 客户端，运维端看到的就是中文文案）。本条第 31 条之前的备案（第 11 条附近）本来就用的是中文文案，README 是唯一的例外。
+    - 现在 README 改为「host 回「并发文件传输过多」」，与代码一致。
+    - 纯文案修正，无行为变化，故不补测试。
+
+33. **PowerShell 两种模式的注释改回 B1 之后的口径**（2026-12-19，PR #33 首轮 delta 复评 F11）：
+    - `internal/host/powershell.go` 的 `psCommand` 注释仍写着「两种 shell 模式都从 stdin 读脚本（`-Command -`）」，`internal/host/shellproc_windows.go` 的 `freshExecCmd` 注释仍写着「脚本走 stdin 而不是命令行」。这是 B1 之前的话：fresh 模式改成 `-EncodedCommand` 之后，框架脚本（输出编码与退出码收尾）走命令行上的 base64，只有用户命令以 base64 单行走 stdin。
+    - 现在两条注释改回实际口径：持久模式从 stdin 读脚本（`-Command -`，进程常驻），fresh 模式的框架脚本走 `-EncodedCommand`、用户命令走 stdin。
+    - F9 的写闸门键边界（Windows 短文件名与硬链接无法按路径归一）已折进 `internal/host/pathgate.go` 的注释，见第 31 条。
+    - 纯注释修正，无行为变化，故不补测试。
+
+34. **审计载入路径的主机名清洗补测试钉住（结算重写不再把脏值写回文件）**（2026-12-19，PR #33 首轮 delta 复评 F12）：
+    - `internal/console/auditlog.go` 的载入路径对每条 session 行做 `relay.SanitizeDisplayText(line.Hostname)`，把旧 relay（清洗存在之前）写下的主机名里的 bidi 覆盖符（U+202E）去掉。此前这条清洗没有任何测试钉住：把 `SanitizeDisplayText` 去掉，`TestAuditPageSanitizesLegacyDirtyHostname` 仍然绿——页面渲染层又清洗了一次。
+    - 更要紧的是 `settleRunning`：它在载入后把每条未关闭的 session 重写成一条 closed 行，`Hostname` 直接取内存里的 `rec.Hostname`。清洗若被去掉，这条重写行就把脏主机名又写回 audit.jsonl，每次重启再脏一次（页面看不出来，日志采集看到的却是脏值）。
+    - 现在补一条用例 `TestAuditSettleRunningDoesNotRewriteDirtyHostname`：先写一份带 U+202E 主机名的旧 session 行（状态非 closed，触发结算重写），打开审计日志后断言结算行带的是清洗后的主机名、结算之后追加的行里没有 U+202E、内存里的 session 主机名也是干净的。用例对「去掉载入路径的清洗」敏感（实测红：settled hostname = "PC\u202eevil"）。
+    - 载入路径的历史行不改写（审计文件只追加），所以断言针对的是本次进程追加的行；这一点在用例注释里写明。
+    - 只补测试，无行为变化。
+
+35. **登录守卫的来源驱逐改用显式的 found 标记**（2026-12-19，PR #33 首轮 delta 复评 F13）：
+    - `internal/console/auth.go` 的 `evictOldestSourceLocked` 原先用空字符串当「还没选中任何来源」的哨兵（`if oldestKey == "" || ...` 选中最旧、`if oldestKey != ""` 才删）。但空字符串本身是一个合法的来源键：`clientip.ClientIP` 在没有可用 `RemoteAddr` 时回退成空串。
+    - 后果：空键的条目永远选不中（选中后 `oldestKey != ""` 不成立，删除被跳过），别的条目又会因为 `oldestKey == ""` 一直覆盖选择——来源表因此可能越过 `maxGuardSources` 上限，而不是腾出位置。
+    - 现在用显式的 `found` 布尔标记代替哨兵：选中与删除都以它为准，空键与其他键一视同仁。
+    - 测试：`TestLoginGuardEvictsEmptySourceKey`（空键条目是最旧的，驱逐后它必须被删掉、较新的来源必须留下、表必须少一条；改回旧写法实测红：the empty source key survived the eviction）。
+
+36. **代码页恢复用例的失败路径不再漏掉常驻 PowerShell**（2026-12-19，PR #33 首轮 delta 复评 F14）：
+    - `TestWindowsPersistentShellRestoresConsoleCodePage` 原先在 `startPersistentShell` 之后直接跑断言，只有走到用例末尾才调 `svc.stopPersistentShell(sh)`。中间任何一条断言失败（`t.Fatalf`）都会留着一个活的 powershell.exe——它占着与 CI 进程共享的控制台，并把输出代码页停在 65001，影响同一台机器上后续用例。
+    - 现在起始处就注册 `t.Cleanup`（用 `stopped` 标记避免重复停止，与本文件 `TestWindowsPersistentPowerShellExitEndsShell` 的 `waited` 写法一致）：失败路径由 cleanup 收尾；正常路径仍显式停止并检查代码页是否恢复。
+    - 这是用例自身的收尾修正，不改生产代码；泄漏本身不是断言，且该用例只在 Windows 上运行，故没有「改前会红」的失败可展示，验证为 `GOOS=windows go vet ./...` 通过 + Windows CI 跑该用例。
+
+37. **agent 的 Session.Close 改为有界等待，不再同步等卡死的句柄关闭**（2026-12-19，PR #33 首轮 delta 复评 F15）：
+    - `internal/agent/session.go` 的 `Close` 原先按顺序同步关闭 shell → sftp 会话 → sftp 客户端 → SSH 客户端 → streams → relay 连接。shell 通道在传输卡死时 `Close()` 会永久阻塞（中断路径正因为如此才把 shell 的关闭丢进 goroutine，见 `interruptExec`），而 `Close` 正在退出路径上：`cmd/agent/main.go` 的 `defer sess.Close()` 与 SIGTERM 看门狗都会走到它。结果就是：会话已经结束了，进程却退不出去，而且排在 shell 之后的 relay 连接根本没机会关闭。
+    - 现在拆除整体放到后台，且每一项各自一个 goroutine：一个卡死的关闭既不挡住其它句柄，也不把 relay 连接留在身上。`Close` 只等 `closeGrace`（3 秒，与 `cmd/agent` 的 SIGTERM 看门狗 `signalGrace` 同值；做成变量便于测试缩短），到点就返回并结束会话；后台的拆除继续跑完，资源最终都会释放。
+    - 测试：`TestCloseDoesNotWaitForeverOnShellClose`（shell 的 `Close` 卡住时 `Close` 仍按时返回、会话被标记结束、relay 连接照样被关、放开卡点后 shell 的关闭完成；改回原来的同步顺序关闭实测红：Close waited for the wedged shell channel）。
+
+38. **F4 的 stderr 文本化补上 Windows PowerShell 5.1 路径（包装脚本自己写文本）**（2026-12-19，PR #33 首轮 delta 复评 F4 复评后的 CI 回环）：
+    - 第 26 条只加了 `-OutputFormat Text`。本机 pwsh 7 实测有效，但 Windows CI 的 `powershell.exe` 5.1 仍然把错误序列化成 CLIXML（CI 实红：write-error / throw / cmdlet failure 三个子用例全挂）：5.1 上 `-OutputFormat` 只管成功流，错误流（以及首次加载模块的进度记录）照旧进 CLIXML 信封。
+    - 现在包装脚本自己负责文本化，不再依赖宿主开关：用 `2>&1` 把命令的错误流并进管道，逐条 `ErrorRecord` 以 `[Console]::Error.WriteLine($_.ToString())` 写到 stderr，非错误对象原样流到 stdout；catch 分支同样直接写文本（`Write-Error -ErrorRecord` 正是被序列化的那条流）；进度记录关掉（`$ProgressPreference = 'SilentlyContinue'`）——5.1 会把它们放进同一个信封，而进度条本来就无法通过行协议呈现。
+    - 退出码口径不变：`$Error` 照常被写入（重定向不影响它），`$LASTEXITCODE` 分支不变；本机 pwsh 7 的 fresh 行为用例（native 非零退出透传、`exit N`、stdin、多行、here-string、中文输出）全部照旧通过。
+    - 测试：跨平台用例补上包装脚本形状断言（必须有 `2>&1` 与 `Console::Error` 文本写入、必须不再用 `Write-Error -ErrorRecord`、必须关进度、非错误输出必须原样透传），并新增「成功命令的 stderr 也是纯文本」子用例（5.1 上进度记录会打脸这一条）；Windows CI 的用例同步加成功命令子用例，用真实 `powershell.exe` 5.1 验证。
+
+39. **Windows CI 的 shutdown 握手用例预算放宽（消除与 F1–F15 无关的偶发红）**（2026-12-19，F1–F15 提交后的 CI 回环）：
+    - `TestShutdownAbortsIdleHandshake` 给 `shutdown()` 只有 2 秒预算，但被关闭的对端不读关闭帧，优雅关闭本身可能耗满 websocket 的 5 秒握手上限；同一份代码在 Windows CI 上偶发红（shutdown waited for the handshake timeout instead of aborting the idle connection），在 Linux 与同一 head 的另一次 CI 运行里都绿。该用例不在 F1–F15 范围内，本批也没有动它依赖的关闭逻辑。
+    - 现在预算放宽到 15 秒（覆盖 websocket 优雅关闭上限 + 余量），要证明的东西不变：用例随后断言活跃 handler 数归零。把 `Handler.Shutdown()` 的中断去掉做变异检查，用例仍在 5 秒后红（active handlers after shutdown = 1, want 0）——「等待握手超时」这个回归仍被钉住。
 
 本备案为冻结计划的正式组成部分，实现以备案后语义为准。

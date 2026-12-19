@@ -3,6 +3,7 @@
 package host
 
 import (
+	"bytes"
 	"io"
 	"strings"
 	"syscall"
@@ -56,12 +57,14 @@ func resetConsoleCodePage(t *testing.T) {
 // mojibake); multi-line commands were silently dropped by `-Command -`.
 func TestWindowsPersistentPowerShellEncodingAndExitCodes(t *testing.T) {
 	resetConsoleCodePage(t)
+	svc := &sshService{}
 	sh, err := startPersistentShell()
 	if err != nil {
 		t.Fatalf("startPersistentShell: %v", err)
 	}
-	defer killProcessTree(sh.cmd)
-	defer sh.stdin.Close()
+	// stopPersistentShell is the production teardown: it kills the tree,
+	// closes stdin and hands the console code page back.
+	defer svc.stopPersistentShell(sh)
 	go func() { _, _ = io.Copy(io.Discard, sh.stderr) }()
 
 	cases := []struct {
@@ -88,6 +91,14 @@ func TestWindowsPersistentPowerShellEncodingAndExitCodes(t *testing.T) {
 		{name: "shell survives syntax error", command: "echo recovered", wantOut: "recovered", wantExit: 0},
 		{name: "throw exits one", command: `throw "boom"`, wantExit: 1},
 		{name: "shell survives throw", command: "echo alive", wantOut: "alive", wantExit: 0},
+		// A command that reads stdin must not consume the wrapper's own
+		// following lines: the command block runs with [Console]::In swapped to
+		// the null reader (POSIX wrapper's `</dev/null` counterpart), and the
+		// host's own stdin reader keeps working after the restore.
+		{name: "clean command reading stdin still reports sentinel", command: "[Console]::In.ReadToEnd() | Out-Null; Write-Output hi", wantOut: "hi", wantExit: 0},
+		{name: "command reading stdin sees EOF", command: `$x = [Console]::In.ReadToEnd(); Write-Output ("len=" + $x.Length)`, wantOut: "len=0", wantExit: 0},
+		{name: "failing command reading stdin exits one", command: "Write-Error boom; [Console]::In.ReadToEnd() | Out-Null", wantExit: 1},
+		{name: "shell still usable after a stdin read", command: "echo after-stdin", wantOut: "after-stdin", wantExit: 0},
 	}
 	for i, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -124,6 +135,10 @@ func TestWindowsFreshPowerShellUTF8AndExitCodes(t *testing.T) {
 		{name: "here-string runs", command: "$s = @'\nline one\n中文行\n'@\nWrite-Output $s", wantOut: "中文行", wantExit: 0},
 		{name: "exit N is the process exit code", command: "exit 7", wantExit: 7},
 		{name: "native non-zero exit passes through", command: "cmd /c exit 7; Write-Output done", wantOut: "done", wantExit: 7},
+		// The -EncodedCommand framing drains stdin before the command runs, so a
+		// command reading stdin cannot swallow the exit-code epilogue.
+		{name: "clean command reading stdin exits zero", command: "[Console]::In.ReadToEnd() | Out-Null; Write-Output read-ok", wantOut: "read-ok", wantExit: 0},
+		{name: "failing command reading stdin still exits one", command: "Write-Error boom; [Console]::In.ReadToEnd() | Out-Null", wantExit: 1},
 		// The command text alone is near the 60 KiB protocol cap; as a
 		// -Command argument it would blow the 32767-character CreateProcess
 		// limit and powershell.exe would not start at all.
@@ -145,6 +160,49 @@ func TestWindowsFreshPowerShellUTF8AndExitCodes(t *testing.T) {
 	}
 }
 
+// TestWindowsFreshPowerShellFailureStderrIsReadableText pins F4 on Windows
+// PowerShell 5.1: a failing one-shot command must report its error as plain
+// text. A script delivered with -EncodedCommand has its error records
+// serialized into the stderr stream as CLIXML ("#< CLIXML" / "<Objs ...>")
+// unless the wrapper routes them to stderr as text itself, and an operator
+// cannot read that XML. -OutputFormat Text is not enough here: on 5.1 it
+// covers the success stream only. The cross-platform test covers pwsh 7; this
+// one covers powershell.exe.
+func TestWindowsFreshPowerShellFailureStderrIsReadableText(t *testing.T) {
+	resetConsoleCodePage(t)
+	cases := []struct {
+		name     string
+		command  string
+		wantExit int
+		wantText string
+	}{
+		{name: "write-error", command: `Write-Error "boom-win"`, wantExit: 1, wantText: "boom-win"},
+		{name: "throw", command: `throw "thrown-win"`, wantExit: 1, wantText: "thrown-win"},
+		{name: "cmdlet failure", command: `Get-Item "C:\quickrelay-missing-win"`, wantExit: 1, wantText: "quickrelay-missing-win"},
+		// A clean command must keep stderr plain as well: 5.1 puts the
+		// progress records of the first module load into the same envelope.
+		{name: "clean command", command: `Write-Output "ok-win"`, wantExit: 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd := freshExecCmd(tc.command)
+			var stdout, stderr bytes.Buffer
+			cmd.Stdout = &stdout
+			cmd.Stderr = &stderr
+			err := cmd.Run()
+			if exit := exitCode(err); exit != tc.wantExit {
+				t.Fatalf("exit = %d, want %d (stdout %q stderr %q)", exit, tc.wantExit, stdout.String(), stderr.String())
+			}
+			if strings.HasPrefix(stderr.String(), "#< CLIXML") || strings.Contains(stderr.String(), "<Objs") {
+				t.Fatalf("stderr is CLIXML-serialized:\n%s", stderr.String())
+			}
+			if tc.wantText != "" && !strings.Contains(stderr.String(), tc.wantText) {
+				t.Fatalf("stderr lacks readable error text %q:\n%s", tc.wantText, stderr.String())
+			}
+		})
+	}
+}
+
 // TestWindowsPersistentPowerShellExitEndsShell pins the documented tradeoff
 // for `exit N` inside a persistent command: it terminates the PowerShell
 // process itself. The host reports the process's own exit status for that
@@ -153,15 +211,23 @@ func TestWindowsFreshPowerShellUTF8AndExitCodes(t *testing.T) {
 // fails the test instead of blocking forever.
 func TestWindowsPersistentPowerShellExitEndsShell(t *testing.T) {
 	resetConsoleCodePage(t)
+	svc := &sshService{}
 	sh, err := startPersistentShell()
 	if err != nil {
 		t.Fatalf("startPersistentShell: %v", err)
 	}
 	waited := false
 	t.Cleanup(func() {
+		if waited {
+			// Production retires a shell that ended on its own; that is the
+			// path that hands the console code page back here.
+			svc.retirePersistentShell(sh)
+			return
+		}
 		_ = sh.stdin.Close()
-		if !waited {
-			killProcessTree(sh.cmd)
+		killProcessTree(sh.cmd)
+		if sh.releaseConsoleCP != nil {
+			sh.releaseConsoleCP()
 		}
 	})
 
@@ -202,10 +268,7 @@ func TestWindowsPersistentPowerShellExitEndsShell(t *testing.T) {
 	if err != nil {
 		t.Fatalf("startPersistentShell after exit: %v", err)
 	}
-	t.Cleanup(func() {
-		_ = next.stdin.Close()
-		killProcessTree(next.cmd)
-	})
+	t.Cleanup(func() { svc.stopPersistentShell(next) })
 	res := runShellCommandWithin(t, next, "exit-test", 2, "echo fresh", 30*time.Second)
 	if res.exit != 0 || !strings.Contains(res.output, "fresh") {
 		t.Fatalf("command on new shell: exit %d output %q", res.exit, res.output)
@@ -219,12 +282,12 @@ func TestWindowsPersistentPowerShellExitEndsShell(t *testing.T) {
 // buffer saturated.
 func TestWindowsPersistentPowerShellErrorBufferFull(t *testing.T) {
 	resetConsoleCodePage(t)
+	svc := &sshService{}
 	sh, err := startPersistentShell()
 	if err != nil {
 		t.Fatalf("startPersistentShell: %v", err)
 	}
-	defer killProcessTree(sh.cmd)
-	defer sh.stdin.Close()
+	defer svc.stopPersistentShell(sh)
 	go func() { _, _ = io.Copy(io.Discard, sh.stderr) }()
 
 	// Saturate $Error (300 errors, past the 256 cap); the fill command itself
@@ -242,5 +305,45 @@ func TestWindowsPersistentPowerShellErrorBufferFull(t *testing.T) {
 	clean := runShellCommandWithin(t, sh, "win-full", 4, `Write-Output clean`, 30*time.Second)
 	if clean.exit != 0 {
 		t.Fatalf("clean command after the $Error buffer filled: exit = %d, want 0 (output %q)", clean.exit, clean.output)
+	}
+}
+
+// TestWindowsPersistentShellRestoresConsoleCodePage pins the console output
+// code page restore. The persistent PowerShell switches the console shared
+// with the host to UTF-8 in its preamble; once the shell is gone (killed at
+// teardown, or ended by `exit N`) the host must put the original code page
+// back. Before the fix the console stayed on 65001 after the session ended.
+func TestWindowsPersistentShellRestoresConsoleCodePage(t *testing.T) {
+	resetConsoleCodePage(t)
+	before := (winConsoleCodePage{}).current()
+	if before == 0 || before == utf8ConsoleOutputCP {
+		t.Skipf("console output code page is %d; cannot observe a restore", before)
+	}
+	svc := &sshService{}
+	sh, err := startPersistentShell()
+	if err != nil {
+		t.Fatalf("startPersistentShell: %v", err)
+	}
+	// Register the teardown before the first assertion: a failing assertion
+	// below must not leave a live PowerShell holding the shared console. The
+	// normal path still stops the shell explicitly, so it can check the code
+	// page the stop restored.
+	stopped := false
+	t.Cleanup(func() {
+		if !stopped {
+			svc.stopPersistentShell(sh)
+		}
+	})
+	res := runShellCommandWithin(t, sh, "win-cp", 1, "Write-Output ok", 30*time.Second)
+	if res.exit != 0 {
+		t.Fatalf("command exit = %d, want 0 (output %q)", res.exit, res.output)
+	}
+	if got := (winConsoleCodePage{}).current(); got != utf8ConsoleOutputCP {
+		t.Fatalf("console output code page with the shell alive = %d, want %d", got, utf8ConsoleOutputCP)
+	}
+	svc.stopPersistentShell(sh)
+	stopped = true
+	if got := (winConsoleCodePage{}).current(); got != before {
+		t.Fatalf("console output code page after teardown = %d, want %d restored", got, before)
 	}
 }

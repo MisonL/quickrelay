@@ -186,6 +186,12 @@ ufw allow from 192.0.2.0/24 to any port 18080 proto tcp     # 示例，按实际
 「ping 写成功即存活」的旧语义，先升 relay 不会把未升级客户端在心跳后关闭；先升
 host/agent 接旧 relay 时，旧 relay 只检查 ping 写成功、忽略对端回的 pong，同样兼容。
 
+新版 host 对服务地址的校验收紧为与发布门禁同一解析器（`internal/serverurl`）：
+带 userinfo 的地址（如 `--server https://user:pass@relay.example.com` 或烧录值里
+含 `@`）、越界端口、空白/控制/格式字符、非 ASCII 主机名都会**启动即报错退出**
+（不会带着坏地址去拨号）。旧版 host 会放行这类地址、表现为连接反复失败；升级后
+若看到启动报错，先检查 `--server` / 烧录值里的地址写法，不要误判成网络故障。
+
 ## 5. 首次验证
 
 ```sh
@@ -357,10 +363,16 @@ sudo ss -ltnp | grep ':18080'         # 换成实际 --port；示例用 18080
   通道，被阻塞的传输请求随即报错并输出「当前传输已中断」响应，会话保持可用；下一次
   传输重新打开 SFTP 子系统。SIGTERM 时先发 `bye` 并打断在途命令与传输，若 REPL 循环
   在 3 秒内没有返回（例如阻塞在写输出上），agent 进程强制退出（退出码 1）。被中断的
-  传输在会话仍存活期间由 host 当场回报一条 `status: unknown`、`reason: 传输被中断`
+  传输在会话仍存活期间由 host 在句柄清理时回报一条 `status: unknown`、`reason: 传输被中断`
   的 file result 记录（不带 `bytes`/`sha256`），relay 落盘后清除该传输的在途审计记录；
   否则每次中断留一条在途记录，累计 64 次后 relay 会拒绝后续所有文件传输。会话整体
   断开时仍由 relay 在会话关闭时补记 `status: unknown`。
+- 上面这句「句柄清理时回报」有例外：pkg/sftp 的 `Serve` 先等在途请求的工作协程退出
+  （`wg.Wait`）再遍历未关闭的句柄调 `TransferError`/`Close`，所以传输的本地 I/O 卡在
+  不会返回的内核系统调用里时（打开无写端的 FIFO、挂死的 NFS/SMB 等），句柄清理与这条
+  unknown 回报都会延后到系统调用返回；这段时间该传输占住 relay 每会话 64 条在途文件
+  记录之一，累计满后该会话的文件操作被拒，直到系统调用返回或会话结束（会话结束时由
+  relay 的关闭清扫补记 unknown）。这是已知边界，不是静默丢记录。
 - 重签链接是两步确认：点「重签链接」先进入确认页（不撤销旧链接），确认后才撤销并签发新
   链接；页面不依赖内联脚本（控制台 CSP 为 `default-src 'none'`，没有 `script-src`）。
 - 心跳默认每 30s 发 ping、每次 ping 写与等 pong 各 10s 上限（`--heartbeat-interval` /

@@ -24,7 +24,8 @@ const usage = `用法: agent connect [--fresh] <远程链接>
             --fresh：所有 exec 使用一次性进程，而不是持久 shell（可写在链接前或后）
 
 会话内命令:
-  裸行 exec <命令>（单行糖） | push <本地> <远程> | pull <远程> <本地> | quit
+  裸行 exec <命令>（单行糖） | push <本地> <远程> [--force] | pull <远程> <本地> [--force] | quit
+  --force：目标已存在时允许覆盖（默认拒绝）；JSON 请求用 "force":true
   JSON 行 {"op":"exec","id":1,"cmd":"多行脚本..."} 可承载完整多行命令
 `
 
