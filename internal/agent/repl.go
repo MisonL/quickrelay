@@ -93,6 +93,10 @@ func (s *Session) Run(in io.Reader, out io.Writer) error {
 // started after it. stopReading cannot interrupt a read blocked inside in
 // (that would need closing in, which the caller owns), so it does not wait for
 // the goroutine either.
+//
+// The input is read through a stopReader, so the stop check also covers a
+// pending read that returns a partial line: the scanner would otherwise keep
+// reading for the rest of that line and park in the next read.
 type stdinReader struct {
 	lines    chan string
 	errc     chan error
@@ -110,8 +114,28 @@ func newStdinReader(in io.Reader) *stdinReader {
 		stop:  make(chan struct{}),
 		done:  make(chan struct{}),
 	}
-	go r.scan(in)
+	go r.scan(&stopReader{inner: in, stop: r.stop})
 	return r
+}
+
+// stopReader puts the stop check in front of every read of the REPL input.
+// bufio.Scanner keeps reading until it holds a full line, so a read that was
+// already pending when stopReading ran can return a partial line (no
+// newline) and make the scanner start another read - the check in front of
+// Scanner.Scan only runs between lines. Without this wrapper that next read
+// would park in an input nobody owns any more.
+type stopReader struct {
+	inner io.Reader
+	stop  <-chan struct{}
+}
+
+func (r *stopReader) Read(p []byte) (int, error) {
+	select {
+	case <-r.stop:
+		return 0, io.EOF
+	default:
+	}
+	return r.inner.Read(p)
 }
 
 // stopReading asks the scan goroutine to stop at the next chance. Safe to

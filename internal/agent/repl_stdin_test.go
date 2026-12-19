@@ -107,6 +107,55 @@ func TestStdinReaderDoesNotReadAgainAfterStop(t *testing.T) {
 	}
 }
 
+// partialLineStdin is the reader for the partial-line case. Its first Read
+// parks until released and then yields text without a newline, so the
+// scanner still wants more data for that line; any later Read is counted and
+// parks until the test ends.
+type partialLineStdin struct {
+	release chan struct{}
+	park    chan struct{}
+	reads   atomic.Int32
+}
+
+func (r *partialLineStdin) Read(p []byte) (int, error) {
+	if r.reads.Add(1) == 1 {
+		<-r.release
+		return copy(p, []byte("exec echo partial")), nil
+	}
+	<-r.park
+	return 0, io.EOF
+}
+
+// TestStdinReaderStopsAfterPartialLine pins the F3 follow-up: a pending read
+// that returns a partial line (no newline) after stopReading must not make
+// the scanner start another read. bufio.Scanner reads until it holds a full
+// line, so a stop check in front of Scanner.Scan is not enough - it only runs
+// between lines. Without the check in front of every read, the scanner parks
+// in the next read and the goroutine lingers for the life of the process.
+func TestStdinReaderStopsAfterPartialLine(t *testing.T) {
+	in := &partialLineStdin{release: make(chan struct{}), park: make(chan struct{})}
+	t.Cleanup(func() { close(in.park) })
+	r := newStdinReader(in)
+	// Wait until the scan goroutine is parked in its first Read.
+	deadline := time.Now().Add(3 * time.Second)
+	for in.reads.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if in.reads.Load() == 0 {
+		t.Fatal("scan goroutine never started reading")
+	}
+	r.stopReading()
+	close(in.release) // the pending read now returns a partial line
+	select {
+	case <-r.done:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("scan goroutine did not finish; it started a second read (reads = %d)", in.reads.Load())
+	}
+	if got := in.reads.Load(); got != 1 {
+		t.Fatalf("Read calls = %d, want 1: after stopReading the scanner must not start another read", got)
+	}
+}
+
 // TestUsedIDWindowIsBounded pins that the duplicate-request memory is capped:
 // a session that sends many distinct ids keeps remembering only the most
 // recent maxUsedRequestIDs of them, and the most recent retry is still
