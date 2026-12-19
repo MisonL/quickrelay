@@ -48,10 +48,11 @@ const (
 	psUTF8ConsolePreamble = psUTF8OutputStatement + "\n"
 )
 
-// psCommand builds a powershell.exe invocation. Both shell modes read their
-// script from stdin (`-Command -`): the persistent one keeps the process open
-// across commands, the fresh one gets EOF after the script and exits with the
-// computed code.
+// psCommand builds a powershell.exe invocation for the persistent shell. Its
+// script is read from stdin (`-Command -`) and the process stays open across
+// commands. The fresh one-shot mode is built differently: its framing script
+// rides the command line as a small -EncodedCommand and only the user command
+// travels over stdin (see psFreshCommand).
 //
 // -NonInteractive is required because Windows PowerShell 5.1 otherwise drives
 // its interactive line reader, which raises an error on every read and adds

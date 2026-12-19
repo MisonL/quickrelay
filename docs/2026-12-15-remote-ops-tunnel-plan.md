@@ -424,4 +424,10 @@
     - 现在 README 改为「host 回「并发文件传输过多」」，与代码一致。
     - 纯文案修正，无行为变化，故不补测试。
 
+33. **PowerShell 两种模式的注释改回 B1 之后的口径**（2026-12-19，PR #33 首轮 delta 复评 F11）：
+    - `internal/host/powershell.go` 的 `psCommand` 注释仍写着「两种 shell 模式都从 stdin 读脚本（`-Command -`）」，`internal/host/shellproc_windows.go` 的 `freshExecCmd` 注释仍写着「脚本走 stdin 而不是命令行」。这是 B1 之前的话：fresh 模式改成 `-EncodedCommand` 之后，框架脚本（输出编码与退出码收尾）走命令行上的 base64，只有用户命令以 base64 单行走 stdin。
+    - 现在两条注释改回实际口径：持久模式从 stdin 读脚本（`-Command -`，进程常驻），fresh 模式的框架脚本走 `-EncodedCommand`、用户命令走 stdin。
+    - F9 的写闸门键边界（Windows 短文件名与硬链接无法按路径归一）已折进 `internal/host/pathgate.go` 的注释，见第 31 条。
+    - 纯注释修正，无行为变化，故不补测试。
+
 本备案为冻结计划的正式组成部分，实现以备案后语义为准。
