@@ -77,8 +77,9 @@ type Config struct {
 	// Now is the clock used for expiry checks and the rate limiter; nil
 	// means time.Now.
 	Now func() time.Time
-	// OnSessionEvent, when set, is called asynchronously for "registered",
-	// "approved" and "closed" events.
+	// OnSessionEvent is called for "registered", "approved" and "closed".
+	// Calls for one session run on that session's own chain in event order;
+	// registered/approved may run in the background while closed is synchronous.
 	OnSessionEvent func(Session, string)
 	// MaxPending caps sessions waiting for approval.
 	MaxPending int
@@ -120,6 +121,47 @@ type Store struct {
 	// closeDrain lets shutdown wait for close subscribers (teardown and its
 	// audit settlement) without racing concurrent Close calls.
 	closeDrain *closeDrain
+	// eventTails holds, per session, the channel closed when the session's
+	// most recent event callback returned. A new event waits for the tail
+	// before running, so the callbacks of one session run in event order.
+	eventTails map[string]chan struct{}
+}
+
+// reserveEventLocked reserves the session's next event slot. The caller holds
+// s.mu, so slots are handed out in state-change order: the registered,
+// approved and closed callbacks of one session run in that order, each
+// waiting for its predecessor. Without it, the background registered/approved
+// callbacks can land after the synchronous close record, and the audit file
+// shows a closed session as approved. It returns the channel to wait for
+// (nil for the session's first event) and the channel closed when this
+// event's callback returned.
+func (s *Store) reserveEventLocked(id string) (prev, done chan struct{}) {
+	prev = s.eventTails[id]
+	done = make(chan struct{})
+	s.eventTails[id] = done
+	return prev, done
+}
+
+// runEvent waits for the session's previous event callback, runs cb, and
+// then releases the next event in the chain.
+func (s *Store) runEvent(id string, prev, done chan struct{}, cb func()) {
+	if prev != nil {
+		<-prev
+	}
+	defer s.releaseEvent(id, done)
+	cb()
+}
+
+// releaseEvent marks one event callback done and drops the session's tail
+// once nothing is queued behind it, so the map does not keep an entry for
+// every session the store has ever seen.
+func (s *Store) releaseEvent(id string, done chan struct{}) {
+	close(done)
+	s.mu.Lock()
+	if s.eventTails[id] == done {
+		delete(s.eventTails, id)
+	}
+	s.mu.Unlock()
 }
 
 // closeDrain tracks close subscribers. wait seals the drain: while it waits
@@ -206,6 +248,7 @@ func NewStore(cfg Config) *Store {
 		now:        now,
 		limiter:    NewLimiter(now, cfg.RegisterBurst, cfg.RegisterRefill),
 		closeDrain: newCloseDrain(),
+		eventTails: make(map[string]chan struct{}),
 	}
 	go st.janitor(cfg.JanitorInterval)
 	return st
@@ -433,11 +476,13 @@ func (s *Store) Register(info HostInfo) (*Session, error) {
 	cp := copySession(sess)
 	cb := s.cfg.OnSessionEvent
 	cbAsync := false
+	var evPrev, evDone chan struct{}
 	if cb != nil {
 		// Reserve a drain slot under the store lock, like Close and lazy
 		// expiry: a concurrent WaitCloseSubscribers must wait for this event
 		// too, so the registered record cannot outlive the audit file.
 		cbAsync = s.closeDrain.begin()
+		evPrev, evDone = s.reserveEventLocked(sess.ID)
 	}
 	s.mu.Unlock()
 	s.notifyClosed(expired)
@@ -445,10 +490,10 @@ func (s *Store) Register(info HostInfo) (*Session, error) {
 		if cbAsync {
 			go func() {
 				defer s.closeDrain.done()
-				cb(*cp, "registered")
+				s.runEvent(cp.ID, evPrev, evDone, func() { cb(*cp, "registered") })
 			}()
 		} else {
-			cb(*cp, "registered")
+			s.runEvent(cp.ID, evPrev, evDone, func() { cb(*cp, "registered") })
 			s.closeDrain.done()
 		}
 	}
@@ -466,6 +511,10 @@ type pendingClose struct {
 	subs     []func(id, reason string)
 	cbAsync  bool
 	subAsync []bool
+	// evPrev and evDone are the session's event chain slots for the close
+	// record, reserved while the store lock was held.
+	evPrev chan struct{}
+	evDone chan struct{}
 }
 
 // reserveCloseLocked snapshots the close subscribers and reserves one drain
@@ -476,6 +525,7 @@ func (s *Store) reserveCloseLocked(sess Session) pendingClose {
 	pc := pendingClose{sess: sess}
 	if s.cfg.OnSessionEvent != nil {
 		pc.cbAsync = s.closeDrain.begin()
+		pc.evPrev, pc.evDone = s.reserveEventLocked(sess.ID)
 	}
 	pc.subs = append([]func(string, string){}, s.closeSub...)
 	pc.subAsync = make([]bool, len(pc.subs))
@@ -524,10 +574,10 @@ func (s *Store) notifyClosed(list []pendingClose) {
 			if pc.cbAsync {
 				go func() {
 					defer s.closeDrain.done()
-					cb(cp, "closed")
+					s.runEvent(cp.ID, pc.evPrev, pc.evDone, func() { cb(cp, "closed") })
 				}()
 			} else {
-				cb(cp, "closed")
+				s.runEvent(cp.ID, pc.evPrev, pc.evDone, func() { cb(cp, "closed") })
 				s.closeDrain.done()
 			}
 		}
@@ -590,20 +640,22 @@ func (s *Store) Approve(id, code string) (string, error) {
 	cp := copySession(sess)
 	cb := s.cfg.OnSessionEvent
 	cbAsync := false
+	var evPrev, evDone chan struct{}
 	if cb != nil {
 		// Same drain reservation as Register and Close: the approved record
 		// is part of shutdown's audit settlement.
 		cbAsync = s.closeDrain.begin()
+		evPrev, evDone = s.reserveEventLocked(id)
 	}
 	s.mu.Unlock()
 	if cb != nil {
 		if cbAsync {
 			go func() {
 				defer s.closeDrain.done()
-				cb(*cp, "approved")
+				s.runEvent(id, evPrev, evDone, func() { cb(*cp, "approved") })
 			}()
 		} else {
-			cb(*cp, "approved")
+			s.runEvent(id, evPrev, evDone, func() { cb(*cp, "approved") })
 			s.closeDrain.done()
 		}
 	}
@@ -742,8 +794,10 @@ func (s *Store) Close(id, reason string) error {
 	// that seals the drain after this point must count this Close even though
 	// it is still stuck in the synchronous OnSessionEvent below, so its
 	// teardown cannot land after the audit file closes.
+	var evPrev, evDone chan struct{}
 	if cb != nil {
 		s.closeDrain.begin()
+		evPrev, evDone = s.reserveEventLocked(id)
 	}
 	async := make([]bool, len(subs))
 	for i := range subs {
@@ -755,8 +809,10 @@ func (s *Store) Close(id, reason string) error {
 		// Synchronous: the durable close record is part of the close, so a
 		// shutdown that closes sessions before closing the audit file cannot
 		// lose the reason to scheduling. The slot reserved above stays active
-		// until the record is written.
-		cb(*cp, "closed")
+		// until the record is written. Waiting on the session's event chain
+		// keeps this record behind any registered/approved callback still in
+		// flight for the same session.
+		s.runEvent(id, evPrev, evDone, func() { cb(*cp, "closed") })
 		s.closeDrain.done()
 	}
 	for i, fn := range subs {
