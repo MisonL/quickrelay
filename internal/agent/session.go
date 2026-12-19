@@ -137,6 +137,13 @@ func TokenRejectedNotice(reason string) string {
 	}
 }
 
+// closeGrace bounds how long Close waits for the teardown it started. The
+// value matches the SIGTERM watchdog in cmd/agent (signalGrace): long enough
+// for a healthy transport to finish every channel close, short enough that a
+// wedged one cannot keep the agent process alive. It is a variable so tests
+// can shorten the wait.
+var closeGrace = 3 * time.Second
+
 // Session is one connected operator session: an SSH client over the relay
 // bridge plus the persistent shell channel it drives.
 type Session struct {
@@ -884,6 +891,15 @@ func (s *Session) markRunEnded() {
 }
 
 // Close tears down the SSH client, sftp client and relay connection.
+//
+// The teardown runs in the background and Close waits for it up to
+// closeGrace. Closing a channel whose transport is wedged blocks forever (the
+// same reason the interrupt path closes the shell in its own goroutine, see
+// interruptExec), and Close sits on the exit path of the REPL and of the
+// SIGTERM watchdog: it must not become the thing that keeps the agent alive.
+// Every handle closes on its own goroutine, so one wedged close neither holds
+// up the others nor keeps the relay connection open, and the teardown keeps
+// running past the wait, so the resources are released eventually.
 func (s *Session) Close() {
 	s.stop.Do(func() {
 		s.closing.Store(true)
@@ -891,27 +907,44 @@ func (s *Session) Close() {
 		shell := s.shell
 		s.shell = nil
 		s.shellMu.Unlock()
-		if shell != nil {
-			_ = shell.Close()
-		}
 		s.sftpMu.Lock()
 		cl, sess := s.sftp, s.sftpSess
 		s.sftp, s.sftpSess = nil, nil
 		s.sftpMu.Unlock()
-		if sess != nil {
-			_ = sess.Close()
-		}
-		if cl != nil {
-			_ = cl.Close()
-		}
-		if s.client != nil {
-			_ = s.client.Close()
-		}
-		if s.streams != nil {
-			_ = s.streams.Close()
-		}
-		if s.fc != nil {
-			_ = s.fc.Close("agent-exit")
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			var wg sync.WaitGroup
+			closeOne := func(f func()) {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					f()
+				}()
+			}
+			if shell != nil {
+				closeOne(func() { _ = shell.Close() })
+			}
+			if sess != nil {
+				closeOne(func() { _ = sess.Close() })
+			}
+			if cl != nil {
+				closeOne(func() { _ = cl.Close() })
+			}
+			if s.client != nil {
+				closeOne(func() { _ = s.client.Close() })
+			}
+			if s.streams != nil {
+				closeOne(func() { _ = s.streams.Close() })
+			}
+			if s.fc != nil {
+				closeOne(func() { _ = s.fc.Close("agent-exit") })
+			}
+			wg.Wait()
+		}()
+		select {
+		case <-done:
+		case <-time.After(closeGrace):
 		}
 		s.endSession()
 	})

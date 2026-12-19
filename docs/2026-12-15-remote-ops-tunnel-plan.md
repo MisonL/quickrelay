@@ -448,4 +448,9 @@
     - 现在起始处就注册 `t.Cleanup`（用 `stopped` 标记避免重复停止，与本文件 `TestWindowsPersistentPowerShellExitEndsShell` 的 `waited` 写法一致）：失败路径由 cleanup 收尾；正常路径仍显式停止并检查代码页是否恢复。
     - 这是用例自身的收尾修正，不改生产代码；泄漏本身不是断言，且该用例只在 Windows 上运行，故没有「改前会红」的失败可展示，验证为 `GOOS=windows go vet ./...` 通过 + Windows CI 跑该用例。
 
+37. **agent 的 Session.Close 改为有界等待，不再同步等卡死的句柄关闭**（2026-12-19，PR #33 首轮 delta 复评 F15）：
+    - `internal/agent/session.go` 的 `Close` 原先按顺序同步关闭 shell → sftp 会话 → sftp 客户端 → SSH 客户端 → streams → relay 连接。shell 通道在传输卡死时 `Close()` 会永久阻塞（中断路径正因为如此才把 shell 的关闭丢进 goroutine，见 `interruptExec`），而 `Close` 正在退出路径上：`cmd/agent/main.go` 的 `defer sess.Close()` 与 SIGTERM 看门狗都会走到它。结果就是：会话已经结束了，进程却退不出去，而且排在 shell 之后的 relay 连接根本没机会关闭。
+    - 现在拆除整体放到后台，且每一项各自一个 goroutine：一个卡死的关闭既不挡住其它句柄，也不把 relay 连接留在身上。`Close` 只等 `closeGrace`（3 秒，与 `cmd/agent` 的 SIGTERM 看门狗 `signalGrace` 同值；做成变量便于测试缩短），到点就返回并结束会话；后台的拆除继续跑完，资源最终都会释放。
+    - 测试：`TestCloseDoesNotWaitForeverOnShellClose`（shell 的 `Close` 卡住时 `Close` 仍按时返回、会话被标记结束、relay 连接照样被关、放开卡点后 shell 的关闭完成；改回原来的同步顺序关闭实测红：Close waited for the wedged shell channel）。
+
 本备案为冻结计划的正式组成部分，实现以备案后语义为准。
