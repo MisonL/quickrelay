@@ -956,3 +956,62 @@ func TestAuditSinkSanitizesHostReason(t *testing.T) {
 		t.Fatalf("in-memory file reason = %+v, want the sanitized text", files)
 	}
 }
+
+// TestAuditLogUnknownFileResultHasNoBytes covers B11: a host-reported unknown
+// file result (interrupted transfer) must be written without a bytes field,
+// matching RecordFileUnknown (relay-side settlement) and the README wording
+// ("不带 bytes/sha256"). Before the fix RecordFileResult stamped "bytes":0 on
+// any transfer-direction result, unknown included.
+func TestAuditLogUnknownFileResultHasNoBytes(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.jsonl")
+	audit, err := OpenAuditLog(path, nil)
+	if err != nil {
+		t.Fatalf("OpenAuditLog: %v", err)
+	}
+	defer audit.Close()
+
+	if err := audit.RecordFileStart("s1", fileStartPayload(t, 1, "push", "/srv/interrupted.bin")); err != nil {
+		t.Fatalf("file start: %v", err)
+	}
+	raw, err := json.Marshal(map[string]any{
+		"kind": "file", "phase": "result", "id": 1, "dir": "push", "path": "/srv/interrupted.bin",
+		"status": "unknown", "reason": "传输被中断",
+	})
+	if err != nil {
+		t.Fatalf("marshal payload: %v", err)
+	}
+	if err := audit.RecordFileResult("s1", raw); err != nil {
+		t.Fatalf("file result: %v", err)
+	}
+
+	content, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read audit: %v", err)
+	}
+	var line map[string]any
+	for _, l := range strings.Split(string(content), "\n") {
+		if strings.TrimSpace(l) == "" {
+			continue
+		}
+		var rec map[string]any
+		if err := json.Unmarshal([]byte(l), &rec); err != nil {
+			t.Fatalf("decode line: %v", err)
+		}
+		if rec["kind"] == "file-result" {
+			line = rec
+		}
+	}
+	if line == nil {
+		t.Fatal("file-result line missing")
+	}
+	if line["status"] != "unknown" || line["reason"] != "传输被中断" {
+		t.Fatalf("unknown result line = %v, want status unknown and the reason", line)
+	}
+	if _, ok := line["bytes"]; ok {
+		t.Fatalf("unknown result line carries bytes: %v", line["bytes"])
+	}
+	files := audit.Files("s1")
+	if len(files) != 1 || files[0].BytesSet || files[0].BytesLabel() != "-" {
+		t.Fatalf("unknown file record = %+v, want no bytes set and label -", files)
+	}
+}

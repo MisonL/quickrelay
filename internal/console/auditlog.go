@@ -522,7 +522,10 @@ func (a *AuditLog) RecordFileResult(sessionID string, payload json.RawMessage) e
 		Reason:        rec.Reason,
 	}
 	// Only content moves carry a byte count; destructive commands do not.
-	if transferDir(rec.Dir) {
+	// An unknown result (interrupted transfer) never carries one either: the
+	// transfer did not finish, so a byte count would be a made-up zero. The
+	// same symmetry as RecordCommandResult, which drops exit for unknown.
+	if transferDir(rec.Dir) && rec.Status != "unknown" {
 		line.Bytes = &rec.Bytes
 	}
 	return a.appendLine(line, true)
