@@ -31,6 +31,9 @@ const psExitPrelude = "$__qr_ok = $?\n" +
 // Windows PowerShell 5.1 encodes redirected stdout in the console code page
 // (GBK/936 on Chinese Windows) unless told otherwise, so the persistent shell
 // switches the console output encoding to UTF-8 once before the first command.
+// That switch lands on the shared console, not on the child alone, so the host
+// records the code page before the child starts and puts it back once the
+// child is gone (consolecp.go).
 // The console input encoding is deliberately left alone: `-Command -` creates
 // its stdin reader with the console code page at process start and ignores a
 // later [Console]::InputEncoding change, and the console code page is shared

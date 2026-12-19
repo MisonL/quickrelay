@@ -50,6 +50,11 @@ type persistentShell struct {
 	stderr      *bufio.Reader
 	stdoutLines *linePump
 	stderrLines *linePump
+	// releaseConsoleCP gives back the console output code page lease taken
+	// before the shell started: the PowerShell wrapper switches the shared
+	// console to UTF-8, so the host puts the original value back once the
+	// child is gone. It is a no-op on POSIX.
+	releaseConsoleCP func()
 }
 
 // Output batching keeps the frame rate of a command that prints one short
@@ -583,11 +588,7 @@ func (s *sshService) runShell(ch ssh.Channel) {
 	}
 	defer func() {
 		if sh != nil {
-			sh.stdoutLines.close()
-			sh.stderrLines.close()
-			killProcessTree(sh.cmd)
-			s.clearActive(sh.cmd)
-			sh.stdin.Close()
+			s.stopPersistentShell(sh)
 		}
 	}()
 
@@ -611,6 +612,44 @@ func (s *sshService) runShell(ch ssh.Channel) {
 				}
 			}
 		}
+	}
+}
+
+// stopPersistentShell tears down a live persistent shell when its channel
+// ends: the pumps stop, the process tree is killed, and the console output
+// code page the PowerShell wrapper switched to UTF-8 is put back (a no-op for
+// POSIX shells, where there is no such code page).
+func (s *sshService) stopPersistentShell(sh *persistentShell) {
+	// The pumps are attached by the session loop, not by startPersistentShell,
+	// so a shell that never reached the loop has none to close.
+	if sh.stdoutLines != nil {
+		sh.stdoutLines.close()
+	}
+	if sh.stderrLines != nil {
+		sh.stderrLines.close()
+	}
+	killProcessTree(sh.cmd)
+	s.clearActive(sh.cmd)
+	if sh.releaseConsoleCP != nil {
+		sh.releaseConsoleCP()
+	}
+	_ = sh.stdin.Close()
+}
+
+// retirePersistentShell cleans up a persistent shell that ended on its own (a
+// command ran `exit N`). The process is already reaped, so nothing is killed;
+// the pumps, the active-process entry and the console output code page the
+// PowerShell wrapper switched are released.
+func (s *sshService) retirePersistentShell(sh *persistentShell) {
+	if sh.stdoutLines != nil {
+		sh.stdoutLines.close()
+	}
+	if sh.stderrLines != nil {
+		sh.stderrLines.close()
+	}
+	s.clearActive(sh.cmd)
+	if sh.releaseConsoleCP != nil {
+		sh.releaseConsoleCP()
 	}
 }
 
@@ -771,9 +810,7 @@ func (s *sshService) handleShellRequest(enc *jsonLineWriter, req shellRequest, s
 			exit, alive, aborted = s.runPersistent(req, *sh, enc, readDone)
 			currentID.Store(0)
 			if !alive {
-				(*sh).stdoutLines.close()
-				(*sh).stderrLines.close()
-				s.clearActive((*sh).cmd)
+				s.retirePersistentShell(*sh)
 				*sh = nil
 			}
 		}
@@ -959,10 +996,18 @@ func (s *sshService) runFresh(req shellRequest, enc *jsonLineWriter, readDone <-
 		_ = enc.encode(shellResponse{ID: req.ID, Done: true, Exit: 127, Error: err.Error()})
 		return 127, false
 	}
+	// The PowerShell wrapper switches the shared console output code page to
+	// UTF-8; take the lease before the child exists so the original value can
+	// be put back once it is gone. Every path below waits for the child before
+	// returning, so the deferred release always runs after the process is
+	// reaped.
+	releaseCP := consoleCodePages.acquire()
 	if err := cmd.Start(); err != nil {
+		releaseCP()
 		_ = enc.encode(shellResponse{ID: req.ID, Done: true, Exit: 127, Error: err.Error()})
 		return 127, false
 	}
+	defer releaseCP()
 	s.trackActive(cmd)
 	defer s.clearActive(cmd)
 	var wg sync.WaitGroup

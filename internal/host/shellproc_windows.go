@@ -35,18 +35,26 @@ func startPersistentShell() (*persistentShell, error) {
 	if err != nil {
 		return nil, fmt.Errorf("host: shell stderr: %w", err)
 	}
+	// Take the console output code page lease before the child exists: the
+	// UTF-8 preamble below switches the code page for every process sharing
+	// this console, and the child cannot put it back when it is killed or
+	// runs `exit N`; the host restores it once the child is gone.
+	releaseCP := consoleCodePages.acquire()
 	if err := cmd.Start(); err != nil {
+		releaseCP()
 		return nil, fmt.Errorf("host: start powershell: %w", err)
 	}
 	if _, err := io.WriteString(stdin, psUTF8ConsolePreamble); err != nil {
 		killProcessTree(cmd)
+		releaseCP()
 		return nil, fmt.Errorf("host: powershell utf8 preamble: %w", err)
 	}
 	return &persistentShell{
-		cmd:    cmd,
-		stdin:  stdin,
-		stdout: bufio.NewReader(stdout),
-		stderr: bufio.NewReader(stderr),
+		cmd:              cmd,
+		stdin:            stdin,
+		stdout:           bufio.NewReader(stdout),
+		stderr:           bufio.NewReader(stderr),
+		releaseConsoleCP: releaseCP,
 	}, nil
 }
 

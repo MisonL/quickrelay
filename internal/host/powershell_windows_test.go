@@ -56,12 +56,14 @@ func resetConsoleCodePage(t *testing.T) {
 // mojibake); multi-line commands were silently dropped by `-Command -`.
 func TestWindowsPersistentPowerShellEncodingAndExitCodes(t *testing.T) {
 	resetConsoleCodePage(t)
+	svc := &sshService{}
 	sh, err := startPersistentShell()
 	if err != nil {
 		t.Fatalf("startPersistentShell: %v", err)
 	}
-	defer killProcessTree(sh.cmd)
-	defer sh.stdin.Close()
+	// stopPersistentShell is the production teardown: it kills the tree,
+	// closes stdin and hands the console code page back.
+	defer svc.stopPersistentShell(sh)
 	go func() { _, _ = io.Copy(io.Discard, sh.stderr) }()
 
 	cases := []struct {
@@ -165,15 +167,23 @@ func TestWindowsFreshPowerShellUTF8AndExitCodes(t *testing.T) {
 // fails the test instead of blocking forever.
 func TestWindowsPersistentPowerShellExitEndsShell(t *testing.T) {
 	resetConsoleCodePage(t)
+	svc := &sshService{}
 	sh, err := startPersistentShell()
 	if err != nil {
 		t.Fatalf("startPersistentShell: %v", err)
 	}
 	waited := false
 	t.Cleanup(func() {
+		if waited {
+			// Production retires a shell that ended on its own; that is the
+			// path that hands the console code page back here.
+			svc.retirePersistentShell(sh)
+			return
+		}
 		_ = sh.stdin.Close()
-		if !waited {
-			killProcessTree(sh.cmd)
+		killProcessTree(sh.cmd)
+		if sh.releaseConsoleCP != nil {
+			sh.releaseConsoleCP()
 		}
 	})
 
@@ -214,10 +224,7 @@ func TestWindowsPersistentPowerShellExitEndsShell(t *testing.T) {
 	if err != nil {
 		t.Fatalf("startPersistentShell after exit: %v", err)
 	}
-	t.Cleanup(func() {
-		_ = next.stdin.Close()
-		killProcessTree(next.cmd)
-	})
+	t.Cleanup(func() { svc.stopPersistentShell(next) })
 	res := runShellCommandWithin(t, next, "exit-test", 2, "echo fresh", 30*time.Second)
 	if res.exit != 0 || !strings.Contains(res.output, "fresh") {
 		t.Fatalf("command on new shell: exit %d output %q", res.exit, res.output)
@@ -231,12 +238,12 @@ func TestWindowsPersistentPowerShellExitEndsShell(t *testing.T) {
 // buffer saturated.
 func TestWindowsPersistentPowerShellErrorBufferFull(t *testing.T) {
 	resetConsoleCodePage(t)
+	svc := &sshService{}
 	sh, err := startPersistentShell()
 	if err != nil {
 		t.Fatalf("startPersistentShell: %v", err)
 	}
-	defer killProcessTree(sh.cmd)
-	defer sh.stdin.Close()
+	defer svc.stopPersistentShell(sh)
 	go func() { _, _ = io.Copy(io.Discard, sh.stderr) }()
 
 	// Saturate $Error (300 errors, past the 256 cap); the fill command itself
@@ -254,5 +261,34 @@ func TestWindowsPersistentPowerShellErrorBufferFull(t *testing.T) {
 	clean := runShellCommandWithin(t, sh, "win-full", 4, `Write-Output clean`, 30*time.Second)
 	if clean.exit != 0 {
 		t.Fatalf("clean command after the $Error buffer filled: exit = %d, want 0 (output %q)", clean.exit, clean.output)
+	}
+}
+
+// TestWindowsPersistentShellRestoresConsoleCodePage pins the console output
+// code page restore. The persistent PowerShell switches the console shared
+// with the host to UTF-8 in its preamble; once the shell is gone (killed at
+// teardown, or ended by `exit N`) the host must put the original code page
+// back. Before the fix the console stayed on 65001 after the session ended.
+func TestWindowsPersistentShellRestoresConsoleCodePage(t *testing.T) {
+	resetConsoleCodePage(t)
+	before := (winConsoleCodePage{}).current()
+	if before == 0 || before == utf8ConsoleOutputCP {
+		t.Skipf("console output code page is %d; cannot observe a restore", before)
+	}
+	svc := &sshService{}
+	sh, err := startPersistentShell()
+	if err != nil {
+		t.Fatalf("startPersistentShell: %v", err)
+	}
+	res := runShellCommandWithin(t, sh, "win-cp", 1, "Write-Output ok", 30*time.Second)
+	if res.exit != 0 {
+		t.Fatalf("command exit = %d, want 0 (output %q)", res.exit, res.output)
+	}
+	if got := (winConsoleCodePage{}).current(); got != utf8ConsoleOutputCP {
+		t.Fatalf("console output code page with the shell alive = %d, want %d", got, utf8ConsoleOutputCP)
+	}
+	svc.stopPersistentShell(sh)
+	if got := (winConsoleCodePage{}).current(); got != before {
+		t.Fatalf("console output code page after teardown = %d, want %d restored", got, before)
 	}
 }
