@@ -551,71 +551,58 @@ func TestWindowsPowerShellErrorCountSurvivesAUserAssignment(t *testing.T) {
 
 // TestWindowsPowerShellNativeStderrFloodsTheErrorBuffer pins the premise the
 // exit-code rules rest on: on Windows PowerShell 5.1 the native command's
-// stderr becomes NativeCommandError records in $Error, and $Error keeps only
-// the last 256 of them. A real error that came before the flood is therefore
-// no longer in the buffer - which is why the wrapper counts the real errors
+// stderr - merged into the error stream, which the fresh wrapper does -
+// becomes NativeCommandError records in $Error, and $Error keeps only the
+// last 256 of them. A real error that came before the flood is therefore no
+// longer in the buffer - which is why the wrapper counts the real errors
 // where they happen instead of reading $Error at the end.
 //
 // The command below records a real error, floods the buffer with the native
-// command's stderr and then records whether the real error is still in
+// command's stderr and then reports whether the real error is still in
 // $Error. The wrapper's own count still sees it, so the command fails.
 func TestWindowsPowerShellNativeStderrFloodsTheErrorBuffer(t *testing.T) {
 	// No console code page preparation: this case is about the exit code.
-	svc := &sshService{}
-	sh, err := startPersistentShell()
-	if err != nil {
-		t.Fatalf("startPersistentShell: %v", err)
-	}
-	defer svc.stopPersistentShell(sh)
-	go func() { _, _ = io.Copy(io.Discard, sh.stderr) }()
+	command := `Write-Error "real-boom"; cmd /c "for /l %i in (1,1,300) do @echo noise 1>&2"; ` +
+		`Write-Output ("still=" + @($Error | Where-Object { $_.Exception.Message -eq 'real-boom' }).Count)`
 
-	flooding := `Write-Error "real-boom"; cmd /c "for /l %i in (1,1,300) do @echo noise 1>&2"; ` +
-		`$global:__qr_still_there = @($Error | Where-Object { $_.Exception.Message -eq 'real-boom' }).Count`
-	res := runShellCommandWithin(t, sh, "win-flood", 1, flooding, 60*time.Second)
-	if res.exit != 1 {
-		t.Fatalf("the flooding command exited %d, want 1 (output %q)", res.exit, res.output)
+	cmd := freshExecCmd(command)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	if exit := exitCode(err); exit != 1 {
+		t.Fatalf("exit = %d, want 1 (stdout %q stderr %q)", exit, stdout.String(), stderr.String())
 	}
-	// The next command reports whether the real error is still in $Error.
-	report := runShellCommandWithin(t, sh, "win-flood", 2, `Write-Output ("still=" + $global:__qr_still_there)`, 30*time.Second)
-	if report.exit != 0 {
-		t.Fatalf("the reporting command exited %d, want 0 (output %q)", report.exit, report.output)
-	}
-	if !strings.Contains(report.output, "still=0") {
-		t.Fatalf("the real error is still in $Error after the flood: %q", report.output)
+	if !strings.Contains(stdout.String(), "still=0") {
+		t.Fatalf("the real error is still in $Error after the flood: %q", stdout.String())
 	}
 }
 
 // TestWindowsPowerShellNativeStderrReachesTheErrorBuffer pins the premise
 // the exit-code rules rest on: on Windows PowerShell 5.1 the native
-// command's stderr becomes NativeCommandError records in $Error, so a
-// command's own diagnostics can fill the 256-entry buffer. pwsh 7 does not
-// do this - its native stderr passes straight through to the process's
-// stderr - which is why the flood only happens on 5.1.
+// command's stderr - merged into the error stream, which the fresh wrapper
+// does - becomes NativeCommandError records in $Error, so a command's own
+// diagnostics can fill the 256-entry buffer. pwsh 7 does not do this (its
+// native stderr passes through as text), and neither does the persistent
+// wrapper (it does not redirect the native stderr), which is why the flood
+// only happens on 5.1 in the fresh mode.
 //
 // The command below runs a native command that writes to stderr and then
-// records how many NativeCommandError records ended up in $Error; the next
-// command reports the number.
+// reports how many NativeCommandError records ended up in $Error.
 func TestWindowsPowerShellNativeStderrReachesTheErrorBuffer(t *testing.T) {
 	// No console code page preparation: this case is about the error set.
-	svc := &sshService{}
-	sh, err := startPersistentShell()
-	if err != nil {
-		t.Fatalf("startPersistentShell: %v", err)
-	}
-	defer svc.stopPersistentShell(sh)
-	go func() { _, _ = io.Copy(io.Discard, sh.stderr) }()
-
 	command := `cmd /c "echo native-diag 1>&2"; ` +
-		`$global:__qr_native_records = @($Error | Where-Object { $_.FullyQualifiedErrorId -like 'NativeCommandError*' }).Count`
-	res := runShellCommandWithin(t, sh, "win-native", 1, command, 30*time.Second)
-	if res.exit != 0 {
-		t.Fatalf("the command exited %d, want 0 (output %q)", res.exit, res.output)
+		`Write-Output ("native=" + @($Error | Where-Object { $_.FullyQualifiedErrorId -like 'NativeCommandError*' }).Count)`
+
+	cmd := freshExecCmd(command)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	if exit := exitCode(err); exit != 0 {
+		t.Fatalf("exit = %d, want 0 (stdout %q stderr %q)", exit, stdout.String(), stderr.String())
 	}
-	report := runShellCommandWithin(t, sh, "win-native", 2, `Write-Output ("native=" + $global:__qr_native_records)`, 30*time.Second)
-	if report.exit != 0 {
-		t.Fatalf("the reporting command exited %d, want 0 (output %q)", report.exit, report.output)
-	}
-	if strings.Contains(report.output, "native=0") {
-		t.Fatalf("the native stderr did not reach $Error: %q", report.output)
+	if strings.Contains(stdout.String(), "native=0") {
+		t.Fatalf("the native stderr did not reach $Error: %q", stdout.String())
 	}
 }

@@ -563,7 +563,7 @@
 56. **真实 PowerShell 错误改在错误流里逐条计数，不再只靠 `$Error` 的滚动缓冲**（2026-12-19，PR #33 三轮 delta 复评 H6）：
     - G6 的判据是「过滤掉 `NativeCommandError` 之后 `$Error` 里还有没有记录」。`$Error` 是 256 条上限的滚动缓冲，而 Windows PowerShell 5.1 上原生命令的 stderr 会变成 `NativeCommandError` 记录写进这个缓冲：命令先产生一个真实 `Write-Error`，随后一个退出码 0 但往 stderr 写了 256 行以上诊断的原生命令，就能把那条真实错误挤出缓冲，过滤后 `$__qr_errs` 为 0、`$LASTEXITCODE` 为 0 → 真实错误被吞，命令报成功。
     - 现在 fresh 包装在错误流里逐条计数真实的 PowerShell 错误（`$global:__qr_real_errors`：并进管道的每条非 `NativeCommandError` 的 ErrorRecord 记 1，catch 分支的终止错误也记 1），判据取「错误流计数」与「`$Error` 过滤后计数」的**较大值**。取较大值而不是只用错误流：`$Error` 那一路要留着，因为 `-ErrorAction SilentlyContinue` 压掉的错误根本不会流进管道，但仍落在 `$Error` 里（既有 `TestPowerShellErrorBufferFullStillFails` 依赖它）。
-    - persistent 包装当时不变：它没有并流，原生命令的 stderr 直接进进程 stderr、不会进 `$Error`。**这条「persistent 路径不存在这个竞争」的结论是错的**，第 63 条更正：persistent 路径同样会被 `$Error` 的滚动缓冲骗到（5.1 上原生命令的 stderr 变成 `NativeCommandError` 记录写进 `$Error`，256 行诊断就能把早先的真实错误挤出缓冲）。
+    - persistent 包装当时不变：它没有并流，原生命令的 stderr 直接进进程 stderr、不会进 `$Error`。**「persistent 路径不存在这个竞争」这句要收窄**：persistent 路径不会被**原生命令的 stderr** 灌满这个缓冲（真实 powershell.exe 5.1 实测：只有被并进错误流的原生 stderr 才变成 `NativeCommandError` 记录，persistent 包装不并流），但**任何** 256+ 条错误记录同样能把早先的真实错误挤出这个缓冲——第 63 条按这个口径修掉。
     - 测试：跨平台 `TestPowerShellRealErrorSurvivesNativeStderrFlood`（第一例：真实错误 + 原生命令 300 行 stderr，期望 1——pwsh 7 上原生命令的 stderr 不进 `$Error`，本来就过；Windows job 在 5.1 上跑这一例；第二例：把 5.1 的形状搬到任何 host 上复现——真实错误之后用 `NativeCommandError` 记录灌满 `$Error`，期望仍是 1）；Windows `TestWindowsPowerShellRealErrorSurvivesNativeStderrFlood`（真实 powershell.exe 5.1：`Write-Error` + `cmd /c "for /l %i in (1,1,300) do @echo noise 1>&2"`，期望 1）。
     - 变异检查：去掉判据里「取较大值」那一行后，本机复现 5.1 形状的那一例实测红（exit = 0，want 1，stderr 里只有 `real-boom`）。
     - README 的退出码口径补一句：真实 PowerShell 错误按错误流逐条计数，取两者较大值。
@@ -627,10 +627,10 @@
     - 变异检查：回到 I2 的实现，fresh 的 `$global:__qr_real_errors = 5` 与 persistent 的 `$global:__qr_caught = 5` 两条实测红（都是退出 1）。
 
 65. **退出码口径的文档收口（J2）**（2026-12-20，PR #33 四轮 delta 复评）：
-    - README 的退出码段与 `powershell.go` 上方注释原来都写着「Windows PowerShell 5.1 上原生命令的 stderr 会往里塞 `NativeCommandError` 记录」，缺前提：这条要成立，原生命令的 stderr 得被重定向进管道（host 里就是这种情况——持久 shell 与 fresh 包装的 stderr 都是管道）。现在两处都补上了前提，并说明 pwsh 7 不这样（它的原生 stderr 直通进程 stderr，不产生这种记录）。
-    - 同时写清这条只影响 `$Error` 那一路判定：persistent 路径改用 `-ErrorVariable` 逐条收集，已经不依赖 `$Error` 的滚动缓冲；fresh 路径把错误流并进管道后逐条数。判据仍取两者的较大值。
+    - README 的退出码段与 `powershell.go` 上方注释原来都写着「Windows PowerShell 5.1 上原生命令的 stderr 会往里塞 `NativeCommandError` 记录」，缺前提。**这个前提在真实 powershell.exe 5.1 上实测过**：只有**被并进错误流**的原生 stderr 才变成 `NativeCommandError` 记录——fresh 包装并流 ✓；persistent 包装不并流（原生命令的 stderr 直通进程 stderr，5.1 实测 `$Error` 里没有这种记录）；pwsh 7 两种情况都不产生这种记录（原生命令的 stderr 是文本）。现在两处都按这个口径写。
+    - 同时写清这条只影响 `$Error` 那一路判定：persistent 路径改用 `-ErrorVariable` 逐条收集，已经不依赖 `$Error` 的滚动缓冲；fresh 路径把错误流并进管道后逐条数。判据仍取两者的较大值。而「256+ 条错误记录把早先的真实错误挤出缓冲」这一条对两条路径都成立（任何主机）。
     - 「边界」段（`-ErrorAction Ignore` 吞掉的失败仍报 0）不变——I2 已加 persistent 侧用例钉住（第 63 条）。
-    - 备案第 56 条已由 I2 就地更正，第 62/63/64 条与本条自洽：三处对同一机制给的是同一个结论。
-    - Windows 用例钉住前提：`TestWindowsPowerShellNativeStderrReachesTheErrorBuffer`（真实 powershell.exe 5.1：原生命令写 stderr 后 `$Error` 里有 `NativeCommandError` 记录）与 `TestWindowsPowerShellNativeStderrFloodsTheErrorBuffer`（300 行诊断把早先的真实错误挤出缓冲，而包装自己的计数仍然看得见它）。
+    - 备案第 56 条已由 I2 就地更正（并按上面的实测口径收窄），第 62/63/64 条与本条自洽：三处对同一机制给的是同一个结论。
+    - Windows 用例钉住前提（两条都在 fresh 路径上，因为前提只在那里成立）：`TestWindowsPowerShellNativeStderrReachesTheErrorBuffer`（5.1 上原生命令写 stderr 后 `$Error` 里有 `NativeCommandError` 记录）、`TestWindowsPowerShellNativeStderrFloodsTheErrorBuffer`（300 行诊断把早先的真实错误挤出缓冲，而包装自己的计数仍然看得见它，命令仍然退出 1）。
 
 本备案为冻结计划的正式组成部分，实现以备案后语义为准。
