@@ -69,6 +69,15 @@ func runWithSession(args []string, stdout, stderr io.Writer) (int, bool) {
 		}
 		return 2, false
 	}
+	// host takes no positional arguments. Go's flag package stops parsing at
+	// the first one, so `host extra --print-server` would otherwise ignore
+	// both the stray argument and every flag after it. Reject instead of
+	// running with a silently different configuration; the argument itself is
+	// not echoed.
+	if fs.NArg() > 0 {
+		fmt.Fprintln(stderr, "host: 多余的参数：host 不接受位置参数（标志用法见 -h）")
+		return 2, false
+	}
 
 	resolved := strings.TrimSpace(*server)
 	if resolved == "" {
