@@ -414,3 +414,34 @@ func TestLoginGuardKeepsActiveLockoutPastIdle(t *testing.T) {
 		t.Fatal("lockout state was reset by the idle sweep")
 	}
 }
+
+// TestLoginGuardEvictsEmptySourceKey pins F13: the eviction used the empty
+// string as its "nothing selected yet" sentinel, but "" is a legal source key
+// (clientip.ClientIP falls back to r.RemoteAddr, and a request without one
+// yields ""). An entry under "" was therefore never evictable: the loop
+// selected it and the delete was skipped, so the source table grew past
+// maxGuardSources instead of making room for a new source.
+func TestLoginGuardEvictsEmptySourceKey(t *testing.T) {
+	now := time.Unix(1700000000, 0)
+	g := newLoginGuard(AuthConfig{
+		MaxSourceFailures: 1000,
+		MaxGlobalFailures: 1000000,
+		Now:               func() time.Time { return now },
+	})
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.source[""] = &failState{last: now.Add(-2 * time.Hour)}
+	g.source["10.0.0.1"] = &failState{last: now.Add(-time.Hour)}
+
+	g.evictOldestSourceLocked()
+
+	if _, ok := g.source[""]; ok {
+		t.Fatal("the empty source key survived the eviction")
+	}
+	if _, ok := g.source["10.0.0.1"]; !ok {
+		t.Fatal("the eviction dropped the newer source instead of the oldest one")
+	}
+	if len(g.source) != 1 {
+		t.Fatalf("source table = %d entries after the eviction, want 1", len(g.source))
+	}
+}

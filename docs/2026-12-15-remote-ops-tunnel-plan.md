@@ -437,4 +437,10 @@
     - 载入路径的历史行不改写（审计文件只追加），所以断言针对的是本次进程追加的行；这一点在用例注释里写明。
     - 只补测试，无行为变化。
 
+35. **登录守卫的来源驱逐改用显式的 found 标记**（2026-12-19，PR #33 首轮 delta 复评 F13）：
+    - `internal/console/auth.go` 的 `evictOldestSourceLocked` 原先用空字符串当「还没选中任何来源」的哨兵（`if oldestKey == "" || ...` 选中最旧、`if oldestKey != ""` 才删）。但空字符串本身是一个合法的来源键：`clientip.ClientIP` 在没有可用 `RemoteAddr` 时回退成空串。
+    - 后果：空键的条目永远选不中（选中后 `oldestKey != ""` 不成立，删除被跳过），别的条目又会因为 `oldestKey == ""` 一直覆盖选择——来源表因此可能越过 `maxGuardSources` 上限，而不是腾出位置。
+    - 现在用显式的 `found` 布尔标记代替哨兵：选中与删除都以它为准，空键与其他键一视同仁。
+    - 测试：`TestLoginGuardEvictsEmptySourceKey`（空键条目是最旧的，驱逐后它必须被删掉、较新的来源必须留下、表必须少一条；改回旧写法实测红：the empty source key survived the eviction）。
+
 本备案为冻结计划的正式组成部分，实现以备案后语义为准。

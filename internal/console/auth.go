@@ -226,15 +226,24 @@ func (g *loginGuard) pruneSourcesLocked(now time.Time) {
 
 // evictOldestSourceLocked drops the least recently seen source so a new one
 // can be tracked. The caller holds g.mu and has already pruned idle entries.
+//
+// The selection carries an explicit found flag because the empty string is a
+// legal source key: clientip.ClientIP falls back to r.RemoteAddr, and a
+// request without one yields "". Using "" as the "nothing selected yet"
+// marker would make that entry unevictable (the delete is skipped for it) and
+// would let any other entry overwrite the selection, so the table could grow
+// past maxGuardSources instead of making room.
 func (g *loginGuard) evictOldestSourceLocked() {
 	var oldestKey string
 	var oldest time.Time
+	found := false
 	for key, st := range g.source {
-		if oldestKey == "" || st.last.Before(oldest) {
+		if !found || st.last.Before(oldest) {
 			oldestKey, oldest = key, st.last
+			found = true
 		}
 	}
-	if oldestKey != "" {
+	if found {
 		delete(g.source, oldestKey)
 	}
 }
