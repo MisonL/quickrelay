@@ -318,6 +318,16 @@ func TestWindowsPersistentShellRestoresConsoleCodePage(t *testing.T) {
 	if err != nil {
 		t.Fatalf("startPersistentShell: %v", err)
 	}
+	// Register the teardown before the first assertion: a failing assertion
+	// below must not leave a live PowerShell holding the shared console. The
+	// normal path still stops the shell explicitly, so it can check the code
+	// page the stop restored.
+	stopped := false
+	t.Cleanup(func() {
+		if !stopped {
+			svc.stopPersistentShell(sh)
+		}
+	})
 	res := runShellCommandWithin(t, sh, "win-cp", 1, "Write-Output ok", 30*time.Second)
 	if res.exit != 0 {
 		t.Fatalf("command exit = %d, want 0 (output %q)", res.exit, res.output)
@@ -326,6 +336,7 @@ func TestWindowsPersistentShellRestoresConsoleCodePage(t *testing.T) {
 		t.Fatalf("console output code page with the shell alive = %d, want %d", got, utf8ConsoleOutputCP)
 	}
 	svc.stopPersistentShell(sh)
+	stopped = true
 	if got := (winConsoleCodePage{}).current(); got != before {
 		t.Fatalf("console output code page after teardown = %d, want %d restored", got, before)
 	}

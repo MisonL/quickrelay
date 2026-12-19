@@ -443,4 +443,9 @@
     - 现在用显式的 `found` 布尔标记代替哨兵：选中与删除都以它为准，空键与其他键一视同仁。
     - 测试：`TestLoginGuardEvictsEmptySourceKey`（空键条目是最旧的，驱逐后它必须被删掉、较新的来源必须留下、表必须少一条；改回旧写法实测红：the empty source key survived the eviction）。
 
+36. **代码页恢复用例的失败路径不再漏掉常驻 PowerShell**（2026-12-19，PR #33 首轮 delta 复评 F14）：
+    - `TestWindowsPersistentShellRestoresConsoleCodePage` 原先在 `startPersistentShell` 之后直接跑断言，只有走到用例末尾才调 `svc.stopPersistentShell(sh)`。中间任何一条断言失败（`t.Fatalf`）都会留着一个活的 powershell.exe——它占着与 CI 进程共享的控制台，并把输出代码页停在 65001，影响同一台机器上后续用例。
+    - 现在起始处就注册 `t.Cleanup`（用 `stopped` 标记避免重复停止，与本文件 `TestWindowsPersistentPowerShellExitEndsShell` 的 `waited` 写法一致）：失败路径由 cleanup 收尾；正常路径仍显式停止并检查代码页是否恢复。
+    - 这是用例自身的收尾修正，不改生产代码；泄漏本身不是断言，且该用例只在 Windows 上运行，故没有「改前会红」的失败可展示，验证为 `GOOS=windows go vet ./...` 通过 + Windows CI 跑该用例。
+
 本备案为冻结计划的正式组成部分，实现以备案后语义为准。
