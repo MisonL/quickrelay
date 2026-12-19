@@ -46,6 +46,7 @@ func startPersistentShell() (*persistentShell, error) {
 	}
 	if _, err := io.WriteString(stdin, psUTF8ConsolePreamble); err != nil {
 		killProcessTree(cmd)
+		reapCommand(cmd, shellReapTimeout)
 		releaseCP()
 		return nil, fmt.Errorf("host: powershell utf8 preamble: %w", err)
 	}

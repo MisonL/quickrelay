@@ -55,6 +55,9 @@ type persistentShell struct {
 	// console to UTF-8, so the host puts the original value back once the
 	// child is gone. It is a no-op on POSIX.
 	releaseConsoleCP func()
+	// reaped records that the shell's process has been waited for, so the
+	// teardown does not wait for it twice.
+	reaped atomic.Bool
 }
 
 // Output batching keeps the frame rate of a command that prints one short
@@ -615,6 +618,57 @@ func (s *sshService) runShell(ch ssh.Channel) {
 	}
 }
 
+// shellReapTimeout bounds how long the host waits for a killed shell's pipes
+// to be released. A child stuck in a syscall the kernel cannot interrupt never
+// exits, and the teardown must not wedge on it.
+const shellReapTimeout = 2 * time.Second
+
+// reap releases the parent's ends of the shell's pipes. exec.Cmd.Wait is the
+// only thing that closes them; without it the descriptors stay open until the
+// garbage collector finalises the os.File values, so every killed session
+// leaks file descriptors until a GC happens to run. The wait runs in its own
+// goroutine because a child stuck in an uninterruptible syscall never exits.
+func (sh *persistentShell) reap() {
+	if sh.cmd == nil {
+		return
+	}
+	if !sh.reaped.CompareAndSwap(false, true) {
+		return
+	}
+	reapCommand(sh.cmd, shellReapTimeout)
+}
+
+// waitExit waits for a shell that ended on its own and reports its exit
+// status. It reuses the reap flag: a successful wait has already released the
+// pipes, so the teardown must not wait a second time.
+func (sh *persistentShell) waitExit() error {
+	if sh.cmd == nil {
+		return nil
+	}
+	if !sh.reaped.CompareAndSwap(false, true) {
+		return nil
+	}
+	return sh.cmd.Wait()
+}
+
+// reapCommand waits for a killed command so the parent's ends of its pipes
+// are closed. The wait is bounded: a process stuck in a syscall the kernel
+// cannot interrupt never exits, and the caller must not hang on it.
+func reapCommand(cmd *exec.Cmd, timeout time.Duration) {
+	if cmd == nil || cmd.Process == nil {
+		return
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = cmd.Wait()
+	}()
+	select {
+	case <-done:
+	case <-time.After(timeout):
+	}
+}
+
 // stopPersistentShell tears down a live persistent shell when its channel
 // ends: the pumps stop, the process tree is killed, and the console output
 // code page the PowerShell wrapper switched to UTF-8 is put back (a no-op for
@@ -629,6 +683,9 @@ func (s *sshService) stopPersistentShell(sh *persistentShell) {
 		sh.stderrLines.close()
 	}
 	killProcessTree(sh.cmd)
+	// The kill reaps the process, but only exec.Cmd.Wait closes the parent's
+	// ends of the shell's pipes.
+	sh.reap()
 	s.clearActive(sh.cmd)
 	if sh.releaseConsoleCP != nil {
 		sh.releaseConsoleCP()
@@ -647,6 +704,7 @@ func (s *sshService) retirePersistentShell(sh *persistentShell) {
 	if sh.stderrLines != nil {
 		sh.stderrLines.close()
 	}
+	sh.reap()
 	s.clearActive(sh.cmd)
 	if sh.releaseConsoleCP != nil {
 		sh.releaseConsoleCP()
@@ -944,7 +1002,7 @@ func (s *sshService) runPersistent(req shellRequest, sh *persistentShell, enc *j
 				flush()
 				// A command such as "exit 3" terminates the shell itself. Report
 				// the shell's own exit status; the next request starts a new one.
-				code := exitCode(sh.cmd.Wait())
+				code := exitCode(sh.waitExit())
 				_ = enc.encode(shellResponse{ID: req.ID, Done: true, Exit: code})
 				return code, false, false
 			}
@@ -967,7 +1025,7 @@ func (s *sshService) runPersistent(req shellRequest, sh *persistentShell, enc *j
 			if res.err != nil {
 				flushHeld()
 				flush()
-				code := exitCode(sh.cmd.Wait())
+				code := exitCode(sh.waitExit())
 				_ = enc.encode(shellResponse{ID: req.ID, Done: true, Exit: code})
 				return code, false, false
 			}
@@ -977,6 +1035,10 @@ func (s *sshService) runPersistent(req shellRequest, sh *persistentShell, enc *j
 			// rather than waiting for the shell to reach the sentinel; the
 			// channel is gone, so there is nobody left to answer.
 			killProcessTree(sh.cmd)
+			// The tree is killed, but the parent's ends of the shell's pipes
+			// are only closed by exec.Cmd.Wait; without it they leak until the
+			// garbage collector finalises them.
+			sh.reap()
 			return -1, false, true
 		case <-ticker.C:
 			flush()
@@ -993,6 +1055,9 @@ func (s *sshService) runFresh(req shellRequest, enc *jsonLineWriter, readDone <-
 	}
 	stderr, err := cmd.StderrPipe()
 	if err != nil {
+		// stdout's pipe was already created; without a process, nothing else
+		// closes it.
+		_ = stdout.Close()
 		_ = enc.encode(shellResponse{ID: req.ID, Done: true, Exit: 127, Error: err.Error()})
 		return 127, false
 	}

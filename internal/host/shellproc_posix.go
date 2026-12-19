@@ -80,6 +80,7 @@ func startPersistentShell() (*persistentShell, error) {
 	// stdout reader (hanging the command and every command after it).
 	if _, err := io.WriteString(stdin, "exec 9>&1\n"); err != nil {
 		killProcessTree(cmd)
+		reapCommand(cmd, shellReapTimeout)
 		releaseCP()
 		return nil, fmt.Errorf("host: shell sentinel fd preamble: %w", err)
 	}
