@@ -601,4 +601,12 @@
     - `TestInterruptedCommandsClearAuditPending` 断言前 64 条命令结果都是 `status: unknown`，用的是记录在列表里的位置。每个被中断的命令跑在自己的通道上，host 在通道关闭时才回报结果，所以后一条命令的结果完全可能先写进列表——CI 上实测红过一次（列表里第 64 条是第 65 条命令的结果 `id:65`）。
     - 现在按命令 id（记录里的 `id` 字段就是协议的命令 id）匹配：id 1..64 各自都要有一条 unknown 结果，缺一条就报错。顺序不再被当成语义。
 
+62. **路径键不再先 Clean，软链后的 `..` 按文件系统解析**（2026-12-20，PR #33 四轮 delta 复评 I1）：
+    - `writeLockKeyFor` 在解析前先 `filepath.Clean(path)` 了一遍，于是 H4 新写的逐段 walk 永远看不到那个 `..`：H4 的注释已经写明「先 Clean 会把 `…/a/link/../f.bin` 算成 `…/a/f.bin`，一个文件两个键 → 两个写句柄可能交错写」，代码却还在上游先 Clean 了一遍。
+    - 文件系统的解析顺序是逐个分量的：软链接先展开，`..` 再作用在**已解析**的前缀上。`a/link -> a/real/sub` 时 `a/link/../f.bin` 是 `a/real/f.bin`，Clean 把它算成 `a/f.bin` → 两个写句柄拿到两个不同的键、同时打开同一个文件、各自 O_TRUNC、字节交错，没有任何报错。
+    - 现在 `writeLockKeyFor` 把路径原样交给解析：`.` 分量、重复分隔符、末尾分隔符由解析自己处理，`..` 按已解析的前缀回退（`filepath.EvalSymlinks` 成功时它自己会 Clean 结果）。
+    - 测试：`TestPathGateSymlinkThenDotDotSharesSlot`（键级：两种拼写同键、闸门拒绝第二个写者）、`TestConcurrentPushThroughSymlinkThenDotDotIsRefusedBusy`（handler 级：第二个 begin 立刻 busy 且没有打开/截断目标文件）、`TestWriteLockKeyIgnoresRedundantSeparators`（重复分隔符、`./`、末尾分隔符与普通 `..` 的写法仍归一到同一个键）。
+    - 变异检查：把 `filepath.Clean` 加回去，前两条用例实测红（键算成 `a/f.bin` 而不是 `a/real/f.bin`；第二个 begin 成功）。
+    - 可达性说明：pkg/sftp 的服务层（`requestFromPacket`）把每条进来的路径都先 `Clean` 一遍，客户端发的 `..` 到不了闸门；这是闸门自身的键契约缺陷，不是一条能直接从客户端打进来的数据损坏路径。
+
 本备案为冻结计划的正式组成部分，实现以备案后语义为准。

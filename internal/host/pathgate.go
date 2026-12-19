@@ -82,7 +82,12 @@ func writeLockKey(path string) string {
 // writeLockKeyFor is writeLockKey with the case rule as a parameter, so the
 // per-platform behaviour can be pinned on any platform.
 func writeLockKeyFor(path string, foldCase bool) string {
-	key := resolvePathAliases(filepath.Clean(path))
+	// The path is resolved as written, not cleaned up front: a ".." after a
+	// symlink is resolved by the filesystem after the symlink, so cleaning
+	// it away first would name a different file (see resolvePathAliases).
+	// The "." components, the repeated and the trailing separators are
+	// handled by the resolution itself.
+	key := resolvePathAliases(path)
 	if foldCase {
 		key = strings.ToLower(key)
 	}

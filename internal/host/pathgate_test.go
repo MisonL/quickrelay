@@ -534,3 +534,70 @@ func TestWriteLockKeyFoldsTheParentOfAMissingFile(t *testing.T) {
 		t.Fatalf("writeLockKey(%q) = %q after the file appeared, want %q", viaLink, got, want)
 	}
 }
+
+// TestPathGateSymlinkThenDotDotSharesSlot pins I1: the path key has to be
+// computed the way the filesystem resolves a path - the components are
+// resolved in order, so a ".." that follows a symlink steps out of the
+// symlink's target, not out of the directory the symlink sits in.
+//
+// /a/link -> /a/real/sub, so /a/link/../f.bin is /a/real/f.bin: the same
+// file as /a/real/f.bin. Two write handles of that file - one through the
+// link, one through the real path - must land on one key, or the gate lets
+// both of them write the same file side by side.
+func TestPathGateSymlinkThenDotDotSharesSlot(t *testing.T) {
+	root := t.TempDir()
+	a := filepath.Join(root, "a")
+	real := filepath.Join(a, "real")
+	if err := os.MkdirAll(filepath.Join(real, "sub"), 0o700); err != nil {
+		t.Fatalf("make fixture: %v", err)
+	}
+	link := filepath.Join(a, "link")
+	if err := os.Symlink(filepath.Join("real", "sub"), link); err != nil {
+		t.Skipf("symlinks are not available here: %v", err)
+	}
+
+	// The path is spelled by hand: filepath.Join would clean the ".." away,
+	// and the cleaned path is not the path the filesystem resolves.
+	messy := a + string(filepath.Separator) + "link" + string(filepath.Separator) +
+		".." + string(filepath.Separator) + "f.bin"
+	direct := filepath.Join(real, "f.bin")
+
+	viaLink := writeLockKey(messy)
+	directKey := writeLockKey(direct)
+	if viaLink != directKey {
+		t.Fatalf("writeLockKey(%q) = %q, want %q", messy, viaLink, directKey)
+	}
+
+	// The gate must refuse the second writer of that one file.
+	g := &pathGate{held: map[string]struct{}{}}
+	release, err := g.tryAcquire(context.Background(), viaLink)
+	if err != nil {
+		t.Fatalf("tryAcquire through the link: %v", err)
+	}
+	defer release()
+	if _, err := g.tryAcquire(context.Background(), directKey); !errors.Is(err, errPathGateBusy) {
+		t.Fatalf("tryAcquire through the real path = %v, want errPathGateBusy", err)
+	}
+}
+
+// TestWriteLockKeyIgnoresRedundantSeparators pins the other half of I1: the
+// key no longer comes from a cleaned-up name, so the spellings that name one
+// file - a doubled separator, a "." component, a trailing separator - have to
+// land on one key all the same.
+func TestWriteLockKeyIgnoresRedundantSeparators(t *testing.T) {
+	dir := t.TempDir()
+	sep := string(filepath.Separator)
+	base := filepath.Join(dir, "f.bin")
+
+	want := writeLockKey(base)
+	for _, spelling := range []string{
+		dir + sep + sep + "f.bin",
+		dir + sep + "." + sep + "f.bin",
+		base + sep,
+		dir + sep + "sub" + sep + ".." + sep + "f.bin",
+	} {
+		if got := writeLockKey(spelling); got != want {
+			t.Fatalf("writeLockKey(%q) = %q, want %q", spelling, got, want)
+		}
+	}
+}
