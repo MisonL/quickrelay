@@ -41,3 +41,24 @@ func TestCanonicalComponentResolvesLongPaths(t *testing.T) {
 		t.Fatalf("the key of the long path kept a short name: %q", key)
 	}
 }
+
+// TestCanonicalComponentKeepsWildcardComponents pins J5: FindFirstFile takes
+// a pattern, so a component that holds a wildcard matches some other file
+// and the lookup would report that file's name - the key of one path would
+// then be the key of another path. Such a component is left as it is.
+func TestCanonicalComponentKeepsWildcardComponents(t *testing.T) {
+	dir := t.TempDir()
+	// The file the wildcard would match.
+	target := filepath.Join(dir, "a.bin")
+	if err := os.WriteFile(target, []byte("x"), 0o600); err != nil {
+		t.Fatalf("write fixture: %v", err)
+	}
+	pattern := filepath.Join(dir, "*.bin")
+	if name, ok := canonicalComponent(pattern); ok {
+		t.Fatalf("canonicalComponent(%q) = %q, want the component left alone", pattern, name)
+	}
+	// The key of the pattern must not be the key of the file it matches.
+	if patternKey, targetKey := writeLockKey(pattern), writeLockKey(target); patternKey == targetKey {
+		t.Fatalf("the key of the pattern %q is the key of %q (%q)", pattern, target, patternKey)
+	}
+}
