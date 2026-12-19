@@ -3,6 +3,9 @@ package host
 import (
 	"context"
 	"errors"
+	"path/filepath"
+	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -159,10 +162,25 @@ func TestPathGateNeverAdmitsTwoHolders(t *testing.T) {
 }
 
 func TestWriteLockKeyCanonicalizesPaths(t *testing.T) {
-	if got := writeLockKey("/srv/a/../b.tar"); got != "/srv/b.tar" {
-		t.Fatalf("writeLockKey = %q, want the cleaned path", got)
+	// The key is a native path, so the expectations follow the platform's
+	// separator and case rules: Clean folds "..", the trailing separator and
+	// the separator style, and Windows folds case as well.
+	sep := string(filepath.Separator)
+	clean := sep + "srv" + sep + "b.tar"
+	messy := sep + "srv" + sep + "a" + sep + ".." + sep + "b.tar"
+	want := filepath.Clean(messy)
+	if runtime.GOOS == "windows" {
+		want = strings.ToLower(want)
 	}
-	if got := writeLockKey("/srv/dir/"); got != "/srv/dir" {
-		t.Fatalf("writeLockKey = %q, want the trailing slash folded", got)
+	if got := writeLockKey(messy); got != want {
+		t.Fatalf("writeLockKey(%q) = %q, want the cleaned path %q", messy, got, want)
+	}
+	if got := writeLockKey(clean + sep); got != writeLockKey(clean) {
+		t.Fatalf("writeLockKey with a trailing separator = %q, want %q", got, writeLockKey(clean))
+	}
+	if runtime.GOOS == "windows" {
+		if got := writeLockKey(strings.ToUpper(clean)); got != writeLockKey(clean) {
+			t.Fatalf("writeLockKey(upper case) = %q, want %q", got, writeLockKey(clean))
+		}
 	}
 }
