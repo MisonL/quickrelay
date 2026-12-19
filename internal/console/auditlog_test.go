@@ -1,7 +1,9 @@
 package console
 
 import (
+	"bytes"
 	"encoding/json"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -505,6 +507,38 @@ func TestAuditOpenSettlesRunningRecords(t *testing.T) {
 	}
 	if n := strings.Count(string(raw), `"status":"unknown"`); n != 2 {
 		t.Fatalf("unknown result lines after second open = %d, want 2", n)
+	}
+}
+
+// TestAuditLoadSkipsOverlongLine pins that one over-long line in the append-only
+// audit file does not fail the whole load: the line is skipped (and logged),
+// the records around it still load, and the stream stays aligned to the next
+// record boundary.
+func TestAuditLoadSkipsOverlongLine(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.jsonl")
+	before := `{"kind":"command-start","session_id":"s1","id":1,"text":"echo before","ts":"2026-12-16T00:00:00Z"}` + "\n"
+	overlong := `{"kind":"command-start","session_id":"s1","id":2,"text":"` + strings.Repeat("x", maxAuditLineBytes) + `"}` + "\n"
+	after := `{"kind":"command-result","session_id":"s1","id":1,"status":"completed","exit":3,"ts":"2026-12-16T00:00:01Z"}` + "\n"
+	if err := os.WriteFile(path, []byte(before+overlong+after), 0o600); err != nil {
+		t.Fatalf("write audit: %v", err)
+	}
+	var logged bytes.Buffer
+	prev := log.Writer()
+	log.SetOutput(&logged)
+	t.Cleanup(func() { log.SetOutput(prev) })
+
+	audit, err := OpenAuditLog(path, nil)
+	if err != nil {
+		t.Fatalf("OpenAuditLog with an over-long line: %v", err)
+	}
+	defer audit.Close()
+
+	cmds := audit.Commands("s1")
+	if len(cmds) != 1 || cmds[0].ID != 1 || cmds[0].Status != "completed" || cmds[0].Exit != 3 {
+		t.Fatalf("commands after load = %+v, want only id 1 completed with exit 3", cmds)
+	}
+	if !strings.Contains(logged.String(), "skipped") {
+		t.Fatalf("over-long line was not logged as skipped: %q", logged.String())
 	}
 }
 

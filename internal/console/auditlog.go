@@ -3,7 +3,9 @@ package console
 import (
 	"bufio"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"sort"
@@ -184,22 +186,58 @@ func (a *AuditLog) SetStore(st *relay.Store) {
 	a.mu.Unlock()
 }
 
+// maxAuditLineBytes bounds one audit record read at load time. A line longer
+// than this is skipped (and logged) instead of failing the whole load: one
+// oversized or damaged line in the append-only file must not keep the rest of
+// the trail from opening. The writer never emits such a line (command text and
+// reasons are capped well below this).
+const maxAuditLineBytes = 4 << 20
+
+// readAuditLine reads one newline-terminated line from r, keeping at most max
+// bytes. An over-long line is drained to its newline (so the next record
+// starts at the right boundary) and reported as overlong with a nil line.
+func readAuditLine(r *bufio.Reader, max int) (line []byte, overlong bool, err error) {
+	var buf []byte
+	for {
+		frag, fragErr := r.ReadSlice('\n')
+		if len(buf)+len(frag) > max {
+			for fragErr == bufio.ErrBufferFull {
+				_, fragErr = r.ReadSlice('\n')
+			}
+			return nil, true, fragErr
+		}
+		buf = append(buf, frag...)
+		if fragErr == bufio.ErrBufferFull {
+			continue
+		}
+		return buf, false, fragErr
+	}
+}
+
 func (a *AuditLog) load(path string) error {
 	rf, err := os.Open(path)
 	if err != nil {
 		return fmt.Errorf("console: read audit log: %w", err)
 	}
 	defer rf.Close()
-	scanner := bufio.NewScanner(rf)
-	scanner.Buffer(make([]byte, 0, 64*1024), 4<<20)
-	for scanner.Scan() {
-		var line auditLine
-		if err := json.Unmarshal(scanner.Bytes(), &line); err != nil {
-			continue
+	reader := bufio.NewReaderSize(rf, 64*1024)
+	for {
+		line, overlong, err := readAuditLine(reader, maxAuditLineBytes)
+		if overlong {
+			a.logger.Printf("console: audit log line over %d bytes skipped", maxAuditLineBytes)
+		} else if len(line) > 0 {
+			var parsed auditLine
+			if jsonErr := json.Unmarshal(line, &parsed); jsonErr == nil {
+				a.apply(parsed)
+			}
 		}
-		a.apply(line)
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return nil
+			}
+			return err
+		}
 	}
-	return scanner.Err()
 }
 
 func (a *AuditLog) apply(line auditLine) {
