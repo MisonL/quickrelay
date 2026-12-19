@@ -383,4 +383,10 @@
     - 现在每次 `Scan` 之前先检查 stop（非阻塞 select），已停止就直接返回；pending 读返回的行仍会尝试交给 `lines`（有缓冲就交付），之后立即收尾。文档注释同步改为「下一次读取前后都会检查 stop」。
     - 测试：`TestStdinReaderDoesNotReadAgainAfterStop` 用计数 reader——第一次 Read 阻塞，释放后返回一整行，之后的 Read 计数并继续阻塞；断言 goroutine 结束时 Read 调用次数恰为 1（修复前实测红：reads = 2，goroutine 5s 不结束）。
 
+26. **fresh 一次性 PowerShell 的 stderr 保持人类可读文本（-OutputFormat Text）**（2026-12-19，PR #33 首轮 delta 复评 F4）：
+    - fresh 模式改用 `-EncodedCommand` 传框架脚本后，失败命令的 stderr 变成 CLIXML：PowerShell 把错误记录以 `#< CLIXML` / `<Objs ...>` 的形式序列化进 stderr 流，运维端看到的是一段 XML 包裹的错误，而不是错误文本。`-Command -`（stdin 脚本）与 `-Command <文本>` 不会这样，只有 `-EncodedCommand` 会。
+    - 现在 `psFreshCommand` 显式加 `-OutputFormat Text`，同样的错误记录以纯文本到达 stderr。退出码口径不变：`$?`、`$LASTEXITCODE`、`$Error` 计数与 `-EncodedCommand` 时相同（已实测 `exit 7` 仍为 7、`Write-Error`/throw/语法错误仍为 1、成功仍为 0）。
+    - 兜底：若目标环境的 PowerShell 不认 `-OutputFormat`，可在 wrapper 的 catch 分支用 `[Console]::Error.WriteLine($_.ToString())` 文本化（不用 `Write-Error`，否则又回到 CLIXML 路径）。本机 pwsh 7.5 实测 `-OutputFormat Text` 生效，故未走兜底。
+    - 测试：跨平台 `TestPowerShellFreshFailureStderrIsReadableText`（pwsh 7：断言 stderr 不以 `#< CLIXML` 开头、不含 `<Objs`、含可读错误文本，并断言 fresh 调用参数里带 `-OutputFormat Text`；修复前实测红）；Windows CI 的 `TestWindowsFreshPowerShellFailureStderrIsReadableText` 用真实 powershell.exe 5.1 覆盖同一组断言。
+
 本备案为冻结计划的正式组成部分，实现以备案后语义为准。

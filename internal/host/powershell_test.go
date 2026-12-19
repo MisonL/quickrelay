@@ -2,6 +2,7 @@ package host
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/binary"
@@ -153,8 +154,11 @@ func TestPowerShellCommandArgs(t *testing.T) {
 	// command over stdin (one base64 line); the decoded wrapper must switch
 	// the output encoding first.
 	fresh := psFreshCommand("powershell.exe", "echo hi")
-	if len(fresh.Args) < 2 || fresh.Args[len(fresh.Args)-2] != "-EncodedCommand" {
+	if len(fresh.Args) < 4 || fresh.Args[len(fresh.Args)-2] != "-EncodedCommand" {
 		t.Fatalf("fresh psCommand args = %v, want a trailing -EncodedCommand pair", fresh.Args)
+	}
+	if got := fresh.Args[len(fresh.Args)-4 : len(fresh.Args)-2]; len(got) != 2 || got[0] != "-OutputFormat" || got[1] != "Text" {
+		t.Fatalf("fresh psCommand args = %v, want -OutputFormat Text before -EncodedCommand", fresh.Args)
 	}
 	if got := decodePowerShellEncoded(t, fresh.Args[len(fresh.Args)-1]); got != psFreshWrapper {
 		t.Fatalf("fresh -EncodedCommand script = %q, want the fresh wrapper", got)
@@ -557,6 +561,71 @@ func TestPowerShellErrorBufferFullStillFails(t *testing.T) {
 	}
 }
 
+// runFreshCapture runs one fresh-mode command with stdout and stderr kept
+// apart, the way the host's exec path relays them.
+func runFreshCapture(t *testing.T, exe, command string) (stdout, stderr string, exit int) {
+	t.Helper()
+	cmd := psFreshCommand(exe, command)
+	cmd.Env = append(os.Environ(), "TERM=dumb")
+	var outBuf, errBuf bytes.Buffer
+	cmd.Stdout = &outBuf
+	cmd.Stderr = &errBuf
+	err := cmd.Run()
+	return outBuf.String(), errBuf.String(), exitCode(err)
+}
+
+// TestPowerShellFreshFailureStderrIsReadableText pins F4: after the fresh
+// invocation moved to -EncodedCommand, PowerShell serialized the error stream
+// written to a redirected stderr as CLIXML ("#< CLIXML" / "<Objs ..."), which
+// is unreadable for the operator. The fresh invocation must ask for text
+// output, and a failing command's stderr must carry the error message as plain
+// text. pwsh 7 is exercised here; Windows PowerShell 5.1 (powershell.exe) is
+// exercised by TestWindowsFreshPowerShellFailureStderrIsReadableText on the
+// Windows CI job.
+func TestPowerShellFreshFailureStderrIsReadableText(t *testing.T) {
+	cmd := psFreshCommand("powershell.exe", `Write-Error "boom"`)
+	found := false
+	for i := 0; i+1 < len(cmd.Args); i++ {
+		if cmd.Args[i] == "-OutputFormat" && cmd.Args[i+1] == "Text" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("fresh psCommand args %v lack -OutputFormat Text; stderr would come back as CLIXML", cmd.Args)
+	}
+
+	pwsh, err := exec.LookPath("pwsh")
+	if err != nil {
+		t.Skip("pwsh not installed; fresh PowerShell stderr is covered on Windows")
+	}
+	cases := []struct {
+		name       string
+		command    string
+		wantText   string
+		wantStdout string
+	}{
+		{name: "write-error", command: `Write-Error "boom-f4"`, wantText: "boom-f4"},
+		{name: "throw", command: `throw "thrown-f4"`, wantText: "thrown-f4"},
+		{name: "parse error", command: "if (", wantText: "if ("},
+		{name: "cmdlet failure", command: "Get-Item /quickrelay-missing-f4", wantText: "quickrelay-missing-f4"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			stdout, stderr, exit := runFreshCapture(t, pwsh, tc.command)
+			if exit != 1 {
+				t.Fatalf("exit = %d, want 1 (stdout %q stderr %q)", exit, stdout, stderr)
+			}
+			if strings.HasPrefix(stderr, "#< CLIXML") || strings.Contains(stderr, "<Objs") {
+				t.Fatalf("stderr is CLIXML-serialized:\n%s", stderr)
+			}
+			if !strings.Contains(stderr, tc.wantText) {
+				t.Fatalf("stderr lacks readable error text %q:\n%s", tc.wantText, stderr)
+			}
+		})
+	}
+}
+
 // freshCommandOutput runs a one-shot PowerShell command through psFreshCommand,
 // the same helper the Windows fresh path uses, against a real PowerShell where
 // one is installed.
@@ -577,8 +646,11 @@ func freshCommandOutput(t *testing.T, exe, command string) (string, int) {
 // drained stdin to EOF).
 func TestPowerShellFreshCommandRunsOverStdin(t *testing.T) {
 	cmd := psFreshCommand("powershell.exe", "echo hi")
-	if len(cmd.Args) < 2 || cmd.Args[len(cmd.Args)-2] != "-EncodedCommand" {
+	if len(cmd.Args) < 4 || cmd.Args[len(cmd.Args)-2] != "-EncodedCommand" {
 		t.Fatalf("fresh psCommand args = %v, want a trailing -EncodedCommand pair", cmd.Args)
+	}
+	if got := cmd.Args[len(cmd.Args)-4 : len(cmd.Args)-2]; len(got) != 2 || got[0] != "-OutputFormat" || got[1] != "Text" {
+		t.Fatalf("fresh psCommand args = %v, want -OutputFormat Text before -EncodedCommand", cmd.Args)
 	}
 	if len(cmd.Args[len(cmd.Args)-1]) > 32767 {
 		t.Fatalf("fresh -EncodedCommand argument is %d characters, want under the CreateProcess cap", len(cmd.Args[len(cmd.Args)-1]))

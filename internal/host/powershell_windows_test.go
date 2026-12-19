@@ -3,6 +3,7 @@
 package host
 
 import (
+	"bytes"
 	"io"
 	"strings"
 	"syscall"
@@ -154,6 +155,43 @@ func TestWindowsFreshPowerShellUTF8AndExitCodes(t *testing.T) {
 			}
 			if tc.name == "near-cap command runs" && len(out) < proto.MaxCommandBytes-40 {
 				t.Fatalf("near-cap command output carried %d bytes, want at least %d", len(out), proto.MaxCommandBytes-40)
+			}
+		})
+	}
+}
+
+// TestWindowsFreshPowerShellFailureStderrIsReadableText pins F4 on Windows
+// PowerShell 5.1: a failing one-shot command must report its error as plain
+// text. A script delivered with -EncodedCommand has its error records
+// serialized into the stderr stream as CLIXML ("#< CLIXML" / "<Objs ...>")
+// unless the invocation asks for text output, and an operator cannot read
+// that. The cross-platform test covers pwsh 7; this one covers powershell.exe.
+func TestWindowsFreshPowerShellFailureStderrIsReadableText(t *testing.T) {
+	resetConsoleCodePage(t)
+	cases := []struct {
+		name     string
+		command  string
+		wantText string
+	}{
+		{name: "write-error", command: `Write-Error "boom-win"`, wantText: "boom-win"},
+		{name: "throw", command: `throw "thrown-win"`, wantText: "thrown-win"},
+		{name: "cmdlet failure", command: `Get-Item "C:\quickrelay-missing-win"`, wantText: "quickrelay-missing-win"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd := freshExecCmd(tc.command)
+			var stdout, stderr bytes.Buffer
+			cmd.Stdout = &stdout
+			cmd.Stderr = &stderr
+			err := cmd.Run()
+			if exit := exitCode(err); exit != 1 {
+				t.Fatalf("exit = %d, want 1 (stdout %q stderr %q)", exit, stdout.String(), stderr.String())
+			}
+			if strings.HasPrefix(stderr.String(), "#< CLIXML") || strings.Contains(stderr.String(), "<Objs") {
+				t.Fatalf("stderr is CLIXML-serialized:\n%s", stderr.String())
+			}
+			if !strings.Contains(stderr.String(), tc.wantText) {
+				t.Fatalf("stderr lacks readable error text %q:\n%s", tc.wantText, stderr.String())
 			}
 		})
 	}

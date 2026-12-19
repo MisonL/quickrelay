@@ -79,6 +79,12 @@ func psArgs(script string) []string {
 // (proto.MaxCommandBytes is 60 KiB, while the command line caps at 32767
 // characters) without the console code page being able to corrupt it.
 //
+// -OutputFormat Text keeps the error stream readable. A script delivered with
+// -EncodedCommand has its error records serialized into the stderr stream as
+// CLIXML ("#< CLIXML" / "<Objs ...>"), which an operator cannot read; asking
+// for text output makes the same records arrive as plain text. The exit-code
+// rules are unaffected: $?, $LASTEXITCODE and $Error are the same either way.
+//
 // The stdin route needs the split: with `-Command -` the wrapper itself was
 // the stdin script, so a command that read stdin (for example
 // [Console]::In.ReadToEnd()) consumed the wrapper's own epilogue lines and
@@ -88,6 +94,7 @@ func psArgs(script string) []string {
 func psFreshCommand(exe, command string) *exec.Cmd {
 	cmd := exec.Command(exe,
 		"-NoLogo", "-NoProfile", "-NonInteractive",
+		"-OutputFormat", "Text",
 		"-EncodedCommand", encodePowerShellCommand(psFreshWrapper))
 	cmd.Stdin = strings.NewReader(base64.StdEncoding.EncodeToString([]byte(command)) + "\n")
 	return cmd
