@@ -469,6 +469,30 @@ func TestExecRejectsOverlongResponseLine(t *testing.T) {
 	}
 }
 
+// TestReadLineBoundedCapBoundary pins the exact 1 MiB boundary of the
+// response-line cap: a line of exactly maxShellResponseBytes (newline
+// included) is accepted, one byte more is drained to its newline and refused
+// with errShellResponseTooLong, and the stream stays in sync for the next
+// line.
+func TestReadLineBoundedCapBoundary(t *testing.T) {
+	atCap := strings.Repeat("a", maxShellResponseBytes-1) + "\n"
+	overCap := strings.Repeat("b", maxShellResponseBytes) + "\n"
+	r := bufio.NewReader(strings.NewReader(atCap + overCap + "ok\n"))
+
+	line, err := readLineBounded(r, maxShellResponseBytes)
+	if err != nil || len(line) != maxShellResponseBytes {
+		t.Fatalf("line at the cap = (len %d, %v), want (len %d, nil)", len(line), err, maxShellResponseBytes)
+	}
+	line, err = readLineBounded(r, maxShellResponseBytes)
+	if !errors.Is(err, errShellResponseTooLong) || line != nil {
+		t.Fatalf("line one byte over the cap = (%d bytes, %v), want (nil, errShellResponseTooLong)", len(line), err)
+	}
+	line, err = readLineBounded(r, maxShellResponseBytes)
+	if err != nil || string(line) != "ok\n" {
+		t.Fatalf("line after the drained over-long line = (%q, %v), want (\"ok\\n\", nil)", string(line), err)
+	}
+}
+
 // TestSessionEndsWhenRelayClosesIdleREPL covers P2-8: with stdin blocked
 // (an idle REPL), a relay FrameClose must end Run with the relay's reason
 // instead of waiting for stdin or exiting clean on EOF.
