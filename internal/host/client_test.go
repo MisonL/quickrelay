@@ -10,6 +10,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -452,5 +453,90 @@ func TestReadLoopRoutesStartRefusals(t *testing.T) {
 	}
 	if !conn.AuditFailed() {
 		t.Fatal("outage cmd-error did not mark the audit channel failed")
+	}
+}
+
+// refusalRelay accepts the host WebSocket, reads the hello frame and refuses
+// the registration with the given reason. The returned counter counts the
+// registration attempts the relay saw.
+func refusalRelay(t *testing.T, reason string) (*httptest.Server, *atomic.Int64) {
+	t.Helper()
+	var attempts atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ws, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+		if err != nil {
+			return
+		}
+		defer ws.CloseNow()
+		fc := proto.NewFrameConn(ws)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if _, err := fc.ReadFrame(ctx); err != nil {
+			return
+		}
+		attempts.Add(1)
+		raw, _ := json.Marshal(closePayload{Reason: reason})
+		_ = fc.WriteFrame(ctx, proto.Frame{Type: proto.FrameClose, JSON: raw})
+	}))
+	t.Cleanup(srv.Close)
+	return srv, &attempts
+}
+
+// TestConnectRegistrationRefusalClassification covers B10: a refusal that
+// retries can never fix (the relay rejected our hello: version or build
+// mismatch) must fail immediately, while a capacity refusal (rate limited,
+// too many pending sessions) stays inside the wake budget because it clears on
+// its own.
+func TestConnectRegistrationRefusalClassification(t *testing.T) {
+	permanent := []string{
+		"protocol-error",
+		"protocol-error: malformed hello",
+		"protocol-error: host_pubkey missing",
+		"protocol-error: hostname too long",
+	}
+	for _, reason := range permanent {
+		srv, attempts := refusalRelay(t, reason)
+		ui := &fakeUI{}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		start := time.Now()
+		_, err := Connect(ctx, Config{ServerURL: srv.URL, UI: ui, WakeBudget: 30 * time.Second})
+		elapsed := time.Since(start)
+		cancel()
+		if err == nil {
+			t.Fatalf("%s: Connect returned nil error", reason)
+		}
+		if !strings.Contains(err.Error(), "协议不匹配") {
+			t.Fatalf("%s: error = %v, want the Chinese version-mismatch hint", reason, err)
+		}
+		if elapsed > 2*time.Second {
+			t.Fatalf("%s: permanent refusal retried for %v", reason, elapsed)
+		}
+		if _, statuses := ui.snapshot(); len(statuses) != 0 {
+			t.Fatalf("%s: permanent refusal reported wake-up retries: %v", reason, statuses)
+		}
+		if got := attempts.Load(); got != 1 {
+			t.Fatalf("%s: permanent refusal was attempted %d times, want 1", reason, got)
+		}
+	}
+
+	retryable := []string{"rate-limited", "too-many-pending", "registration-failed"}
+	for _, reason := range retryable {
+		srv, attempts := refusalRelay(t, reason)
+		ui := &fakeUI{}
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		_, err := Connect(ctx, Config{ServerURL: srv.URL, UI: ui, WakeBudget: 600 * time.Millisecond})
+		cancel()
+		if err == nil {
+			t.Fatalf("%s: Connect returned nil error", reason)
+		}
+		if strings.Contains(err.Error(), "协议不匹配") {
+			t.Fatalf("%s: transient refusal reported as permanent: %v", reason, err)
+		}
+		if !strings.Contains(err.Error(), "服务端在") {
+			t.Fatalf("%s: error = %v, want the wake-budget message", reason, err)
+		}
+		if got := attempts.Load(); got < 2 {
+			t.Fatalf("%s: transient refusal was attempted %d time(s), want the retry to happen", reason, got)
+		}
 	}
 }

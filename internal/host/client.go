@@ -362,6 +362,15 @@ func Connect(ctx context.Context, cfg Config) (*Conn, error) {
 	}
 }
 
+// permanentRegistrationReason reports whether a relay registration refusal is
+// a host-side configuration or version problem. A rejected hello is always
+// rejected again, so the wake budget would only delay the same error; the
+// server-side capacity refusals (rate-limited, too-many-pending,
+// registration-failed) clear on their own and stay retryable.
+func permanentRegistrationReason(reason string) bool {
+	return reason == "protocol-error" || strings.HasPrefix(reason, "protocol-error:")
+}
+
 func wsEndpoint(serverURL, path string) (string, error) {
 	// Same validation the release gate runs (cmd/checkurl), so a value that
 	// gets baked is a value this host will actually dial.
@@ -415,6 +424,12 @@ func connectOnce(parent context.Context, endpoint string, ui UI, signer ssh.Sign
 	if f.Type == proto.FrameClose {
 		var cp closePayload
 		_ = json.Unmarshal(f.JSON, &cp)
+		if permanentRegistrationReason(cp.Reason) {
+			return nil, &permanentConnectError{
+				hint: "服务端拒绝了注册（协议不匹配，检查 host 与服务端版本），不再重试",
+				err:  fmt.Errorf("relay refused registration: %s", cp.Reason),
+			}
+		}
 		return nil, fmt.Errorf("host: relay refused registration: %s", cp.Reason)
 	}
 	if f.Type != proto.FrameRegistered {
