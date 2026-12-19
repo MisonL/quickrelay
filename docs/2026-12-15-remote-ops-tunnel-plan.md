@@ -575,4 +575,10 @@
     - 怎么确认的：F4 那一轮里 `resetConsoleCodePage` 在 GitHub runner 上并没有跳过（F4 的 Windows 用例在 CI 上真的变红过），所以码页准备路径在那台 runner 上是通的；这次改动的目的是让「跳过」这件事本身不再可能发生（用例不再依赖码页），而不是修一个当时正在发生的跳过。
     - 只改测试代码与 CI 配置，不改行为，也就没有 README 口径要同步。
 
+58. **取消的写入在结算审计记录之前就归还路径写锁**（2026-12-20，PR #33 三轮 delta 复评 H8）：
+    - G3 分支（审计握手拿到 id、随后通道或会话结束）里 `AbandonFile` 在 `release()` 之前调用。`AbandonFile` 要等 relay 的确认（audit 超时窗口内），这段等待期间路径写锁仍被这次**已经取消**的传输占着：同一路径的后续写入被误报成「同一路径正在被写入，请稍后重试」。
+    - 现在先 `release()` 再 `AbandonFile`。这次传输从未打开过目标文件（open 在后面），它的字节不可能落到该路径上，写锁对它已无义务。
+    - 测试：`TestCancelledBeginReleasesPathSlotBeforeSettlingTheRecord`（`internal/host/sftp_test.go`）。用一个 Done 永不关闭、但 `Err()` 报取消的上下文（`cancelErrCtx`）：路径闸门靠 `context.AfterFunc` 归还写锁，而该回调只在 Done 关闭时才触发，所以测试里闸门自身的归还不会发生，观察到的只有 `begin()` 自己那次显式 `release()`。审计器在 `AbandonFile` 里阻塞（模拟 relay 确认慢），在它阻塞期间另一次对同一路径的 `begin` 必须成功拿到写锁。
+    - 变异检查：把 `release()` 放回 `AbandonFile` 之后，该用例实测红（后续写入被拒：`同一路径正在被写入，请稍后重试`）。
+
 本备案为冻结计划的正式组成部分，实现以备案后语义为准。

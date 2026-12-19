@@ -317,10 +317,16 @@ func (h *transferHandler) begin(dir string, verifySize bool, r *sftp.Request, op
 	// never ran.
 	id, err := h.audit.BeginFile(h.ctx, dir, r.Filepath)
 	if ctxErr := h.ctx.Err(); ctxErr != nil {
+		// The path's write slot goes back before the record is settled:
+		// settling waits for the relay's acknowledgement, and holding the
+		// slot across that wait refuses every later writer of the path for
+		// as long as the relay is slow. This transfer never opened the
+		// file - the open happens below - so no byte of it can reach the
+		// path, and the slot has no duty towards this transfer left.
+		release()
 		if err == nil {
 			h.audit.AbandonFile(h.settleCtx(), id, dir, r.Filepath, "会话或通道已结束")
 		}
-		release()
 		return nil, fmt.Errorf("%w: %v", errPathGateCanceled, ctxErr)
 	}
 	if err != nil {

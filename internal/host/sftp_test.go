@@ -2599,3 +2599,111 @@ func TestConcurrentPushThroughNestedAliasIsRefusedBusy(t *testing.T) {
 		t.Fatalf("first close: %v", err)
 	}
 }
+
+// cancelErrCtx reports a cancellation through Err while its Done channel
+// stays open. The path gate hands a slot back through a context callback,
+// and that callback only fires when Done is closed: this context keeps the
+// gate's own release from running, so the explicit release in begin() is the
+// only thing that frees the slot. It makes the order of the release and the
+// audit settle observable.
+type cancelErrCtx struct {
+	context.Context
+}
+
+func (cancelErrCtx) Err() error { return context.Canceled }
+
+// slowAbandonAuditor holds the settle of an abandoned transfer until the
+// test releases it: the shape of a relay that takes its time to acknowledge
+// the unknown result.
+type slowAbandonAuditor struct {
+	inner   FileAuditor
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (b *slowAbandonAuditor) BeginFile(ctx context.Context, dir, path string) (uint64, error) {
+	return b.inner.BeginFile(ctx, dir, path)
+}
+
+func (b *slowAbandonAuditor) FinishFile(ctx context.Context, id uint64, dir, path string, bytes int64, sha, skipped, status, reason string) bool {
+	return b.inner.FinishFile(ctx, id, dir, path, bytes, sha, skipped, status, reason)
+}
+
+func (b *slowAbandonAuditor) BeginFileCmd(ctx context.Context, op, path, target string) (uint64, error) {
+	return b.inner.BeginFileCmd(ctx, op, path, target)
+}
+
+func (b *slowAbandonAuditor) FinishFileCmd(ctx context.Context, id uint64, op, path, target, status, reason string) bool {
+	return b.inner.FinishFileCmd(ctx, id, op, path, target, status, reason)
+}
+
+func (b *slowAbandonAuditor) AbandonFile(ctx context.Context, id uint64, dir, path, reason string) {
+	b.once.Do(func() { close(b.entered) })
+	<-b.release
+	b.inner.AbandonFile(ctx, id, dir, path, reason)
+}
+
+// TestCancelledBeginReleasesPathSlotBeforeSettlingTheRecord pins H8: when the
+// audit start record was acknowledged and the channel or the session ended
+// right after, the host settles the record as unknown - and it hands the
+// path's write slot back before that settle, which waits for the relay's
+// acknowledgement. The cancelled write never opened the file, so nothing of
+// it can reach the path: a later writer of the same path must be able to
+// take the slot while the settle is still in flight, instead of being
+// refused with a bogus "the path is being written".
+func TestCancelledBeginReleasesPathSlotBeforeSettlingTheRecord(t *testing.T) {
+	dir := t.TempDir()
+	local := filepath.Join(dir, "target.bin")
+	remote := realPath(local)
+
+	inner := &stubAuditor{}
+	auditor := &slowAbandonAuditor{inner: inner, entered: make(chan struct{}), release: make(chan struct{})}
+	var releaseOnce sync.Once
+	releaseSettle := func() { releaseOnce.Do(func() { close(auditor.release) }) }
+	t.Cleanup(releaseSettle)
+
+	h := &transferHandler{ctx: cancelErrCtx{context.Background()}, sessionCtx: context.Background(), audit: auditor, fs: localFileSystem{}}
+	opened := false
+	first := make(chan error, 1)
+	go func() {
+		_, err := h.begin("push", true, sftp.NewRequest("Put", remote), func() (io.WriterAt, io.ReaderAt, error) {
+			opened = true
+			f, err := os.OpenFile(local, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+			return f, nil, err
+		})
+		first <- err
+	}()
+
+	select {
+	case <-auditor.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the cancelled begin never reached the audit settle")
+	}
+
+	// The settle is waiting for the relay's acknowledgement. A later writer
+	// of the same path must still get the slot: the cancelled write never
+	// opened the file, so it holds nothing on the path.
+	other := &transferHandler{ctx: context.Background(), sessionCtx: context.Background(), audit: &stubAuditor{}, fs: localFileSystem{}}
+	tr, err := other.begin("push", true, sftp.NewRequest("Put", remote), func() (io.WriterAt, io.ReaderAt, error) {
+		f, err := os.OpenFile(local, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+		return f, nil, err
+	})
+	if err != nil {
+		t.Fatalf("a later writer of the path was refused while the cancelled transfer settled its record: %v", err)
+	}
+	if err := tr.Close(); err != nil {
+		t.Fatalf("close the later writer: %v", err)
+	}
+
+	releaseSettle()
+	if err := <-first; !errors.Is(err, errPathGateCanceled) {
+		t.Fatalf("cancelled begin = %v, want errPathGateCanceled", err)
+	}
+	if opened {
+		t.Fatal("the cancelled begin opened (and truncated) the target file")
+	}
+	if inner.abandoned != 1 {
+		t.Fatalf("abandoned records = %d, want 1", inner.abandoned)
+	}
+}
