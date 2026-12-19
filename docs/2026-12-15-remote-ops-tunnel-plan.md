@@ -481,4 +481,10 @@
     - 现在 `BeginFile` 成功（`err == nil`）而 ctx 已取消时，先 `AbandonFile(h.settleCtx(), id, dir, path, "会话或通道已结束")` 再返回：会话还活着 → 向 relay 发一条 unknown result 并释放宿主槽位；会话也没了 → 只释放槽位，在途记录交 relay 的关闭清扫兜底。`err != nil` 的早退保持现状（`BeginFile` 自己已经释放槽位，不重复结算）。
     - 测试：`TestCancelledBeginSettlesPersistedAuditStart`（用包一层 auditor 在 `BeginFile` 返回后立刻取消 ctx，即 ack 先到的确定性形状）：断言返回 `errPathGateCanceled`、未打开目标、目标内容不变、`gate.openTransfers` 归零、fake relay 收到的 result 帧与 start 帧同 id 且 `status: unknown`、`reason: 会话或通道已结束`；去掉 `AbandonFile` 调用实测红（host transfer slots = 1）。relay 侧的「result 落盘后清 pending」由 F5 的 `TestFileResultClearsPendingRecord` 钉住（真读 `Handler.pending`），两条合起来覆盖整链。
 
+
+43. **可重试拒绝的注入 backoff 由唤醒预算钉住**（2026-12-19，PR #33 二轮 delta 复评 G4）：
+    - F6 的 `TestConnectRegistrationRefusalClassification` 可重试子用例虽然注入了 10ms `retryBackoff`，但唤醒预算给的是 30 秒——生产默认 500ms 的退避（甚至指数翻倍后的几次）也完全装得下，所以注入一旦失效（要求第二次尝试时其实用的是生产 500ms），用例照样绿，注入没有被钉住。
+    - 现在可重试子用例改成 200ms 唤醒预算 + 10ms 注入 backoff：预算明确低于生产默认 500ms、明确高于注入值；同步断言 `attempts >= 2`、返回「服务端在…内未唤醒」而不是版本不匹配、且 Connect 在预算耗尽时自行返回。「永久拒绝只试一次」的断言未动。
+    - 自检：把生产默认 backoff 改回固定 500ms（忽略注入），三个可重试子用例全部变红（transient refusal was attempted 1 time(s) inside the 200ms wake budget），恢复后全绿。生产默认值 500ms 未改动。
+    - 顺带删掉 `refusalRelay` 里已无人消费的 `seen` 通道（原先用它等第二次尝试，现在同步等 Connect 返回即可）。
 本备案为冻结计划的正式组成部分，实现以备案后语义为准。
