@@ -3,6 +3,9 @@
 package host
 
 import (
+	"os"
+	"path/filepath"
+	"strings"
 	"syscall"
 )
 
@@ -12,14 +15,30 @@ import (
 //
 // The short name matters because one file has two spellings on Windows, and
 // the gate compares keys: a file reached through the short name and through
-// the long one is one file, so both spellings have to land on one key. The
-// gate would otherwise let two writers of that file slip past each other.
+// the long one is one file, so both spellings have to land on one key.
 //
-// FindFirstFile reports the long name of the entry it finds, the same source
-// filepath.EvalSymlinks uses for the paths that exist. It reports false when
-// the component does not exist yet - a push creates its target - and then
-// the name as written is kept.
+// The lookup is a FindFirstFile, which reports the long name of the entry it
+// finds - the same source filepath.EvalSymlinks uses for the paths that
+// exist. It reports false when the component does not exist yet (a push
+// creates its target) and then the name as written is kept.
+//
+// The Win32 call is limited to MAX_PATH (260 characters), so it fails on a
+// deeper path - and the "\\?\" prefix that lifts the limit turns off the
+// short-name expansion, so it cannot be used for this lookup. A path that
+// long is therefore resolved by listing the parent directory (os.ReadDir
+// applies the prefix itself).
 func canonicalComponent(path string) (string, bool) {
+	if name, ok := findFirstFileName(path); ok {
+		return name, true
+	}
+	if !isLongPath(path) {
+		return "", false
+	}
+	return readDirEntryName(path)
+}
+
+// findFirstFileName returns the long name of the entry the path names.
+func findFirstFileName(path string) (string, bool) {
 	p, err := syscall.UTF16PtrFromString(path)
 	if err != nil {
 		return "", false
@@ -31,4 +50,29 @@ func canonicalComponent(path string) (string, bool) {
 	}
 	syscall.FindClose(h)
 	return syscall.UTF16ToString(data.FileName[:]), true
+}
+
+// readDirEntryName returns the on-disk name of the last component of path by
+// listing its parent directory. Windows matches names case-insensitively, so
+// the comparison is too.
+func readDirEntryName(path string) (string, bool) {
+	dir, base := filepath.Split(path)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return "", false
+	}
+	for _, entry := range entries {
+		if strings.EqualFold(entry.Name(), base) {
+			return entry.Name(), true
+		}
+	}
+	return "", false
+}
+
+// isLongPath reports whether the path is long enough that the Win32 file
+// APIs need the long-path prefix to accept it. The threshold is the one Go
+// uses for the same decision (a path that grows past it cannot be handed to
+// an API without the prefix).
+func isLongPath(path string) bool {
+	return len(path) >= 248
 }

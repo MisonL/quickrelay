@@ -633,4 +633,10 @@
     - 备案第 56 条已由 I2 就地更正（并按上面的实测口径收窄），第 62/63/64 条与本条自洽：三处对同一机制给的是同一个结论。
     - Windows 用例钉住前提（两条都在 fresh 路径上，因为前提只在那里成立）：`TestWindowsPowerShellNativeStderrReachesTheErrorBuffer`（5.1 上原生命令写 stderr 后 `$Error` 里有 `NativeCommandError` 记录）、`TestWindowsPowerShellNativeStderrFloodsTheErrorBuffer`（300 行诊断把早先的真实错误挤出缓冲，而包装自己的计数仍然看得见它，命令仍然退出 1）。
 
+66. **路径键归一在长路径（超过 MAX_PATH）上不再靠裸调用硬扛（J4）**（2026-12-20，PR #33 四轮 delta 复评）：
+    - `canonicalComponent` 用裸的 `syscall.FindFirstFile` 查分段的长名，而 Win32 的这个调用只认 MAX_PATH（260 字符）：路径更深时它可能失败 → 该分段保留原拼写 → 8.3 短名与长名又算出两个键（第 60 条修的洞在深路径上重现）。
+    - `\\?\` 前缀能解开长度限制，但它同时关掉短名展开，不能用来做这次查询；所以长路径改为列父目录（`os.ReadDir` 自己会加前缀 ✓）再按名字匹配（Windows 的名字比较不区分大小写 ✓）。
+    - 实测说明：这条是**推断出来的**，在 CI 的 windows runner（Windows 11 镜像，长路径已启用）上，裸的 `FindFirstFile` 在 376 字符的路径上仍然成功，所以用例在修复前后都是绿的——它钉的是「归一在长路径上仍然成立」，而在没有启用长路径的机器上（裸调用会失败）没有这条兜底就会静默失效。
+    - 测试：`TestCanonicalComponentResolvesLongPaths`（Windows：超过 260 字符的深路径上归一仍然成立，且深路径的键里看不到短名）。
+
 本备案为冻结计划的正式组成部分，实现以备案后语义为准。
