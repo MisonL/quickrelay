@@ -3,6 +3,7 @@ package agent
 import (
 	"io"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -54,6 +55,55 @@ func TestStdinReaderStopsWithPendingRead(t *testing.T) {
 	case <-r.done:
 	case <-time.After(5 * time.Second):
 		t.Fatal("stdin scan goroutine kept running after the pending read returned")
+	}
+}
+
+// readCountingStdin is the reader for the after-stop case. Its first Read
+// parks until released and then yields one complete line; any later Read is
+// counted and parks until the test ends. A scanner that keeps reading after
+// stopReading therefore shows up as a second Read call.
+type readCountingStdin struct {
+	first   string
+	release chan struct{}
+	park    chan struct{}
+	reads   atomic.Int32
+}
+
+func (r *readCountingStdin) Read(p []byte) (int, error) {
+	if r.reads.Add(1) == 1 {
+		<-r.release
+		return copy(p, r.first), nil
+	}
+	<-r.park
+	return 0, io.EOF
+}
+
+// TestStdinReaderDoesNotReadAgainAfterStop pins the F3 fix: when the pending
+// read returns a line after stopReading, the scanner hands that line over (the
+// buffered channel takes it) and must then stop - not call Read again, because
+// nothing would ever release that second read and the goroutine would linger
+// for the life of the process.
+func TestStdinReaderDoesNotReadAgainAfterStop(t *testing.T) {
+	in := &readCountingStdin{first: "exec echo one\n", release: make(chan struct{}), park: make(chan struct{})}
+	t.Cleanup(func() { close(in.park) })
+	r := newStdinReader(in)
+	// Wait until the scan goroutine is parked in its first Read.
+	deadline := time.Now().Add(3 * time.Second)
+	for in.reads.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if in.reads.Load() == 0 {
+		t.Fatal("scan goroutine never started reading")
+	}
+	r.stopReading()
+	close(in.release) // the pending read now returns a full line
+	select {
+	case <-r.done:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("scan goroutine did not finish; it started a second read (reads = %d)", in.reads.Load())
+	}
+	if got := in.reads.Load(); got != 1 {
+		t.Fatalf("Read calls = %d, want 1: after stopReading the scanner must not start another read", got)
 	}
 }
 

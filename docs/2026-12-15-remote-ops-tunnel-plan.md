@@ -378,4 +378,9 @@
     - agent 与 console 的两侧函数改为可导出调用（`agent.ParseRemoteLink`、`console.LinkFor`），以便一条契约测试跑完整链；解析规则本身不变。
     - 测试：`cmd/server` 的 `TestExternalURLLinkChainIsParsableByAgent` 串起 `validateExternalURL → LinkFor → ParseRemoteLink`，覆盖带 fragment 的基地址、路径前缀、端口+查询串、IPv6，断言最终链接解析出的 token 与 `/ws/agent` 端点正确（修复前该用例实测红：`agent: invalid remote link`）；`internal/console` 的 `TestLinkForKeepsBasePathAndOverridesFragment` 钉住链接字符串形状。
 
+25. **REPL 的 stdin 读取在 stop 之后不再发起新的阻塞 Read**（2026-12-19，PR #33 首轮 delta 复评 F3；补强 F3 类修复）：
+    - `stdinReader.scan` 原先是 `for scanner.Scan() { select { lines <- / <-stop } }`：退出前已经 pending 的那次 Read 返回一行且被交给缓冲 channel 之后，循环会再调一次 `scanner.Scan()`，发起一次没有任何人会再释放的阻塞 Read，goroutine 与 stdin 句柄就那样挂到进程结束（stopReading 的语义是「到下一个交接点放弃」，没有覆盖到下一次读取）。
+    - 现在每次 `Scan` 之前先检查 stop（非阻塞 select），已停止就直接返回；pending 读返回的行仍会尝试交给 `lines`（有缓冲就交付），之后立即收尾。文档注释同步改为「下一次读取前后都会检查 stop」。
+    - 测试：`TestStdinReaderDoesNotReadAgainAfterStop` 用计数 reader——第一次 Read 阻塞，释放后返回一整行，之后的 Read 计数并继续阻塞；断言 goroutine 结束时 Read 调用次数恰为 1（修复前实测红：reads = 2，goroutine 5s 不结束）。
+
 本备案为冻结计划的正式组成部分，实现以备案后语义为准。

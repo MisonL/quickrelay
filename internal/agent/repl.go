@@ -87,10 +87,12 @@ func (s *Session) Run(in io.Reader, out io.Writer) error {
 
 // stdinReader scans REPL input on its own goroutine and hands lines to Run.
 // It exists so Run can return while a read on in is blocked (an idle
-// terminal). stopReading makes the scanner give up at its next hand-over, so
-// the goroutine ends as soon as the pending read returns; it cannot interrupt
-// a read already blocked inside in (that would need closing in, which the
-// caller owns), so it does not wait for the goroutine either.
+// terminal). stopReading makes the scanner stop before its next read and at
+// its next hand-over: a read already blocked inside in still returns its line
+// (which is handed over if the channel has room), but no further read is
+// started after it. stopReading cannot interrupt a read blocked inside in
+// (that would need closing in, which the caller owns), so it does not wait for
+// the goroutine either.
 type stdinReader struct {
 	lines    chan string
 	errc     chan error
@@ -122,7 +124,20 @@ func (r *stdinReader) scan(in io.Reader) {
 	defer close(r.done)
 	scanner := bufio.NewScanner(in)
 	scanner.Buffer(make([]byte, 0, 64*1024), 4<<20)
-	for scanner.Scan() {
+	for {
+		// Check the stop before every read, not just before every hand-over:
+		// a read that was already pending when stopReading ran can still
+		// return a line, and starting the next read after that would park the
+		// goroutine in a Read nobody owns any more (the caller may have closed
+		// the terminal, or may never write again).
+		select {
+		case <-r.stop:
+			return
+		default:
+		}
+		if !scanner.Scan() {
+			break
+		}
 		select {
 		case r.lines <- scanner.Text():
 		case <-r.stop:
