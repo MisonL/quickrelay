@@ -645,4 +645,8 @@
     - 测试：`TestCanonicalComponentKeepsWildcardComponents`（Windows：含通配符的分量原样保留，且模式路径的键不等于它匹配到的文件的键）。
     - 变异检查：Windows CI 实测红（`canonicalComponent("...\*.bin") = "a.bin"`）——修复前这条用例在 CI 上真的失败过。
 
+68. **CI 的 check job 也用 -v 跑测试（J6）**（2026-12-20，PR #33 四轮 delta 复评）：
+    - 上一轮只在 windows job 上加了 `-v`，check job 里 POSIX 用例的静默 skip（例如没有软链权限时的 `t.Skipf`）仍然看不出来——包级 `ok` 一样。
+    - 现在 check job 的 `go test ./... -race -count=1` 也加 `-v`，与 windows job 一致。选 `-v` 而不是 `-json`：`-json` 的输出还得再解析一遍才看得出跳过，`-v` 的 `--- PASS` / `--- SKIP` 直接可读；日志量与耗时可以接受——windows job 加 `-v` 后整 job 45–64s，check job 的用例更多但同量级，离 20 分钟的超时很远。
+
 本备案为冻结计划的正式组成部分，实现以备案后语义为准。
