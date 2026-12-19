@@ -2294,3 +2294,66 @@ func TestCancelledBeginSettlesPersistedAuditStart(t *testing.T) {
 		t.Fatalf("result reason = %q, want the cancellation reason", result.Reason)
 	}
 }
+
+// TestPathSlotIsFreedWhenSFTPChannelEnds pins G7: the write slot belongs to
+// the SFTP channel, not to the session. When the channel ends - the client
+// closes the SFTP subsystem, or the connection drops - the slot comes back
+// right away, even while the session lives on and even while the handle's
+// own close is still pending. The README used to name the session as the
+// slot's owner; the implementation has always released it with the channel,
+// and the wording now says so.
+func TestPathSlotIsFreedWhenSFTPChannelEnds(t *testing.T) {
+	dir := t.TempDir()
+	local := filepath.Join(dir, "slot.bin")
+	remote := realPath(local)
+
+	channelCtx, endChannel := context.WithCancel(context.Background())
+	h := &transferHandler{
+		ctx:        channelCtx,
+		sessionCtx: context.Background(),
+		audit:      &stubAuditor{},
+		fs:         localFileSystem{},
+	}
+	open := func() (io.WriterAt, io.ReaderAt, error) {
+		f, err := os.OpenFile(local, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+		return f, nil, err
+	}
+	tr, err := h.begin("push", true, sftp.NewRequest("Put", remote), open)
+	if err != nil {
+		t.Fatalf("begin: %v", err)
+	}
+	if got := writePaths.waiting(writeLockKey(local)); got != 1 {
+		t.Fatalf("path slot has %d refs while the handle is open, want 1", got)
+	}
+
+	// The SFTP channel ends while the session lives on.
+	endChannel()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) && writePaths.waiting(writeLockKey(local)) != 0 {
+		time.Sleep(time.Millisecond)
+	}
+	if got := writePaths.waiting(writeLockKey(local)); got != 0 {
+		t.Fatalf("path slot has %d refs after the channel ended, want 0", got)
+	}
+
+	// Another session can write the same path right away.
+	other := &transferHandler{ctx: context.Background(), sessionCtx: context.Background(), audit: &stubAuditor{}, fs: localFileSystem{}}
+	tr2, err := other.begin("push", true, sftp.NewRequest("Put", remote), open)
+	if err != nil {
+		t.Fatalf("another session could not take the path slot: %v", err)
+	}
+	// The stale handle's own close must not release the slot the new handle
+	// owns.
+	if err := tr.Close(); err != nil {
+		t.Fatalf("close the first transfer: %v", err)
+	}
+	if got := writePaths.waiting(writeLockKey(local)); got != 1 {
+		t.Fatalf("path slot has %d refs after the stale close, want the new holder (1)", got)
+	}
+	if err := tr2.Close(); err != nil {
+		t.Fatalf("close the second transfer: %v", err)
+	}
+	if got := writePaths.waiting(writeLockKey(local)); got != 0 {
+		t.Fatalf("path slot has %d refs after both transfers closed, want 0", got)
+	}
+}

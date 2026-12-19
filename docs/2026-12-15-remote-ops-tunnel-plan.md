@@ -501,4 +501,9 @@
     - 错误文本仍是纯文本：5.1 上包装脚本照旧把错误记录逐条以 `[Console]::Error.WriteLine($_.ToString())` 写进 stderr，原生命令的诊断也走同一条路（它同样是 ErrorRecord）。
     - 测试：跨平台用例 `TestPowerShellNativeStderrIsNotAFailure`（pwsh 7 的 fresh 与 persistent 两条路径：退出码 0、诊断文本在 stderr 上）；Windows 用例 `TestWindowsPowerShellNativeStderrIsNotAFailure`（真实 powershell.exe 5.1 的 fresh 与 persistent 两条路径：`cmd /c "echo ... 1>&2 & exit /b 0"` 退出码 0、stderr 里有诊断文本且不是 CLIXML）。pwsh 7 的既有退出码用例（`TestPowerShellExitSemantics`、`TestPowerShellFreshCommandRunsOverStdin`、`TestPowerShellErrorBufferFullStillFails`）全部照旧通过。
     - 旧规则在 5.1 形状下的失效已单独演算：把 `NativeCommandError` 记进 `$Error` 并把 `$?` 置为 false，旧规则算出 1、新规则算出 0。
+
+46. **路径写锁的归还时机跟着 SFTP 通道走，README 口径改准**（2026-12-19，PR #33 二轮 delta 复评 G7）：
+    - README 原写「会话结束时（哪怕句柄还开着……）该路径的写锁一并归还」，实现却把锁挂在 SFTP 子系统上下文（通道）上：客户端只关掉 SFTP 通道（会话还在）、或连接断开导致通道结束，锁就已经归还；多通道会话里某个通道结束，也只归还该通道自己的句柄持有的锁。
+    - 选 (b)：保持实现（通道结束即归还正是 F7/F8 要的语义——通道没了就没人再拥有那个写句柄），把 README 改成「SFTP 通道关闭或会话结束时（哪怕句柄还开着、收尾卡在内核 I/O 里）该路径的写锁一并归还」，并把「所以会话结束后」改成「所以此后」。
+    - 测试：`TestPathSlotIsFreedWhenSFTPChannelEnds`（通道上下文结束、会话上下文仍活着：槽位归还、另一会话立刻能拿到；随后旧句柄的 Close 不会释放新持有者的槽位）。把 `tryAcquire` 的上下文换成 `sessionCtx` 做变异检查，用例实测红（path slot has 1 refs after the channel ended）。
 本备案为冻结计划的正式组成部分，实现以备案后语义为准。
