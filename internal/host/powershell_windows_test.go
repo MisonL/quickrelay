@@ -383,22 +383,33 @@ func TestWindowsPowerShellNativeStderrIsNotAFailure(t *testing.T) {
 		if err != nil {
 			t.Fatalf("startPersistentShell: %v", err)
 		}
-		defer svc.stopPersistentShell(sh)
-		var errBuf bytes.Buffer
+		stopped := false
+		t.Cleanup(func() {
+			if !stopped {
+				svc.stopPersistentShell(sh)
+			}
+		})
+		// The stderr reader runs in the background, so the buffer it writes
+		// has to be safe to read while it runs.
+		errBuf := &lockedBuffer{}
 		stderrDone := make(chan struct{})
 		go func() {
 			defer close(stderrDone)
-			_, _ = io.Copy(&errBuf, sh.stderr)
+			_, _ = io.Copy(errBuf, sh.stderr)
 		}()
 		res := runShellCommandWithin(t, sh, "win-native-stderr", 1, command, 30*time.Second)
+		// Stop the shell and wait for the stderr reader to finish before
+		// asserting: the test must not leave a background reader behind, and
+		// the reader is the only writer of the buffer.
+		svc.stopPersistentShell(sh)
+		stopped = true
+		select {
+		case <-stderrDone:
+		case <-time.After(10 * time.Second):
+			t.Fatal("the stderr reader did not stop after the shell was stopped")
+		}
 		if res.exit != 0 {
 			t.Fatalf("exit = %d, want 0 (output %q stderr %q)", res.exit, res.output, errBuf.String())
-		}
-		// The diagnostic reaches the shell's stderr on its own; the copy
-		// above runs in the background, so give it a moment.
-		deadline := time.Now().Add(5 * time.Second)
-		for !strings.Contains(errBuf.String(), diagnostic) && time.Now().Before(deadline) {
-			time.Sleep(10 * time.Millisecond)
 		}
 		if !strings.Contains(errBuf.String(), diagnostic) {
 			t.Fatalf("stderr lacks the native diagnostic %q:\n%s", diagnostic, errBuf.String())

@@ -553,4 +553,10 @@
     - 现在 `resolvePathAliases` 改成逐个路径分量按 symlink 语义处理：遇到软链就把它替换成目标继续走（相对目标相对链接所在目录、绝对目标从根重来），`..` 作用在**已解析**的前缀上而不是名字上；路径已存在时仍走 `filepath.EvalSymlinks`（它就是文件系统的语义），不存在时走新的逐段 walk。深度上限（8 跳）与防环保留。
     - 测试：`TestPathGateNestedAliasWithDotDotSharesSlot`（键级：alias 与真实目标同键、闸门拒绝第二个写者）、`TestConcurrentPushThroughNestedAliasIsRefusedBusy`（handler 级：经 alias 打开的句柄还在时，经真实目标的第二次 begin 立刻 busy 且不打开目标）。把旧的 Clean-then-recurse 实现还原做变异检查，两条用例实测红（键算成 `<dir>/target.bin` 而不是 `<dir>/real/target.bin`；第二个 begin 成功）。
     - README 补一句：归一按文件系统的顺序逐段进行（先解析分量里的软链接，再处理 `..`）。
+
+55. **Windows 的 G6 stderr 用例去掉 bytes.Buffer 的并发读写**（2026-12-19，PR #33 三轮 delta 复评 H5）：
+    - `TestWindowsPowerShellNativeStderrIsNotAFailure` 的 persistent 子用例让一个 goroutine 用 `io.Copy` 往 `bytes.Buffer` 里灌持久 shell 的 stderr，测试 goroutine 同时调 `errBuf.String()` 轮询诊断文本。`bytes.Buffer` 不支持并发读写：`-race` 会报 `bytes.(*Buffer).String` 与 `bytes.(*Buffer).ReadFrom` 并发读写，非 race 下也可能读到不一致内容。
+    - 现在用互斥保护的 `lockedBuffer`（`internal/host/powershell_test.go`，跨平台文件，Windows 用例直接用）承接后台读协程的写入；并且在断言前先停掉 shell、等 stderr 读协程退出（`stderrDone`），用例不再留下后台读协程。
+    - 验证：本机没有 powershell.exe，用等价构造自检——同样的「后台协程写、测试协程读」形状在 `bytes.Buffer` 上 `-race` 实测报竞态（`bytes.(*Buffer).String` vs `bytes.(*Buffer).WriteString`），换成 `lockedBuffer` 后干净；Windows 上由 CI 的 windows job（`go test ./... -race -count=1`）实跑这条 Windows-only 用例。
+    - 只改测试代码，不改行为，也就没有 README 口径要同步。
 本备案为冻结计划的正式组成部分，实现以备案后语义为准。
