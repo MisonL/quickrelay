@@ -42,6 +42,10 @@ type Config struct {
 	// WakeBudget bounds the initial registration retries, covering PaaS cold
 	// starts. Zero selects 90s.
 	WakeBudget time.Duration
+	// retryBackoff overrides the delay before the next registration attempt.
+	// Zero selects the production backoff; the field exists so the retry
+	// classification can be tested without waiting for the real delay.
+	retryBackoff time.Duration
 }
 
 // ErrConnClosed reports that the relay connection ended before approval.
@@ -332,7 +336,10 @@ func Connect(ctx context.Context, cfg Config) (*Conn, error) {
 		budget = 90 * time.Second
 	}
 	deadline := time.Now().Add(budget)
-	backoff := 500 * time.Millisecond
+	backoff := cfg.retryBackoff
+	if backoff <= 0 {
+		backoff = 500 * time.Millisecond
+	}
 	attempt := 0
 	var lastErr error
 	for {

@@ -394,4 +394,9 @@
     - 现在补一条包内结算用例（`internal/relay`，可直接读 `Handler.pending`）：注册 host、批准、接入 agent，发一条 file start（断言在途计数为 1），再发一条 `status:"unknown"` 的 file result（中断传输的回报口径），断言该会话的在途记录归零。用例对「跳过 `trackPending(..., false)`」这一变异敏感：去掉该调用后实测红（pending records after the result = 1, want 0）。
     - 整链用例的顺序不变：先断 SFTP 通道 → 观察 unknown → 最后释放 feed，feed 先放会让拷贝读到 EOF 正常结束，那是 completed 而不是 interrupted。
 
+28. **注册被拒的重试分类用例改为事件驱动 + 可注入 backoff**（2026-12-19，PR #33 首轮 delta 复评 F6）：
+    - 原用例用 `WakeBudget: 600ms` 并要求至少 2 次尝试，而生产首轮 backoff 是 500ms——只有「第一次尝试 + 500ms 退避」恰好塞进 600ms 才通过，机器稍慢即偶发失败。
+    - 现在 `host.Config` 增加不导出字段 `retryBackoff`（0 取生产默认 500ms），`Connect` 用它替代硬编码的 500ms；用例注入 10ms，并靠 relay 侧每次尝试发出的通道事件驱动等待第二次尝试（不再猜时间）。「可重试分类」拆成两条断言：一条看到第二次尝试（说明没被当成永久拒绝），一条在 300ms 预算耗尽后返回「服务端在…未唤醒」文案；「永久拒绝只尝试一次」的断言原样保留。
+    - 测试：`TestConnectRegistrationRefusalClassification`（可重试三种 reason 各自子用例）、`TestConnectRetryableRefusalEndsWithWakeBudgetMessage`；不再依赖真实 500ms 退避。
+
 本备案为冻结计划的正式组成部分，实现以备案后语义为准。

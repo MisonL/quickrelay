@@ -577,10 +577,13 @@ func TestReadLoopNeverBlocksOnAuditFailures(t *testing.T) {
 
 // refusalRelay accepts the host WebSocket, reads the hello frame and refuses
 // the registration with the given reason. The returned counter counts the
-// registration attempts the relay saw.
-func refusalRelay(t *testing.T, reason string) (*httptest.Server, *atomic.Int64) {
+// registration attempts the relay saw; the channel reports each attempt as it
+// happens, so a test can wait for the retry instead of guessing how long it
+// takes.
+func refusalRelay(t *testing.T, reason string) (*httptest.Server, *atomic.Int64, <-chan struct{}) {
 	t.Helper()
 	var attempts atomic.Int64
+	seen := make(chan struct{}, 16)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ws, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
 		if err != nil {
@@ -594,11 +597,15 @@ func refusalRelay(t *testing.T, reason string) (*httptest.Server, *atomic.Int64)
 			return
 		}
 		attempts.Add(1)
+		select {
+		case seen <- struct{}{}:
+		default:
+		}
 		raw, _ := json.Marshal(closePayload{Reason: reason})
 		_ = fc.WriteFrame(ctx, proto.Frame{Type: proto.FrameClose, JSON: raw})
 	}))
 	t.Cleanup(srv.Close)
-	return srv, &attempts
+	return srv, &attempts, seen
 }
 
 // TestConnectRegistrationRefusalClassification covers B10: a refusal that
@@ -606,6 +613,11 @@ func refusalRelay(t *testing.T, reason string) (*httptest.Server, *atomic.Int64)
 // mismatch) must fail immediately, while a capacity refusal (rate limited,
 // too many pending sessions) stays inside the wake budget because it clears on
 // its own.
+//
+// The retryable half is driven by the relay's attempt events and an injected
+// backoff, not by the production 500 ms delay: the old test asked for a
+// second attempt inside a 600 ms budget, which only held because the first
+// backoff happened to fit in it.
 func TestConnectRegistrationRefusalClassification(t *testing.T) {
 	permanent := []string{
 		"protocol-error",
@@ -614,7 +626,7 @@ func TestConnectRegistrationRefusalClassification(t *testing.T) {
 		"protocol-error: hostname too long",
 	}
 	for _, reason := range permanent {
-		srv, attempts := refusalRelay(t, reason)
+		srv, attempts, _ := refusalRelay(t, reason)
 		ui := &fakeUI{}
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		start := time.Now()
@@ -640,22 +652,58 @@ func TestConnectRegistrationRefusalClassification(t *testing.T) {
 
 	retryable := []string{"rate-limited", "too-many-pending", "registration-failed"}
 	for _, reason := range retryable {
-		srv, attempts := refusalRelay(t, reason)
-		ui := &fakeUI{}
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		_, err := Connect(ctx, Config{ServerURL: srv.URL, UI: ui, WakeBudget: 600 * time.Millisecond})
-		cancel()
-		if err == nil {
-			t.Fatalf("%s: Connect returned nil error", reason)
-		}
-		if strings.Contains(err.Error(), "协议不匹配") {
-			t.Fatalf("%s: transient refusal reported as permanent: %v", reason, err)
-		}
-		if !strings.Contains(err.Error(), "服务端在") {
-			t.Fatalf("%s: error = %v, want the wake-budget message", reason, err)
-		}
-		if got := attempts.Load(); got < 2 {
-			t.Fatalf("%s: transient refusal was attempted %d time(s), want the retry to happen", reason, got)
-		}
+		t.Run(reason, func(t *testing.T) {
+			srv, attempts, seen := refusalRelay(t, reason)
+			ui := &fakeUI{}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			done := make(chan error, 1)
+			go func() {
+				_, err := Connect(ctx, Config{ServerURL: srv.URL, UI: ui, WakeBudget: 30 * time.Second, retryBackoff: 10 * time.Millisecond})
+				done <- err
+			}()
+			// The classification: a capacity refusal keeps the client inside
+			// the wake budget, so a second attempt happens instead of an
+			// immediate permanent failure.
+			for i := 0; i < 2; i++ {
+				select {
+				case <-seen:
+				case <-time.After(10 * time.Second):
+					t.Fatalf("%s: only %d attempt(s) reached the relay", reason, i+1)
+				}
+			}
+			cancel()
+			err := <-done
+			if err == nil {
+				t.Fatalf("%s: Connect returned nil error", reason)
+			}
+			if strings.Contains(err.Error(), "协议不匹配") {
+				t.Fatalf("%s: transient refusal reported as permanent: %v", reason, err)
+			}
+			if got := attempts.Load(); got < 2 {
+				t.Fatalf("%s: transient refusal was attempted %d time(s), want the retry to happen", reason, got)
+			}
+		})
+	}
+}
+
+// TestConnectRetryableRefusalEndsWithWakeBudgetMessage pins the other half of
+// the retryable classification: the client keeps retrying until the wake
+// budget is spent and then says so, instead of failing with a permanent
+// version-mismatch hint.
+func TestConnectRetryableRefusalEndsWithWakeBudgetMessage(t *testing.T) {
+	srv, _, _ := refusalRelay(t, "rate-limited")
+	ui := &fakeUI{}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_, err := Connect(ctx, Config{ServerURL: srv.URL, UI: ui, WakeBudget: 300 * time.Millisecond, retryBackoff: 10 * time.Millisecond})
+	if err == nil {
+		t.Fatal("Connect returned nil error")
+	}
+	if strings.Contains(err.Error(), "协议不匹配") {
+		t.Fatalf("transient refusal reported as permanent: %v", err)
+	}
+	if !strings.Contains(err.Error(), "服务端在") {
+		t.Fatalf("error = %v, want the wake-budget message", err)
 	}
 }
