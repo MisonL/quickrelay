@@ -405,4 +405,11 @@
     - 代价（已写进 README「已知限制」）：会话结束后，旧句柄若仍在内核 I/O 里，它的字节可能与新写入交错落盘——与「中断传输按 unknown 回报」是同一类权衡。
     - 测试：`TestPathGateSlotIsFreedWhenSessionDies`（会话 ctx 取消后另一会话立刻拿到槽位；去掉 `context.AfterFunc` 后实测红：waiting = 1 after the session died）。
 
+30. **写打开前的等待可被通道结束取消，被取消的写入不截断目标文件**（2026-12-19，PR #33 首轮 delta 复评 F8；修订第 23 条与第 29 条的闸门口径）：
+    - SFTP 子系统原先拿的是会话级 ctx（`sshd.go` 把 `s.ctx` 传进 `SFTPSubsystem`）：通道断了、句柄还没打开，等待仍在跑。一个 push 的写打开带着 `O_TRUNC`，等它终于拿到闸门与审计确认时会把目标文件截断，而这时客户端早就不在了——文件被清空、内容却一个字节都没传。
+    - 现在子系统自己派生一层 ctx：`context.WithCancel` 出来的子系统 ctx 跟着通道走，通道一旦读不到东西（SSH 通道在缓冲区排空后才报 EOF，这就是最早的信号）就取消它，`server.Serve` 返回时也取消。请求处理函数等的是这层 ctx：审计握手被取消后立刻返回 `errPathGateCanceled`，不打开、不截断目标文件，闸门槽位也随之归还。
+    - 会话级 ctx 仍然用于「结算」：被切断的传输要向 relay 报 unknown 结果（会话还活着时由 host 报，会话结束时由 relay 的关闭清扫兜底）。因此 handlers 同时持有两层 ctx：`ctx` 是子系统 ctx（开始阶段等它），`sessionCtx` 是会话 ctx（结算阶段用它）。
+    - 破坏性 FileCmd（remove/rename/truncate 等）同理：开始阶段用子系统 ctx，通道已死就不再执行操作；操作已经执行的结算用会话 ctx。
+    - 测试：`TestCancelledPushDoesNotOpenTargetFile`（会话 ctx 取消时不打开、不截断、槽位归还；去掉开始阶段后的 ctx 复查实测红）、`TestSFTPDroppedChannelDoesNotTruncateTarget`（整链：审计确认一直不回来时对端丢掉 SFTP 通道，子系统必须及时返回且目标文件内容不变、槽位归还；去掉通道级取消实测红：子系统 10s 不返回）。
+
 本备案为冻结计划的正式组成部分，实现以备案后语义为准。
