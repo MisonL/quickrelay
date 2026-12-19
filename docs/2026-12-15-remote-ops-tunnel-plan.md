@@ -522,4 +522,9 @@
     - F2 之后 `console.LinkFor` 用 net/url 构造链接：base 自带的 fragment 被**覆盖**成 `token=…`，不是接在 base 后面（拼出来的 `#section/#token=…` 是一个 fragment，不以 `token=` 开头，agent 会拒收）。`cmd/server/main.go` 的 `validateExternalURL` 注释和 `cmd/server/main_test.go` 的用例注释仍写着「linkFor 把 token fragment 接在 base 后面」，与实现相反。
     - 两处注释改成实际语义：base 自带的 fragment 被 `console.LinkFor` 覆盖成 `token=…`，永远不会被拼接追加。
     - 纯注释改动，不改行为，因此没有「改前会红」的用例；验证为 `go build ./...` + `go vet ./...` + `cmd/server` 包测试通过。
+
+50. **被写闸门拒绝的写打开不记审计，写进 README 的审计记录口径（G10）**（2026-12-19，PR #33 二轮 delta 复评 G10）：
+    - 并发写闸门在 `BeginFile` 之前就把冲突的写打开拒掉（返回「同一路径正在被写入，请稍后重试」），因此这次尝试既不产生 `file-start`，也不产生 `file-result`，relay 的在途记录也不占。这是有意的口径：该尝试没有改动文件系统、没有开始传输，记一条 failed 只会给审计页添噪音，还要额外保证它不消耗 relay 的在途计数。
+    - 选「写进文档」：README「审计记录」的 `file-start` 一段补一句——被并发写闸门拒绝的写打开不记审计（该尝试未改动文件系统、未开始传输，不产生 `file-start` / `file-result`，也不占 relay 的在途文件记录）。
+    - 纯文档补充，不改行为；写闸门「拒绝时不打开、不截断目标」的行为已由 `TestConcurrentPushThroughDanglingSymlinkIsRefusedBusy` 等用例钉住。
 本备案为冻结计划的正式组成部分，实现以备案后语义为准。
