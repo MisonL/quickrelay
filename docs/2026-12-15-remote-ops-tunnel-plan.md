@@ -415,7 +415,7 @@
 31. **写路径闸门按路径归一识别同一个文件（大小写、软链接）**（2026-12-19，PR #33 首轮 delta 复评 F9；修订第 23 条的闸门口径）：
     - 闸门的键原先只做字面归一（`filepath.Clean` + Windows 小写）。别名因此绕过了互斥：同一路径的大小写写法（`/srv/Data` 与 `/srv/data`）在 macOS 上是同一个文件（APFS 与 HFS+ 卷默认大小写不敏感，除非卷被格式化成大小写敏感），却拿到两个槽位，两个写句柄照样互相踩；经软链接指向同一个文件的两条路径同理。
     - 现在键先解析符号链接：目标存在时用 `filepath.EvalSymlinks` 解析整条路径；目标还不存在时（push 会创建目标）解析父目录、保留 basename，父目录里的软链接照样被解析。解析之后再按平台折叠大小写：Windows 与 macOS 折叠（大小写不敏感是它们的默认卷格式），Linux 不折叠（大小写敏感，折叠会把两个不同文件当成同一个，白白拒绝一个写句柄）。
-    - 边界（已写进代码注释与 README「已知限制」）：Windows 的短文件名（8.3，如 `PROGRA~1`）与硬链接是同一个文件的另两种别名，靠路径字面无法归一——要归一得拿到文件索引而不是名字。经这类别名写同一个文件的两个写句柄不会被这把锁互斥，只剩操作系统自身的共享规则挡着。
+    - 边界（已写进代码注释与 README「已知限制」）：Windows 的短文件名（8.3，如 `PROGRA~1`）后来也能归一了（见第 60 条：键按文件系统的拼写取每一段）；剩下归不了的是硬链接——要归一得拿到文件索引而不是名字。经硬链接写同一个文件的两个写句柄不会被这把锁互斥，只剩操作系统自身的共享规则挡着。
     - 取舍：macOS 上若卷被格式化成大小写敏感，`a.txt` 与 `A.txt` 是两个文件，但闸门仍按同一个键处理——宁可误拒一次写，也不放两个写句柄去踩同一个文件。
     - 测试：`TestWriteLockKeyFoldsCaseAliases`（折叠规则按平台：Windows/darwin 折叠、Linux 不折叠；用 `writeLockKeyFor` 把规则做成参数，任何平台都能钉住三种平台的期望）、`TestWriteLockKeyResolvesSymlinkAliases`（软链接与目标同键；父目录是软链接且目标尚不存在时同键）、`TestWriteLockKeyCanonicalizesPaths`（同步更新为新规则）。三条用例在改前实测红。
 
@@ -473,7 +473,7 @@
     - 写闸门的键在目标还不存在时只解析父目录、保留 basename。悬空软链接因此出错：`/tmp/upload.bin` 指向尚不存在的 `data.bin`，第一次上锁的键是链接自己的写法；随后 `O_CREATE|O_TRUNC` 经链接把 `data.bin` 建出来，这时经目标路径再算键（EvalSymlinks 现在能解析了）得到的是另一个键——两个写句柄拿到不同槽位，可交错写同一个文件。
     - 现在 `resolvePathAliases` 在 `EvalSymlinks` 失败后先试 `os.Readlink`：末段是软链接就跟到目标（相对目标相对链接所在目录拼出来再 Clean），递归解析并带深度上限（`maxSymlinkDepth` = 8，防链接环——环会让 EvalSymlinks 报 ELOOP，深度上限让手动的跟随停下来）。于是悬空链接与它的目标路径得到同一个键，且目标被创建前后键保持一致。
     - 选的是「解析并为同一个键」而不是「拒绝悬空链接的写打开」：经链接写一个还没创建的文件是正当用法（推送前先建好链接），拒绝会把它弄坏；归一之后两端互斥的语义与已存在文件的软链接一致。残余的 TOCTOU（算键与打开之间链接被改指）与既有的「路径按字面归一」边界同类，已写进 README。
-    - 仍然无法归一的边界（README「已知限制」）：Windows 8.3 短名（`PROGRA~1`）与硬链接——要归一得拿文件索引而不是名字。
+    - 仍然无法归一的边界（README「已知限制」）：Windows 的硬链接——要归一得拿文件索引而不是名字。（8.3 短名后来也能归一了，见第 60 条。）
     - 测试：`TestPathGateDanglingSymlinkSharesSlot`（悬空链接与目标同键、闸门拒绝第二个写者）、`TestPathGateDanglingSymlinkRelativeTarget`（相对目标）、`TestPathGateSymlinkLoopIsBounded`（链接环不转圈）、`TestConcurrentPushThroughDanglingSymlinkIsRefusedBusy`（handler 级：先经链接打开、再经目标打开同一文件 → 第二个立刻 busy 且不打开目标）；回退到旧实现这三条（除环用例）实测红。
 
 42. **审计 start 已持久化后再取消：结算 unknown 并归还宿主槽位**（2026-12-19，PR #33 二轮 delta 复评 G3；合并路线 4 的 R4-N11 与路线 3 的 N1）：
@@ -588,5 +588,9 @@
     - 只读 `pull` 不受影响：它不持写锁，`slotLost()` 对它恒为 false；`pull` 的未知结果仍只由 `interrupted` 触发。
     - 测试（`internal/host/sftp_test.go`）：`TestChannelEndDuringChecksumKeepsResultUnverified`（用可替换的 `hashFile` 钩子让哈希阻塞到通道结束，断言不产生 `completed` 记录、只产生一条带该 reason 的 unknown）、`TestChannelEndBeforeChecksumKeepsResultUnverified`（通道在自检前就结束，断言按该 reason 回报 unknown 且校验和根本没去算）、`TestNormalCompletionKeepsItsChecksum`（通道健在的传输仍记 `completed` 与正确的 sha256）。
     - 变异检查：两处判定各自都有用例能红——只去掉 `finish()` 开头那处（`unverifiedReason` 里的 `slotLost`），`TestChannelEndBeforeChecksumKeepsResultUnverified` 实测红（通道已结束仍去算了校验和）；只去掉自检之后那处，`TestChannelEndDuringChecksumKeepsResultUnverified` 实测红（记录成了 `completed`，sha256 是后来写者文件的哈希）；两处都去掉，两条用例同时红；`TestNormalCompletionKeepsItsChecksum` 在三种变异下都绿。
+
+61. **中断命令的审计记录按命令 id 匹配，不按记录顺序**（2026-12-20，PR #33 三轮 delta 复评）：
+    - `TestInterruptedCommandsClearAuditPending` 断言前 64 条命令结果都是 `status: unknown`，用的是记录在列表里的位置。每个被中断的命令跑在自己的通道上，host 在通道关闭时才回报结果，所以后一条命令的结果完全可能先写进列表——CI 上实测红过一次（列表里第 64 条是第 65 条命令的结果 `id:65`）。
+    - 现在按命令 id（记录里的 `id` 字段就是协议的命令 id）匹配：id 1..64 各自都要有一条 unknown 结果，缺一条就报错。顺序不再被当成语义。
 
 本备案为冻结计划的正式组成部分，实现以备案后语义为准。
