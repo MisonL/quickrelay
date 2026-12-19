@@ -483,3 +483,54 @@ func TestPathGateNestedAliasWithDotDotSharesSlot(t *testing.T) {
 		t.Fatalf("tryAcquire through the target = %v, want errPathGateBusy", err)
 	}
 }
+
+// TestWriteLockKeyDoesNotDependOnTheFileExisting pins the key of a path: it
+// must not change when the file appears.
+//
+// The gate compares keys, so a key that depends on whether the file is there
+// gives one file two keys. The second writer of a file the first one is
+// about to create would then take a key the first one does not hold, and the
+// gate would let the two writers of one file through side by side.
+func TestWriteLockKeyDoesNotDependOnTheFileExisting(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "data.bin")
+
+	before := writeLockKey(target)
+	if err := os.WriteFile(target, []byte("x"), 0o600); err != nil {
+		t.Fatalf("write fixture: %v", err)
+	}
+	after := writeLockKey(target)
+	if before != after {
+		t.Fatalf("writeLockKey changed when the file appeared: %q -> %q", before, after)
+	}
+}
+
+// TestWriteLockKeyFoldsTheParentOfAMissingFile pins the same property for a
+// file that does not exist yet under a directory that has two spellings: the
+// directory's own name must be spelled the same way whether the file is there
+// or not, or the gate sees two keys for one file.
+func TestWriteLockKeyFoldsTheParentOfAMissingFile(t *testing.T) {
+	dir := t.TempDir()
+	real := filepath.Join(dir, "real")
+	if err := os.MkdirAll(real, 0o700); err != nil {
+		t.Fatalf("make fixture: %v", err)
+	}
+	link := filepath.Join(dir, "link")
+	if err := os.Symlink(real, link); err != nil {
+		t.Skipf("symlinks are not available here: %v", err)
+	}
+
+	missing := filepath.Join(real, "missing.bin")
+	viaLink := filepath.Join(link, "missing.bin")
+	if got, want := writeLockKey(viaLink), writeLockKey(missing); got != want {
+		t.Fatalf("writeLockKey(%q) = %q, want %q", viaLink, got, want)
+	}
+
+	// The same file, now existing: the key must not move.
+	if err := os.WriteFile(missing, []byte("x"), 0o600); err != nil {
+		t.Fatalf("write fixture: %v", err)
+	}
+	if got, want := writeLockKey(viaLink), writeLockKey(missing); got != want {
+		t.Fatalf("writeLockKey(%q) = %q after the file appeared, want %q", viaLink, got, want)
+	}
+}
