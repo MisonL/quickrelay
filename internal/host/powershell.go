@@ -34,9 +34,21 @@ import (
 // The native diagnostics are filtered by their FullyQualifiedErrorId
 // ("NativeCommandError"), which both Windows PowerShell 5.1 and pwsh 7 use
 // for the records a native command's stderr produces.
+//
+// The $Error count alone cannot be trusted: $Error is a rolling buffer
+// capped at 256 entries, and on Windows PowerShell 5.1 the native stderr
+// fills it with NativeCommandError records - a real error from earlier in
+// the command can be pushed out of the buffer by 256 lines of native
+// diagnostics, and the filter then finds nothing left. So the fresh wrapper
+// counts the real errors where they happen (it merges the error stream into
+// the pipeline and counts the records there, see psFreshErrorText) and the
+// larger of the two counts decides. The $Error count stays in the rule
+// because an error suppressed with -ErrorAction SilentlyContinue never
+// reaches the pipeline but still lands in $Error.
 const psExitPrelude = "$__qr_ok = $?\n" +
 	"$__qr_native = $LASTEXITCODE\n" +
 	"$__qr_errs = @($Error | Where-Object { $_.FullyQualifiedErrorId -notlike 'NativeCommandError*' }).Count\n" +
+	"if ($null -ne $global:__qr_real_errors -and $global:__qr_real_errors -gt $__qr_errs) { $__qr_errs = $global:__qr_real_errors }\n" +
 	"$__qr_exit = if ($null -ne $__qr_native -and $__qr_native -ne 0) { $__qr_native } " +
 	"elseif ($__qr_errs -gt 0) { 1 } " +
 	"elseif (-not $__qr_ok -and $null -eq $__qr_native) { 1 } else { 0 }\n"
@@ -179,10 +191,17 @@ func psDecodedCommandLine(command string) string {
 // envelope, and a progress bar cannot be rendered through the line protocol
 // anyway. pwsh 7 produces the same text either way, so one shape works on
 // both hosts.
+// The real errors are counted here, where they are seen: the pipeline sees
+// every error record the command produced, and the count does not depend on
+// $Error's 256-entry rolling buffer (see psExitPrelude). A native command's
+// stderr diagnostics are counted apart: they are not PowerShell errors.
 const psFreshErrorText = "$ProgressPreference = 'SilentlyContinue'\n" +
+	"$global:__qr_real_errors = 0\n" +
 	"try { $__qr_sb = [scriptblock]::Create($__qr_cmd); . $__qr_sb 2>&1 | " +
-	"ForEach-Object { if ($_ -is [System.Management.Automation.ErrorRecord]) { [Console]::Error.WriteLine($_.ToString()) } else { $_ } } } " +
-	"catch { [Console]::Error.WriteLine($_.ToString()) }"
+	"ForEach-Object { if ($_ -is [System.Management.Automation.ErrorRecord]) { " +
+	"if ($_.FullyQualifiedErrorId -notlike 'NativeCommandError*') { $global:__qr_real_errors = $global:__qr_real_errors + 1 }; " +
+	"[Console]::Error.WriteLine($_.ToString()) } else { $_ } } } " +
+	"catch { $global:__qr_real_errors = $global:__qr_real_errors + 1; [Console]::Error.WriteLine($_.ToString()) }"
 
 // psFreshWrapper is the one-shot framing script delivered through
 // -EncodedCommand: it switches the output encoding to UTF-8 (on Chinese

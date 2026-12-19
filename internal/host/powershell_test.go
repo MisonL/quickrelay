@@ -281,8 +281,8 @@ func TestPowerShellWrapCommandIsASCII(t *testing.T) {
 		t.Fatalf("wrapped command carries the raw command text:\n%s", script)
 	}
 	lines := strings.Split(strings.TrimSuffix(script, "\n"), "\n")
-	if len(lines) != 8 {
-		t.Fatalf("wrapped command has %d lines, want 8 single-line statements:\n%s", len(lines), script)
+	if len(lines) != 9 {
+		t.Fatalf("wrapped command has %d lines, want 9 single-line statements:\n%s", len(lines), script)
 	}
 	// The failure test must not go back to a rolling-buffer count delta: past
 	// 256 recorded errors $Error.Count stops growing, so a delta is always 0.
@@ -298,6 +298,9 @@ func TestPowerShellWrapCommandIsASCII(t *testing.T) {
 		// The native command's own stderr diagnostics must not count as
 		// PowerShell errors: they are not failures (G6).
 		"$__qr_errs = @($Error | Where-Object { $_.FullyQualifiedErrorId -notlike 'NativeCommandError*' }).Count",
+		// The real errors are also counted where they happen, so the
+		// rolling $Error buffer cannot hide them (H6).
+		"if ($null -ne $global:__qr_real_errors -and $global:__qr_real_errors -gt $__qr_errs) { $__qr_errs = $global:__qr_real_errors }",
 		"Write-Output (\"`n\" + \"" + sentinel + "\" + $__qr_exit)",
 	} {
 		if !strings.Contains(script, want) {
@@ -732,6 +735,62 @@ func TestPowerShellNativeStderrIsNotAFailure(t *testing.T) {
 			t.Fatalf("stderr lacks the native diagnostic %q:\n%s", diagnostic, errBuf.String())
 		}
 	})
+}
+
+// TestPowerShellRealErrorSurvivesNativeStderrFlood pins H6: a real
+// PowerShell error must stay visible even when the native command's stderr
+// floods the rolling $Error buffer.
+//
+// On Windows PowerShell 5.1 the native stderr becomes NativeCommandError
+// records in $Error, and $Error keeps only the last 256 of them: 256 lines
+// of native diagnostics push the real error out of the buffer, and a rule
+// that only counts $Error finds nothing left and calls the command a
+// success. The fresh wrapper therefore counts the real errors where they
+// happen - in the merged pipeline - and the larger of the two counts
+// decides.
+//
+// The first case is the plain command: on pwsh 7 the native stderr does not
+// enter $Error, so it passes there either way, and the Windows job runs it
+// on 5.1. The second case reproduces the 5.1 shape on any host: the real
+// error is recorded, $Error is then flooded with NativeCommandError records
+// the way 5.1 does, and the command still has to fail.
+func TestPowerShellRealErrorSurvivesNativeStderrFlood(t *testing.T) {
+	pwsh, err := exec.LookPath("pwsh")
+	if err != nil {
+		t.Skip("pwsh not installed; PowerShell semantics are covered on Windows")
+	}
+	if _, err := exec.LookPath("bash"); err != nil {
+		t.Skip("bash not installed; the native command under test needs it")
+	}
+	flood := "1..300 | ForEach-Object { $Error.Add([System.Management.Automation.ErrorRecord]::new([System.Exception]::new('noise'), 'NativeCommandError', 'NotSpecified', $null)) | Out-Null }"
+
+	cases := []struct {
+		name    string
+		command string
+	}{
+		{
+			name:    "native stderr after a real error",
+			command: "Write-Error 'real-boom'; bash -c 'for i in $(seq 1 300); do echo noise 1>&2; done; exit 0'",
+		},
+		{
+			// The 5.1 shape, reproducible anywhere: the real error is
+			// recorded, then $Error is flooded with native diagnostics
+			// that push it out of the 256-entry buffer.
+			name:    "error buffer flooded with native diagnostics",
+			command: "Write-Error 'real-boom'; $Error.Clear(); " + flood + "; bash -c 'exit 0'",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			stdout, stderr, exit := runFreshCapture(t, pwsh, tc.command)
+			if exit != 1 {
+				t.Fatalf("exit = %d, want 1 (stdout %q stderr %q)", exit, stdout, stderr)
+			}
+			if !strings.Contains(stderr, "real-boom") {
+				t.Fatalf("stderr lacks the real error text:\n%s", stderr)
+			}
+		})
+	}
 }
 
 // TestPowerShellSilentlyIgnoredFailureAfterNativeSuccess pins the boundary of

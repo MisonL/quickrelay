@@ -438,3 +438,29 @@ func TestWindowsPowerShellSilentlyIgnoredFailureAfterNativeSuccess(t *testing.T)
 		t.Fatalf("stderr carries the ignored error text:\n%s", stderr.String())
 	}
 }
+
+// TestWindowsPowerShellRealErrorSurvivesNativeStderrFlood pins H6 on Windows
+// PowerShell 5.1: a real PowerShell error must stay visible when the native
+// command's stderr floods the rolling $Error buffer. On 5.1 the native stderr
+// becomes NativeCommandError records in $Error, and $Error keeps only the
+// last 256 of them, so 300 lines of native diagnostics push the real error
+// out of the buffer - a rule that only counts $Error would call this
+// command a success.
+func TestWindowsPowerShellRealErrorSurvivesNativeStderrFlood(t *testing.T) {
+	// No console code page preparation: the assertions are about the exit
+	// code and the ASCII error text, neither of which depends on the code
+	// page.
+	command := `Write-Error "real-boom"; cmd /c "for /l %i in (1,1,300) do @echo noise 1>&2"`
+
+	cmd := freshExecCmd(command)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	if exit := exitCode(err); exit != 1 {
+		t.Fatalf("exit = %d, want 1 (stdout %q stderr %q)", exit, stdout.String(), stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "real-boom") {
+		t.Fatalf("stderr lacks the real error text:\n%s", stderr.String())
+	}
+}

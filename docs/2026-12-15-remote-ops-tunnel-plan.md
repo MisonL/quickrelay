@@ -559,4 +559,12 @@
     - 现在用互斥保护的 `lockedBuffer`（`internal/host/powershell_test.go`，跨平台文件，Windows 用例直接用）承接后台读协程的写入；并且在断言前先停掉 shell、等 stderr 读协程退出（`stderrDone`），用例不再留下后台读协程。
     - 验证：本机没有 powershell.exe，用等价构造自检——同样的「后台协程写、测试协程读」形状在 `bytes.Buffer` 上 `-race` 实测报竞态（`bytes.(*Buffer).String` vs `bytes.(*Buffer).WriteString`），换成 `lockedBuffer` 后干净；Windows 上由 CI 的 windows job（`go test ./... -race -count=1`）实跑这条 Windows-only 用例。
     - 只改测试代码，不改行为，也就没有 README 口径要同步。
+
+56. **真实 PowerShell 错误改在错误流里逐条计数，不再只靠 `$Error` 的滚动缓冲**（2026-12-19，PR #33 三轮 delta 复评 H6）：
+    - G6 的判据是「过滤掉 `NativeCommandError` 之后 `$Error` 里还有没有记录」。`$Error` 是 256 条上限的滚动缓冲，而 Windows PowerShell 5.1 上原生命令的 stderr 会变成 `NativeCommandError` 记录写进这个缓冲：命令先产生一个真实 `Write-Error`，随后一个退出码 0 但往 stderr 写了 256 行以上诊断的原生命令，就能把那条真实错误挤出缓冲，过滤后 `$__qr_errs` 为 0、`$LASTEXITCODE` 为 0 → 真实错误被吞，命令报成功。
+    - 现在 fresh 包装在错误流里逐条计数真实的 PowerShell 错误（`$global:__qr_real_errors`：并进管道的每条非 `NativeCommandError` 的 ErrorRecord 记 1，catch 分支的终止错误也记 1），判据取「错误流计数」与「`$Error` 过滤后计数」的**较大值**。取较大值而不是只用错误流：`$Error` 那一路要留着，因为 `-ErrorAction SilentlyContinue` 压掉的错误根本不会流进管道，但仍落在 `$Error` 里（既有 `TestPowerShellErrorBufferFullStillFails` 依赖它）。
+    - persistent 包装不变：它没有并流，原生命令的 stderr 直接进进程 stderr、不会进 `$Error`，那里不存在这个竞争。
+    - 测试：跨平台 `TestPowerShellRealErrorSurvivesNativeStderrFlood`（第一例：真实错误 + 原生命令 300 行 stderr，期望 1——pwsh 7 上原生命令的 stderr 不进 `$Error`，本来就过；Windows job 在 5.1 上跑这一例；第二例：把 5.1 的形状搬到任何 host 上复现——真实错误之后用 `NativeCommandError` 记录灌满 `$Error`，期望仍是 1）；Windows `TestWindowsPowerShellRealErrorSurvivesNativeStderrFlood`（真实 powershell.exe 5.1：`Write-Error` + `cmd /c "for /l %i in (1,1,300) do @echo noise 1>&2"`，期望 1）。
+    - 变异检查：去掉判据里「取较大值」那一行后，本机复现 5.1 形状的那一例实测红（exit = 0，want 1，stderr 里只有 `real-boom`）。
+    - README 的退出码口径补一句：真实 PowerShell 错误按错误流逐条计数，取两者较大值。
 本备案为冻结计划的正式组成部分，实现以备案后语义为准。
