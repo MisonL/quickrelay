@@ -281,8 +281,8 @@ func TestPowerShellWrapCommandIsASCII(t *testing.T) {
 		t.Fatalf("wrapped command carries the raw command text:\n%s", script)
 	}
 	lines := strings.Split(strings.TrimSuffix(script, "\n"), "\n")
-	if len(lines) != 9 {
-		t.Fatalf("wrapped command has %d lines, want 9 single-line statements:\n%s", len(lines), script)
+	if len(lines) != 14 {
+		t.Fatalf("wrapped command has %d lines, want 14 single-line statements:\n%s", len(lines), script)
 	}
 	// The failure test must not go back to a rolling-buffer count delta: past
 	// 256 recorded errors $Error.Count stops growing, so a delta is always 0.
@@ -294,6 +294,12 @@ func TestPowerShellWrapCommandIsASCII(t *testing.T) {
 		"$Error.Clear()",
 		"try { $__qr_in = [Console]::In; [Console]::SetIn([System.IO.TextReader]::Null); try { $__qr_sb = [scriptblock]::Create([System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('" + encoded + "'))); . $__qr_sb } finally { [Console]::SetIn($__qr_in) } } catch { Write-Error -ErrorRecord $_ }",
 		"$__qr_ok = $?",
+		// The persistent wrapper counts the real errors where the cmdlet
+		// reports them too: -ErrorVariable collects them for the whole
+		// command, independent of the rolling $Error buffer (H9 复评 I2).
+		"$global:__qr_caught = @()",
+		"$PSDefaultParameterValues['*:ErrorVariable'] = '+global:__qr_caught'",
+		"$global:__qr_real_errors = @($global:__qr_caught | Where-Object { $_.FullyQualifiedErrorId -notlike 'NativeCommandError*' }).Count",
 		"$__qr_native = $LASTEXITCODE",
 		// The native command's own stderr diagnostics must not count as
 		// PowerShell errors: they are not failures (G6).
@@ -781,13 +787,37 @@ func TestPowerShellRealErrorSurvivesNativeStderrFlood(t *testing.T) {
 		},
 	}
 	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
+		t.Run("fresh/"+tc.name, func(t *testing.T) {
 			stdout, stderr, exit := runFreshCapture(t, pwsh, tc.command)
 			if exit != 1 {
 				t.Fatalf("exit = %d, want 1 (stdout %q stderr %q)", exit, stdout, stderr)
 			}
 			if !strings.Contains(stderr, "real-boom") {
 				t.Fatalf("stderr lacks the real error text:\n%s", stderr)
+			}
+		})
+		// The persistent wrapper counts the real errors where the cmdlet
+		// reports them, so the same shape has to fail there too: the
+		// persistent shell is the default mode for an agent command.
+		t.Run("persistent/"+tc.name, func(t *testing.T) {
+			const sentinel = "__QR_REAL_ERROR_FLOOD__"
+			cmd := exec.Command(pwsh, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", psWrapCommand(tc.command, sentinel))
+			cmd.Env = append(os.Environ(), "TERM=dumb")
+			var outBuf, errBuf bytes.Buffer
+			cmd.Stdout = &outBuf
+			cmd.Stderr = &errBuf
+			if err := cmd.Run(); err != nil {
+				t.Fatalf("pwsh failed: %v (stdout %q stderr %q)", err, outBuf.String(), errBuf.String())
+			}
+			exit, ok := sentinelExit(outBuf.String(), sentinel)
+			if !ok {
+				t.Fatalf("no sentinel in output:\n%s", outBuf.String())
+			}
+			if exit != 1 {
+				t.Fatalf("exit = %d, want 1 (stdout %q stderr %q)", exit, outBuf.String(), errBuf.String())
+			}
+			if !strings.Contains(errBuf.String(), "real-boom") {
+				t.Fatalf("stderr lacks the real error text:\n%s", errBuf.String())
 			}
 		})
 	}
@@ -821,6 +851,29 @@ func TestPowerShellSilentlyIgnoredFailureAfterNativeSuccess(t *testing.T) {
 	}
 	if strings.Contains(stderr, "quickrelay-missing-h3") {
 		t.Fatalf("stderr carries the ignored error text:\n%s", stderr)
+	}
+
+	// The persistent wrapper collects the real errors of the command
+	// through -ErrorVariable, and an error that -ErrorAction Ignore
+	// swallowed is never reported - so the boundary holds there too.
+	const sentinel = "__QR_IGNORED_FAILURE__"
+	cmd := exec.Command(pwsh, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", psWrapCommand(command, sentinel))
+	cmd.Env = append(os.Environ(), "TERM=dumb")
+	var outBuf, errBuf bytes.Buffer
+	cmd.Stdout = &outBuf
+	cmd.Stderr = &errBuf
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("pwsh failed: %v (stdout %q stderr %q)", err, outBuf.String(), errBuf.String())
+	}
+	exit, ok := sentinelExit(outBuf.String(), sentinel)
+	if !ok {
+		t.Fatalf("no sentinel in output:\n%s", outBuf.String())
+	}
+	if exit != 0 {
+		t.Fatalf("persistent exit = %d, want 0 (stdout %q stderr %q)", exit, outBuf.String(), errBuf.String())
+	}
+	if strings.Contains(errBuf.String(), "quickrelay-missing-h3") {
+		t.Fatalf("persistent stderr carries the ignored error text:\n%s", errBuf.String())
 	}
 }
 

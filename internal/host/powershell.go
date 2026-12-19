@@ -39,14 +39,15 @@ import (
 // capped at 256 entries, and on Windows PowerShell 5.1 the native stderr
 // fills it with NativeCommandError records - a real error from earlier in
 // the command can be pushed out of the buffer by 256 lines of native
-// diagnostics, and the filter then finds nothing left. So the fresh wrapper
-// counts the real errors where they happen (it merges the error stream into
-// the pipeline and counts the records there, see psFreshErrorText) and the
-// larger of the two counts decides. The $Error count stays in the rule
-// because an error suppressed with -ErrorAction SilentlyContinue never
-// reaches the pipeline but still lands in $Error.
-const psExitPrelude = "$__qr_ok = $?\n" +
-	"$__qr_native = $LASTEXITCODE\n" +
+// diagnostics, and the filter then finds nothing left. So both wrappers
+// count the real errors where they happen, and the larger of the two counts
+// decides. The fresh wrapper merges the error stream into its pipeline and
+// counts the records there (see psFreshErrorText); the persistent wrapper
+// collects them through -ErrorVariable, which leaves the error stream alone
+// (see psErrorCaptureStart). The $Error count stays in the rule because an
+// error suppressed with -ErrorAction SilentlyContinue never reaches the
+// pipeline but still lands in $Error.
+const psExitPrelude = "$__qr_native = $LASTEXITCODE\n" +
 	"$__qr_errs = @($Error | Where-Object { $_.FullyQualifiedErrorId -notlike 'NativeCommandError*' }).Count\n" +
 	"if ($null -ne $global:__qr_real_errors -and $global:__qr_real_errors -gt $__qr_errs) { $__qr_errs = $global:__qr_real_errors }\n" +
 	"$__qr_exit = if ($null -ne $__qr_native -and $__qr_native -ne 0) { $__qr_native } " +
@@ -127,13 +128,50 @@ func psFreshCommand(exe, command string) *exec.Cmd {
 	return cmd
 }
 
+// psErrorCaptureStart and psErrorCaptureEnd bracket the persistent wrapper's
+// error capture.
+//
+// $Error is a rolling buffer capped at 256 entries, so a real error can be
+// pushed out of it before the epilogue reads it: on Windows PowerShell 5.1
+// the native stderr fills the buffer with NativeCommandError records, and on
+// any host 256+ errors do the same. The fresh wrapper counts the real errors
+// where they happen, in the merged pipeline (see psFreshErrorText). The
+// persistent wrapper cannot merge the error stream into the pipeline without
+// routing the command's stdout through it - the stdout has to reach the
+// agent unchanged - so it counts them where the cmdlet reports them instead:
+// -ErrorVariable collects the error records of every cmdlet the command
+// runs, and the count does not depend on $Error's buffer.
+//
+// The variable name is fully qualified (global:) because a cmdlet that runs
+// in a nested scope would otherwise append to a local copy of the variable
+// and the count would be lost. The default is put back afterwards, so the
+// command does not inherit it - and a command that set the default itself
+// keeps its own value.
+//
+// An error that -ErrorAction Ignore swallowed is not collected (the cmdlet
+// never reports it), so the boundary the exit-code rules document - an
+// ignored failure after a successful native command stays a success - still
+// holds. An error that -ErrorAction SilentlyContinue swallowed is collected
+// and lands in $Error as well, which is the same verdict either way.
+const psErrorCaptureStart = "$global:__qr_caught = @()\n" +
+	"$global:__qr_prev_errvar = $PSDefaultParameterValues['*:ErrorVariable']\n" +
+	"$PSDefaultParameterValues['*:ErrorVariable'] = '+global:__qr_caught'\n"
+
+const psErrorCaptureEnd = "if ($PSDefaultParameterValues['*:ErrorVariable'] -eq '+global:__qr_caught') { " +
+	"if ($null -eq $global:__qr_prev_errvar) { $PSDefaultParameterValues.Remove('*:ErrorVariable') } " +
+	"else { $PSDefaultParameterValues['*:ErrorVariable'] = $global:__qr_prev_errvar } }\n" +
+	"$global:__qr_real_errors = @($global:__qr_caught | Where-Object { $_.FullyQualifiedErrorId -notlike 'NativeCommandError*' }).Count\n"
+
 // psExitScript frames one command with the error-set reset and the exit-code
 // epilogue. $Error.Clear() runs inside the same statement sequence as the
 // command, before it, so only this command's errors are visible to the epilogue.
 func psExitScript(command string) string {
 	return "$global:LASTEXITCODE = $null\n" +
 		"$Error.Clear()\n" +
+		psErrorCaptureStart +
 		command + "\n" +
+		"$__qr_ok = $?\n" +
+		psErrorCaptureEnd +
 		psExitPrelude
 }
 
@@ -218,6 +256,7 @@ const psFreshWrapper = psUTF8OutputStatement + "\n" +
 	"$global:LASTEXITCODE = $null\n" +
 	"$Error.Clear()\n" +
 	psFreshErrorText + "\n" +
+	"$__qr_ok = $?\n" +
 	psExitPrelude +
 	"exit $__qr_exit\n"
 

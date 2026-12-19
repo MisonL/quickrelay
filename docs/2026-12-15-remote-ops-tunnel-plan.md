@@ -563,7 +563,7 @@
 56. **真实 PowerShell 错误改在错误流里逐条计数，不再只靠 `$Error` 的滚动缓冲**（2026-12-19，PR #33 三轮 delta 复评 H6）：
     - G6 的判据是「过滤掉 `NativeCommandError` 之后 `$Error` 里还有没有记录」。`$Error` 是 256 条上限的滚动缓冲，而 Windows PowerShell 5.1 上原生命令的 stderr 会变成 `NativeCommandError` 记录写进这个缓冲：命令先产生一个真实 `Write-Error`，随后一个退出码 0 但往 stderr 写了 256 行以上诊断的原生命令，就能把那条真实错误挤出缓冲，过滤后 `$__qr_errs` 为 0、`$LASTEXITCODE` 为 0 → 真实错误被吞，命令报成功。
     - 现在 fresh 包装在错误流里逐条计数真实的 PowerShell 错误（`$global:__qr_real_errors`：并进管道的每条非 `NativeCommandError` 的 ErrorRecord 记 1，catch 分支的终止错误也记 1），判据取「错误流计数」与「`$Error` 过滤后计数」的**较大值**。取较大值而不是只用错误流：`$Error` 那一路要留着，因为 `-ErrorAction SilentlyContinue` 压掉的错误根本不会流进管道，但仍落在 `$Error` 里（既有 `TestPowerShellErrorBufferFullStillFails` 依赖它）。
-    - persistent 包装不变：它没有并流，原生命令的 stderr 直接进进程 stderr、不会进 `$Error`，那里不存在这个竞争。
+    - persistent 包装当时不变：它没有并流，原生命令的 stderr 直接进进程 stderr、不会进 `$Error`。**这条「persistent 路径不存在这个竞争」的结论是错的**，第 63 条更正：persistent 路径同样会被 `$Error` 的滚动缓冲骗到（5.1 上原生命令的 stderr 变成 `NativeCommandError` 记录写进 `$Error`，256 行诊断就能把早先的真实错误挤出缓冲）。
     - 测试：跨平台 `TestPowerShellRealErrorSurvivesNativeStderrFlood`（第一例：真实错误 + 原生命令 300 行 stderr，期望 1——pwsh 7 上原生命令的 stderr 不进 `$Error`，本来就过；Windows job 在 5.1 上跑这一例；第二例：把 5.1 的形状搬到任何 host 上复现——真实错误之后用 `NativeCommandError` 记录灌满 `$Error`，期望仍是 1）；Windows `TestWindowsPowerShellRealErrorSurvivesNativeStderrFlood`（真实 powershell.exe 5.1：`Write-Error` + `cmd /c "for /l %i in (1,1,300) do @echo noise 1>&2"`，期望 1）。
     - 变异检查：去掉判据里「取较大值」那一行后，本机复现 5.1 形状的那一例实测红（exit = 0，want 1，stderr 里只有 `real-boom`）。
     - README 的退出码口径补一句：真实 PowerShell 错误按错误流逐条计数，取两者较大值。
@@ -608,5 +608,14 @@
     - 测试：`TestPathGateSymlinkThenDotDotSharesSlot`（键级：两种拼写同键、闸门拒绝第二个写者）、`TestConcurrentPushThroughSymlinkThenDotDotIsRefusedBusy`（handler 级：第二个 begin 立刻 busy 且没有打开/截断目标文件）、`TestWriteLockKeyIgnoresRedundantSeparators`（重复分隔符、`./`、末尾分隔符与普通 `..` 的写法仍归一到同一个键）。
     - 变异检查：把 `filepath.Clean` 加回去，前两条用例实测红（键算成 `a/f.bin` 而不是 `a/real/f.bin`；第二个 begin 成功）。
     - 可达性说明：pkg/sftp 的服务层（`requestFromPacket`）把每条进来的路径都先 `Clean` 一遍，客户端发的 `..` 到不了闸门；这是闸门自身的键契约缺陷，不是一条能直接从客户端打进来的数据损坏路径。
+
+63. **persistent 路径也按错误流逐条计数真实 PowerShell 错误**（2026-12-20，PR #33 四轮 delta 复评 I2）：
+    - 第 56 条（H6）只在 fresh 包装里落了这个计数，persistent 包装（agent 命令的默认模式）仍只看 `$Error` 的 256 条滚动缓冲。第 56 条当时写的「persistent 路径不存在这个竞争」是错的：5.1 上原生命令的 stderr 变成 `NativeCommandError` 记录写进 `$Error`，256 行诊断就能把早先的真实错误挤出缓冲；任何主机上 256+ 条错误记录同样能挤掉它。
+    - 复现（persistent）：`Write-Error 'real-boom'` 之后用 256+ 条错误记录灌满 `$Error`，persistent 包装给出 `exit = 0`（stderr 里能看到 real-boom 的文本，退出码却是成功）。
+    - persistent 不能像 fresh 那样把错误流整体并进管道：persistent 是交互式会话，stdout 要原样回给 agent，错误流也不能被改写（5.1 上它是 CLIXML）。现在改用 `-ErrorVariable` 这个公共参数在命令执行时收集错误记录：包装在命令前把 `$PSDefaultParameterValues['*:ErrorVariable']` 指到 `'+global:__qr_caught'`（名字带 `global:` 前缀，命令在嵌套作用域里跑时也追加到同一处），命令后按 `NativeCommandError*` 过滤计数，再把默认值原样还回去（命令自己改过这个默认值就保留它自己的）。错误流、stdout 与退出码语义都不变。
+    - 边界不变：`-ErrorAction Ignore` 吞掉的错误既不进 `$Error` 也不被 `-ErrorVariable` 收集（cmdlet 根本没报它），所以「原生命令成功后的被忽略失败仍报 0」这条既有边界照旧；`-ErrorAction SilentlyContinue` 压掉的错误仍落在 `$Error` 里，也被收集，判定一致。
+    - 测试：跨平台 `TestPowerShellRealErrorSurvivesNativeStderrFlood` 现在 fresh 与 persistent 两条路径都跑两个形状（真实错误 + 原生命令 300 行 stderr；真实错误 + 用 `NativeCommandError` 记录灌满 `$Error`）；`TestPowerShellSilentlyIgnoredFailureAfterNativeSuccess` 加上 persistent 那一侧；Windows `TestWindowsPowerShellRealErrorSurvivesNativeStderrFlood` 加 persistent 子用例（真实 powershell.exe 5.1：Write-Error + cmd /c 300 行 stderr，期望 1）。
+    - 变异检查：把 persistent 的捕获去掉（回到 HEAD 的包装），persistent 那一侧实测红（`exit = 0, want 1`，stderr 里有 real-boom）。
+    - 更正：第 56 条（H6）的提交信息里那句「persistent 包装不变……那里不存在这个竞争」不成立，本条更正；该结论以本条为准。
 
 本备案为冻结计划的正式组成部分，实现以备案后语义为准。

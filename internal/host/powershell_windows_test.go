@@ -459,15 +459,61 @@ func TestWindowsPowerShellRealErrorSurvivesNativeStderrFlood(t *testing.T) {
 	// (H7).
 	command := `Write-Error "real-boom"; cmd /c "for /l %i in (1,1,300) do @echo noise 1>&2"`
 
-	cmd := freshExecCmd(command)
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	err := cmd.Run()
-	if exit := exitCode(err); exit != 1 {
-		t.Fatalf("exit = %d, want 1 (stdout %q stderr %q)", exit, stdout.String(), stderr.String())
-	}
-	if !strings.Contains(stderr.String(), "real-boom") {
-		t.Fatalf("stderr lacks the real error text:\n%s", stderr.String())
-	}
+	t.Run("fresh", func(t *testing.T) {
+		cmd := freshExecCmd(command)
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		err := cmd.Run()
+		if exit := exitCode(err); exit != 1 {
+			t.Fatalf("exit = %d, want 1 (stdout %q stderr %q)", exit, stdout.String(), stderr.String())
+		}
+		if !strings.Contains(stderr.String(), "real-boom") {
+			t.Fatalf("stderr lacks the real error text:\n%s", stderr.String())
+		}
+	})
+
+	// The persistent wrapper is the default mode for an agent command, and
+	// it counts the real errors where the cmdlet reports them: on 5.1 the
+	// native stderr fills the rolling $Error buffer with
+	// NativeCommandError records, so the real error is pushed out of it
+	// before the epilogue reads it.
+	t.Run("persistent", func(t *testing.T) {
+		svc := &sshService{}
+		sh, err := startPersistentShell()
+		if err != nil {
+			t.Fatalf("startPersistentShell: %v", err)
+		}
+		stopped := false
+		t.Cleanup(func() {
+			if !stopped {
+				svc.stopPersistentShell(sh)
+			}
+		})
+		// The stderr reader runs in the background, so the buffer it writes
+		// has to be safe to read while it runs.
+		errBuf := &lockedBuffer{}
+		stderrDone := make(chan struct{})
+		go func() {
+			defer close(stderrDone)
+			_, _ = io.Copy(errBuf, sh.stderr)
+		}()
+		res := runShellCommandWithin(t, sh, "win-real-err", 1, command, 60*time.Second)
+		// Stop the shell and wait for the stderr reader to finish before
+		// asserting: the test must not leave a background reader behind, and
+		// the reader is the only writer of the buffer.
+		svc.stopPersistentShell(sh)
+		stopped = true
+		select {
+		case <-stderrDone:
+		case <-time.After(10 * time.Second):
+			t.Fatal("the stderr reader did not stop after the shell was stopped")
+		}
+		if res.exit != 1 {
+			t.Fatalf("exit = %d, want 1 (output %q stderr %q)", res.exit, res.output, errBuf.String())
+		}
+		if !strings.Contains(errBuf.String(), "real-boom") {
+			t.Fatalf("stderr lacks the real error text:\n%s", errBuf.String())
+		}
+	})
 }
