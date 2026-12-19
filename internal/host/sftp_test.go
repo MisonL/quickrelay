@@ -2172,3 +2172,125 @@ func TestConcurrentPushThroughDanglingSymlinkIsRefusedBusy(t *testing.T) {
 		t.Fatalf("first close: %v", err)
 	}
 }
+
+// cancelAfterBeginAuditor ends the session context right after the audit
+// start was acknowledged: the start record is durable on the relay and the
+// transfer is cut off before the file is opened. It is the deterministic
+// shape of the race where the relay's acknowledgement and the context's
+// cancellation land together.
+type cancelAfterBeginAuditor struct {
+	inner  FileAuditor
+	cancel context.CancelFunc
+}
+
+func (c *cancelAfterBeginAuditor) BeginFile(ctx context.Context, dir, path string) (uint64, error) {
+	id, err := c.inner.BeginFile(ctx, dir, path)
+	if err == nil {
+		c.cancel()
+	}
+	return id, err
+}
+
+func (c *cancelAfterBeginAuditor) FinishFile(ctx context.Context, id uint64, dir, path string, bytes int64, sha, skipped, status, reason string) bool {
+	return c.inner.FinishFile(ctx, id, dir, path, bytes, sha, skipped, status, reason)
+}
+
+func (c *cancelAfterBeginAuditor) BeginFileCmd(ctx context.Context, op, path, target string) (uint64, error) {
+	return c.inner.BeginFileCmd(ctx, op, path, target)
+}
+
+func (c *cancelAfterBeginAuditor) FinishFileCmd(ctx context.Context, id uint64, op, path, target, status, reason string) bool {
+	return c.inner.FinishFileCmd(ctx, id, op, path, target, status, reason)
+}
+
+func (c *cancelAfterBeginAuditor) AbandonFile(ctx context.Context, id uint64, dir, path, reason string) {
+	c.inner.AbandonFile(ctx, id, dir, path, reason)
+}
+
+// TestCancelledBeginSettlesPersistedAuditStart pins G3: when the audit start
+// record was already acknowledged and the session (or channel) ends right
+// after, the transfer must still be settled. The host's transfer slot and the
+// relay's pending record both leak otherwise: the slot is one of the
+// session's 64, and a pending record that is never cleared blocks the
+// session's file operations once 64 of them pile up.
+func TestCancelledBeginSettlesPersistedAuditStart(t *testing.T) {
+	dir := t.TempDir()
+	local := filepath.Join(dir, "target.bin")
+	if err := os.WriteFile(local, []byte("previous content"), 0o600); err != nil {
+		t.Fatalf("write fixture: %v", err)
+	}
+	remote := realPath(local)
+
+	conn, fc := newAuditTestConn()
+	gate := newAuditGate(conn, 5*time.Second)
+	stopAck := startAuditAutoAck(t, gate, fc)
+	defer stopAck()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	auditor := &cancelAfterBeginAuditor{inner: gate, cancel: cancel}
+	// The session context stays alive: only the transfer's channel died.
+	h := &transferHandler{ctx: ctx, sessionCtx: context.Background(), audit: auditor, fs: localFileSystem{}}
+
+	opened := false
+	tr, err := h.begin("push", true, sftp.NewRequest("Put", remote), func() (io.WriterAt, io.ReaderAt, error) {
+		opened = true
+		f, err := os.OpenFile(local, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+		return f, nil, err
+	})
+	if tr != nil {
+		_ = tr.Close()
+		t.Fatal("cancelled begin returned a transfer")
+	}
+	if !errors.Is(err, errPathGateCanceled) {
+		t.Fatalf("cancelled begin = %v, want errPathGateCanceled", err)
+	}
+	if opened {
+		t.Fatal("cancelled begin opened (and truncated) the target file")
+	}
+	raw, err := os.ReadFile(local)
+	if err != nil {
+		t.Fatalf("read target: %v", err)
+	}
+	if string(raw) != "previous content" {
+		t.Fatalf("target content = %q, want the previous content untouched", raw)
+	}
+	// The host's transfer slot is one of the session's 64: it has to be back.
+	if got := gate.openTransfers.Load(); got != 0 {
+		t.Fatalf("host transfer slots = %d after the cancelled begin, want 0", got)
+	}
+	// The relay has to receive the unknown result for that id.
+	var startID uint64
+	var result *auditFrame
+	for _, f := range fc.snapshot() {
+		var a auditFrame
+		if err := json.Unmarshal(f.JSON, &a); err != nil {
+			t.Fatalf("decode audit frame: %v", err)
+		}
+		if a.Kind != auditKindFile {
+			continue
+		}
+		switch a.Phase {
+		case "start":
+			startID = a.ID
+		case "result":
+			frame := a
+			result = &frame
+		}
+	}
+	if startID == 0 {
+		t.Fatalf("the relay received no file start record")
+	}
+	if result == nil {
+		t.Fatalf("the relay received no file result for the cancelled transfer")
+	}
+	if result.ID != startID {
+		t.Fatalf("result id = %d, want the start record's id %d", result.ID, startID)
+	}
+	if result.Status != "unknown" {
+		t.Fatalf("result status = %q, want unknown", result.Status)
+	}
+	if result.Reason != "会话或通道已结束" {
+		t.Fatalf("result reason = %q, want the cancellation reason", result.Reason)
+	}
+}

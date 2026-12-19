@@ -305,12 +305,23 @@ func (h *transferHandler) begin(dir string, verifySize bool, r *sftp.Request, op
 	// file. The gate's admission and start send watch ctx, but neither is a
 	// hard guarantee that a transfer ending here leaves no record: the relay
 	// may already have persisted the start, so check the context immediately
-	// after the handshake and let the relay's close sweep own that record.
-	// If ctx ended before the handshake, no transfer was opened at all.
+	// after the handshake and settle the record before leaving.
+	//
+	// The handshake can also succeed at the very moment the session or the
+	// channel ends: the relay's acknowledgement and the context's
+	// cancellation race in the gate, and the acknowledgement wins. Then
+	// BeginFile returned an id - the start record is durable on the relay and
+	// the host holds one of the session's transfer slots for it. Both have to
+	// be settled here, or the slot stays taken (the session runs out of its
+	// 64 handles) and the relay keeps a pending record for a transfer that
+	// never ran.
 	id, err := h.audit.BeginFile(h.ctx, dir, r.Filepath)
-	if err := h.ctx.Err(); err != nil {
+	if ctxErr := h.ctx.Err(); ctxErr != nil {
+		if err == nil {
+			h.audit.AbandonFile(h.settleCtx(), id, dir, r.Filepath, "会话或通道已结束")
+		}
 		release()
-		return nil, fmt.Errorf("%w: %v", errPathGateCanceled, err)
+		return nil, fmt.Errorf("%w: %v", errPathGateCanceled, ctxErr)
 	}
 	if err != nil {
 		release()

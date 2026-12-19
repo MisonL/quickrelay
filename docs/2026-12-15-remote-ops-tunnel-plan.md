@@ -476,4 +476,9 @@
     - 仍然无法归一的边界（README「已知限制」）：Windows 8.3 短名（`PROGRA~1`）与硬链接——要归一得拿文件索引而不是名字。
     - 测试：`TestPathGateDanglingSymlinkSharesSlot`（悬空链接与目标同键、闸门拒绝第二个写者）、`TestPathGateDanglingSymlinkRelativeTarget`（相对目标）、`TestPathGateSymlinkLoopIsBounded`（链接环不转圈）、`TestConcurrentPushThroughDanglingSymlinkIsRefusedBusy`（handler 级：先经链接打开、再经目标打开同一文件 → 第二个立刻 busy 且不打开目标）；回退到旧实现这三条（除环用例）实测红。
 
+42. **审计 start 已持久化后再取消：结算 unknown 并归还宿主槽位**（2026-12-19，PR #33 二轮 delta 复评 G3；合并路线 4 的 R4-N11 与路线 3 的 N1）：
+    - F8 在 `BeginFile` 之后复查 `h.ctx.Err()`，命中就 `release()` 并返回 `errPathGateCanceled`——只释放了路径闸门，**没有**结算审计。当 `BeginFile` 已经成功（relay 的 ack 与 ctx 的取消在闸门里赛跑，ack 赢了：`abort()` 发现 pending 已被 ack 删掉而返回 false，`beginKind` 返回 nil）时，宿主 `auditGate.openTransfers` 的槽位（每会话 64 个之一）留在原处，relay 的在途 file-start 也没有任何 result 清除——累计 64 次后该会话后续文件操作被拒。
+    - 现在 `BeginFile` 成功（`err == nil`）而 ctx 已取消时，先 `AbandonFile(h.settleCtx(), id, dir, path, "会话或通道已结束")` 再返回：会话还活着 → 向 relay 发一条 unknown result 并释放宿主槽位；会话也没了 → 只释放槽位，在途记录交 relay 的关闭清扫兜底。`err != nil` 的早退保持现状（`BeginFile` 自己已经释放槽位，不重复结算）。
+    - 测试：`TestCancelledBeginSettlesPersistedAuditStart`（用包一层 auditor 在 `BeginFile` 返回后立刻取消 ctx，即 ack 先到的确定性形状）：断言返回 `errPathGateCanceled`、未打开目标、目标内容不变、`gate.openTransfers` 归零、fake relay 收到的 result 帧与 start 帧同 id 且 `status: unknown`、`reason: 会话或通道已结束`；去掉 `AbandonFile` 调用实测红（host transfer slots = 1）。relay 侧的「result 落盘后清 pending」由 F5 的 `TestFileResultClearsPendingRecord` 钉住（真读 `Handler.pending`），两条合起来覆盖整链。
+
 本备案为冻结计划的正式组成部分，实现以备案后语义为准。
