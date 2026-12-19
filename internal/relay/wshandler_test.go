@@ -2149,6 +2149,51 @@ func TestAuditAckFailureIsVisibleInLog(t *testing.T) {
 	}
 }
 
+// TestFileResultClearsPendingRecord pins the relay's in-flight bookkeeping
+// for a settled file transfer: the session's pending set must be empty again
+// once the result is persisted. The chain test (relay_test) can only see the
+// audit line, so a relay that kept the pending entry would still pass it while
+// its 64-record per-session budget leaked one record per transfer. An
+// interrupted transfer reports its result as status "unknown" (the host sends
+// it when the handle is cleaned up), and that result must release the record
+// exactly like a completed one.
+func TestFileResultClearsPendingRecord(t *testing.T) {
+	rig := newTestRig(t)
+	host, reg := rig.registerHost(t, wsHostPubkey)
+	defer host.close()
+	token := rig.approve(t, reg)
+	agent, _ := rig.connectAgent(t, token)
+	defer agent.close()
+	_ = readFrame(t, host)
+
+	sessionID := reg.SessionID
+	pending := func() int {
+		rig.handler.mu.Lock()
+		defer rig.handler.mu.Unlock()
+		return len(rig.handler.pending[sessionID])
+	}
+
+	start := auditPayload{Kind: auditKindFile, Phase: "start", ID: 21, Dir: "push", Path: "/srv/interrupted.bin"}
+	writeJSON(t, host.fc, proto.FrameCmd, start)
+	if ack := readAck(t, host); ack.Kind != auditKindFile || ack.ID != 21 || ack.Phase != "start" {
+		t.Fatalf("start ack = %+v", ack)
+	}
+	if got := pending(); got != 1 {
+		t.Fatalf("pending records after the start = %d, want 1", got)
+	}
+
+	// The interrupted transfer reports an unknown result; the relay must drop
+	// the in-flight record with it.
+	result := auditPayload{Kind: auditKindFile, Phase: "result", ID: 21, Dir: "push", Path: "/srv/interrupted.bin", Status: "unknown", Reason: "传输被中断"}
+	writeJSON(t, host.fc, proto.FrameCmd, result)
+	if ack := readAck(t, host); ack.Kind != auditKindFile || ack.ID != 21 || ack.Phase != "result" {
+		t.Fatalf("result ack = %+v", ack)
+	}
+	if got := pending(); got != 0 {
+		t.Fatalf("pending records after the result = %d, want 0", got)
+	}
+}
+
 // TestAuditStartRefusedWhenPendingLimitReached covers the per-session pending
 // cap: once a session has the maximum outstanding starts, a new start is
 // refused before it is persisted, and the refusal reaches the host as an

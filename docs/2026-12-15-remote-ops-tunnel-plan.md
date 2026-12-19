@@ -389,4 +389,9 @@
     - 兜底：若目标环境的 PowerShell 不认 `-OutputFormat`，可在 wrapper 的 catch 分支用 `[Console]::Error.WriteLine($_.ToString())` 文本化（不用 `Write-Error`，否则又回到 CLIXML 路径）。本机 pwsh 7.5 实测 `-OutputFormat Text` 生效，故未走兜底。
     - 测试：跨平台 `TestPowerShellFreshFailureStderrIsReadableText`（pwsh 7：断言 stderr 不以 `#< CLIXML` 开头、不含 `<Objs`、含可读错误文本，并断言 fresh 调用参数里带 `-OutputFormat Text`；修复前实测红）；Windows CI 的 `TestWindowsFreshPowerShellFailureStderrIsReadableText` 用真实 powershell.exe 5.1 覆盖同一组断言。
 
+27. **relay 的在途文件记录在结果落盘后归零（补结算断言）**（2026-12-19，PR #33 首轮 delta 复评 F5；补强第 20 条与 C11 整链用例）：
+    - relay 的每会话在途文件记录（`Handler.pending`，上限 64）在写结果时由 `finishAuditRecord` 里的 `trackPending(..., false)` 清掉。此前整链用例（C11）只能看到 audit.jsonl 里的 unknown 行，因此 relay 若忘了清在途记录，整链用例照样绿——而每会话 64 条的预算会被逐次耗尽，之后该会话的文件操作被拒。
+    - 现在补一条包内结算用例（`internal/relay`，可直接读 `Handler.pending`）：注册 host、批准、接入 agent，发一条 file start（断言在途计数为 1），再发一条 `status:"unknown"` 的 file result（中断传输的回报口径），断言该会话的在途记录归零。用例对「跳过 `trackPending(..., false)`」这一变异敏感：去掉该调用后实测红（pending records after the result = 1, want 0）。
+    - 整链用例的顺序不变：先断 SFTP 通道 → 观察 unknown → 最后释放 feed，feed 先放会让拷贝读到 EOF 正常结束，那是 completed 而不是 interrupted。
+
 本备案为冻结计划的正式组成部分，实现以备案后语义为准。
