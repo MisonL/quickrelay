@@ -1,6 +1,7 @@
 package host
 
 import (
+	"context"
 	"errors"
 	"path/filepath"
 	"runtime"
@@ -8,12 +9,13 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestPathGateSerializesSameKey(t *testing.T) {
 	g := &pathGate{held: map[string]struct{}{}}
 
-	rel1, err := g.tryAcquire("k")
+	rel1, err := g.tryAcquire(context.Background(), "k")
 	if err != nil {
 		t.Fatalf("first tryAcquire: %v", err)
 	}
@@ -26,7 +28,7 @@ func TestPathGateSerializesSameKey(t *testing.T) {
 		t.Fatalf("waiting = %d after release, want 0", got)
 	}
 	// A fresh acquire after release must succeed.
-	rel2, err := g.tryAcquire("k")
+	rel2, err := g.tryAcquire(context.Background(), "k")
 	if err != nil {
 		t.Fatalf("second tryAcquire after release: %v", err)
 	}
@@ -40,12 +42,12 @@ func TestPathGateSerializesSameKey(t *testing.T) {
 // independent: a held slot for one key never stops another key.
 func TestPathGateDifferentKeysDoNotBlock(t *testing.T) {
 	g := &pathGate{held: map[string]struct{}{}}
-	relA, err := g.tryAcquire("a")
+	relA, err := g.tryAcquire(context.Background(), "a")
 	if err != nil {
 		t.Fatalf("acquire a: %v", err)
 	}
 	defer relA()
-	relB, err := g.tryAcquire("b")
+	relB, err := g.tryAcquire(context.Background(), "b")
 	if err != nil {
 		t.Fatalf("acquire b while a held: %v", err)
 	}
@@ -57,11 +59,11 @@ func TestPathGateDifferentKeysDoNotBlock(t *testing.T) {
 // the slot becomes available again only once the holder releases it.
 func TestPathGateContendedAcquireIsRefused(t *testing.T) {
 	g := &pathGate{held: map[string]struct{}{}}
-	rel1, err := g.tryAcquire("p")
+	rel1, err := g.tryAcquire(context.Background(), "p")
 	if err != nil {
 		t.Fatalf("first tryAcquire: %v", err)
 	}
-	if _, err := g.tryAcquire("p"); !errors.Is(err, errPathGateBusy) {
+	if _, err := g.tryAcquire(context.Background(), "p"); !errors.Is(err, errPathGateBusy) {
 		t.Fatalf("contended tryAcquire = %v, want errPathGateBusy", err)
 	}
 	if !strings.Contains(errPathGateBusy.Error(), "同一路径正在被写入") {
@@ -71,7 +73,7 @@ func TestPathGateContendedAcquireIsRefused(t *testing.T) {
 		t.Fatalf("waiting = %d after a refused acquire, want just the holder (1)", got)
 	}
 	rel1()
-	rel2, err := g.tryAcquire("p")
+	rel2, err := g.tryAcquire(context.Background(), "p")
 	if err != nil {
 		t.Fatalf("tryAcquire after release: %v", err)
 	}
@@ -86,12 +88,12 @@ func TestPathGateContendedAcquireIsRefused(t *testing.T) {
 // must not free the slot a later writer has taken in the meantime.
 func TestPathGateReleaseIsIdempotent(t *testing.T) {
 	g := &pathGate{held: map[string]struct{}{}}
-	rel1, err := g.tryAcquire("q")
+	rel1, err := g.tryAcquire(context.Background(), "q")
 	if err != nil {
 		t.Fatalf("first tryAcquire: %v", err)
 	}
 	rel1()
-	rel2, err := g.tryAcquire("q")
+	rel2, err := g.tryAcquire(context.Background(), "q")
 	if err != nil {
 		t.Fatalf("second tryAcquire: %v", err)
 	}
@@ -99,10 +101,48 @@ func TestPathGateReleaseIsIdempotent(t *testing.T) {
 	if got := g.waiting("q"); got != 1 {
 		t.Fatalf("waiting = %d after a stale duplicate release, want the new holder to still own the slot", got)
 	}
-	if _, err := g.tryAcquire("q"); !errors.Is(err, errPathGateBusy) {
+	if _, err := g.tryAcquire(context.Background(), "q"); !errors.Is(err, errPathGateBusy) {
 		t.Fatalf("tryAcquire while new holder lives = %v, want errPathGateBusy", err)
 	}
 	rel2()
+}
+
+// TestPathGateSlotIsFreedWhenSessionDies pins F7: a session that dies with its
+// handle still open must not hold the path's write slot for the life of the
+// process. The slot is handed back with the session, so another session can
+// write the same path at once instead of waiting for a timeout that never
+// comes. The price is the documented one: the dead session's handle may still
+// be writing, so its bytes can interleave with the new writer's.
+func TestPathGateSlotIsFreedWhenSessionDies(t *testing.T) {
+	g := &pathGate{held: map[string]struct{}{}}
+	ctx, cancel := context.WithCancel(context.Background())
+	release, err := g.tryAcquire(ctx, "p")
+	if err != nil {
+		t.Fatalf("tryAcquire: %v", err)
+	}
+	if got := g.waiting("p"); got != 1 {
+		t.Fatalf("waiting = %d while held, want 1", got)
+	}
+	if _, err := g.tryAcquire(context.Background(), "p"); !errors.Is(err, errPathGateBusy) {
+		t.Fatalf("second tryAcquire = %v, want errPathGateBusy", err)
+	}
+
+	cancel()
+	// The release runs on the context's cancellation; wait for it instead of
+	// assuming it already ran.
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) && g.waiting("p") != 0 {
+		time.Sleep(time.Millisecond)
+	}
+	if got := g.waiting("p"); got != 0 {
+		t.Fatalf("waiting = %d after the session died, want the slot back", got)
+	}
+	release() // the handle's own close after the session died: must not panic
+	other, err := g.tryAcquire(context.Background(), "p")
+	if err != nil {
+		t.Fatalf("tryAcquire after the session died: %v", err)
+	}
+	other()
 }
 
 // TestPathGateNeverAdmitsTwoHolders runs many contending acquires on one key
@@ -117,7 +157,7 @@ func TestPathGateNeverAdmitsTwoHolders(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for j := 0; j < 50; j++ {
-				rel, err := g.tryAcquire("hot")
+				rel, err := g.tryAcquire(context.Background(), "hot")
 				if errors.Is(err, errPathGateBusy) {
 					refusals.Add(1)
 					j--

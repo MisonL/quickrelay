@@ -219,7 +219,7 @@ func (h *transferHandler) begin(dir string, verifySize bool, r *sftp.Request, op
 	local := localPath(r.Filepath)
 	release := func() {}
 	if dir == "push" || dir == "rw" {
-		acquired, err := writePaths.tryAcquire(writeLockKey(local))
+		acquired, err := writePaths.tryAcquire(h.ctx, writeLockKey(local))
 		if err != nil {
 			return nil, fmt.Errorf("%w（%s）", err, r.Filepath)
 		}

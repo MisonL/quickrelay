@@ -1,6 +1,7 @@
 package host
 
 import (
+	"context"
 	"errors"
 	"path/filepath"
 	"runtime"
@@ -60,7 +61,15 @@ func writeLockKey(path string) string {
 // release function, which must be called when the handle is done with the
 // file. The release is idempotent: a second call cannot free the slot after a
 // later writer has taken it.
-func (g *pathGate) tryAcquire(key string) (release func(), err error) {
+//
+// The slot is also released when ctx ends. A session can die with its handle
+// still open (the close path waits for the local I/O to finish, and that I/O
+// can be wedged in the kernel), and a slot that only the handle's Close can
+// free would then block every later writer for the life of the process. The
+// session's death ends the ownership instead, which is the same trade-off the
+// interrupted-transfer audit already makes: a handle whose I/O is still
+// pending may then interleave with the next writer.
+func (g *pathGate) tryAcquire(ctx context.Context, key string) (release func(), err error) {
 	g.mu.Lock()
 	if _, busy := g.held[key]; busy {
 		g.mu.Unlock()
@@ -70,13 +79,17 @@ func (g *pathGate) tryAcquire(key string) (release func(), err error) {
 	g.mu.Unlock()
 
 	var once sync.Once
-	return func() {
+	release = func() {
 		once.Do(func() {
 			g.mu.Lock()
 			delete(g.held, key)
 			g.mu.Unlock()
 		})
-	}, nil
+	}
+	if ctx != nil {
+		context.AfterFunc(ctx, release)
+	}
+	return release, nil
 }
 
 // waiting reports whether key's slot is held. Tests use it to prove the map

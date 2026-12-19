@@ -399,4 +399,10 @@
     - 现在 `host.Config` 增加不导出字段 `retryBackoff`（0 取生产默认 500ms），`Connect` 用它替代硬编码的 500ms；用例注入 10ms，并靠 relay 侧每次尝试发出的通道事件驱动等待第二次尝试（不再猜时间）。「可重试分类」拆成两条断言：一条看到第二次尝试（说明没被当成永久拒绝），一条在 300ms 预算耗尽后返回「服务端在…未唤醒」文案；「永久拒绝只尝试一次」的断言原样保留。
     - 测试：`TestConnectRegistrationRefusalClassification`（可重试三种 reason 各自子用例）、`TestConnectRetryableRefusalEndsWithWakeBudgetMessage`；不再依赖真实 500ms 退避。
 
+29. **写路径闸门的槽位随会话结束归还**（2026-12-19，PR #33 首轮 delta 复评 F7；修订第 23 条的闸门口径）：
+    - 闸门的槽位原先只由句柄的 `Close` 归还。会话若在句柄还开着时结束（收尾卡在内核 I/O 里，如挂死的 NFS/SMB），这个槽位就永久占着：本进程内同一路径之后的每一次写打开都只会拿到 busy。
+    - 现在 `pathGate.tryAcquire` 接收会话 ctx，并用 `context.AfterFunc(ctx, release)` 兜底：会话一死，槽位立即归还。release 本身由 `sync.Once` 包住，正常 `Close` 与 ctx 取消两条路径谁先到都只归还一次，不会双释放、也不会误放后来者的槽位。
+    - 代价（已写进 README「已知限制」）：会话结束后，旧句柄若仍在内核 I/O 里，它的字节可能与新写入交错落盘——与「中断传输按 unknown 回报」是同一类权衡。
+    - 测试：`TestPathGateSlotIsFreedWhenSessionDies`（会话 ctx 取消后另一会话立刻拿到槽位；去掉 `context.AfterFunc` 后实测红：waiting = 1 after the session died）。
+
 本备案为冻结计划的正式组成部分，实现以备案后语义为准。
