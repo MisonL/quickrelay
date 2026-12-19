@@ -169,7 +169,11 @@ func TestWindowsFreshPowerShellUTF8AndExitCodes(t *testing.T) {
 // covers the success stream only. The cross-platform test covers pwsh 7; this
 // one covers powershell.exe.
 func TestWindowsFreshPowerShellFailureStderrIsReadableText(t *testing.T) {
-	resetConsoleCodePage(t)
+	// No console code page preparation: the cases assert the exit code and
+	// that the error text on stderr is plain ASCII text, neither of which
+	// depends on the code page - and the code page setup skips when the
+	// machine has no console, which would hide the stderr semantics this
+	// case pins (H7).
 	cases := []struct {
 		name     string
 		command  string
@@ -355,7 +359,10 @@ func TestWindowsPersistentShellRestoresConsoleCodePage(t *testing.T) {
 // a real PowerShell error (cmdlet failure, throw) and let the native exit
 // code decide. Before the fix the diagnostic was reported as a failure.
 func TestWindowsPowerShellNativeStderrIsNotAFailure(t *testing.T) {
-	resetConsoleCodePage(t)
+	// No console code page preparation here: this case is about the exit
+	// code and the plain-text stderr, both ASCII, and the code page setup
+	// skips when the machine has no console - a skip would hide the very
+	// semantics this case pins (H7).
 	const diagnostic = "qr-native-diagnostic"
 	// cmd /c writes the diagnostic to stderr and exits 0.
 	command := `cmd /c "echo ` + diagnostic + ` 1>&2 & exit /b 0"`
@@ -423,7 +430,8 @@ func TestWindowsPowerShellNativeStderrIsNotAFailure(t *testing.T) {
 // is still reported as a success. The ignored error leaves no trace in
 // $Error, and the native exit code stays authoritative.
 func TestWindowsPowerShellSilentlyIgnoredFailureAfterNativeSuccess(t *testing.T) {
-	resetConsoleCodePage(t)
+	// No console code page preparation: this case is about the exit code
+	// (H7).
 	command := `cmd /c exit 0; Get-Item "C:\quickrelay-missing-h3" -ErrorAction Ignore`
 
 	cmd := freshExecCmd(command)
@@ -447,9 +455,8 @@ func TestWindowsPowerShellSilentlyIgnoredFailureAfterNativeSuccess(t *testing.T)
 // out of the buffer - a rule that only counts $Error would call this
 // command a success.
 func TestWindowsPowerShellRealErrorSurvivesNativeStderrFlood(t *testing.T) {
-	// No console code page preparation: the assertions are about the exit
-	// code and the ASCII error text, neither of which depends on the code
-	// page.
+	// No console code page preparation: this case is about the exit code
+	// (H7).
 	command := `Write-Error "real-boom"; cmd /c "for /l %i in (1,1,300) do @echo noise 1>&2"`
 
 	cmd := freshExecCmd(command)

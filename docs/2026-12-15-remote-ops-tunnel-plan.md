@@ -567,4 +567,12 @@
     - 测试：跨平台 `TestPowerShellRealErrorSurvivesNativeStderrFlood`（第一例：真实错误 + 原生命令 300 行 stderr，期望 1——pwsh 7 上原生命令的 stderr 不进 `$Error`，本来就过；Windows job 在 5.1 上跑这一例；第二例：把 5.1 的形状搬到任何 host 上复现——真实错误之后用 `NativeCommandError` 记录灌满 `$Error`，期望仍是 1）；Windows `TestWindowsPowerShellRealErrorSurvivesNativeStderrFlood`（真实 powershell.exe 5.1：`Write-Error` + `cmd /c "for /l %i in (1,1,300) do @echo noise 1>&2"`，期望 1）。
     - 变异检查：去掉判据里「取较大值」那一行后，本机复现 5.1 形状的那一例实测红（exit = 0，want 1，stderr 里只有 `real-boom`）。
     - README 的退出码口径补一句：真实 PowerShell 错误按错误流逐条计数，取两者较大值。
+
+57. **Windows 的 stderr 语义用例不再依赖 console 码页，CI 用 `-v` 让每条用例可见**（2026-12-19，PR #33 三轮 delta 复评 H7）：
+    - 上一轮（G6/F4）新加的 Windows-only 用例（`TestWindowsPowerShellNativeStderrIsNotAFailure`、`TestWindowsPowerShellSilentlyIgnoredFailureAfterNativeSuccess`、`TestWindowsPowerShellRealErrorSurvivesNativeStderrFlood`）都先调 `resetConsoleCodePage(t)`。这个准备在没有控制台的机器上会 `t.Skip`，而 CI 的 windows job 跑的是 `go test ./... -race -count=1`（没有 `-v`）：跳过的用例和跑过的用例在日志里长得一样（包级 `ok`），于是「这条用例在 CI 里到底执行了没有」不可核查——语义钉子可能一直没被真正跑过。
+    - 现在这些 stderr 语义用例不再调 `resetConsoleCodePage(t)`：它们断言的是退出码和 stderr 上的纯 ASCII 文本，本来就不依赖码页；码页相关的部分留在 `TestWindowsPersistentShellRestoresConsoleCodePage` 这条专门用例里。同理 `TestWindowsFreshPowerShellFailureStderrIsReadableText`（F4 的 stderr 文本用例）也去掉了码页准备。
+    - CI 侧选做法 (a)：给 windows job 的测试命令加 `-v`。理由：日志里能逐条看到 `--- PASS` / `--- SKIP`，跳过和执行在日志里立刻分得开，不需要额外的标记机制；`-v` 只影响日志输出量，不增加用例执行时间（本 job 的用例数固定，windows job 的耗时主要由 PowerShell 子进程启动决定）。
+    - 怎么确认的：F4 那一轮里 `resetConsoleCodePage` 在 GitHub runner 上并没有跳过（F4 的 Windows 用例在 CI 上真的变红过），所以码页准备路径在那台 runner 上是通的；这次改动的目的是让「跳过」这件事本身不再可能发生（用例不再依赖码页），而不是修一个当时正在发生的跳过。
+    - 只改测试代码与 CI 配置，不改行为，也就没有 README 口径要同步。
+
 本备案为冻结计划的正式组成部分，实现以备案后语义为准。

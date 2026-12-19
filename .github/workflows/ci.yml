@@ -78,4 +78,9 @@ jobs:
         run: go build ./...
 
       - name: go test
-        run: go test ./... -race -count=1
+        # -v so every case is visible in the log: the Windows-only cases
+        # (the PowerShell 5.1 semantics) would otherwise hide behind a
+        # package-level "ok", and a case that skips - the console code page
+        # preparation skips when the runner has no console - would look the
+        # same as one that ran.
+        run: go test ./... -race -count=1 -v
