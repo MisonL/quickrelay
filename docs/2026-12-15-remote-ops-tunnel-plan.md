@@ -419,4 +419,9 @@
     - 取舍：macOS 上若卷被格式化成大小写敏感，`a.txt` 与 `A.txt` 是两个文件，但闸门仍按同一个键处理——宁可误拒一次写，也不放两个写句柄去踩同一个文件。
     - 测试：`TestWriteLockKeyFoldsCaseAliases`（折叠规则按平台：Windows/darwin 折叠、Linux 不折叠；用 `writeLockKeyFor` 把规则做成参数，任何平台都能钉住三种平台的期望）、`TestWriteLockKeyResolvesSymlinkAliases`（软链接与目标同键；父目录是软链接且目标尚不存在时同键）、`TestWriteLockKeyCanonicalizesPaths`（同步更新为新规则）。三条用例在改前实测红。
 
+32. **README 的在途上限拒绝文案与代码对齐**（2026-12-19，PR #33 首轮 delta 复评 F10）：
+    - README 写的是英文 `too many open file transfers`，代码里的实际文案是 `internal/host/audit.go` 的 `errTooManyTransfers = errors.New("并发文件传输过多")`（这个错误会原样透给 SFTP 客户端，运维端看到的就是中文文案）。本条第 31 条之前的备案（第 11 条附近）本来就用的是中文文案，README 是唯一的例外。
+    - 现在 README 改为「host 回「并发文件传输过多」」，与代码一致。
+    - 纯文案修正，无行为变化，故不补测试。
+
 本备案为冻结计划的正式组成部分，实现以备案后语义为准。
