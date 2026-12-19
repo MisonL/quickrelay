@@ -3,6 +3,7 @@ package host
 import (
 	"context"
 	"errors"
+	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -62,7 +63,8 @@ var foldPathCase = runtime.GOOS == "windows" || runtime.GOOS == "darwin"
 //
 //   - Symbolic links: EvalSymlinks resolves the path when it exists. A push
 //     creates its target, so the target often does not exist yet; then the
-//     parent directory is resolved and the base name is kept.
+//     parent directory is resolved and the base name is kept, and a dangling
+//     symlink is followed to the file it points at (see resolvePathAliases).
 //
 // Boundary (Windows): short names (8.3, e.g. PROGRA~1) and hard links are
 // further aliases of one file that a path key cannot fold — resolving them
@@ -83,17 +85,47 @@ func writeLockKeyFor(path string, foldCase bool) string {
 	return key
 }
 
-// resolvePathAliases resolves the symbolic links of a path. When the path
-// itself does not exist (a push creates its target), the parent directory is
-// resolved instead and the base name is kept, so a link in the path still
-// leads to the same key.
+// maxSymlinkDepth bounds how many link hops the key resolution follows. A
+// symlink loop makes EvalSymlinks fail with ELOOP; the cap keeps the
+// resolution from walking it forever.
+const maxSymlinkDepth = 8
+
+// resolvePathAliases resolves the symbolic links of a path.
+//
+// EvalSymlinks resolves the whole path when it exists. A push creates its
+// target, so the target often does not exist yet and EvalSymlinks fails; then
+// the parent directory is resolved and the base name is kept.
+//
+// The case that needs more than that is a dangling symlink: /tmp/upload.bin
+// pointing at /tmp/data.bin, which the push is about to create. The link and
+// its target name one file, so they have to produce one key - otherwise two
+// write handles reach the same file through the two spellings and interleave
+// their bytes. So when the last component is a symlink, its target is read
+// and resolved instead (a relative target is relative to the link's own
+// directory), recursively and with a depth cap.
 func resolvePathAliases(path string) string {
+	return resolvePathAliasesDepth(path, 0)
+}
+
+func resolvePathAliasesDepth(path string, depth int) string {
+	if depth > maxSymlinkDepth {
+		return path
+	}
 	if resolved, err := filepath.EvalSymlinks(path); err == nil {
 		return resolved
 	}
 	dir, base := filepath.Split(path)
 	dir = filepath.Clean(dir)
-	if dir == "" || dir == "." {
+	if target, err := os.Readlink(path); err == nil {
+		// The last component is a symlink whose target does not exist (or
+		// cannot be resolved): follow it, so the link and the target share
+		// one key.
+		if !filepath.IsAbs(target) {
+			target = filepath.Join(dir, target)
+		}
+		return resolvePathAliasesDepth(filepath.Clean(target), depth+1)
+	}
+	if dir == "." {
 		return path
 	}
 	resolved, err := filepath.EvalSymlinks(dir)

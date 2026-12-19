@@ -469,4 +469,11 @@
     - 顺带修好一个相关竞态：中断落在「shell 正在打开」的窗口时，旧代码会因为还没有通道而**丢掉**这次中断（`interruptExec` 见 `s.shell == nil` 就返回），命令照跑；现在中断会被记下，打开出来的 shell 被丢弃、命令报「当前命令已中断」，与 SFTP 子系统的既有形状一致。
     - 测试：`TestCloseDoesNotWaitForHeldShellLock`（模拟别人持有 `shellMu` 且不释放：`Close` 仍有界返回、会话被结束、relay 连接照常关闭；把 `Close` 的取锁改回同步 `Lock()` 实测红：Close waited for the held shell lock）。
 
+41. **悬空软链接按链接目标归一键（写闸门不再被绕过）**（2026-12-19，PR #33 二轮 delta 复评 G2）：
+    - 写闸门的键在目标还不存在时只解析父目录、保留 basename。悬空软链接因此出错：`/tmp/upload.bin` 指向尚不存在的 `data.bin`，第一次上锁的键是链接自己的写法；随后 `O_CREATE|O_TRUNC` 经链接把 `data.bin` 建出来，这时经目标路径再算键（EvalSymlinks 现在能解析了）得到的是另一个键——两个写句柄拿到不同槽位，可交错写同一个文件。
+    - 现在 `resolvePathAliases` 在 `EvalSymlinks` 失败后先试 `os.Readlink`：末段是软链接就跟到目标（相对目标相对链接所在目录拼出来再 Clean），递归解析并带深度上限（`maxSymlinkDepth` = 8，防链接环——环会让 EvalSymlinks 报 ELOOP，深度上限让手动的跟随停下来）。于是悬空链接与它的目标路径得到同一个键，且目标被创建前后键保持一致。
+    - 选的是「解析并为同一个键」而不是「拒绝悬空链接的写打开」：经链接写一个还没创建的文件是正当用法（推送前先建好链接），拒绝会把它弄坏；归一之后两端互斥的语义与已存在文件的软链接一致。残余的 TOCTOU（算键与打开之间链接被改指）与既有的「路径按字面归一」边界同类，已写进 README。
+    - 仍然无法归一的边界（README「已知限制」）：Windows 8.3 短名（`PROGRA~1`）与硬链接——要归一得拿文件索引而不是名字。
+    - 测试：`TestPathGateDanglingSymlinkSharesSlot`（悬空链接与目标同键、闸门拒绝第二个写者）、`TestPathGateDanglingSymlinkRelativeTarget`（相对目标）、`TestPathGateSymlinkLoopIsBounded`（链接环不转圈）、`TestConcurrentPushThroughDanglingSymlinkIsRefusedBusy`（handler 级：先经链接打开、再经目标打开同一文件 → 第二个立刻 busy 且不打开目标）；回退到旧实现这三条（除环用例）实测红。
+
 本备案为冻结计划的正式组成部分，实现以备案后语义为准。

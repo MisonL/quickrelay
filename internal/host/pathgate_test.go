@@ -281,3 +281,80 @@ func TestWriteLockKeyResolvesSymlinkAliases(t *testing.T) {
 		t.Fatalf("writeLockKey(%q) = %q, want %q", missing, got, want)
 	}
 }
+
+// TestPathGateDanglingSymlinkSharesSlot pins G2: a symlink whose target does
+// not exist yet names the file the push is about to create, so the link's
+// spelling and the target's spelling are one file and must share one write
+// slot. Otherwise two write handles reach the same file through the two
+// spellings, interleave their bytes and leave a mixture nobody asked for.
+func TestPathGateDanglingSymlinkSharesSlot(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "data.bin")
+	link := filepath.Join(dir, "upload.bin")
+	if err := os.Symlink(target, link); err != nil {
+		t.Skipf("symlinks are not available here: %v", err)
+	}
+
+	linkKey := writeLockKey(link)
+	targetKey := writeLockKey(target)
+	if linkKey != targetKey {
+		t.Fatalf("writeLockKey(dangling link) = %q, writeLockKey(target) = %q, want the same key", linkKey, targetKey)
+	}
+
+	// The gate must refuse the second writer of that one file.
+	g := &pathGate{held: map[string]struct{}{}}
+	release, err := g.tryAcquire(context.Background(), linkKey)
+	if err != nil {
+		t.Fatalf("tryAcquire through the link: %v", err)
+	}
+	defer release()
+	if _, err := g.tryAcquire(context.Background(), targetKey); !errors.Is(err, errPathGateBusy) {
+		t.Fatalf("tryAcquire through the target = %v, want errPathGateBusy", err)
+	}
+}
+
+// TestPathGateDanglingSymlinkRelativeTarget pins the same property for a
+// relative link target, which is resolved against the link's own directory.
+func TestPathGateDanglingSymlinkRelativeTarget(t *testing.T) {
+	dir := t.TempDir()
+	sub := filepath.Join(dir, "sub")
+	if err := os.Mkdir(sub, 0o700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	link := filepath.Join(sub, "upload.bin")
+	if err := os.Symlink("data.bin", link); err != nil {
+		t.Skipf("symlinks are not available here: %v", err)
+	}
+	target := filepath.Join(sub, "data.bin")
+
+	linkKey := writeLockKey(link)
+	targetKey := writeLockKey(target)
+	if linkKey != targetKey {
+		t.Fatalf("writeLockKey(relative dangling link) = %q, writeLockKey(target) = %q, want the same key", linkKey, targetKey)
+	}
+}
+
+// TestPathGateSymlinkLoopIsBounded pins that a symlink loop cannot make the
+// key resolution spin: EvalSymlinks fails with ELOOP and the depth cap stops
+// the manual link walk.
+func TestPathGateSymlinkLoopIsBounded(t *testing.T) {
+	dir := t.TempDir()
+	a := filepath.Join(dir, "a.bin")
+	b := filepath.Join(dir, "b.bin")
+	if err := os.Symlink(b, a); err != nil {
+		t.Skipf("symlinks are not available here: %v", err)
+	}
+	if err := os.Symlink(a, b); err != nil {
+		t.Skipf("symlinks are not available here: %v", err)
+	}
+	done := make(chan string, 1)
+	go func() { done <- writeLockKey(a) }()
+	select {
+	case key := <-done:
+		if key == "" {
+			t.Fatal("writeLockKey returned an empty key for a symlink loop")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("writeLockKey did not return for a symlink loop")
+	}
+}

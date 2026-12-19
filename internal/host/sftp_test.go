@@ -2121,3 +2121,54 @@ func TestSFTPDroppedChannelDoesNotTruncateTarget(t *testing.T) {
 		t.Fatalf("path slot has %d refs after the channel was dropped, want 0", got)
 	}
 }
+
+// TestConcurrentPushThroughDanglingSymlinkIsRefusedBusy pins G2 at the
+// handler level: a write handle opened through a dangling symlink and one
+// opened through that symlink's target name the same file, so the second
+// must be refused with errPathGateBusy instead of interleaving bytes.
+//
+// The first begin creates the target through the link (O_CREATE on the
+// dangling link creates its target), so by the time the second begin runs the
+// target exists: both spellings have to produce the same key for the gate to
+// catch it.
+func TestConcurrentPushThroughDanglingSymlinkIsRefusedBusy(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "data.bin")
+	link := filepath.Join(dir, "upload.bin")
+	if err := os.Symlink(target, link); err != nil {
+		t.Skipf("symlinks are not available here: %v", err)
+	}
+	auditor := &stubAuditor{}
+	h := &transferHandler{ctx: context.Background(), audit: auditor, fs: localFileSystem{}}
+
+	open := func(path string) func() (io.WriterAt, io.ReaderAt, error) {
+		return func() (io.WriterAt, io.ReaderAt, error) {
+			f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+			return f, nil, err
+		}
+	}
+	tr1, err := h.begin("push", true, sftp.NewRequest("Put", realPath(link)), open(link))
+	if err != nil {
+		t.Fatalf("first begin through the dangling link: %v", err)
+	}
+
+	opened := false
+	tr2, err := h.begin("push", true, sftp.NewRequest("Put", realPath(target)), func() (io.WriterAt, io.ReaderAt, error) {
+		opened = true
+		f, err := os.OpenFile(target, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+		return f, nil, err
+	})
+	if tr2 != nil {
+		_ = tr2.Close()
+		t.Fatal("second begin through the target succeeded while the link handle was open")
+	}
+	if !errors.Is(err, errPathGateBusy) {
+		t.Fatalf("second begin = %v, want errPathGateBusy", err)
+	}
+	if opened {
+		t.Fatal("contended begin opened (and truncated) the target file")
+	}
+	if err := tr1.Close(); err != nil {
+		t.Fatalf("first close: %v", err)
+	}
+}
