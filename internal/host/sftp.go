@@ -344,7 +344,12 @@ func (t *fileTransfer) observeEnd(end int64) {
 }
 
 // TransferError is called by the request server when the connection ends
-// with the handle still open.
+// with the handle still open. pkg/sftp calls it (and Close) only after its
+// request workers have exited, so a transfer whose local I/O is blocked in a
+// kernel syscall (a FIFO with no writer, a hung NFS/SMB mount) delays this
+// call and its unknown result until the syscall returns; the relay's pending
+// slot stays occupied until then, and the relay's close sweep is the fallback
+// once the session itself ends.
 func (t *fileTransfer) TransferError(err error) {
 	if err != nil {
 		t.interrupted.Store(true)
