@@ -527,4 +527,11 @@
     - 并发写闸门在 `BeginFile` 之前就把冲突的写打开拒掉（返回「同一路径正在被写入，请稍后重试」），因此这次尝试既不产生 `file-start`，也不产生 `file-result`，relay 的在途记录也不占。这是有意的口径：该尝试没有改动文件系统、没有开始传输，记一条 failed 只会给审计页添噪音，还要额外保证它不消耗 relay 的在途计数。
     - 选「写进文档」：README「审计记录」的 `file-start` 一段补一句——被并发写闸门拒绝的写打开不记审计（该尝试未改动文件系统、未开始传输，不产生 `file-start` / `file-result`，也不占 relay 的在途文件记录）。
     - 纯文档补充，不改行为；写闸门「拒绝时不打开、不截断目标」的行为已由 `TestConcurrentPushThroughDanglingSymlinkIsRefusedBusy` 等用例钉住。
+
+51. **路径写锁改到传输自校验（stat/sha256）之后、审计结果之前归还**（2026-12-19，PR #33 三轮 delta 复评 H1）：
+    - G11 把 `releasePath` 挪到 `closeTransferFiles` 之后立刻归还，结果是同一路径的第二个写者能在「数据句柄已关、stat/sha256 还没算完」的窗口拿到槽位并 `O_TRUNC` 打开同一文件：第一个传输的审计记录会描述一个既不是本次传输字节、也不是盘上文件的状态（48 MiB 那笔：bytes=50331648，记录的 sha256 是前缀哈希，盘上文件 0 字节；大小核对甚至会把传输报成短传）。G11 之前哈希在锁内算，必然正确；这个窗口随文件大小增长（48 MiB 约 0.1s）。
+    - 现在 `releasePath` 挪到自校验之后：`finish()` 里 stat / 大小核对 / `hashFileContent` 都在锁内完成，`t.releasePathSlot()` 紧跟在 switch 之后、`t.audit.FinishFile(...)` 之前；中断分支（`AbandonFile`）也在结算前归还（中断传输本就没有哈希）。审计结果的确认等待仍不占路径锁，N6/G11 的「同路径立即重试被误报 busy」保持关闭——代价只是归还点从「审计结果确认」变成「传输自校验结束」。
+    - README 口径同步：「数据句柄关闭时该路径的写锁即归还」→「传输自校验（stat/sha256）结束后该路径的写锁即归还」，并写明为什么不能更早。
+    - 测试：`TestTransferChecksumIsComputedUnderThePathLock`（48 MiB push；第二个写者轮询抢槽位并一拿到就 `O_TRUNC`；断言第一条记录的 status=completed、bytes=48 MiB、sha256 等于内容哈希）。把 `releasePathSlot()` 挪回 `closeTransferFiles` 之后做变异检查，用例实测红（记录的 sha256 是前缀哈希 377c7b…，不是内容哈希 bb18a4…）。
+    - G11 的用例改名为 `TestPathSlotIsFreedBeforeTheAuditResultIsConfirmed`（只改名字与注释以对齐新归还点）：阻塞 `FinishFile` 断言自校验结束后、审计结果未确认时槽位已归还且同路径立即重试不被拒——N6 的断言原样保留。
 本备案为冻结计划的正式组成部分，实现以备案后语义为准。

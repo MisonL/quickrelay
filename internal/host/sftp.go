@@ -464,22 +464,13 @@ func (t *fileTransfer) Close() error {
 
 func (t *fileTransfer) finish() error {
 	closeErr := closeTransferFiles(t.wr, t.rd)
-	// The data handle is closed: nothing can interleave with this transfer
-	// any more, so the path's write slot goes back right here - not after
-	// the audit result has been acknowledged. The acknowledgement has nothing
-	// to do with the path lock, and holding the slot until it arrives turns
-	// an immediate retry on the same path into a bogus "the path is being
-	// written". The release is idempotent, so a channel or session that ends
-	// in the meantime cannot free the slot twice.
-	if t.releasePath != nil {
-		t.releasePath()
-	}
 	if t.interrupted.Load() {
 		// A dropped transfer must still settle its audit record: while the
 		// session lives the host reports it as unknown with the interruption
 		// reason, so the relay clears the pending record instead of holding one
 		// slot per interrupt. When the session itself is ending, the relay's
 		// close sweep owns the unknown record and only the local slot is freed.
+		t.releasePathSlot()
 		t.audit.AbandonFile(t.ctx, t.id, t.dir, t.remote, "传输被中断")
 		return nil
 	}
@@ -516,10 +507,30 @@ func (t *fileTransfer) finish() error {
 	default:
 		sha, skipped = hashFileContent(t.local)
 	}
+	// The transfer's own verification is done, so the path's write slot goes
+	// back here: after the checksum, not before it. A writer that truncated
+	// the file while the checksum was still being computed would leave the
+	// audit record describing neither the transferred bytes nor the file on
+	// disk - the size check would even report the transfer as short.
+	//
+	// The slot does not wait for the relay's acknowledgement of the result:
+	// that is relay bookkeeping, not the file, and holding the slot until it
+	// arrives turns an immediate retry on the same path into a bogus "the
+	// path is being written".
+	t.releasePathSlot()
 	if !t.audit.FinishFile(t.ctx, t.id, t.dir, t.remote, bytes, sha, skipped, status, reason) {
 		return errFileAuditResult
 	}
 	return nil
+}
+
+// releasePathSlot hands the path's write slot back. It is idempotent: the
+// gate's release closes over a sync.Once, so a channel or session that ends
+// in the meantime cannot free the slot twice.
+func (t *fileTransfer) releasePathSlot() {
+	if t.releasePath != nil {
+		t.releasePath()
+	}
 }
 
 // closeTransferFiles closes the reader and writer, once each when a

@@ -2390,13 +2390,14 @@ func (b *blockingFinishAuditor) AbandonFile(ctx context.Context, id uint64, dir,
 	b.inner.AbandonFile(ctx, id, dir, path, reason)
 }
 
-// TestPathSlotIsFreedWhenTheDataHandleCloses pins G11: the write slot goes
-// back as soon as the data handle is closed, not after the relay has
-// acknowledged the audit result. With the slot held through the
-// acknowledgement, an immediate retry on the same path was refused with a
-// bogus "the path is being written" even though nothing was writing it any
-// more.
-func TestPathSlotIsFreedWhenTheDataHandleCloses(t *testing.T) {
+// TestPathSlotIsFreedBeforeTheAuditResultIsConfirmed pins the N6/G11 side of
+// the release point (H1 pins the other side): the write slot goes back once
+// the transfer's self-check (stat, size check, sha256) is done, and not
+// later - not after the relay has acknowledged the audit result. With the
+// slot held through the acknowledgement, an immediate retry on the same path
+// was refused with a bogus "the path is being written" even though nothing
+// was writing it any more.
+func TestPathSlotIsFreedBeforeTheAuditResultIsConfirmed(t *testing.T) {
 	dir := t.TempDir()
 	local := filepath.Join(dir, "slot.bin")
 	remote := realPath(local)
@@ -2450,5 +2451,89 @@ func TestPathSlotIsFreedWhenTheDataHandleCloses(t *testing.T) {
 	}
 	if got := writePaths.waiting(writeLockKey(local)); got != 0 {
 		t.Fatalf("path slot has %d refs after both transfers closed, want 0", got)
+	}
+}
+
+// TestTransferChecksumIsComputedUnderThePathLock pins H1: the audit record's
+// sha256 has to describe the bytes this transfer wrote, so the checksum is
+// computed while the path's write slot is still held. A slot that went back
+// at the data handle's close let a second writer truncate the file while the
+// checksum was still being computed: the record then described neither the
+// transferred bytes nor the file on disk, and the size check even reported
+// the transfer as short.
+//
+// The second writer retries until it gets the slot, so the test reads the
+// same on both sides of the fix: with the slot released after the checksum
+// the second writer only gets in once the checksum is done, and the recorded
+// sha256 is the content's.
+func TestTransferChecksumIsComputedUnderThePathLock(t *testing.T) {
+	dir := t.TempDir()
+	local := filepath.Join(dir, "hashed.bin")
+	remote := realPath(local)
+
+	// 48 MiB: the checksum takes long enough for a second writer to land in
+	// the middle of it when the slot is released too early.
+	const size = 48 << 20
+	content := make([]byte, size)
+	for i := range content {
+		content[i] = byte(i * 7)
+	}
+	want := sha256.Sum256(content)
+
+	auditor := &stubAuditor{}
+	h := &transferHandler{ctx: context.Background(), sessionCtx: context.Background(), audit: auditor, fs: localFileSystem{}}
+	open := func() (io.WriterAt, io.ReaderAt, error) {
+		f, err := os.OpenFile(local, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+		return f, nil, err
+	}
+	tr, err := h.begin("push", true, sftp.NewRequest("Put", remote), open)
+	if err != nil {
+		t.Fatalf("begin: %v", err)
+	}
+	if _, err := tr.WriteAt(content, 0); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+
+	closed := make(chan error, 1)
+	go func() { closed <- tr.Close() }()
+
+	// A second writer wants the same path. It retries while the first
+	// transfer still owns the slot.
+	second := &transferHandler{ctx: context.Background(), sessionCtx: context.Background(), audit: &stubAuditor{}, fs: localFileSystem{}}
+	var tr2 *fileTransfer
+	deadline := time.Now().Add(60 * time.Second)
+	for time.Now().Before(deadline) {
+		tr2, err = second.begin("push", true, sftp.NewRequest("Put", remote), open)
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, errPathGateBusy) {
+			t.Fatalf("second begin: %v", err)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if tr2 == nil {
+		t.Fatal("the second writer never got the path slot")
+	}
+
+	if err := <-closed; err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	if err := tr2.Close(); err != nil {
+		t.Fatalf("close the second transfer: %v", err)
+	}
+
+	if len(auditor.finished) != 1 {
+		t.Fatalf("the first transfer produced %d results, want 1", len(auditor.finished))
+	}
+	result := auditor.finished[0]
+	if result.Status != "completed" {
+		t.Fatalf("status = %q, want completed (reason %q)", result.Status, result.Reason)
+	}
+	if result.Bytes != int64(size) {
+		t.Fatalf("bytes = %d, want %d", result.Bytes, size)
+	}
+	if result.SHA256 != hex.EncodeToString(want[:]) {
+		t.Fatalf("recorded sha256 = %q, want the sha256 of the transferred bytes (%q)", result.SHA256, hex.EncodeToString(want[:]))
 	}
 }
