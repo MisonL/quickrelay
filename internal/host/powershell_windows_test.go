@@ -164,18 +164,24 @@ func TestWindowsFreshPowerShellUTF8AndExitCodes(t *testing.T) {
 // PowerShell 5.1: a failing one-shot command must report its error as plain
 // text. A script delivered with -EncodedCommand has its error records
 // serialized into the stderr stream as CLIXML ("#< CLIXML" / "<Objs ...>")
-// unless the invocation asks for text output, and an operator cannot read
-// that. The cross-platform test covers pwsh 7; this one covers powershell.exe.
+// unless the wrapper routes them to stderr as text itself, and an operator
+// cannot read that XML. -OutputFormat Text is not enough here: on 5.1 it
+// covers the success stream only. The cross-platform test covers pwsh 7; this
+// one covers powershell.exe.
 func TestWindowsFreshPowerShellFailureStderrIsReadableText(t *testing.T) {
 	resetConsoleCodePage(t)
 	cases := []struct {
 		name     string
 		command  string
+		wantExit int
 		wantText string
 	}{
-		{name: "write-error", command: `Write-Error "boom-win"`, wantText: "boom-win"},
-		{name: "throw", command: `throw "thrown-win"`, wantText: "thrown-win"},
-		{name: "cmdlet failure", command: `Get-Item "C:\quickrelay-missing-win"`, wantText: "quickrelay-missing-win"},
+		{name: "write-error", command: `Write-Error "boom-win"`, wantExit: 1, wantText: "boom-win"},
+		{name: "throw", command: `throw "thrown-win"`, wantExit: 1, wantText: "thrown-win"},
+		{name: "cmdlet failure", command: `Get-Item "C:\quickrelay-missing-win"`, wantExit: 1, wantText: "quickrelay-missing-win"},
+		// A clean command must keep stderr plain as well: 5.1 puts the
+		// progress records of the first module load into the same envelope.
+		{name: "clean command", command: `Write-Output "ok-win"`, wantExit: 0},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -184,13 +190,13 @@ func TestWindowsFreshPowerShellFailureStderrIsReadableText(t *testing.T) {
 			cmd.Stdout = &stdout
 			cmd.Stderr = &stderr
 			err := cmd.Run()
-			if exit := exitCode(err); exit != 1 {
-				t.Fatalf("exit = %d, want 1 (stdout %q stderr %q)", exit, stdout.String(), stderr.String())
+			if exit := exitCode(err); exit != tc.wantExit {
+				t.Fatalf("exit = %d, want %d (stdout %q stderr %q)", exit, tc.wantExit, stdout.String(), stderr.String())
 			}
 			if strings.HasPrefix(stderr.String(), "#< CLIXML") || strings.Contains(stderr.String(), "<Objs") {
 				t.Fatalf("stderr is CLIXML-serialized:\n%s", stderr.String())
 			}
-			if !strings.Contains(stderr.String(), tc.wantText) {
+			if tc.wantText != "" && !strings.Contains(stderr.String(), tc.wantText) {
 				t.Fatalf("stderr lacks readable error text %q:\n%s", tc.wantText, stderr.String())
 			}
 		})

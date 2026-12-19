@@ -594,6 +594,26 @@ func TestPowerShellFreshFailureStderrIsReadableText(t *testing.T) {
 	if !found {
 		t.Fatalf("fresh psCommand args %v lack -OutputFormat Text; stderr would come back as CLIXML", cmd.Args)
 	}
+	// -OutputFormat Text is not enough on Windows PowerShell 5.1, where it
+	// covers the success stream only: the wrapper has to route the error
+	// records to stderr as text itself, and must not push them back through
+	// the error stream (that is the stream 5.1 serializes).
+	wrapper := psFreshWrapper
+	if !strings.Contains(wrapper, "2>&1") {
+		t.Fatalf("fresh wrapper does not merge the command's error stream:\n%s", wrapper)
+	}
+	if !strings.Contains(wrapper, "[Console]::Error.WriteLine($_.ToString())") {
+		t.Fatalf("fresh wrapper does not write error records as text to stderr:\n%s", wrapper)
+	}
+	if strings.Contains(wrapper, "Write-Error -ErrorRecord") {
+		t.Fatalf("fresh wrapper still re-emits the caught error through the error stream:\n%s", wrapper)
+	}
+	if !strings.Contains(wrapper, "$ProgressPreference = 'SilentlyContinue'") {
+		t.Fatalf("fresh wrapper does not silence progress records (5.1 serializes them into the same CLIXML envelope):\n%s", wrapper)
+	}
+	if !strings.Contains(wrapper, "} else { $_ }") {
+		t.Fatalf("fresh wrapper does not pass non-error output through to stdout:\n%s", wrapper)
+	}
 
 	pwsh, err := exec.LookPath("pwsh")
 	if err != nil {
@@ -624,6 +644,22 @@ func TestPowerShellFreshFailureStderrIsReadableText(t *testing.T) {
 			}
 		})
 	}
+
+	// A successful command must not produce a CLIXML envelope either: on
+	// Windows PowerShell 5.1 the progress records of the first module load
+	// reach the redirected stderr inside the same envelope.
+	t.Run("clean command keeps stderr plain", func(t *testing.T) {
+		stdout, stderr, exit := runFreshCapture(t, pwsh, "Write-Output ok-f4")
+		if exit != 0 {
+			t.Fatalf("exit = %d, want 0 (stdout %q stderr %q)", exit, stdout, stderr)
+		}
+		if strings.HasPrefix(stderr, "#< CLIXML") || strings.Contains(stderr, "<Objs") {
+			t.Fatalf("stderr of a clean command is CLIXML-serialized:\n%s", stderr)
+		}
+		if !strings.Contains(stdout, "ok-f4") {
+			t.Fatalf("stdout lacks the command output: %q", stdout)
+		}
+	})
 }
 
 // freshCommandOutput runs a one-shot PowerShell command through psFreshCommand,

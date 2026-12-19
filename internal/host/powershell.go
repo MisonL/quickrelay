@@ -80,11 +80,12 @@ func psArgs(script string) []string {
 // (proto.MaxCommandBytes is 60 KiB, while the command line caps at 32767
 // characters) without the console code page being able to corrupt it.
 //
-// -OutputFormat Text keeps the error stream readable. A script delivered with
-// -EncodedCommand has its error records serialized into the stderr stream as
-// CLIXML ("#< CLIXML" / "<Objs ...>"), which an operator cannot read; asking
-// for text output makes the same records arrive as plain text. The exit-code
-// rules are unaffected: $?, $LASTEXITCODE and $Error are the same either way.
+// -OutputFormat Text asks for plain text output. It covers the success stream
+// on pwsh, where the error stream is text by default anyway; on Windows
+// PowerShell 5.1 it does not reach the error stream, so the wrapper routes
+// the error records to stderr as text itself (see psFreshErrorText). The
+// exit-code rules are unaffected either way: $?, $LASTEXITCODE and $Error are
+// the same whether the error records are serialized or written as text.
 //
 // The stdin route needs the split: with `-Command -` the wrapper itself was
 // the stdin script, so a command that read stdin (for example
@@ -152,12 +153,31 @@ func psDecodedCommandLine(command string) string {
 		encoded + "'))); . $__qr_sb } finally { [Console]::SetIn($__qr_in) } } catch { Write-Error -ErrorRecord $_ }"
 }
 
+// psFreshErrorText is the fresh wrapper's error routing.
+//
+// Windows PowerShell 5.1 serializes everything that reaches a redirected
+// stderr as CLIXML ("#< CLIXML" / "<Objs ...>"), and there its -OutputFormat
+// only covers the success stream: an operator would read an XML envelope
+// instead of the error text. So the wrapper merges the command's error stream
+// into the pipeline (2>&1), writes each ErrorRecord's text to stderr itself,
+// and lets every other object flow to stdout unchanged. The catch branch
+// writes text for the same reason: a Write-Error there would be serialized
+// again. Progress records are silenced because 5.1 puts them in the same
+// envelope, and a progress bar cannot be rendered through the line protocol
+// anyway. pwsh 7 produces the same text either way, so one shape works on
+// both hosts.
+const psFreshErrorText = "$ProgressPreference = 'SilentlyContinue'\n" +
+	"try { $__qr_sb = [scriptblock]::Create($__qr_cmd); . $__qr_sb 2>&1 | " +
+	"ForEach-Object { if ($_ -is [System.Management.Automation.ErrorRecord]) { [Console]::Error.WriteLine($_.ToString()) } else { $_ } } } " +
+	"catch { [Console]::Error.WriteLine($_.ToString()) }"
+
 // psFreshWrapper is the one-shot framing script delivered through
 // -EncodedCommand: it switches the output encoding to UTF-8 (on Chinese
 // Windows the default code page would deliver cmdlet and native output as GBK
 // bytes), reads the user command from stdin as one ASCII base64 line, decodes
-// its UTF-8 bytes, resets the error set, runs it and exits with the computed
-// code. Reading stdin completely before the command runs is what keeps a
+// its UTF-8 bytes, resets the error set, runs it (with the error stream routed
+// to plain text, see psFreshErrorText) and exits with the computed code.
+// Reading stdin completely before the command runs is what keeps a
 // stdin-reading command (or a native child that reads it) from consuming the
 // framing: the stream is already at EOF.
 const psFreshWrapper = psUTF8OutputStatement + "\n" +
@@ -165,7 +185,7 @@ const psFreshWrapper = psUTF8OutputStatement + "\n" +
 	"$__qr_cmd = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($__qr_line))\n" +
 	"$global:LASTEXITCODE = $null\n" +
 	"$Error.Clear()\n" +
-	"try { $__qr_sb = [scriptblock]::Create($__qr_cmd); . $__qr_sb } catch { Write-Error -ErrorRecord $_ }\n" +
+	psFreshErrorText + "\n" +
 	psExitPrelude +
 	"exit $__qr_exit\n"
 
