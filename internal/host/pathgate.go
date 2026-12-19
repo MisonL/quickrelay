@@ -148,6 +148,12 @@ func resolvePathAliasesDepth(path string, depth int) string {
 // session's death ends the ownership instead, which is the same trade-off the
 // interrupted-transfer audit already makes: a handle whose I/O is still
 // pending may then interleave with the next writer.
+//
+// The context holds the AfterFunc registration until the context ends or the
+// registration is stopped, and the subsystem context outlives every transfer
+// on its channel. The release therefore stops the registration: without that,
+// one dead registration would stay on the context for every transfer the
+// channel ever served.
 func (g *pathGate) tryAcquire(ctx context.Context, key string) (release func(), err error) {
 	g.mu.Lock()
 	if _, busy := g.held[key]; busy {
@@ -157,16 +163,31 @@ func (g *pathGate) tryAcquire(ctx context.Context, key string) (release func(), 
 	g.held[key] = struct{}{}
 	g.mu.Unlock()
 
+	// stop is guarded by the gate's mutex: when ctx is already done,
+	// context.AfterFunc runs the release on its own goroutine right away,
+	// possibly before tryAcquire has stored the stopper.
+	var stop func() bool
 	var once sync.Once
 	release = func() {
 		once.Do(func() {
+			g.mu.Lock()
+			stopper := stop
+			stop = nil
+			g.mu.Unlock()
+			if stopper != nil {
+				// Unregister before the slot is handed back: the context
+				// must not keep a callback for a slot it no longer owns.
+				stopper()
+			}
 			g.mu.Lock()
 			delete(g.held, key)
 			g.mu.Unlock()
 		})
 	}
 	if ctx != nil {
-		context.AfterFunc(ctx, release)
+		g.mu.Lock()
+		stop = context.AfterFunc(ctx, release)
+		g.mu.Unlock()
 	}
 	return release, nil
 }

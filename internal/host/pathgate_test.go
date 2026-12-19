@@ -358,3 +358,78 @@ func TestPathGateSymlinkLoopIsBounded(t *testing.T) {
 		t.Fatal("writeLockKey did not return for a symlink loop")
 	}
 }
+
+// afterFuncCountingCtx is a context that keeps the AfterFunc registrations
+// made on it, so a test can see that a released slot let go of its
+// registration. context.AfterFunc registers on the parent context and keeps
+// the registration until the context ends or the registration is stopped, so
+// a context that outlives every transfer on a channel would collect one dead
+// registration per transfer.
+type afterFuncCountingCtx struct {
+	done chan struct{}
+	mu   sync.Mutex
+	live int
+}
+
+func newAfterFuncCountingCtx() *afterFuncCountingCtx {
+	return &afterFuncCountingCtx{done: make(chan struct{})}
+}
+
+func (c *afterFuncCountingCtx) Deadline() (time.Time, bool) { return time.Time{}, false }
+func (c *afterFuncCountingCtx) Done() <-chan struct{}       { return c.done }
+func (c *afterFuncCountingCtx) Err() error                  { return nil }
+func (c *afterFuncCountingCtx) Value(any) any               { return nil }
+
+// AfterFunc is the hook context.AfterFunc uses on a parent that implements
+// it: the registration is counted until its stop function is called.
+func (c *afterFuncCountingCtx) AfterFunc(func()) func() bool {
+	c.mu.Lock()
+	c.live++
+	c.mu.Unlock()
+	var once sync.Once
+	return func() bool {
+		stopped := false
+		once.Do(func() {
+			c.mu.Lock()
+			c.live--
+			c.mu.Unlock()
+			stopped = true
+		})
+		return stopped
+	}
+}
+
+func (c *afterFuncCountingCtx) registrations() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.live
+}
+
+// TestPathGateStopsTheContextRegistrationOnRelease pins G8: the registration
+// that lets a dying context free the slot must not stay on the context after
+// the slot was released. The subsystem context lives as long as its SFTP
+// channel, so an unstopped registration would pile up one per transfer for
+// the channel's lifetime.
+func TestPathGateStopsTheContextRegistrationOnRelease(t *testing.T) {
+	ctx := newAfterFuncCountingCtx()
+	g := &pathGate{held: map[string]struct{}{}}
+	release, err := g.tryAcquire(ctx, "reg")
+	if err != nil {
+		t.Fatalf("tryAcquire: %v", err)
+	}
+	if got := ctx.registrations(); got != 1 {
+		t.Fatalf("context holds %d AfterFunc registrations while the slot is held, want 1", got)
+	}
+	release()
+	if got := ctx.registrations(); got != 0 {
+		t.Fatalf("context holds %d AfterFunc registrations after the slot was released, want 0", got)
+	}
+	if got := g.waiting("reg"); got != 0 {
+		t.Fatalf("waiting = %d after release, want 0", got)
+	}
+	// A duplicate release must not touch the context again.
+	release()
+	if got := ctx.registrations(); got != 0 {
+		t.Fatalf("context holds %d AfterFunc registrations after a duplicate release, want 0", got)
+	}
+}

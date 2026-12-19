@@ -512,4 +512,9 @@
     - 现在 `releasePath` 挪进 `finish()`，紧跟 `closeTransferFiles` 之后：数据句柄一关就归还。释放仍是幂等的（闸门里的 `sync.Once`），所以通道/会话先结束时的 `context.AfterFunc` 释放与这里的释放不会双放。
     - README 口径同步：「前一个句柄关闭后该路径可以再次写入」→ 「数据句柄关闭时该路径的写锁即归还，可以再次写入（不必等 relay 确认审计结果……）」。
     - 测试：`TestPathSlotIsFreedWhenTheDataHandleCloses`（用阻塞的 `FinishFile` 卡住审计确认：数据句柄关闭后槽位已归零、同路径的立即重试不被拒）。把释放挪回 `finish()` 之后实测红（path slot has 1 refs while the audit result is pending）。
+
+48. **归还路径槽位时顺手注销上下文上的 AfterFunc 注册**（2026-12-19，PR #33 二轮 delta 复评 G8）：
+    - F7 的「会话/通道死掉就归还槽位」靠 `context.AfterFunc(ctx, release)` 注册在子系统上下文上。`context.AfterFunc` 返回的注销函数原先被丢掉，而注册会一直挂在上下文上直到上下文结束（或主动注销）：子系统上下文与 SFTP 通道同寿，于是通道上每传一个文件就留下一条永远用不上的注册（约 262 字节），无上限累积。
+    - 现在保留 `stop := context.AfterFunc(ctx, release)`，在 release 的 `sync.Once` 里、删除槽位之前调用 `stop()`：槽位一归还，上下文就不再持有它的回调。`stop` 变量由闸门的互斥量保护——ctx 已经结束的话，`context.AfterFunc` 会立刻在自己的 goroutine 里跑 release，可能早于 tryAcquire 存好 stop 函数。
+    - 测试：`TestPathGateStopsTheContextRegistrationOnRelease`（用一个自己实现 `AfterFunc(func()) func() bool` 的上下文统计在册注册数：持有槽位时为 1、release 后为 0、重复 release 不再动上下文）。把 stop 丢掉做变异检查，用例实测红（context holds 1 AfterFunc registrations after the slot was released）。
 本备案为冻结计划的正式组成部分，实现以备案后语义为准。
