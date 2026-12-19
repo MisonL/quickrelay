@@ -463,4 +463,10 @@
     - `TestShutdownAbortsIdleHandshake` 给 `shutdown()` 只有 2 秒预算，但被关闭的对端不读关闭帧，优雅关闭本身可能耗满 websocket 的 5 秒握手上限；同一份代码在 Windows CI 上偶发红（shutdown waited for the handshake timeout instead of aborting the idle connection），在 Linux 与同一 head 的另一次 CI 运行里都绿。该用例不在 F1–F15 范围内，本批也没有动它依赖的关闭逻辑。
     - 现在预算放宽到 15 秒（覆盖 websocket 优雅关闭上限 + 余量），要证明的东西不变：用例随后断言活跃 handler 数归零。把 `Handler.Shutdown()` 的中断去掉做变异检查，用例仍在 5 秒后红（active handlers after shutdown = 1, want 0）——「等待握手超时」这个回归仍被钉住。
 
+40. **agent 的 Session.Close 取锁阶段也有界，shell 打开不再占着 shellMu**（2026-12-19，PR #33 二轮 delta 复评 G1）：
+    - F15 只给「拆除」加了 3 秒上限，`Close` 开头仍是同步 `shellMu.Lock()` / `sftpMu.Lock()`：REPL 正在重新打开 shell 时（`beginExec` 持有 `shellMu` 跨过 `NewSession`/`StdinPipe`/`StdoutPipe`/`Shell`，这几步都在等对端应答），`Close` 会无限卡在互斥量上——连 relay 连接都关不掉，3 秒上限根本没机会生效。
+    - 现在两处都改：`beginExec` 的打开动作移到 `shellMu` 之外（另加 `shellOpenMu` 串行化打开，避免开出两个 shell；`sftpMu` 侧的 `beginTransfer` 本来就是这么做的）；`Close` 取锁改成有界等待（`tryLockWithin`，最多 `detachLockTimeout`=100ms），拿不到锁就不摘句柄、直接进入后台拆除——SSH 客户端的关闭本来就会把通道全部收掉。
+    - 顺带修好一个相关竞态：中断落在「shell 正在打开」的窗口时，旧代码会因为还没有通道而**丢掉**这次中断（`interruptExec` 见 `s.shell == nil` 就返回），命令照跑；现在中断会被记下，打开出来的 shell 被丢弃、命令报「当前命令已中断」，与 SFTP 子系统的既有形状一致。
+    - 测试：`TestCloseDoesNotWaitForHeldShellLock`（模拟别人持有 `shellMu` 且不释放：`Close` 仍有界返回、会话被结束、relay 连接照常关闭；把 `Close` 的取锁改回同步 `Lock()` 实测红：Close waited for the held shell lock）。
+
 本备案为冻结计划的正式组成部分，实现以备案后语义为准。

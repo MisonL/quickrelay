@@ -167,12 +167,21 @@ type Session struct {
 	runOnce  sync.Once
 
 	// shellMu guards the current shell channel. Closing it is how an interrupt
-	// unblocks an in-flight command, and the next exec re-opens it.
-	shellMu     sync.Mutex
+	// unblocks an in-flight command, and the next exec re-opens it. The open
+	// itself runs outside this lock (see beginExec): it waits for the peer,
+	// and Close takes the lock from the exit path.
+	shellMu sync.Mutex
+	// shellOpenMu serialises shell opens without holding shellMu, so two
+	// callers cannot open two shells at once.
+	shellOpenMu sync.Mutex
 	shell       shellCloser
 	in          io.WriteCloser
 	reader      *bufio.Reader
 	executing   bool
+	// opening is true while beginExec is opening a shell with shellMu
+	// released. An interrupt that lands then is recorded in interrupted and
+	// the opener drops the shell it gets.
+	opening     bool
 	interrupted bool
 
 	// sftpMu guards the SFTP subsystem used by push/pull. Closing the
@@ -603,17 +612,60 @@ func (s *Session) execWithID(id uint64, command string, fresh bool, out io.Write
 // beginExec marks a command in flight and returns the current shell's stdin
 // and a fresh reader over its stdout. If the previous interrupt left no shell,
 // it opens a new channel so the session continues with the next command.
+//
+// The open runs with shellMu released. It waits for the peer to answer the
+// session and shell requests, and Close - the exit path of the REPL and of the
+// SIGTERM watchdog - takes the same lock: holding it across that wait would
+// let a peer that stopped answering block the whole teardown. shellOpenMu
+// serialises the opens instead, so two callers still cannot open two shells.
+//
+// An interrupt that lands while the shell is opening is recorded, and the
+// opened shell is dropped instead of being handed to a command nobody is
+// waiting for. The same shape the SFTP subsystem already uses.
 func (s *Session) beginExec() (io.WriteCloser, *bufio.Reader, error) {
+	s.shellOpenMu.Lock()
+	defer s.shellOpenMu.Unlock()
 	s.shellMu.Lock()
-	defer s.shellMu.Unlock()
-	if s.shell == nil {
-		if err := s.openShellLocked(); err != nil {
-			return nil, nil, err
-		}
+	if s.shell != nil {
+		s.executing = true
+		s.interrupted = false
+		in, reader := s.in, s.reader
+		s.shellMu.Unlock()
+		return in, reader, nil
 	}
-	s.executing = true
+	if s.terminated.Load() || s.closing.Load() {
+		s.shellMu.Unlock()
+		return nil, nil, ErrTerminated
+	}
+	s.opening = true
 	s.interrupted = false
-	return s.in, s.reader, nil
+	s.shellMu.Unlock()
+
+	shell, stdin, reader, err := s.openShell()
+
+	s.shellMu.Lock()
+	s.opening = false
+	interrupted := s.interrupted
+	s.interrupted = false
+	closing := s.closing.Load() || s.terminated.Load()
+	s.shellMu.Unlock()
+	switch {
+	case err != nil:
+		return nil, nil, err
+	case interrupted:
+		// An interrupt landed while the shell was opening: drop it and
+		// report the interrupt instead of running the command.
+		go func() { _ = shell.Close() }()
+		return nil, nil, ErrInterrupted
+	case closing:
+		go func() { _ = shell.Close() }()
+		return nil, nil, ErrTerminated
+	}
+	s.shellMu.Lock()
+	s.shell, s.in, s.reader = shell, stdin, reader
+	s.executing = true
+	s.shellMu.Unlock()
+	return stdin, reader, nil
 }
 
 // endExec clears the in-flight flag.
@@ -623,28 +675,28 @@ func (s *Session) endExec() {
 	s.shellMu.Unlock()
 }
 
-// openShellLocked opens a fresh shell channel. The caller must hold shellMu.
-func (s *Session) openShellLocked() error {
+// openShell opens a fresh shell channel. It waits for the peer, so the
+// caller must not hold shellMu across it.
+func (s *Session) openShell() (shellCloser, io.WriteCloser, *bufio.Reader, error) {
 	shell, err := s.client.NewSession()
 	if err != nil {
-		return fmt.Errorf("agent: open shell session: %w", err)
+		return nil, nil, nil, fmt.Errorf("agent: open shell session: %w", err)
 	}
 	stdin, err := shell.StdinPipe()
 	if err != nil {
 		shell.Close()
-		return fmt.Errorf("agent: shell stdin: %w", err)
+		return nil, nil, nil, fmt.Errorf("agent: shell stdin: %w", err)
 	}
 	stdoutPipe, err := shell.StdoutPipe()
 	if err != nil {
 		shell.Close()
-		return fmt.Errorf("agent: shell stdout: %w", err)
+		return nil, nil, nil, fmt.Errorf("agent: shell stdout: %w", err)
 	}
 	if err := shell.Shell(); err != nil {
 		shell.Close()
-		return fmt.Errorf("agent: request shell: %w", err)
+		return nil, nil, nil, fmt.Errorf("agent: request shell: %w", err)
 	}
-	s.shell, s.in, s.reader = shell, stdin, bufio.NewReader(stdoutPipe)
-	return nil
+	return shell, stdin, bufio.NewReader(stdoutPipe), nil
 }
 
 // openSFTP starts one SFTP subsystem on the SSH connection and returns its
@@ -697,9 +749,13 @@ func (s *Session) interruptCurrent() {
 // execWithID returns; the next command re-opens the channel. The close runs in
 // its own goroutine: the channel close can block behind a wedged transport,
 // and an interrupt must never wait for the thing it is trying to stop.
+//
+// An interrupt that lands while the shell is still opening finds no channel
+// to close: the flag is recorded instead, and beginExec drops the shell it
+// opens.
 func (s *Session) interruptExec() {
 	s.shellMu.Lock()
-	if !s.executing || s.shell == nil {
+	if !s.executing && !s.opening {
 		s.shellMu.Unlock()
 		return
 	}
@@ -707,7 +763,9 @@ func (s *Session) interruptExec() {
 	shell := s.shell
 	s.shell, s.in, s.reader = nil, nil, nil
 	s.shellMu.Unlock()
-	go func() { _ = shell.Close() }()
+	if shell != nil {
+		go func() { _ = shell.Close() }()
+	}
 }
 
 // interruptTransfer marks the in-flight transfer interrupted and drops its
@@ -890,6 +948,28 @@ func (s *Session) markRunEnded() {
 	s.runOnce.Do(func() { close(s.runDoneChan()) })
 }
 
+// detachLockTimeout bounds how long Close waits for shellMu / sftpMu to hand
+// over the current handles. Something is expected to hold those locks only
+// briefly now that the opens run outside them, but Close is on the exit path:
+// it gives up on the lock rather than wait, and closing the SSH client tears
+// the channels down anyway. It is a variable so tests can shorten the wait.
+var detachLockTimeout = 100 * time.Millisecond
+
+// tryLockWithin takes mu, giving up after detachLockTimeout. It reports
+// whether the lock was taken; the caller must unlock mu when it returns true.
+func tryLockWithin(mu *sync.Mutex) bool {
+	deadline := time.Now().Add(detachLockTimeout)
+	for {
+		if mu.TryLock() {
+			return true
+		}
+		if time.Now().After(deadline) {
+			return false
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
 // Close tears down the SSH client, sftp client and relay connection.
 //
 // The teardown runs in the background and Close waits for it up to
@@ -900,17 +980,27 @@ func (s *Session) markRunEnded() {
 // Every handle closes on its own goroutine, so one wedged close neither holds
 // up the others nor keeps the relay connection open, and the teardown keeps
 // running past the wait, so the resources are released eventually.
+//
+// Take the handle locks with a bound as well: a caller stuck holding one of
+// them must not stall the teardown. When a lock is not available in time the
+// handle is left in place - the SSH client close below tears every channel
+// down anyway - and Close still returns within its grace.
 func (s *Session) Close() {
 	s.stop.Do(func() {
 		s.closing.Store(true)
-		s.shellMu.Lock()
-		shell := s.shell
-		s.shell = nil
-		s.shellMu.Unlock()
-		s.sftpMu.Lock()
-		cl, sess := s.sftp, s.sftpSess
-		s.sftp, s.sftpSess = nil, nil
-		s.sftpMu.Unlock()
+		var shell shellCloser
+		if tryLockWithin(&s.shellMu) {
+			shell = s.shell
+			s.shell, s.in, s.reader = nil, nil, nil
+			s.shellMu.Unlock()
+		}
+		var cl *sftp.Client
+		var sess *ssh.Session
+		if tryLockWithin(&s.sftpMu) {
+			cl, sess = s.sftp, s.sftpSess
+			s.sftp, s.sftpSess = nil, nil
+			s.sftpMu.Unlock()
+		}
 		done := make(chan struct{})
 		go func() {
 			defer close(done)

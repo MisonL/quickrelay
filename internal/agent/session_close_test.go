@@ -97,3 +97,47 @@ func TestCloseDoesNotWaitForeverOnShellClose(t *testing.T) {
 		t.Fatal("the shell channel was never closed")
 	}
 }
+
+// TestCloseDoesNotWaitForHeldShellLock pins G1: a REPL that is re-opening the
+// shell can hold shellMu across an open that waits for the peer. Close sits on
+// the exit path (deferred in cmd/agent, and run by the SIGTERM watchdog) and
+// must not be stuck behind that lock: it returns within its grace and the
+// relay connection is closed anyway.
+func TestCloseDoesNotWaitForHeldShellLock(t *testing.T) {
+	oldGrace := closeGrace
+	closeGrace = 50 * time.Millisecond
+	t.Cleanup(func() { closeGrace = oldGrace })
+	oldLock := detachLockTimeout
+	detachLockTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { detachLockTimeout = oldLock })
+
+	fc := &quietFrameConn{}
+	sess := &Session{shell: newWedgedShellCloser(), fc: fc, ended: make(chan struct{})}
+
+	// Someone else holds shellMu and never lets go (a stuck shell open).
+	sess.shellMu.Lock()
+	defer sess.shellMu.Unlock()
+
+	returned := make(chan struct{})
+	go func() {
+		sess.Close()
+		close(returned)
+	}()
+	select {
+	case <-returned:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Close waited for the held shell lock")
+	}
+	select {
+	case <-sess.Done():
+	default:
+		t.Fatal("Close returned without ending the session")
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for !fc.closed.Load() && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if !fc.closed.Load() {
+		t.Fatal("the relay connection was not closed while shellMu was held")
+	}
+}
