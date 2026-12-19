@@ -261,8 +261,8 @@ func TestPowerShellWrapCommandIsASCII(t *testing.T) {
 		t.Fatalf("wrapped command carries the raw command text:\n%s", script)
 	}
 	lines := strings.Split(strings.TrimSuffix(script, "\n"), "\n")
-	if len(lines) != 7 {
-		t.Fatalf("wrapped command has %d lines, want 7 single-line statements:\n%s", len(lines), script)
+	if len(lines) != 8 {
+		t.Fatalf("wrapped command has %d lines, want 8 single-line statements:\n%s", len(lines), script)
 	}
 	// The failure test must not go back to a rolling-buffer count delta: past
 	// 256 recorded errors $Error.Count stops growing, so a delta is always 0.
@@ -275,6 +275,9 @@ func TestPowerShellWrapCommandIsASCII(t *testing.T) {
 		"try { $__qr_in = [Console]::In; [Console]::SetIn([System.IO.TextReader]::Null); try { $__qr_sb = [scriptblock]::Create([System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('" + encoded + "'))); . $__qr_sb } finally { [Console]::SetIn($__qr_in) } } catch { Write-Error -ErrorRecord $_ }",
 		"$__qr_ok = $?",
 		"$__qr_native = $LASTEXITCODE",
+		// The native command's own stderr diagnostics must not count as
+		// PowerShell errors: they are not failures (G6).
+		"$__qr_errs = @($Error | Where-Object { $_.FullyQualifiedErrorId -notlike 'NativeCommandError*' }).Count",
 		"Write-Output (\"`n\" + \"" + sentinel + "\" + $__qr_exit)",
 	} {
 		if !strings.Contains(script, want) {
@@ -658,6 +661,55 @@ func TestPowerShellFreshFailureStderrIsReadableText(t *testing.T) {
 		}
 		if !strings.Contains(stdout, "ok-f4") {
 			t.Fatalf("stdout lacks the command output: %q", stdout)
+		}
+	})
+}
+
+// TestPowerShellNativeStderrIsNotAFailure pins G6: a native command that
+// writes to stderr but exits 0 is a successful command. Its stderr is a
+// diagnostic, not a PowerShell error: Windows PowerShell 5.1 turns it into a
+// NativeCommandError record and flips $?, so a command that only printed a
+// diagnostic must not be reported as failed. The native exit code decides.
+func TestPowerShellNativeStderrIsNotAFailure(t *testing.T) {
+	pwsh, err := exec.LookPath("pwsh")
+	if err != nil {
+		t.Skip("pwsh not installed; PowerShell semantics are covered on Windows")
+	}
+	if _, err := exec.LookPath("bash"); err != nil {
+		t.Skip("bash not installed; the native command under test needs it")
+	}
+	const diagnostic = "qr-native-diagnostic"
+	command := fmt.Sprintf("bash -c 'echo %s 1>&2; exit 0'", diagnostic)
+
+	t.Run("fresh", func(t *testing.T) {
+		stdout, stderr, exit := runFreshCapture(t, pwsh, command)
+		if exit != 0 {
+			t.Fatalf("exit = %d, want 0 (stdout %q stderr %q)", exit, stdout, stderr)
+		}
+		if !strings.Contains(stderr, diagnostic) {
+			t.Fatalf("stderr lacks the native diagnostic %q:\n%s", diagnostic, stderr)
+		}
+	})
+
+	t.Run("persistent", func(t *testing.T) {
+		const sentinel = "__QR_NATIVE_STDERR__"
+		cmd := exec.Command(pwsh, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", psWrapCommand(command, sentinel))
+		cmd.Env = append(os.Environ(), "TERM=dumb")
+		var outBuf, errBuf bytes.Buffer
+		cmd.Stdout = &outBuf
+		cmd.Stderr = &errBuf
+		if err := cmd.Run(); err != nil {
+			t.Fatalf("pwsh failed: %v (stdout %q stderr %q)", err, outBuf.String(), errBuf.String())
+		}
+		exit, ok := sentinelExit(outBuf.String(), sentinel)
+		if !ok {
+			t.Fatalf("no sentinel in output:\n%s", outBuf.String())
+		}
+		if exit != 0 {
+			t.Fatalf("exit = %d, want 0 (stdout %q stderr %q)", exit, outBuf.String(), errBuf.String())
+		}
+		if !strings.Contains(errBuf.String(), diagnostic) {
+			t.Fatalf("stderr lacks the native diagnostic %q:\n%s", diagnostic, errBuf.String())
 		}
 	})
 }

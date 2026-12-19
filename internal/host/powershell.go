@@ -9,12 +9,19 @@ import (
 )
 
 // PowerShell command wrapping shared by the Windows shell backend and the
-// cross-platform pwsh tests. The exit code follows three rules, in order:
+// cross-platform pwsh tests. The exit code follows these rules, in order:
 //
 //  1. A native command's non-zero $LASTEXITCODE passes through unchanged.
-//  2. Otherwise, any error recorded while the command ran ($Error is cleared
-//     immediately before it) yields 1, even if the final statement succeeded.
-//  3. Otherwise the final statement's success status maps to 0 or 1.
+//  2. Otherwise, any PowerShell error recorded while the command ran ($Error
+//     is cleared immediately before it) yields 1, even if the final statement
+//     succeeded. A native command's own stderr diagnostics are not PowerShell
+//     errors and are left out of that count.
+//  3. Otherwise, when a native command ran and succeeded, the command is a
+//     success: its exit code is authoritative and the final statement's
+//     success status is not consulted. Windows PowerShell 5.1 flips $? when a
+//     native command writes to stderr, so a command that only printed a
+//     diagnostic would otherwise be reported as failed.
+//  4. Otherwise the final statement's success status maps to 0 or 1.
 //
 // The command's own error set is measured by clearing $Error first rather than
 // by subtracting a baseline count: $Error is a rolling buffer capped at 256
@@ -23,10 +30,16 @@ import (
 // errors, `Get-Item <missing>` came back as exit 0). Clearing keeps the
 // "errors from earlier commands never leak into the next result" property the
 // baseline was there for, and survives the cap.
+//
+// The native diagnostics are filtered by their FullyQualifiedErrorId
+// ("NativeCommandError"), which both Windows PowerShell 5.1 and pwsh 7 use
+// for the records a native command's stderr produces.
 const psExitPrelude = "$__qr_ok = $?\n" +
 	"$__qr_native = $LASTEXITCODE\n" +
+	"$__qr_errs = @($Error | Where-Object { $_.FullyQualifiedErrorId -notlike 'NativeCommandError*' }).Count\n" +
 	"$__qr_exit = if ($null -ne $__qr_native -and $__qr_native -ne 0) { $__qr_native } " +
-	"elseif ($Error.Count -gt 0 -or -not $__qr_ok) { 1 } else { 0 }\n"
+	"elseif ($__qr_errs -gt 0) { 1 } " +
+	"elseif (-not $__qr_ok -and $null -eq $__qr_native) { 1 } else { 0 }\n"
 
 // Windows PowerShell 5.1 encodes redirected stdout in the console code page
 // (GBK/936 on Chinese Windows) unless told otherwise, so the persistent shell

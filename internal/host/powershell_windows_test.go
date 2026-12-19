@@ -347,3 +347,61 @@ func TestWindowsPersistentShellRestoresConsoleCodePage(t *testing.T) {
 		t.Fatalf("console output code page after teardown = %d, want %d restored", got, before)
 	}
 }
+
+// TestWindowsPowerShellNativeStderrIsNotAFailure pins G6 on Windows
+// PowerShell 5.1: a native command that writes to stderr but exits 0 is a
+// successful command. 5.1 turns the native stderr into a NativeCommandError
+// record and flips $?, so the wrapper has to tell that diagnostic apart from
+// a real PowerShell error (cmdlet failure, throw) and let the native exit
+// code decide. Before the fix the diagnostic was reported as a failure.
+func TestWindowsPowerShellNativeStderrIsNotAFailure(t *testing.T) {
+	resetConsoleCodePage(t)
+	const diagnostic = "qr-native-diagnostic"
+	// cmd /c writes the diagnostic to stderr and exits 0.
+	command := `cmd /c "echo ` + diagnostic + ` 1>&2 & exit /b 0"`
+
+	t.Run("fresh", func(t *testing.T) {
+		cmd := freshExecCmd(command)
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		err := cmd.Run()
+		if exit := exitCode(err); exit != 0 {
+			t.Fatalf("exit = %d, want 0 (stdout %q stderr %q)", exit, stdout.String(), stderr.String())
+		}
+		if strings.HasPrefix(stderr.String(), "#< CLIXML") || strings.Contains(stderr.String(), "<Objs") {
+			t.Fatalf("stderr is CLIXML-serialized:\n%s", stderr.String())
+		}
+		if !strings.Contains(stderr.String(), diagnostic) {
+			t.Fatalf("stderr lacks the native diagnostic %q:\n%s", diagnostic, stderr.String())
+		}
+	})
+
+	t.Run("persistent", func(t *testing.T) {
+		svc := &sshService{}
+		sh, err := startPersistentShell()
+		if err != nil {
+			t.Fatalf("startPersistentShell: %v", err)
+		}
+		defer svc.stopPersistentShell(sh)
+		var errBuf bytes.Buffer
+		stderrDone := make(chan struct{})
+		go func() {
+			defer close(stderrDone)
+			_, _ = io.Copy(&errBuf, sh.stderr)
+		}()
+		res := runShellCommandWithin(t, sh, "win-native-stderr", 1, command, 30*time.Second)
+		if res.exit != 0 {
+			t.Fatalf("exit = %d, want 0 (output %q stderr %q)", res.exit, res.output, errBuf.String())
+		}
+		// The diagnostic reaches the shell's stderr on its own; the copy
+		// above runs in the background, so give it a moment.
+		deadline := time.Now().Add(5 * time.Second)
+		for !strings.Contains(errBuf.String(), diagnostic) && time.Now().Before(deadline) {
+			time.Sleep(10 * time.Millisecond)
+		}
+		if !strings.Contains(errBuf.String(), diagnostic) {
+			t.Fatalf("stderr lacks the native diagnostic %q:\n%s", diagnostic, errBuf.String())
+		}
+	})
+}

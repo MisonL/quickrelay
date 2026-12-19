@@ -493,4 +493,12 @@
     - 现在 REPL 输入改经一层 `stopReader` 读取：每次读之前先看停止信号，停了直接返回 `io.EOF`。于是在途读返回半行后，扫描器补齐请求的那次读根本不会下发到底层输入，扫描 goroutine 立刻收尾。
     - 边界不变：`stopReading` 仍然无法打断**已经卡在底层读里**的那一次（那需要关闭输入，而输入归调用方所有）；它保证的是「那次读返回之后不再发起新的读」。
     - 测试：`TestStdinReaderStopsAfterPartialLine`（在途读返回半行后不得再读：底层读次数恰为 1、扫描 goroutine 退出）；去掉 `stopReader` 实测红（reads = 2，goroutine 未退出）。F3 的整行用例仍绿。
+
+45. **原生命令的 stderr 诊断不再算失败（退出码口径分清「诊断」与「错误」）**（2026-12-19，PR #33 二轮 delta 复评 G6）：
+    - 旧口径是「`$Error` 里有过错误记录就退出 1」。原生命令往 stderr 写的诊断在 Windows PowerShell 5.1 上会变成 `NativeCommandError` 记录（并翻转 `$?`），于是「只打印了一条诊断、退出码 0」的原生命令被报成失败——运维看到的是一次并不存在的失败。
+    - 现在退出码按四步判定：① 原生命令 `$LASTEXITCODE` 非 0 原样透传；② 否则 `$Error` 里有**非** `NativeCommandError` 的记录（即 cmdlet 失败、`throw` 等真正的 PowerShell 错误）判 1；③ 否则若原生命令跑过且成功，按它的退出码判成功（不再看最后一条语句的 `$?`，5.1 的诊断会翻转它）；④ 其余按最后一条语句的成功状态判 0 或 1。
+    - `$Error` 的清空口径不变（每条命令前清空，不依赖 256 条滚动缓冲的差值），新增的只是把原生命令的诊断记录从计数里剔除（按 `FullyQualifiedErrorId` 前缀 `NativeCommandError` 过滤）。
+    - 错误文本仍是纯文本：5.1 上包装脚本照旧把错误记录逐条以 `[Console]::Error.WriteLine($_.ToString())` 写进 stderr，原生命令的诊断也走同一条路（它同样是 ErrorRecord）。
+    - 测试：跨平台用例 `TestPowerShellNativeStderrIsNotAFailure`（pwsh 7 的 fresh 与 persistent 两条路径：退出码 0、诊断文本在 stderr 上）；Windows 用例 `TestWindowsPowerShellNativeStderrIsNotAFailure`（真实 powershell.exe 5.1 的 fresh 与 persistent 两条路径：`cmd /c "echo ... 1>&2 & exit /b 0"` 退出码 0、stderr 里有诊断文本且不是 CLIXML）。pwsh 7 的既有退出码用例（`TestPowerShellExitSemantics`、`TestPowerShellFreshCommandRunsOverStdin`、`TestPowerShellErrorBufferFullStillFails`）全部照旧通过。
+    - 旧规则在 5.1 形状下的失效已单独演算：把 `NativeCommandError` 记进 `$Error` 并把 `$?` 置为 false，旧规则算出 1、新规则算出 0。
 本备案为冻结计划的正式组成部分，实现以备案后语义为准。
