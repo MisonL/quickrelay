@@ -430,4 +430,11 @@
     - F9 的写闸门键边界（Windows 短文件名与硬链接无法按路径归一）已折进 `internal/host/pathgate.go` 的注释，见第 31 条。
     - 纯注释修正，无行为变化，故不补测试。
 
+34. **审计载入路径的主机名清洗补测试钉住（结算重写不再把脏值写回文件）**（2026-12-19，PR #33 首轮 delta 复评 F12）：
+    - `internal/console/auditlog.go` 的载入路径对每条 session 行做 `relay.SanitizeDisplayText(line.Hostname)`，把旧 relay（清洗存在之前）写下的主机名里的 bidi 覆盖符（U+202E）去掉。此前这条清洗没有任何测试钉住：把 `SanitizeDisplayText` 去掉，`TestAuditPageSanitizesLegacyDirtyHostname` 仍然绿——页面渲染层又清洗了一次。
+    - 更要紧的是 `settleRunning`：它在载入后把每条未关闭的 session 重写成一条 closed 行，`Hostname` 直接取内存里的 `rec.Hostname`。清洗若被去掉，这条重写行就把脏主机名又写回 audit.jsonl，每次重启再脏一次（页面看不出来，日志采集看到的却是脏值）。
+    - 现在补一条用例 `TestAuditSettleRunningDoesNotRewriteDirtyHostname`：先写一份带 U+202E 主机名的旧 session 行（状态非 closed，触发结算重写），打开审计日志后断言结算行带的是清洗后的主机名、结算之后追加的行里没有 U+202E、内存里的 session 主机名也是干净的。用例对「去掉载入路径的清洗」敏感（实测红：settled hostname = "PC\u202eevil"）。
+    - 载入路径的历史行不改写（审计文件只追加），所以断言针对的是本次进程追加的行；这一点在用例注释里写明。
+    - 只补测试，无行为变化。
+
 本备案为冻结计划的正式组成部分，实现以备案后语义为准。

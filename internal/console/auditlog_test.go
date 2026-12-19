@@ -1127,3 +1127,59 @@ func TestAuditSlowFlushDoesNotBlockOtherSessions(t *testing.T) {
 		}
 	}
 }
+
+// TestAuditSettleRunningDoesNotRewriteDirtyHostname pins F12: the load path
+// sanitises a legacy hostname in memory, but settleRunning rewrites each open
+// session as a close line. If the settlement copies rec.Hostname verbatim,
+// that dirty value lands in audit.jsonl again: the page test stays green
+// because render/sanitize runs again, yet every restart re-dirties the file
+// shipped to log collectors. Assert both the rewritten line and the in-memory
+// session after settlement.
+func TestAuditSettleRunningDoesNotRewriteDirtyHostname(t *testing.T) {
+	const dirty = "PC‮evil"
+	path := filepath.Join(t.TempDir(), "audit.jsonl")
+	legacy := `{"kind":"session","session_id":"s1","hostname":"` + dirty + `","state":"active","event":"registered","ts":"2026-12-15T12:00:00Z"}` + "\n"
+	if err := os.WriteFile(path, []byte(legacy), 0o600); err != nil {
+		t.Fatalf("write audit: %v", err)
+	}
+	audit, err := OpenAuditLog(path, nil)
+	if err != nil {
+		t.Fatalf("OpenAuditLog: %v", err)
+	}
+	defer audit.Close()
+
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read audit: %v", err)
+	}
+	var settled map[string]any
+	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+		var rec map[string]any
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			t.Fatalf("unmarshal line %q: %v", line, err)
+		}
+		if rec["kind"] == "session" && rec["event"] == "closed" && rec["reason"] == "relay-restart" {
+			settled = rec
+		}
+	}
+	if settled == nil {
+		t.Fatalf("no restart settlement line in %s", raw)
+	}
+	if got, _ := settled["hostname"].(string); got != "PCevil" {
+		t.Fatalf("settled hostname = %q, want the sanitised text", got)
+	}
+	// The settlement line must not be a new source of dirty text. The legacy
+	// input line is allowed to keep its original bytes (we do not rewrite
+	// history); every line written by this process must be clean.
+	var appended []byte
+	if idx := strings.Index(string(raw), "\n"); idx >= 0 {
+		appended = raw[idx+1:]
+	}
+	if strings.Contains(string(appended), "‮") {
+		t.Fatalf("restart settlement re-dirtied audit.jsonl: %s", appended)
+	}
+	sessions := audit.Sessions()
+	if len(sessions) != 1 || strings.Contains(sessions[0].Hostname, "‮") {
+		t.Fatalf("session after settlement = %+v, want the hostname sanitised in memory too", sessions)
+	}
+}
