@@ -564,8 +564,10 @@ func startupLogger(trustedHeader string, out io.Writer) *log.Logger {
 // or control/format characters, no bad percent escapes, ASCII host. Failing
 // at startup beats silently weakening cookies or handing out links that
 // cannot work. The shared parser allows a fragment; a base URL with one is
-// odd but cannot weaken the cookie or the link builder (linkFor appends the
-// token fragment after the base).
+// odd but cannot weaken the cookie or the link builder (console.LinkFor
+// overrides the base's own fragment with "token=…" - the fragment is never
+// appended to it, a concatenated "#section/#token=…" is one fragment that does
+// not start with "token=", which the agent rejects).
 func validateExternalURL(raw string) error {
 	_, err := serverurl.Parse(raw, "http", "https")
 	return err

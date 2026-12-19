@@ -81,8 +81,8 @@ func TestValidateExternalURL(t *testing.T) {
 		"://relay.example.com",
 		// The shared parser's rules now apply to the base URL too: a value
 		// with userinfo, an out-of-range port, whitespace/control characters,
-		// a non-ASCII host or a bad escape would be concatenated into every
-		// remote link by linkFor.
+		// a non-ASCII host or a bad escape would be carried into every remote
+		// link that console.LinkFor builds from this base.
 		"https://user:pass@relay.example.com",
 		"https://u@relay.example.com",
 		"https://relay.example.com:0",

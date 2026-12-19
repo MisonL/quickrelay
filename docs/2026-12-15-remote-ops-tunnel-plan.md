@@ -517,4 +517,9 @@
     - F7 的「会话/通道死掉就归还槽位」靠 `context.AfterFunc(ctx, release)` 注册在子系统上下文上。`context.AfterFunc` 返回的注销函数原先被丢掉，而注册会一直挂在上下文上直到上下文结束（或主动注销）：子系统上下文与 SFTP 通道同寿，于是通道上每传一个文件就留下一条永远用不上的注册（约 262 字节），无上限累积。
     - 现在保留 `stop := context.AfterFunc(ctx, release)`，在 release 的 `sync.Once` 里、删除槽位之前调用 `stop()`：槽位一归还，上下文就不再持有它的回调。`stop` 变量由闸门的互斥量保护——ctx 已经结束的话，`context.AfterFunc` 会立刻在自己的 goroutine 里跑 release，可能早于 tryAcquire 存好 stop 函数。
     - 测试：`TestPathGateStopsTheContextRegistrationOnRelease`（用一个自己实现 `AfterFunc(func()) func() bool` 的上下文统计在册注册数：持有槽位时为 1、release 后为 0、重复 release 不再动上下文）。把 stop 丢掉做变异检查，用例实测红（context holds 1 AfterFunc registrations after the slot was released）。
+
+49. **cmd/server 里关于远程链接的两处注释改回实际语义（G9）**（2026-12-19，PR #33 二轮 delta 复评 G9）：
+    - F2 之后 `console.LinkFor` 用 net/url 构造链接：base 自带的 fragment 被**覆盖**成 `token=…`，不是接在 base 后面（拼出来的 `#section/#token=…` 是一个 fragment，不以 `token=` 开头，agent 会拒收）。`cmd/server/main.go` 的 `validateExternalURL` 注释和 `cmd/server/main_test.go` 的用例注释仍写着「linkFor 把 token fragment 接在 base 后面」，与实现相反。
+    - 两处注释改成实际语义：base 自带的 fragment 被 `console.LinkFor` 覆盖成 `token=…`，永远不会被拼接追加。
+    - 纯注释改动，不改行为，因此没有「改前会红」的用例；验证为 `go build ./...` + `go vet ./...` + `cmd/server` 包测试通过。
 本备案为冻结计划的正式组成部分，实现以备案后语义为准。
