@@ -313,6 +313,7 @@ type auditFileLine struct {
 	Bytes     int64  `json:"bytes"`
 	SHA256    string `json:"sha256"`
 	Status    string `json:"status"`
+	Reason    string `json:"reason"`
 }
 
 func (c *fullChain) fileAuditLines(t *testing.T) []auditFileLine {
