@@ -32,21 +32,24 @@ import (
 // baseline was there for, and survives the cap.
 //
 // The native diagnostics are filtered by their FullyQualifiedErrorId
-// ("NativeCommandError"), which both Windows PowerShell 5.1 and pwsh 7 use
-// for the records a native command's stderr produces.
+// ("NativeCommandError"): that is the id Windows PowerShell 5.1 gives the
+// records a native command's stderr turns into. pwsh 7 passes the native
+// stderr straight through to the process's stderr instead, so it produces no
+// such records.
 //
 // The $Error count alone cannot be trusted: $Error is a rolling buffer
-// capped at 256 entries, and on Windows PowerShell 5.1 the native stderr
-// fills it with NativeCommandError records - a real error from earlier in
-// the command can be pushed out of the buffer by 256 lines of native
-// diagnostics, and the filter then finds nothing left. So both wrappers
-// count the real errors where they happen, and the larger of the two counts
-// decides. The fresh wrapper merges the error stream into its pipeline and
-// counts the records there (see psFreshErrorText); the persistent wrapper
-// collects them through -ErrorVariable, which leaves the error stream alone
-// (see psErrorCaptureStart). The $Error count stays in the rule because an
-// error suppressed with -ErrorAction SilentlyContinue never reaches the
-// pipeline but still lands in $Error.
+// capped at 256 entries, and on Windows PowerShell 5.1 the native command's
+// stderr - redirected into the pipe the host reads - fills it with
+// NativeCommandError records, so a real error from earlier in the command
+// can be pushed out of the buffer by 256 lines of native diagnostics, and
+// the filter then finds nothing left. So both wrappers count the real
+// errors where they happen, and the larger of the two counts decides. The
+// fresh wrapper merges the error stream into its pipeline and counts the
+// records there (see psFreshErrorText); the persistent wrapper collects them
+// through -ErrorVariable, which leaves the error stream alone (see
+// psErrorCaptureStart). The $Error count stays in the rule because an error
+// suppressed with -ErrorAction SilentlyContinue never reaches the pipeline
+// but still lands in $Error.
 const psExitPrelude = "$__qr_native = $LASTEXITCODE\n" +
 	"$__qr_errs = @($Error | Where-Object { $_.FullyQualifiedErrorId -notlike 'NativeCommandError*' }).Count\n" +
 	"if ($null -ne $global:__qr_real_errors -and $global:__qr_real_errors -gt $__qr_errs) { $__qr_errs = $global:__qr_real_errors }\n" +
