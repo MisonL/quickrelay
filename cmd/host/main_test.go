@@ -127,6 +127,34 @@ func TestRunPrintsBakedServer(t *testing.T) {
 	}
 }
 
+// TestRunPrintServerPrintsResolvedValue pins the documented contract: the
+// printed value is the effective one (an explicit --server or
+// QUICKRELAY_SERVER override wins over the baked address), not the baked
+// value itself — README described it as printing the baked value.
+func TestRunPrintServerPrintsResolvedValue(t *testing.T) {
+	t.Setenv("QUICKRELAY_SERVER", "")
+	saved := hostDefaultServerURL()
+	defer setHostDefaultServerURL(saved)
+	setHostDefaultServerURL("https://relay.example.test")
+
+	var out, errOut bytes.Buffer
+	if got := run([]string{"--print-server", "--server", "http://127.0.0.1:9000"}, &out, &errOut); got != 0 {
+		t.Fatalf("print-server with --server exit = %d, want 0 (stderr=%q)", got, errOut.String())
+	}
+	if out.String() != "http://127.0.0.1:9000\n" {
+		t.Fatalf("print-server with --server output = %q, want the override", out.String())
+	}
+
+	t.Setenv("QUICKRELAY_SERVER", "http://127.0.0.1:9001")
+	out.Reset()
+	if got := run([]string{"--print-server"}, &out, &errOut); got != 0 {
+		t.Fatalf("print-server with env exit = %d, want 0", got)
+	}
+	if out.String() != "http://127.0.0.1:9001\n" {
+		t.Fatalf("print-server with env output = %q, want the env override", out.String())
+	}
+}
+
 func stubElevation(t *testing.T) {
 	t.Helper()
 	prevElevated, prevEnsure := hostIsElevated, hostEnsureElevated
