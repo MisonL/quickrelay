@@ -714,6 +714,37 @@ func TestPowerShellNativeStderrIsNotAFailure(t *testing.T) {
 	})
 }
 
+// TestPowerShellSilentlyIgnoredFailureAfterNativeSuccess pins the boundary of
+// the exit-code rules (H3): a native command that succeeded, followed by a
+// statement that failed without writing anything into $Error, is still
+// reported as a success. -ErrorAction Ignore suppresses the error record
+// entirely, so neither rule two (an error in $Error) nor rule three (the
+// last statement's success status) can see it - the native exit code is 0
+// and stays authoritative.
+//
+// The boundary is documented in the README rather than closed: the only
+// signal left is $?, and Windows PowerShell 5.1 flips $? for a native
+// command's stderr, so counting $? as a failure would report a successful
+// native command that merely printed a diagnostic as a failure.
+func TestPowerShellSilentlyIgnoredFailureAfterNativeSuccess(t *testing.T) {
+	pwsh, err := exec.LookPath("pwsh")
+	if err != nil {
+		t.Skip("pwsh not installed; PowerShell semantics are covered on Windows")
+	}
+	if _, err := exec.LookPath("bash"); err != nil {
+		t.Skip("bash not installed; the native command under test needs it")
+	}
+	command := fmt.Sprintf("bash -c 'exit 0'; Get-Item %s -ErrorAction Ignore", psSingleQuote("/quickrelay-missing-h3"))
+
+	stdout, stderr, exit := runFreshCapture(t, pwsh, command)
+	if exit != 0 {
+		t.Fatalf("exit = %d, want 0 (stdout %q stderr %q)", exit, stdout, stderr)
+	}
+	if strings.Contains(stderr, "quickrelay-missing-h3") {
+		t.Fatalf("stderr carries the ignored error text:\n%s", stderr)
+	}
+}
+
 // freshCommandOutput runs a one-shot PowerShell command through psFreshCommand,
 // the same helper the Windows fresh path uses, against a real PowerShell where
 // one is installed.

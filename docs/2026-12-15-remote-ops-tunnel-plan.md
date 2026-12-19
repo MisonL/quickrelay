@@ -541,4 +541,10 @@
     - 为了能测这个窗口，`Session` 加了一个测试接缝 `openShellFn`（生产环境为 nil，走 `openShell`）：用例用它伪造「shell 已经打开、还没装上」的时序。
     - 测试：`TestInterruptWhileTheShellOpensIsNotSwallowed`（用例在会话看起来空闲的那一刻发中断，否则在装好之后发；断言中断被兑现——命令被拒绝或被记下——、shell 通道被关、装上的 shell 被摘掉）。把旧结构还原并在窗口里发一次中断（等价于窗口被放大到能稳定命中）做变异检查，用例实测红（the interrupt was swallowed: the session looked idle while the shell was opening）。
     - README 补一句：命令正在打开 shell 时落下的 Ctrl-C 同样会被记住，这次命令不会照常执行。
+
+53. **退出码第三判据的边界写进文档（不改行为）**（2026-12-19，PR #33 三轮 delta 复评 H3）：
+    - G6 的第三判据是「没有原生命令时，最后一条语句失败才算失败」。于是 `bash -c 'exit 0'; Get-Item /x -ErrorAction Ignore` 这类命令报 0：原生命令退出码 0（非 0 才透传），`-ErrorAction Ignore` 把错误记录整个吞掉（`$Error` 里没有非 native 错误），最后一条语句的成功状态也不作数。方向是安全的——只会把失败放宽成成功，不会把成功报成失败。
+    - 选「写进文档」而不是收紧：唯一剩下的信号是最后一条语句的成功状态（`$?`），而 Windows PowerShell 5.1 会因原生命令的 stderr 诊断翻转 `$?`；拿 `$?` 当失败信号，会把「只打印了一条诊断、退出码 0」的成功命令报成失败，正好破坏 G6 的既有语义。fresh 路径能看见原生命令的诊断（错误流并进了管道），persistent 路径看不见（诊断直接进了进程的 stderr），两条路径也就无法用同一条规则收紧。
+    - README 的退出码口径补一句边界：先跑过原生命令且其退出码为 0 时，后续语句的失败若没有写进 `$Error`（例如 `-ErrorAction Ignore`）不计入失败判定，这条命令仍报 0。
+    - 测试：`TestPowerShellSilentlyIgnoredFailureAfterNativeSuccess`（pwsh 7：原生命令成功 + `-ErrorAction Ignore` 的失败 → 退出码 0、stderr 里没有那条被忽略的错误文本）；`TestWindowsPowerShellSilentlyIgnoredFailureAfterNativeSuccess`（真实 powershell.exe 5.1 同一条边界）。
 本备案为冻结计划的正式组成部分，实现以备案后语义为准。

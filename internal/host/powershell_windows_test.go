@@ -405,3 +405,25 @@ func TestWindowsPowerShellNativeStderrIsNotAFailure(t *testing.T) {
 		}
 	})
 }
+
+// TestWindowsPowerShellSilentlyIgnoredFailureAfterNativeSuccess pins the same
+// exit-code boundary (H3) on Windows PowerShell 5.1: a native command that
+// succeeded, followed by a statement that failed with -ErrorAction Ignore,
+// is still reported as a success. The ignored error leaves no trace in
+// $Error, and the native exit code stays authoritative.
+func TestWindowsPowerShellSilentlyIgnoredFailureAfterNativeSuccess(t *testing.T) {
+	resetConsoleCodePage(t)
+	command := `cmd /c exit 0; Get-Item "C:\quickrelay-missing-h3" -ErrorAction Ignore`
+
+	cmd := freshExecCmd(command)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	if exit := exitCode(err); exit != 0 {
+		t.Fatalf("exit = %d, want 0 (stdout %q stderr %q)", exit, stdout.String(), stderr.String())
+	}
+	if strings.Contains(stderr.String(), "quickrelay-missing-h3") {
+		t.Fatalf("stderr carries the ignored error text:\n%s", stderr.String())
+	}
+}
