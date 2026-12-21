@@ -161,8 +161,20 @@ func psFreshCommand(exe, command string) *exec.Cmd {
 // and lands in $Error as well, which is the same verdict either way.
 // psErrorCount computes the number of real PowerShell errors from the
 // records the wrapper collected. Only error records count: a command that
-// assigns to the collected list itself must not turn into a failure.
-const psErrorCount = "$global:__qr_real_errors = @($global:__qr_caught | Where-Object { $_ -is [System.Management.Automation.ErrorRecord] -and $_.FullyQualifiedErrorId -notlike 'NativeCommandError*' }).Count\n"
+// assigns to the collected list itself must not turn into a failure. The
+// records are walked in place instead of being filtered into a new array, so
+// the epilogue does not copy the whole collection; the collection itself is
+// dropped once the command ends (the next capture start would replace it
+// anyway).
+//
+// The collected list is not bounded: -ErrorVariable appends on its own and
+// has no cap, so it grows linearly with the errors of one command. That is
+// the persistent path's documented boundary (README, known limits); the fresh
+// wrapper bounds its own pipeline collection instead (psFreshErrorCap).
+const psErrorCount = "$global:__qr_real_errors = 0\n" +
+	"foreach ($__qr_e in $global:__qr_caught) { " +
+	"if ($__qr_e -is [System.Management.Automation.ErrorRecord] -and $__qr_e.FullyQualifiedErrorId -notlike 'NativeCommandError*') { $global:__qr_real_errors++ } }\n" +
+	"$global:__qr_caught = $null\n"
 
 const psErrorCaptureStart = "$global:__qr_caught = @()\n" +
 	"$global:__qr_prev_errvar = $PSDefaultParameterValues['*:ErrorVariable']\n" +
@@ -244,13 +256,30 @@ func psDecodedCommandLine(command string) string {
 // every error record the command produced, and the count does not depend on
 // $Error's 256-entry rolling buffer (see psExitPrelude). A native command's
 // stderr diagnostics are counted apart: they are not PowerShell errors.
+//
+// The records go into a List and are added one by one: the array append this
+// replaced (`$list = $list + @($_)`) copies the whole array per error, so the
+// work grew with the square of the error count (direct measurement on pwsh
+// 7.5.4: 20000 appends took 7-10s on their own, and the wrapper's 20000-error
+// run took 82-134s against 16-36s with the list). The list is capped at
+// psFreshErrorCap entries - the verdict only asks whether there was at least
+// one error - and the collection only runs while the variable still holds the
+// wrapper's own list: a command that assigns `$global:__qr_caught = 5` must
+// not turn the add into an op_Addition error that replaces the command's own
+// error text on stderr. With the collection skipped the verdict falls back to
+// the $Error count, which still sees the error.
+const psFreshErrorCap = "64"
+
 const psFreshErrorText = "$ProgressPreference = 'SilentlyContinue'\n" +
-	"$global:__qr_caught = @()\n" +
+	"$global:__qr_caught = [System.Collections.Generic.List[object]]::new()\n" +
 	"try { $__qr_sb = [scriptblock]::Create($__qr_cmd); . $__qr_sb 2>&1 | " +
 	"ForEach-Object { if ($_ -is [System.Management.Automation.ErrorRecord]) { " +
-	"if ($_.FullyQualifiedErrorId -notlike 'NativeCommandError*') { $global:__qr_caught = $global:__qr_caught + @($_) }; " +
+	"if ($_.FullyQualifiedErrorId -notlike 'NativeCommandError*') { " +
+	"if ($global:__qr_caught -is [System.Collections.Generic.List[object]] -and $global:__qr_caught.Count -lt " + psFreshErrorCap + ") { $global:__qr_caught.Add($_) } }; " +
 	"[Console]::Error.WriteLine($_.ToString()) } else { $_ } } } " +
-	"catch { $global:__qr_caught = $global:__qr_caught + @($_); [Console]::Error.WriteLine($_.ToString()) }"
+	"catch { " +
+	"if ($global:__qr_caught -is [System.Collections.Generic.List[object]] -and $global:__qr_caught.Count -lt " + psFreshErrorCap + ") { $global:__qr_caught.Add($_) }; " +
+	"[Console]::Error.WriteLine($_.ToString()) }"
 
 // psFreshWrapper is the one-shot framing script delivered through
 // -EncodedCommand: it switches the output encoding to UTF-8 (on Chinese

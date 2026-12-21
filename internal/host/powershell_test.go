@@ -281,8 +281,8 @@ func TestPowerShellWrapCommandIsASCII(t *testing.T) {
 		t.Fatalf("wrapped command carries the raw command text:\n%s", script)
 	}
 	lines := strings.Split(strings.TrimSuffix(script, "\n"), "\n")
-	if len(lines) != 14 {
-		t.Fatalf("wrapped command has %d lines, want 14 single-line statements:\n%s", len(lines), script)
+	if len(lines) != 16 {
+		t.Fatalf("wrapped command has %d lines, want 16 single-line statements:\n%s", len(lines), script)
 	}
 	// The failure test must not go back to a rolling-buffer count delta: past
 	// 256 recorded errors $Error.Count stops growing, so a delta is always 0.
@@ -299,7 +299,11 @@ func TestPowerShellWrapCommandIsASCII(t *testing.T) {
 		// command, independent of the rolling $Error buffer (H9 复评 I2).
 		"$global:__qr_caught = @()",
 		"$PSDefaultParameterValues['*:ErrorVariable'] = '+global:__qr_caught'",
-		"$global:__qr_real_errors = @($global:__qr_caught | Where-Object { $_ -is [System.Management.Automation.ErrorRecord] -and $_.FullyQualifiedErrorId -notlike 'NativeCommandError*' }).Count",
+		// The count walks the collected records without copying them and
+		// drops the list at command end (K1).
+		"$global:__qr_real_errors = 0",
+		"foreach ($__qr_e in $global:__qr_caught) { if ($__qr_e -is [System.Management.Automation.ErrorRecord] -and $__qr_e.FullyQualifiedErrorId -notlike 'NativeCommandError*') { $global:__qr_real_errors++ } }",
+		"$global:__qr_caught = $null",
 		"$__qr_native = $LASTEXITCODE",
 		// The native command's own stderr diagnostics must not count as
 		// PowerShell errors: they are not failures (G6).
@@ -1079,4 +1083,77 @@ func TestPowerShellErrorCountSurvivesAUserAssignment(t *testing.T) {
 			}
 		})
 	}
+}
+
+// truncForLog shortens an error text for a failure message.
+func truncForLog(s string) string {
+	if len(s) > 2000 {
+		return s[:2000] + "...(truncated)"
+	}
+	return s
+}
+
+// TestPowerShellFreshErrorCollectionIsBounded pins K1: the fresh wrapper
+// collects the real errors in a list that it adds to one by one, capped at a
+// few dozen entries - the verdict only asks whether there was at least one
+// error - and it leaves a command's own assignment to the collection variable
+// alone.
+func TestPowerShellFreshErrorCollectionIsBounded(t *testing.T) {
+	pwsh, err := exec.LookPath("pwsh")
+	if err != nil {
+		t.Skip("pwsh not installed; PowerShell semantics are covered on Windows")
+	}
+
+	// Many errors must finish and fail. This subtest is a liveness bound, not
+	// a red/green timing check: most of the wall clock is PowerShell's own
+	// per-error cost, so the old quadratic collection also stayed inside it in
+	// one run (82s) while another took 134s (pwsh 7.5.4 on the development
+	// machine; the new wrapper took 16-36s in the same runs). The
+	// deterministic guard against the quadratic shape is the cap below: with
+	// the collection capped the per-error work is O(1) whatever the container.
+	t.Run("many errors finish and fail", func(t *testing.T) {
+		const count = 20000
+		command := fmt.Sprintf(`1..%d | ForEach-Object { Write-Error ("e" + $_) }`, count)
+		start := time.Now()
+		stdout, stderr, exit := runFreshCapture(t, pwsh, command)
+		elapsed := time.Since(start)
+		if exit != 1 {
+			t.Fatalf("exit = %d, want 1 (stdout %q, %d bytes of stderr)", exit, stdout, len(stderr))
+		}
+		if !strings.Contains(stderr, fmt.Sprintf("e%d", count)) {
+			t.Fatalf("stderr lacks the last error's text e%d (%d bytes of stderr)", count, len(stderr))
+		}
+		if elapsed > 120*time.Second {
+			t.Fatalf("%d errors took %v through the fresh wrapper; the collection is expected to be linear", count, elapsed)
+		}
+	})
+
+	// The collection stops at the cap: a command that reads the collection
+	// during its own run sees the capped count, not one entry per error.
+	t.Run("collection is capped", func(t *testing.T) {
+		command := `1..200 | ForEach-Object { Write-Error ("e" + $_) }; Write-Output ("count=" + @($global:__qr_caught).Count)`
+		stdout, stderr, exit := runFreshCapture(t, pwsh, command)
+		if exit != 1 {
+			t.Fatalf("exit = %d, want 1 (stdout %q stderr %q)", exit, stdout, truncForLog(stderr))
+		}
+		if !strings.Contains(stdout, "count=64") {
+			t.Fatalf("the fresh collection is not capped at 64 entries: stdout %q", stdout)
+		}
+	})
+
+	// A command that assigns to the collection variable must not turn the
+	// add into an op_Addition error: the verdict comes from the $Error path
+	// and the command's own error text still reaches stderr.
+	t.Run("user assignment keeps the real error text", func(t *testing.T) {
+		stdout, stderr, exit := runFreshCapture(t, pwsh, `$global:__qr_caught = 5; Write-Error "boom-k1"`)
+		if exit != 1 {
+			t.Fatalf("exit = %d, want 1 (stdout %q stderr %q)", exit, stdout, truncForLog(stderr))
+		}
+		if !strings.Contains(stderr, "boom-k1") {
+			t.Fatalf("stderr lacks the command's own error text:\n%s", truncForLog(stderr))
+		}
+		if strings.Contains(stderr, "op_Addition") {
+			t.Fatalf("stderr carries the wrapper's collection error:\n%s", truncForLog(stderr))
+		}
+	})
 }
