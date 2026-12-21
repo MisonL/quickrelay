@@ -676,3 +676,8 @@
     - `TestWindowsPowerShellRealErrorSurvivesNativeStderrFlood` 原有的 persistent 子用例（`Write-Error` + `cmd /c` 300 行 stderr，不并流）在 5.1 上**不修 I2 也会过**（四轮 CI c081ef4 实测 `native=0`、`still=1`）：persistent 包装不并流，原生 stderr 不进 `$Error`。它钉不住 I2 的 `-ErrorVariable` 捕获。
     - 5.1 persistent 下能把 `$Error` 灌满的形状是命令自己 `2>&1`：新增子用例 `persistent/command merges stderr`（`Write-Error "real-boom"; cmd /c "…300 行 stderr…" 2>&1 | Out-Null`，断言退出 1、stderr 里有 real-boom）。原不并流子用例保留作对照，注释按 J2 口径改准（只有并流的原生 stderr 才成记录）。
     - 本机没有 5.1，红绿由 CI windows job 实跑；回退 I2（去掉 `-ErrorVariable` 捕获）时该形状应失败，依据是同一条记录只能靠捕获看见——与跨平台「错误缓冲被原生诊断记录灌满」一例同理（那一条在回退时实测红过）。
+
+73. **≥260 字符路径上的 8.3 短名不归一是已知边界（K6）**（2026-12-21，PR #33 五轮 delta 复评）：
+    - J4 的长路径兜底是「`FindFirstFile` 失败时列父目录、按长名不区分大小写匹配」。列目录（`os.ReadDir`）只给长名，所以一条 ≥260 字符路径上若某段用 8.3 短名拼写，该段保留原样 → 同一文件长短名两种拼法算出两个键（与第 60 条修的洞同类，只在深路径段上；不绕锁，只放宽互斥）。
+    - 两条路都评估过：① 回退时对目录项再取短名做二次匹配——目录项列表里没有短名，`FindFirstFile` 恰好就是在这条路径上失败才走的兜底，`GetShortPathNameW` 要另绑 kernel32、且 8.3 名是否生成取决于卷设置，CI 上构造不出稳定会红的用例；② 写进已知边界。
+    - 选 ②：这条边界与硬链接同类（归一需要文件索引而不是名字），代价是深路径段的互斥可能放宽，不会绕锁。README 的写锁段与 `readDirEntryName` 的注释写明这个限制。

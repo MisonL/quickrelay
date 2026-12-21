@@ -71,6 +71,13 @@ func findFirstFileName(path string) (string, bool) {
 // readDirEntryName returns the on-disk name of the last component of path by
 // listing its parent directory. Windows matches names case-insensitively, so
 // the comparison is too.
+// readDirEntryName is the fallback for a path too long for FindFirstFile:
+// it lists the parent directory (os.ReadDir adds the \\?\ prefix itself) and
+// matches the base name case-insensitively. A listing only carries the long
+// names, so an 8.3 short-name spelling on such a deep path is not folded into
+// the long name - the README lists that boundary. Resolving it would need the
+// short name of each entry, which only FindFirstFile on that very path gives
+// (and that is what just failed), so the fallback stays name-based.
 func readDirEntryName(path string) (string, bool) {
 	dir, base := filepath.Split(path)
 	entries, err := os.ReadDir(dir)
