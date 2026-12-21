@@ -601,3 +601,46 @@ func TestWriteLockKeyIgnoresRedundantSeparators(t *testing.T) {
 		}
 	}
 }
+
+// TestWriteLockKeyKeepsNonASCIINamesWhole pins the separator test of
+// splitPathComponents at the rune level: the callback used to cast each rune
+// to a byte, so a non-ASCII rune whose low byte is 0x2F - 启 (U+542F), 支
+// (U+652F), 伯 (U+4F2F), Я (U+042F) - was taken for a path separator. Such a
+// file got one key before it existed (the walk split the name in two) and
+// another once EvalSymlinks saw it, so two concurrent writers of one file took
+// two slots and interleaved; and 启.log shared a key with an unrelated .log.
+func TestWriteLockKeyKeepsNonASCIINamesWhole(t *testing.T) {
+	dir := t.TempDir()
+	for _, name := range []string{"启.log", "支.log", "伯.log", "Я.log"} {
+		path := filepath.Join(dir, name)
+		beforeSensitive := writeLockKeyFor(path, false)
+		beforeFolded := writeLockKeyFor(path, true)
+		if err := os.WriteFile(path, []byte("x"), 0o600); err != nil {
+			t.Fatalf("write fixture %q: %v", name, err)
+		}
+		if after := writeLockKeyFor(path, false); after != beforeSensitive {
+			t.Fatalf("writeLockKeyFor(%q, false) changed when the file appeared: %q -> %q", path, beforeSensitive, after)
+		}
+		if after := writeLockKeyFor(path, true); after != beforeFolded {
+			t.Fatalf("writeLockKeyFor(%q, true) changed when the file appeared: %q -> %q", path, beforeFolded, after)
+		}
+	}
+
+	// 启.log and .log are two different files and must not share a slot.
+	qiKey := writeLockKeyFor(filepath.Join(dir, "启.log"), foldPathCase)
+	dotKey := writeLockKeyFor(filepath.Join(dir, ".log"), foldPathCase)
+	if qiKey == dotKey {
+		t.Fatalf("writeLockKeyFor(启.log) = writeLockKeyFor(.log) = %q, want two keys", qiKey)
+	}
+	g := &pathGate{held: map[string]struct{}{}}
+	release, err := g.tryAcquire(context.Background(), qiKey)
+	if err != nil {
+		t.Fatalf("tryAcquire(启.log key): %v", err)
+	}
+	defer release()
+	if rel, err := g.tryAcquire(context.Background(), dotKey); err != nil {
+		t.Fatalf("tryAcquire(.log key) while 启.log is held = %v, want success", err)
+	} else {
+		rel()
+	}
+}

@@ -97,6 +97,10 @@ var errFileCmdAuditUnavailable = errors.New("审计通道不可用，文件操�
 // was not confirmed. It deliberately carries no underlying error text or path.
 var errFileCmdAuditResult = errors.New("操作已执行，但审计确认失败")
 
+// errFileCmdCanceled refuses a destructive FileCmd whose session or SFTP
+// channel ended between the audit start acknowledgement and the operation.
+var errFileCmdCanceled = errors.New("会话或通道已结束，本次操作已取消")
+
 // auditedFileCmder audits destructive FileCmd requests before they run. The
 // operation is only executed after the start record is durable.
 type auditedFileCmder struct {
@@ -138,6 +142,19 @@ func (h *auditedFileCmder) Filecmd(r *sftp.Request) error {
 			return errFileCmdAuditUnavailable
 		}
 		return err
+	}
+
+	// The handshake can succeed at the very moment the session or the channel
+	// ends: the relay's acknowledgement and the context's cancellation race in
+	// the gate, and the acknowledgement wins. Then BeginFileCmd returned an id
+	// - the start record is durable on the relay and the host holds one of the
+	// session's transfer slots for it - while the channel is already dead. A
+	// destructive operation must not run for a channel nobody is going to read
+	// (the same rule begin() applies before opening a write handle), so settle
+	// the start as unknown and refuse before touching the filesystem.
+	if ctxErr := h.ctx.Err(); ctxErr != nil {
+		h.audit.AbandonFile(h.settleCtx(), id, op, path, "会话或通道已结束")
+		return fmt.Errorf("%w: %v", errFileCmdCanceled, ctxErr)
 	}
 
 	execErr := h.fs.Filecmd(r)

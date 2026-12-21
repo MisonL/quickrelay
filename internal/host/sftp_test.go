@@ -2197,7 +2197,11 @@ func (c *cancelAfterBeginAuditor) FinishFile(ctx context.Context, id uint64, dir
 }
 
 func (c *cancelAfterBeginAuditor) BeginFileCmd(ctx context.Context, op, path, target string) (uint64, error) {
-	return c.inner.BeginFileCmd(ctx, op, path, target)
+	id, err := c.inner.BeginFileCmd(ctx, op, path, target)
+	if err == nil {
+		c.cancel()
+	}
+	return id, err
 }
 
 func (c *cancelAfterBeginAuditor) FinishFileCmd(ctx context.Context, id uint64, op, path, target, status, reason string) bool {
@@ -2287,6 +2291,90 @@ func TestCancelledBeginSettlesPersistedAuditStart(t *testing.T) {
 	}
 	if result.ID != startID {
 		t.Fatalf("result id = %d, want the start record's id %d", result.ID, startID)
+	}
+	if result.Status != "unknown" {
+		t.Fatalf("result status = %q, want unknown", result.Status)
+	}
+	if result.Reason != "会话或通道已结束" {
+		t.Fatalf("result reason = %q, want the cancellation reason", result.Reason)
+	}
+}
+
+// TestCancelledFileCmdDoesNotRunAndSettlesUnknown pins the same G3 race for
+// destructive FileCmds: the audit start acknowledgement can win over the
+// channel's cancellation, and BeginFileCmd then returns a durable id for a
+// channel that is already dead. The operation must not run on it (the plan's
+// rule: 破坏性 FileCmd 开始阶段用子系统 ctx，通道已死就不再执行操作), and the
+// durable start must still be settled as unknown so the relay record clears
+// and the host's transfer slot comes back.
+func TestCancelledFileCmdDoesNotRunAndSettlesUnknown(t *testing.T) {
+	dir := t.TempDir()
+	local := filepath.Join(dir, "victim.txt")
+	if err := os.WriteFile(local, []byte("keep me"), 0o600); err != nil {
+		t.Fatalf("write fixture: %v", err)
+	}
+	remote := realPath(local)
+
+	conn, fc := newAuditTestConn()
+	gate := newAuditGate(conn, 5*time.Second)
+	stopAck := startAuditAutoAck(t, gate, fc)
+	defer stopAck()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	auditor := &cancelAfterBeginAuditor{inner: gate, cancel: cancel}
+	// The session context stays alive: only the command's channel died.
+	cmder := &auditedFileCmder{ctx: ctx, sessionCtx: context.Background(), audit: auditor, fs: localFileSystem{}}
+
+	err := cmder.Filecmd(sftp.NewRequest("Remove", remote))
+	if err == nil {
+		t.Fatal("cancelled FileCmd returned nil, want a cancellation error")
+	}
+	if !errors.Is(err, errFileCmdCanceled) {
+		t.Fatalf("cancelled FileCmd = %v, want errFileCmdCanceled", err)
+	}
+	// The operation must not have run: the file is still there, untouched.
+	raw, statErr := os.ReadFile(local)
+	if statErr != nil {
+		t.Fatalf("cancelled FileCmd still removed the file: %v", statErr)
+	}
+	if string(raw) != "keep me" {
+		t.Fatalf("target content = %q, want the fixture untouched", raw)
+	}
+	// The host's transfer slot is one of the session's 64: it has to be back.
+	if got := gate.openTransfers.Load(); got != 0 {
+		t.Fatalf("host transfer slots = %d after the cancelled FileCmd, want 0", got)
+	}
+	// The relay has to receive the unknown result for that id.
+	var startID uint64
+	var result *auditFrame
+	for _, f := range fc.snapshot() {
+		var a auditFrame
+		if err := json.Unmarshal(f.JSON, &a); err != nil {
+			t.Fatalf("decode audit frame: %v", err)
+		}
+		if a.Kind != auditKindFile {
+			continue
+		}
+		switch a.Phase {
+		case "start":
+			startID = a.ID
+		case "result":
+			frame := a
+			result = &frame
+		}
+	}
+	if startID == 0 {
+		t.Fatal("the relay received no file start record")
+	}
+	if result == nil {
+		t.Fatal("the relay received no result for the cancelled FileCmd")
+	}
+	if result.ID != startID {
+		t.Fatalf("result id = %d, want the start record's id %d", result.ID, startID)
+	}
+	if result.Dir != "remove" {
+		t.Fatalf("result dir = %q, want remove", result.Dir)
 	}
 	if result.Status != "unknown" {
 		t.Fatalf("result status = %q, want unknown", result.Status)
