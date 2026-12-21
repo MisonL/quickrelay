@@ -755,17 +755,17 @@ func TestPowerShellNativeStderrIsNotAFailure(t *testing.T) {
 // PowerShell error must stay visible even when the native command's stderr
 // floods the rolling $Error buffer.
 //
-// On Windows PowerShell 5.1 the native stderr becomes NativeCommandError
-// records in $Error, and $Error keeps only the last 256 of them: 256 lines
-// of native diagnostics push the real error out of the buffer, and a rule
-// that only counts $Error finds nothing left and calls the command a
-// success. The fresh wrapper therefore counts the real errors where they
-// happen - in the merged pipeline - and the larger of the two counts
-// decides.
+// On Windows PowerShell 5.1 a native stderr that is merged into the error
+// stream becomes NativeCommandError records in $Error, and $Error keeps only
+// the last 256 of them: 256 lines of native diagnostics push the real error
+// out of the buffer, and a rule that only counts $Error finds nothing left
+// and calls the command a success. The fresh wrapper therefore counts the
+// real errors where they happen - in the merged pipeline - and the larger of
+// the two counts decides.
 //
-// The first case is the plain command: on pwsh 7 the native stderr does not
-// enter $Error, so it passes there either way, and the Windows job runs it
-// on 5.1. The second case reproduces the 5.1 shape on any host: the real
+// The first case is the plain command: on pwsh 7 the merged native stderr
+// yields the same NativeCommandError records but they do not enter $Error,
+// so it passes there either way, and the Windows job runs it on 5.1. The second case reproduces the 5.1 shape on any host: the real
 // error is recorded, $Error is then flooded with NativeCommandError records
 // the way 5.1 does, and the command still has to fail.
 func TestPowerShellRealErrorSurvivesNativeStderrFlood(t *testing.T) {

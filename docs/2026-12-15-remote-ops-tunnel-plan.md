@@ -610,7 +610,7 @@
     - 可达性说明：pkg/sftp 的服务层（`requestFromPacket`）把每条进来的路径都先 `Clean` 一遍，客户端发的 `..` 到不了闸门；这是闸门自身的键契约缺陷，不是一条能直接从客户端打进来的数据损坏路径。
 
 63. **persistent 路径也按错误流逐条计数真实 PowerShell 错误**（2026-12-20，PR #33 四轮 delta 复评 I2）：
-    - 第 56 条（H6）只在 fresh 包装里落了这个计数，persistent 包装（agent 命令的默认模式）仍只看 `$Error` 的 256 条滚动缓冲。第 56 条当时写的「persistent 路径不存在这个竞争」是错的：5.1 上原生命令的 stderr 变成 `NativeCommandError` 记录写进 `$Error`，256 行诊断就能把早先的真实错误挤出缓冲；任何主机上 256+ 条错误记录同样能挤掉它。
+    - 第 56 条（H6）只在 fresh 包装里落了这个计数，persistent 包装（agent 命令的默认模式）仍只看 `$Error` 的 256 条滚动缓冲。第 56 条当时写的「persistent 路径不存在这个竞争」是错的——但按第 65 条更正后的口径：persistent 路径不会**被原生命令的 stderr** 灌满这个缓冲（它不并流，原生 stderr 直通进程 stderr），而**任何**主机上 256+ 条错误记录同样能把早先的真实错误挤出缓冲。
     - 复现（persistent）：`Write-Error 'real-boom'` 之后用 256+ 条错误记录灌满 `$Error`，persistent 包装给出 `exit = 0`（stderr 里能看到 real-boom 的文本，退出码却是成功）。
     - persistent 不能像 fresh 那样把错误流整体并进管道：persistent 是交互式会话，stdout 要原样回给 agent，错误流也不能被改写（5.1 上它是 CLIXML）。现在改用 `-ErrorVariable` 这个公共参数在命令执行时收集错误记录：包装在命令前把 `$PSDefaultParameterValues['*:ErrorVariable']` 指到 `'+global:__qr_caught'`（名字带 `global:` 前缀，命令在嵌套作用域里跑时也追加到同一处），命令后按 `NativeCommandError*` 过滤计数，再把默认值原样还回去（命令自己改过这个默认值就保留它自己的）。错误流、stdout 与退出码语义都不变。
     - 边界不变：`-ErrorAction Ignore` 吞掉的错误既不进 `$Error` 也不被 `-ErrorVariable` 收集（cmdlet 根本没报它），所以「原生命令成功后的被忽略失败仍报 0」这条既有边界照旧；`-ErrorAction SilentlyContinue` 压掉的错误仍落在 `$Error` 里，也被收集，判定一致。
@@ -627,7 +627,7 @@
     - 变异检查：回到 I2 的实现，fresh 的 `$global:__qr_real_errors = 5` 与 persistent 的 `$global:__qr_caught = 5` 两条实测红（都是退出 1）。
 
 65. **退出码口径的文档收口（J2）**（2026-12-20，PR #33 四轮 delta 复评）：
-    - README 的退出码段与 `powershell.go` 上方注释原来都写着「Windows PowerShell 5.1 上原生命令的 stderr 会往里塞 `NativeCommandError` 记录」，缺前提。**这个前提在真实 powershell.exe 5.1 上实测过**：只有**被并进错误流**的原生 stderr 才变成 `NativeCommandError` 记录——fresh 包装并流 ✓；persistent 包装不并流（原生命令的 stderr 直通进程 stderr，5.1 实测 `$Error` 里没有这种记录）；pwsh 7 两种情况都不产生这种记录（原生命令的 stderr 是文本）。现在两处都按这个口径写。
+    - README 的退出码段与 `powershell.go` 上方注释原来都写着「Windows PowerShell 5.1 上原生命令的 stderr 会往里塞 `NativeCommandError` 记录」，缺前提。**这个前提在真实 powershell.exe 5.1 上实测过**：只有**被并进错误流**的原生 stderr 才变成 `NativeCommandError` 记录——fresh 包装并流 ✓；persistent 包装不并流（原生命令的 stderr 直通进程 stderr，5.1 实测 `$Error` 里没有这种记录）；pwsh 7 在并流时同样生成 `NativeCommandError` 记录（`ErrorRecord`，只是不进 `$Error`），不并流时原生命令的 stderr 直通为文本。现在两处都按这个口径写。
     - 同时写清这条只影响 `$Error` 那一路判定：persistent 路径改用 `-ErrorVariable` 逐条收集，已经不依赖 `$Error` 的滚动缓冲；fresh 路径把错误流并进管道后逐条数。判据仍取两者的较大值。而「256+ 条错误记录把早先的真实错误挤出缓冲」这一条对两条路径都成立（任何主机）。
     - 「边界」段（`-ErrorAction Ignore` 吞掉的失败仍报 0）不变——I2 已加 persistent 侧用例钉住（第 63 条）。
     - 备案第 56 条已由 I2 就地更正（并按上面的实测口径收窄），第 62/63/64 条与本条自洽：三处对同一机制给的是同一个结论。
@@ -686,3 +686,9 @@
     - persistent 包装用 `$PSDefaultParameterValues['*:ErrorVariable'] = '+global:__qr_caught'` 收集错误。运维若自己设过 `$PSDefaultParameterValues['*:ErrorVariable'] = '+usrvar'`，命令执行期间这个默认值被包装换成自己的名字，用户的 `$usrvar` 收不到错误；命令结束后包装还原原值，后续命令仍按用户的设置走。
     - `-ErrorVariable` 只接受一个变量名，没有办法「保留用户的名字并另行收集」，所以两条路都不两全：① 写进已知边界；② 发现用户已有默认值就不覆盖（代价是该会话的洪峰保护退回 `$Error` 一路）。路线 2/3 都倾向 ①，选 ①。
     - README 的退出码段与 `psErrorCaptureStart` 上方注释写明这条固有影子。
+
+75. **四处旧前提跟 J2 更正同步，pwsh 7 的表述按实测改准（K8）**（2026-12-21，PR #33 五轮 delta 复评）：
+    - 与 J2 更正后的口径打架的地方：备案第 63 条的开头仍写「5.1 上原生命令的 stderr 变成 NativeCommandError 记录写进 $Error，256 行诊断就能把早先的真实错误挤出缓冲」（persistent 不并流，不会被原生 stderr 灌满）；`psErrorCaptureStart` 上方注释写「on 5.1 the native stderr fills the buffer」缺「并流时」；`powershell_test.go` 的 H6 用例注释同样缺限定。三处统一成：5.1 并流 ✓ / persistent 不并流 ✗ / 任何主机 256+ 条错误记录都能挤掉缓冲；persistent 的判定靠 `-ErrorVariable`，不依赖这条前提。
+    - pwsh 7 的表述原来写「两种情况都不产生这种记录（原生命令的 stderr 是文本）」。实测（pwsh 7.5.4）并流时同样生成 `NativeCommandError` 记录（`type=ErrorRecord`，`fqid=NativeCommandError`），只是**不进 `$Error`**；不并流时直通文本。fresh 包装的 `NativeCommandError*` 过滤在 pwsh 7 上也靠这条排除原生 stderr。顶部注释与第 65 条按这个口径改。
+    - `powershell_windows_test.go` 的父测试与 persistent 子用例注释按 K4 改准（只有并流的原生 stderr 才成记录）。README 退出码段核过，已与这个口径一致，不改。
+    - 只改注释与文档，不改行为。

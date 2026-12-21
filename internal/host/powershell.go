@@ -32,19 +32,21 @@ import (
 // baseline was there for, and survives the cap.
 //
 // The native diagnostics are filtered by their FullyQualifiedErrorId
-// ("NativeCommandError"): that is the id Windows PowerShell 5.1 gives the
-// records a native command's stderr turns into. pwsh 7 passes the native
-// stderr straight through to the process's stderr instead, so it produces no
-// such records.
+// ("NativeCommandError"): that is the id a native command's stderr gets when
+// it is merged into the error stream. Windows PowerShell 5.1 records those
+// in $Error, so they would otherwise count as PowerShell failures; pwsh 7
+// builds the same ErrorRecord for a merged stderr too but does not put it in
+// $Error. Without a merged error stream the native stderr passes straight
+// through to the process's stderr as text and no record is produced at all.
 //
 // The $Error count alone cannot be trusted: $Error is a rolling buffer
 // capped at 256 entries, and on Windows PowerShell 5.1 the native command's
 // stderr - when it is merged into the error stream - fills it with
 // NativeCommandError records, so a real error from earlier in the command
 // can be pushed out of the buffer by 256 lines of native diagnostics, and
-// the filter then finds nothing left. Only a redirected stderr produces
-// those records: the persistent wrapper does not redirect the native
-// stderr, so it passes straight through to the process's stderr.
+// the filter then finds nothing left. Only a merged stderr produces those
+// records: the persistent wrapper does not merge the native stderr, so it
+// passes straight through to the process's stderr.
 //
 // So both wrappers count the real errors where they happen, and the larger
 // of the two counts decides. The fresh wrapper merges the error stream into
@@ -139,8 +141,9 @@ func psFreshCommand(exe, command string) *exec.Cmd {
 //
 // $Error is a rolling buffer capped at 256 entries, so a real error can be
 // pushed out of it before the epilogue reads it: on Windows PowerShell 5.1
-// the native stderr fills the buffer with NativeCommandError records, and on
-// any host 256+ errors do the same. The fresh wrapper counts the real errors
+// the native stderr - when it is merged into the error stream - fills the
+// buffer with NativeCommandError records, and on any host 256+ errors do
+// the same. The fresh wrapper counts the real errors
 // where they happen, in the merged pipeline (see psFreshErrorText). The
 // persistent wrapper cannot merge the error stream into the pipeline without
 // routing the command's stdout through it - the stdout has to reach the
