@@ -1111,12 +1111,13 @@ func TestPowerShellFreshErrorCollectionIsBounded(t *testing.T) {
 	// Many errors must finish and fail. This subtest is a liveness bound, not
 	// a red/green timing check: most of the wall clock is PowerShell's own
 	// per-error cost, so the old quadratic collection also stayed inside it in
-	// one run (82s) while another took 134s (pwsh 7.5.4 on the development
-	// machine; the new wrapper took 16-36s in the same runs). The
-	// deterministic guard against the quadratic shape is the cap below: with
-	// the collection capped the per-error work is O(1) whatever the container.
+	// a 20000-error run (82-134s against 16-36s with the list; pwsh 7.5.4 on
+	// the development machine). The deterministic guard against the quadratic
+	// shape is the cap below: with the collection capped the per-error work is
+	// O(1) whatever the container. 5000 errors keep the subtest's own load
+	// modest for the rest of the suite.
 	t.Run("many errors finish and fail", func(t *testing.T) {
-		const count = 20000
+		const count = 5000
 		command := fmt.Sprintf(`1..%d | ForEach-Object { Write-Error ("e" + $_) }`, count)
 		start := time.Now()
 		stdout, stderr, exit := runFreshCapture(t, pwsh, command)

@@ -657,7 +657,7 @@
     - 另外两个问题：用户命令里 `$global:__qr_caught = 5` 之后再来一条 `Write-Error`，收集代码的 `.Add`/`+` 会抛 `op_Addition` 的内部错误，把命令自己的错误文本顶掉（退出码碰巧仍是 1，但 stderr 上是包装源码与内部错误）；收集没有上限，20000 条错误全留在数组里，而判据只需要「有没有」。
     - 现在改用 `[System.Collections.Generic.List[object]]` 逐条 `.Add()`，收集前判「变量仍是包装自己的 List 且条数 < 64」：容器被命令改成别的类型时跳过收集、判定退回 `$Error` 那一路，真实错误文本照常写 stderr；条数封顶 64（判据只看 > 0）。
     - persistent 路径的 `-ErrorVariable` 本身无法封顶：收集量在单条命令内随错误条数线性增长，命令结束由收尾清掉（下一条命令的 capture start 也会重置）。`psErrorCount` 改成原地遍历计数、不再把整表过滤成新数组。这条边界写进了 README 的退出码段。
-    - 测试：`TestPowerShellFreshErrorCollectionIsBounded`（20000 条错误在宽松时限内完成且退出 1；200 条错误时命令内读到的收集条数是 `count=64`；用户赋值后错误文本保留、无 `op_Addition`）。其中「封顶」一例在旧实现上实测红（`count=200`）、「用户赋值」一例实测红（stderr 缺 `boom-k1`、带 `op_Addition`）；「20000 条」一例是存活时限、不是红绿判据（旧实现在一次实测里也落在时限内，见上），确定性的防护是封顶那一例——封顶后每条错误的工作量是 O(1)，平方项不可能回来。
+    - 测试：`TestPowerShellFreshErrorCollectionIsBounded`（5000 条错误在宽松时限内完成且退出 1；200 条错误时命令内读到的收集条数是 `count=64`；用户赋值后错误文本保留、无 `op_Addition`）。其中「封顶」一例在旧实现上实测红（`count=200`）、「用户赋值」一例实测红（stderr 缺 `boom-k1`、带 `op_Addition`）；「5000 条」一例是存活时限、不是红绿判据（旧实现在 20000 条的实测里也落在时限内，见上；用例从 20000 降到 5000 是为了少给整个测试套件加压），确定性的防护是封顶那一例——封顶后每条错误的工作量是 O(1)，平方项不可能回来。
 
 70. **`$PSDefaultParameterValues` 被置空/删除后会话不再整条假失败（K2）**（2026-12-21，PR #33 五轮 delta 复评）：
     - persistent 包装的 capture start/end 直接对 `$PSDefaultParameterValues` 做下标访问。运维在会话里执行 `$PSDefaultParameterValues = $null` 或 `Remove-Variable PSDefaultParameterValues` 之后，包装自己抛 `Cannot index into a null array`，这个错误进 `$Error`，于是**该条及之后每条**命令都退出 1，stderr 还多出包装源码片段——方向是假失败。
