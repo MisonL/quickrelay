@@ -281,8 +281,8 @@ func TestPowerShellWrapCommandIsASCII(t *testing.T) {
 		t.Fatalf("wrapped command carries the raw command text:\n%s", script)
 	}
 	lines := strings.Split(strings.TrimSuffix(script, "\n"), "\n")
-	if len(lines) != 16 {
-		t.Fatalf("wrapped command has %d lines, want 16 single-line statements:\n%s", len(lines), script)
+	if len(lines) != 17 {
+		t.Fatalf("wrapped command has %d lines, want 17 single-line statements:\n%s", len(lines), script)
 	}
 	// The failure test must not go back to a rolling-buffer count delta: past
 	// 256 recorded errors $Error.Count stops growing, so a delta is always 0.
@@ -298,7 +298,11 @@ func TestPowerShellWrapCommandIsASCII(t *testing.T) {
 		// reports them too: -ErrorVariable collects them for the whole
 		// command, independent of the rolling $Error buffer (H9 复评 I2).
 		"$global:__qr_caught = @()",
-		"$PSDefaultParameterValues['*:ErrorVariable'] = '+global:__qr_caught'",
+		// $PSDefaultParameterValues is user-owned, so the capture only sets
+		// the default while it is a dictionary and restores it the same way
+		// (K2).
+		"$global:__qr_errvar_set = $PSDefaultParameterValues -is [System.Collections.IDictionary]",
+		"if ($global:__qr_errvar_set) { $PSDefaultParameterValues['*:ErrorVariable'] = '+global:__qr_caught' }",
 		// The count walks the collected records without copying them and
 		// drops the list at command end (K1).
 		"$global:__qr_real_errors = 0",
@@ -1156,4 +1160,92 @@ func TestPowerShellFreshErrorCollectionIsBounded(t *testing.T) {
 			t.Fatalf("stderr carries the wrapper's collection error:\n%s", truncForLog(stderr))
 		}
 	})
+}
+
+// wrappedSequenceCommand is one wrapped command of a persistent sequence, with
+// the sentinel that carries its exit code.
+type wrappedSequenceCommand struct {
+	command  string
+	sentinel string
+}
+
+// runPersistentSequence runs every command in one persistent pwsh process and
+// returns each command's exit code by sentinel, plus the process stderr.
+func runPersistentSequence(t *testing.T, exe string, commands []wrappedSequenceCommand) (map[string]int, string) {
+	t.Helper()
+	lines := make([]string, 0, len(commands))
+	for _, c := range commands {
+		lines = append(lines, psWrapCommand(c.command, c.sentinel))
+	}
+	cmd := exec.Command(exe, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", strings.Join(lines, "\n"))
+	cmd.Env = append(os.Environ(), "TERM=dumb")
+	var outBuf, errBuf bytes.Buffer
+	cmd.Stdout = &outBuf
+	cmd.Stderr = &errBuf
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("pwsh failed: %v (stdout %q stderr %q)", err, outBuf.String(), errBuf.String())
+	}
+	exits := make(map[string]int, len(commands))
+	for _, c := range commands {
+		exit, ok := sentinelExit(outBuf.String(), c.sentinel)
+		if !ok {
+			t.Fatalf("no sentinel %q in output:\n%s", c.sentinel, outBuf.String())
+		}
+		exits[c.sentinel] = exit
+	}
+	return exits, errBuf.String()
+}
+
+// TestPowerShellErrorCaptureSurvivesANulledDefaultParameterDictionary pins K2:
+// $PSDefaultParameterValues is user-owned, and a command may set it to $null
+// or remove it. The capture used to index the null value and raise a wrapper
+// error that failed that command and every later command of the session. With
+// the value gone the capture is skipped, the verdict falls back to the $Error
+// count, and the session keeps working - including after the dictionary is
+// restored.
+func TestPowerShellErrorCaptureSurvivesANulledDefaultParameterDictionary(t *testing.T) {
+	pwsh, err := exec.LookPath("pwsh")
+	if err != nil {
+		t.Skip("pwsh not installed; PowerShell semantics are covered on Windows")
+	}
+	shapes := []struct {
+		name  string
+		setup string
+	}{
+		{name: "nulled", setup: `$PSDefaultParameterValues = $null`},
+		{name: "removed", setup: `Remove-Variable PSDefaultParameterValues`},
+	}
+	for _, shape := range shapes {
+		t.Run(shape.name, func(t *testing.T) {
+			commands := []wrappedSequenceCommand{
+				{command: shape.setup, sentinel: "__K2_SETUP__"},
+				{command: `Write-Output clean`, sentinel: "__K2_CLEAN__"},
+				{command: `Write-Error "boom-k2"`, sentinel: "__K2_ERR__"},
+				{command: `$PSDefaultParameterValues = @{}`, sentinel: "__K2_RESET__"},
+				{command: `Write-Error "boom-k2b"`, sentinel: "__K2_ERR2__"},
+				{command: `Write-Output clean2`, sentinel: "__K2_CLEAN2__"},
+			}
+			exits, stderr := runPersistentSequence(t, pwsh, commands)
+			want := []struct {
+				sentinel string
+				exit     int
+				what     string
+			}{
+				{"__K2_SETUP__", 0, "setting $PSDefaultParameterValues itself"},
+				{"__K2_CLEAN__", 0, "the clean command after the value was removed"},
+				{"__K2_ERR__", 1, "an error while the capture is disabled"},
+				{"__K2_RESET__", 0, "restoring the dictionary"},
+				{"__K2_ERR2__", 1, "an error after the dictionary was restored"},
+				{"__K2_CLEAN2__", 0, "the clean command after the restore"},
+			}
+			for _, w := range want {
+				if got := exits[w.sentinel]; got != w.exit {
+					t.Fatalf("%s: exit = %d, want %d (stderr %q)", w.what, got, w.exit, truncForLog(stderr))
+				}
+			}
+			if strings.Contains(stderr, "NullArray") {
+				t.Fatalf("stderr carries the wrapper's null-array error:\n%s", truncForLog(stderr))
+			}
+		})
+	}
 }

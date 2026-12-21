@@ -657,3 +657,9 @@
     - 现在改用 `[System.Collections.Generic.List[object]]` 逐条 `.Add()`，收集前判「变量仍是包装自己的 List 且条数 < 64」：容器被命令改成别的类型时跳过收集、判定退回 `$Error` 那一路，真实错误文本照常写 stderr；条数封顶 64（判据只看 > 0）。
     - persistent 路径的 `-ErrorVariable` 本身无法封顶：收集量在单条命令内随错误条数线性增长，命令结束由收尾清掉（下一条命令的 capture start 也会重置）。`psErrorCount` 改成原地遍历计数、不再把整表过滤成新数组。这条边界写进了 README 的退出码段。
     - 测试：`TestPowerShellFreshErrorCollectionIsBounded`（20000 条错误在宽松时限内完成且退出 1；200 条错误时命令内读到的收集条数是 `count=64`；用户赋值后错误文本保留、无 `op_Addition`）。其中「封顶」一例在旧实现上实测红（`count=200`）、「用户赋值」一例实测红（stderr 缺 `boom-k1`、带 `op_Addition`）；「20000 条」一例是存活时限、不是红绿判据（旧实现在一次实测里也落在时限内，见上），确定性的防护是封顶那一例——封顶后每条错误的工作量是 O(1)，平方项不可能回来。
+
+70. **`$PSDefaultParameterValues` 被置空/删除后会话不再整条假失败（K2）**（2026-12-21，PR #33 五轮 delta 复评）：
+    - persistent 包装的 capture start/end 直接对 `$PSDefaultParameterValues` 做下标访问。运维在会话里执行 `$PSDefaultParameterValues = $null` 或 `Remove-Variable PSDefaultParameterValues` 之后，包装自己抛 `Cannot index into a null array`，这个错误进 `$Error`，于是**该条及之后每条**命令都退出 1，stderr 还多出包装源码片段——方向是假失败。
+    - 现在 capture start 先判 `$PSDefaultParameterValues -is [System.Collections.IDictionary]`：是字典才保存旧值、设 `*:ErrorVariable` 默认值并记下已设置；不是（`$null`、被删、被赋成别的类型）就跳过设置，判定退回 `$Error` 那一路（非原生错误照样看得见）。capture end 用同一个标志判「要不要还原」，并再判一次字典类型——命令执行期间把自动变量换成非字典时不能还能索引它。
+    - `= @{}`、`.Clear()`、`.Remove(...)` 与 `= "oops"`/`= 5`（类型转换失败、状态不变）本来就没问题；`= $null` 与 `Remove-Variable` 两种形状现在也安全，设回字典后捕获继续工作。
+    - 测试：`TestPowerShellErrorCaptureSurvivesANulledDefaultParameterDictionary`（nulled / removed 两种形状各跑一个持久会话：置空那条命令与随后的干净命令退出 0、捕获关闭期间 `Write-Error` 仍退出 1、设回 `@{}` 后 `Write-Error` 仍退出 1，且 stderr 里没有 `NullArray`）。旧实现上两例实测红（置空那条命令本身退出 1，stderr 是 `Cannot index into a null array`）。

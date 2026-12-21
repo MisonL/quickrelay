@@ -154,6 +154,13 @@ func psFreshCommand(exe, command string) *exec.Cmd {
 // command does not inherit it - and a command that set the default itself
 // keeps its own value.
 //
+// $PSDefaultParameterValues is user-owned: a command may set it to $null or
+// remove it, and indexing the null value raises a wrapper error that would
+// fail that command and every later command of the session. The capture
+// therefore only touches it when it is a dictionary, and the restore is
+// skipped the same way; without the dictionary the verdict falls back to the
+// $Error count (rule two), which still sees every non-native error.
+//
 // An error that -ErrorAction Ignore swallowed is not collected (the cmdlet
 // never reports it), so the boundary the exit-code rules document - an
 // ignored failure after a successful native command stays a success - still
@@ -177,10 +184,11 @@ const psErrorCount = "$global:__qr_real_errors = 0\n" +
 	"$global:__qr_caught = $null\n"
 
 const psErrorCaptureStart = "$global:__qr_caught = @()\n" +
-	"$global:__qr_prev_errvar = $PSDefaultParameterValues['*:ErrorVariable']\n" +
-	"$PSDefaultParameterValues['*:ErrorVariable'] = '+global:__qr_caught'\n"
+	"$global:__qr_errvar_set = $PSDefaultParameterValues -is [System.Collections.IDictionary]\n" +
+	"$global:__qr_prev_errvar = if ($global:__qr_errvar_set) { $PSDefaultParameterValues['*:ErrorVariable'] } else { $null }\n" +
+	"if ($global:__qr_errvar_set) { $PSDefaultParameterValues['*:ErrorVariable'] = '+global:__qr_caught' }\n"
 
-const psErrorCaptureEnd = "if ($PSDefaultParameterValues['*:ErrorVariable'] -eq '+global:__qr_caught') { " +
+const psErrorCaptureEnd = "if ($global:__qr_errvar_set -and $PSDefaultParameterValues -is [System.Collections.IDictionary] -and $PSDefaultParameterValues['*:ErrorVariable'] -eq '+global:__qr_caught') { " +
 	"if ($null -eq $global:__qr_prev_errvar) { $PSDefaultParameterValues.Remove('*:ErrorVariable') } " +
 	"else { $PSDefaultParameterValues['*:ErrorVariable'] = $global:__qr_prev_errvar } }\n" +
 	psErrorCount
