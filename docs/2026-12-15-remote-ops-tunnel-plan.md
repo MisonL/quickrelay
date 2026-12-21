@@ -567,6 +567,7 @@
     - 测试：跨平台 `TestPowerShellRealErrorSurvivesNativeStderrFlood`（第一例：真实错误 + 原生命令 300 行 stderr，期望 1——pwsh 7 上原生命令的 stderr 不进 `$Error`，本来就过；Windows job 在 5.1 上跑这一例；第二例：把 5.1 的形状搬到任何 host 上复现——真实错误之后用 `NativeCommandError` 记录灌满 `$Error`，期望仍是 1）；Windows `TestWindowsPowerShellRealErrorSurvivesNativeStderrFlood`（真实 powershell.exe 5.1：`Write-Error` + `cmd /c "for /l %i in (1,1,300) do @echo noise 1>&2"`，期望 1）。
     - 变异检查：去掉判据里「取较大值」那一行后，本机复现 5.1 形状的那一例实测红（exit = 0，want 1，stderr 里只有 `real-boom`）。
     - README 的退出码口径补一句：真实 PowerShell 错误按错误流逐条计数，取两者较大值。
+    - 六轮补（L7）：`TestPowerShellRealErrorSurvivesNativeStderrFlood` 的第二例注释写「挤出 256 条缓冲」，实现却是 `$Error.Clear()` 再 `$Error.Add(NativeCommandError)`——Add 不淘汰，模拟的是「真实错误已被清掉/挤出、缓冲只剩原生诊断记录」的饱和形状。注释按实现改准。
 
 57. **Windows 的 stderr 语义用例不再依赖 console 码页，CI 用 `-v` 让每条用例可见**（2026-12-19，PR #33 三轮 delta 复评 H7）：
     - 上一轮（G6/F4）新加的 Windows-only 用例（`TestWindowsPowerShellNativeStderrIsNotAFailure`、`TestWindowsPowerShellSilentlyIgnoredFailureAfterNativeSuccess`、`TestWindowsPowerShellRealErrorSurvivesNativeStderrFlood`）都先调 `resetConsoleCodePage(t)`。这个准备在没有控制台的机器上会 `t.Skip`，而 CI 的 windows job 跑的是 `go test ./... -race -count=1`（没有 `-v`）：跳过的用例和跑过的用例在日志里长得一样（包级 `ok`），于是「这条用例在 CI 里到底执行了没有」不可核查——语义钉子可能一直没被真正跑过。

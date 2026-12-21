@@ -765,9 +765,13 @@ func TestPowerShellNativeStderrIsNotAFailure(t *testing.T) {
 //
 // The first case is the plain command: on pwsh 7 the merged native stderr
 // yields the same NativeCommandError records but they do not enter $Error,
-// so it passes there either way, and the Windows job runs it on 5.1. The second case reproduces the 5.1 shape on any host: the real
-// error is recorded, $Error is then flooded with NativeCommandError records
-// the way 5.1 does, and the command still has to fail.
+// so it passes there either way, and the Windows job runs it on 5.1. The
+// second case reproduces the outcome on any host: $Error is cleared (the
+// real error is already gone, as when 5.1's diagnostics pushed it out) and
+// then filled with NativeCommandError records. $Error.Add does not evict, so
+// the case simulates the saturated buffer rather than the eviction itself;
+// what it pins is that the real error stays visible through the wrapper's
+// own capture.
 func TestPowerShellRealErrorSurvivesNativeStderrFlood(t *testing.T) {
 	pwsh, err := exec.LookPath("pwsh")
 	if err != nil {
@@ -787,9 +791,11 @@ func TestPowerShellRealErrorSurvivesNativeStderrFlood(t *testing.T) {
 			command: "Write-Error 'real-boom'; bash -c 'for i in $(seq 1 300); do echo noise 1>&2; done; exit 0'",
 		},
 		{
-			// The 5.1 shape, reproducible anywhere: the real error is
-			// recorded, then $Error is flooded with native diagnostics
-			// that push it out of the 256-entry buffer.
+			// The saturated shape, reproducible anywhere: the real error
+			// is cleared from $Error (the state after 256 native
+			// diagnostics pushed it out) and the buffer is then filled
+			// with NativeCommandError records; Add does not evict, so this
+			// pins the outcome, not the eviction.
 			name:    "error buffer flooded with native diagnostics",
 			command: "Write-Error 'real-boom'; $Error.Clear(); " + flood + "; bash -c 'exit 0'",
 		},
