@@ -663,3 +663,10 @@
     - 现在 capture start 先判 `$PSDefaultParameterValues -is [System.Collections.IDictionary]`：是字典才保存旧值、设 `*:ErrorVariable` 默认值并记下已设置；不是（`$null`、被删、被赋成别的类型）就跳过设置，判定退回 `$Error` 那一路（非原生错误照样看得见）。capture end 用同一个标志判「要不要还原」，并再判一次字典类型——命令执行期间把自动变量换成非字典时不能还能索引它。
     - `= @{}`、`.Clear()`、`.Remove(...)` 与 `= "oops"`/`= 5`（类型转换失败、状态不变）本来就没问题；`= $null` 与 `Remove-Variable` 两种形状现在也安全，设回字典后捕获继续工作。
     - 测试：`TestPowerShellErrorCaptureSurvivesANulledDefaultParameterDictionary`（nulled / removed 两种形状各跑一个持久会话：置空那条命令与随后的干净命令退出 0、捕获关闭期间 `Write-Error` 仍退出 1、设回 `@{}` 后 `Write-Error` 仍退出 1，且 stderr 里没有 `NullArray`）。旧实现上两例实测红（置空那条命令本身退出 1，stderr 是 `Cannot index into a null array`）。
+
+71. **被用户 catch 的 `-EA Stop` 终止错误在错误洪峰下仍算失败（K3）**（2026-12-21，PR #33 五轮 delta 复评）：
+    - persistent 的 `-ErrorVariable` 对「命令自己 catch 住的 `-ErrorAction Stop` 终止错误」交给变量的是 `System.Management.Automation.ActionPreferenceStopException`（pwsh 7.5.4 实测；`FullyQualifiedErrorId` 为空），不是 `ErrorRecord`。旧过滤只认 `ErrorRecord`，于是这条被丢掉；命令随后再 `$Error.Clear()` 并灌入 256+ 条错误记录时，`$Error` 那一路也被挤空，两边都数不到 → 退出 0。没有洪峰时靠 `$Error` 那一路仍是 1，所以是「残差」而不是彻底吞掉。
+    - 现在 `psErrorCount` 同时接受 `ActionPreferenceStopException`。同一个改动对 fresh 的 catch 分支也有意义：外层 catch 收到的是 `ErrorRecord`（实测），未 catch 的终止错误本来就能数到。
+    - 评估了两个收不到的边界，写进 README：用户 catch 的 `throw` 在 `-ErrorVariable` 里没有记录（实测 0 条）、也不进错误流，两边都数不到（与 `-EA Ignore` 同类，按成功算）；fresh 包装没有 `-ErrorVariable` 收集，用户 catch 的终止错误不进外层管道，洪峰把它挤出 `$Error` 后仍判成功。
+    - 没有把 `-ErrorVariable` 默认值机制加到 fresh：那会把每条错误同时收两路（管道一遍、`-ErrorVariable` 一遍），而 `-ErrorVariable` 本身无法封顶，正好把 K1 刚给 fresh 加上的 64 条上限打穿；只影响一次性进程，代价与收益不成比例。
+    - 测试：`TestPowerShellCaughtTerminatingErrorSurvivesAnErrorFlood`（persistent 无洪峰 / 有洪峰都退出 1；fresh 无洪峰退出 1；fresh 有洪峰按已知限制退出 0，用例注释写明改行为时要同步 README）。旧实现在 persistent 洪峰一例上实测红（exit = 0, want 1）。

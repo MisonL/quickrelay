@@ -168,9 +168,17 @@ func psFreshCommand(exe, command string) *exec.Cmd {
 // and lands in $Error as well, which is the same verdict either way.
 // psErrorCount computes the number of real PowerShell errors from the
 // records the wrapper collected. Only error records count: a command that
-// assigns to the collected list itself must not turn into a failure. The
-// records are walked in place instead of being filtered into a new array, so
-// the epilogue does not copy the whole collection; the collection itself is
+// assigns to the collected list itself must not turn into a failure. A
+// terminating error the command caught itself is reported to -ErrorVariable
+// as an ActionPreferenceStopException rather than an ErrorRecord (pwsh
+// 7.5.4: `try { Get-Item <missing> -ErrorAction Stop } catch {}` hands the
+// variable the exception, whose FullyQualifiedErrorId is empty), so that
+// type counts too - otherwise a later error flood that pushes the record out
+// of $Error would drop the verdict to 0. A `throw` the command caught
+// reaches neither the variable nor the stream, and the fresh pipeline never
+// sees a caught error at all; the README lists both boundaries. The records
+// are walked in place instead of being filtered into a new array, so the
+// epilogue does not copy the whole collection; the collection itself is
 // dropped once the command ends (the next capture start would replace it
 // anyway).
 //
@@ -180,7 +188,8 @@ func psFreshCommand(exe, command string) *exec.Cmd {
 // wrapper bounds its own pipeline collection instead (psFreshErrorCap).
 const psErrorCount = "$global:__qr_real_errors = 0\n" +
 	"foreach ($__qr_e in $global:__qr_caught) { " +
-	"if ($__qr_e -is [System.Management.Automation.ErrorRecord] -and $__qr_e.FullyQualifiedErrorId -notlike 'NativeCommandError*') { $global:__qr_real_errors++ } }\n" +
+	"if (($__qr_e -is [System.Management.Automation.ErrorRecord] -and $__qr_e.FullyQualifiedErrorId -notlike 'NativeCommandError*') -or " +
+	"($__qr_e -is [System.Management.Automation.ActionPreferenceStopException])) { $global:__qr_real_errors++ } }\n" +
 	"$global:__qr_caught = $null\n"
 
 const psErrorCaptureStart = "$global:__qr_caught = @()\n" +

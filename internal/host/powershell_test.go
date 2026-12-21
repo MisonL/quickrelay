@@ -306,7 +306,7 @@ func TestPowerShellWrapCommandIsASCII(t *testing.T) {
 		// The count walks the collected records without copying them and
 		// drops the list at command end (K1).
 		"$global:__qr_real_errors = 0",
-		"foreach ($__qr_e in $global:__qr_caught) { if ($__qr_e -is [System.Management.Automation.ErrorRecord] -and $__qr_e.FullyQualifiedErrorId -notlike 'NativeCommandError*') { $global:__qr_real_errors++ } }",
+		"foreach ($__qr_e in $global:__qr_caught) { if (($__qr_e -is [System.Management.Automation.ErrorRecord] -and $__qr_e.FullyQualifiedErrorId -notlike 'NativeCommandError*') -or ($__qr_e -is [System.Management.Automation.ActionPreferenceStopException])) { $global:__qr_real_errors++ } }",
 		"$global:__qr_caught = $null",
 		"$__qr_native = $LASTEXITCODE",
 		// The native command's own stderr diagnostics must not count as
@@ -1248,4 +1248,55 @@ func TestPowerShellErrorCaptureSurvivesANulledDefaultParameterDictionary(t *test
 			}
 		})
 	}
+}
+
+// nativeCommandErrorFlood fills $Error with NativeCommandError records the way
+// Windows PowerShell 5.1 does for a merged native stderr, on any host.
+const nativeCommandErrorFlood = "1..300 | ForEach-Object { $Error.Add([System.Management.Automation.ErrorRecord]::new([System.Exception]::new('noise'), 'NativeCommandError', 'NotSpecified', $null)) | Out-Null }"
+
+// TestPowerShellCaughtTerminatingErrorSurvivesAnErrorFlood pins K3: an
+// -ErrorAction Stop failure that the command catches itself is reported to
+// -ErrorVariable as an ActionPreferenceStopException rather than an
+// ErrorRecord. The persistent wrapper counts that type too, so a later flood
+// that pushes the record out of $Error cannot drop the verdict to 0.
+//
+// The fresh path has no -ErrorVariable capture (the merged pipeline never sees
+// an error the command caught), so there the flood still hides it - README
+// lists that as a known limit, and the last subtest pins the boundary.
+func TestPowerShellCaughtTerminatingErrorSurvivesAnErrorFlood(t *testing.T) {
+	pwsh, err := exec.LookPath("pwsh")
+	if err != nil {
+		t.Skip("pwsh not installed; PowerShell semantics are covered on Windows")
+	}
+	const caught = `try { Get-Item '/quickrelay-missing-k3' -ErrorAction Stop } catch {}`
+	flooded := caught + "; $Error.Clear(); " + nativeCommandErrorFlood + "; Write-Output after-flood"
+
+	t.Run("persistent/no flood", func(t *testing.T) {
+		exits, stderr := runPersistentSequence(t, pwsh, []wrappedSequenceCommand{{command: caught, sentinel: "__K3_CLEAN__"}})
+		if got := exits["__K3_CLEAN__"]; got != 1 {
+			t.Fatalf("exit = %d, want 1 (stderr %q)", got, truncForLog(stderr))
+		}
+	})
+	t.Run("persistent/flood", func(t *testing.T) {
+		exits, stderr := runPersistentSequence(t, pwsh, []wrappedSequenceCommand{{command: flooded, sentinel: "__K3_FLOOD__"}})
+		if got := exits["__K3_FLOOD__"]; got != 1 {
+			t.Fatalf("the caught terminating error was lost under the flood: exit = %d, want 1 (stderr %q)", got, truncForLog(stderr))
+		}
+	})
+	t.Run("fresh/no flood", func(t *testing.T) {
+		stdout, stderr, exit := runFreshCapture(t, pwsh, caught)
+		if exit != 1 {
+			t.Fatalf("exit = %d, want 1 (stdout %q stderr %q)", exit, stdout, truncForLog(stderr))
+		}
+	})
+	t.Run("fresh/flood is a known limit", func(t *testing.T) {
+		// The merged pipeline never sees an error the command caught, and the
+		// fresh wrapper has no -ErrorVariable capture, so the flood pushes the
+		// only record out of $Error. README lists this boundary; if the fresh
+		// path ever closes it, update this test and the README together.
+		stdout, stderr, exit := runFreshCapture(t, pwsh, flooded)
+		if exit != 0 {
+			t.Fatalf("exit = %d: the fresh flood behaviour changed, update README instead of silently keeping this test (stdout %q stderr %q)", exit, stdout, truncForLog(stderr))
+		}
+	})
 }
