@@ -10,6 +10,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -452,5 +453,250 @@ func TestReadLoopRoutesStartRefusals(t *testing.T) {
 	}
 	if !conn.AuditFailed() {
 		t.Fatal("outage cmd-error did not mark the audit channel failed")
+	}
+}
+
+// TestReadLoopRoutesResultRefusals pins the host side of the relay's
+// result-without-start refusal: a cmd-error that names the (kind, id) is a
+// refusal of that one record (the relay already settled it as unknown), not an
+// audit outage. It must wake only that result's waiter, leave the audit channel
+// unfailed and never reach the hard-pause channel, because a session ending
+// would otherwise report a pause it never needed.
+func TestReadLoopRoutesResultRefusals(t *testing.T) {
+	conn, fc := newScriptedServeConn(t)
+
+	watched := conn.watchResultRefusal("file", 8)
+	otherKind := conn.watchResultRefusal("command", 7)
+	refused := conn.watchResultRefusal("command", 9)
+
+	fc.in <- proto.Frame{Type: proto.FrameCmdError, JSON: []byte(`{"reason":"result-without-start","kind":"command","id":9}`)}
+	select {
+	case <-refused:
+	case <-time.After(time.Second):
+		t.Fatal("result refusal was not routed to the waiting result")
+	}
+	if conn.AuditFailed() {
+		t.Fatal("result refusal marked the audit channel failed")
+	}
+	select {
+	case reason := <-conn.AuditSeen():
+		t.Fatalf("result refusal reached the hard-pause channel with %q", reason)
+	default:
+	}
+	for name, ch := range map[string]<-chan struct{}{"file/8": watched, "command/7": otherKind} {
+		select {
+		case <-ch:
+			t.Fatalf("refusal woke the unrelated waiter %s", name)
+		default:
+		}
+	}
+
+	// A refusal without a name (an older relay) keeps the outage path.
+	fc.in <- proto.Frame{Type: proto.FrameCmdError, JSON: []byte(`{"reason":"result-without-start"}`)}
+	select {
+	case reason := <-conn.AuditSeen():
+		if reason != "result-without-start" {
+			t.Fatalf("unnamed refusal reason = %q", reason)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("unnamed result refusal did not reach AuditSeen")
+	}
+	if !conn.AuditFailed() {
+		t.Fatal("unnamed result refusal did not mark the audit channel failed")
+	}
+}
+
+// TestReadLoopNeverBlocksOnAuditFailures pins that an audit outage can never
+// stall the host read loop. The audit channel holds one reason; with a
+// blocking hand-off, a second cmd-error while nobody (no waiting command)
+// consumes it parks the loop, and every frame behind it — the relay's acks and
+// its close frame — is head-blocked until the control queue overflows and ends
+// the session. The newest reason must still be the one the gate reads.
+func TestReadLoopNeverBlocksOnAuditFailures(t *testing.T) {
+	conn, fc := newScriptedServeConn(t)
+
+	// Nobody consumes AuditSeen here.
+	for _, reason := range []string{"audit-unavailable", "write-failed", "relay-shutdown"} {
+		raw, _ := json.Marshal(map[string]string{"reason": reason})
+		fc.in <- proto.Frame{Type: proto.FrameCmdError, JSON: raw}
+	}
+
+	// Frames are handled in order, so this ack reaching the gate proves the
+	// loop kept reading past the unread audit failures.
+	fc.in <- proto.Frame{Type: proto.FrameAck, JSON: []byte(`{"kind":"command","id":3,"phase":"start"}`)}
+	select {
+	case ack := <-conn.Acks():
+		if ack.ID != 3 || ack.Phase != "start" {
+			t.Fatalf("ack = %+v, want command/3 start", ack)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("read loop stopped consuming frames while AuditSeen was unread")
+	}
+
+	select {
+	case reason := <-conn.AuditSeen():
+		if reason != "relay-shutdown" {
+			t.Fatalf("AuditSeen = %q, want the newest reason relay-shutdown", reason)
+		}
+	default:
+		t.Fatal("AuditSeen holds no reason after the cmd-errors")
+	}
+
+	// The heartbeat still gets its answer while the audit failure is unread:
+	// a stalled read loop would stop the pong and the relay would drop the
+	// session as half-dead.
+	fc.in <- proto.Frame{Type: proto.FramePing}
+	deadline := time.Now().Add(5 * time.Second)
+	ponged := false
+	for !ponged && time.Now().Before(deadline) {
+		select {
+		case fr := <-fc.writes:
+			if fr.Type == proto.FramePong {
+				ponged = true
+			}
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+	if !ponged {
+		t.Fatal("no pong while an unread audit failure was pending")
+	}
+
+	// The close frame behind them is still processed: the loop is not
+	// head-blocked, so the host sees the relay's reason instead of a stall.
+	fc.in <- proto.Frame{Type: proto.FrameClose, JSON: []byte(`{"reason":"agent-lost"}`)}
+	select {
+	case <-conn.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("close frame was not processed after unread audit failures")
+	}
+	var closeErr *RelayCloseError
+	if err := conn.Err(); !errors.As(err, &closeErr) || closeErr.Reason != "agent-lost" {
+		t.Fatalf("Err() = %v, want RelayCloseError agent-lost", err)
+	}
+}
+
+// refusalRelay accepts the host WebSocket, reads the hello frame and refuses
+// the registration with the given reason. The returned counter counts the
+// registration attempts the relay saw.
+func refusalRelay(t *testing.T, reason string) (*httptest.Server, *atomic.Int64) {
+	t.Helper()
+	var attempts atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ws, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+		if err != nil {
+			return
+		}
+		defer ws.CloseNow()
+		fc := proto.NewFrameConn(ws)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if _, err := fc.ReadFrame(ctx); err != nil {
+			return
+		}
+		attempts.Add(1)
+		raw, _ := json.Marshal(closePayload{Reason: reason})
+		_ = fc.WriteFrame(ctx, proto.Frame{Type: proto.FrameClose, JSON: raw})
+	}))
+	t.Cleanup(srv.Close)
+	return srv, &attempts
+}
+
+// TestConnectRegistrationRefusalClassification covers B10: a refusal that
+// retries can never fix (the relay rejected our hello: version or build
+// mismatch) must fail immediately, while a capacity refusal (rate limited,
+// too many pending sessions) stays inside the wake budget because it clears on
+// its own.
+//
+// The retryable half runs inside a wake budget that is far below the
+// production 500 ms backoff and far above the injected 10 ms one: the old
+// test only asked for a second attempt inside a 30 s budget, which any
+// backoff could satisfy, so the injection proved nothing.
+func TestConnectRegistrationRefusalClassification(t *testing.T) {
+	permanent := []string{
+		"protocol-error",
+		"protocol-error: malformed hello",
+		"protocol-error: host_pubkey missing",
+		"protocol-error: hostname too long",
+	}
+	for _, reason := range permanent {
+		srv, attempts := refusalRelay(t, reason)
+		ui := &fakeUI{}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		start := time.Now()
+		_, err := Connect(ctx, Config{ServerURL: srv.URL, UI: ui, WakeBudget: 30 * time.Second})
+		elapsed := time.Since(start)
+		cancel()
+		if err == nil {
+			t.Fatalf("%s: Connect returned nil error", reason)
+		}
+		if !strings.Contains(err.Error(), "协议不匹配") {
+			t.Fatalf("%s: error = %v, want the Chinese version-mismatch hint", reason, err)
+		}
+		if elapsed > 2*time.Second {
+			t.Fatalf("%s: permanent refusal retried for %v", reason, elapsed)
+		}
+		if _, statuses := ui.snapshot(); len(statuses) != 0 {
+			t.Fatalf("%s: permanent refusal reported wake-up retries: %v", reason, statuses)
+		}
+		if got := attempts.Load(); got != 1 {
+			t.Fatalf("%s: permanent refusal was attempted %d times, want 1", reason, got)
+		}
+	}
+
+	retryable := []string{"rate-limited", "too-many-pending", "registration-failed"}
+	for _, reason := range retryable {
+		t.Run(reason, func(t *testing.T) {
+			srv, attempts := refusalRelay(t, reason)
+			ui := &fakeUI{}
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			// The wake budget sits clearly below the production 500 ms backoff
+			// and clearly above the injected 10 ms one. If the client fell back
+			// to the production delay, the very first backoff would already
+			// blow the budget and no second attempt would ever reach the relay,
+			// so the attempt count pins the injected backoff.
+			start := time.Now()
+			_, err := Connect(ctx, Config{ServerURL: srv.URL, UI: ui, WakeBudget: 200 * time.Millisecond, retryBackoff: 10 * time.Millisecond})
+			elapsed := time.Since(start)
+			// The classification: a capacity refusal keeps the client inside
+			// the wake budget, so a second attempt happens instead of an
+			// immediate permanent failure.
+			if err == nil {
+				t.Fatalf("%s: Connect returned nil error", reason)
+			}
+			if strings.Contains(err.Error(), "协议不匹配") {
+				t.Fatalf("%s: transient refusal reported as permanent: %v", reason, err)
+			}
+			if !strings.Contains(err.Error(), "服务端在") {
+				t.Fatalf("%s: error = %v, want the wake-budget message", reason, err)
+			}
+			if got := attempts.Load(); got < 2 {
+				t.Fatalf("%s: transient refusal was attempted %d time(s) inside the 200ms wake budget, want the retry to happen", reason, got)
+			}
+			if elapsed > 5*time.Second {
+				t.Fatalf("%s: Connect took %v, want it to stop when the wake budget is spent", reason, elapsed)
+			}
+		})
+	}
+}
+
+// TestConnectRetryableRefusalEndsWithWakeBudgetMessage pins the other half of
+// the retryable classification: the client keeps retrying until the wake
+// budget is spent and then says so, instead of failing with a permanent
+// version-mismatch hint.
+func TestConnectRetryableRefusalEndsWithWakeBudgetMessage(t *testing.T) {
+	srv, _ := refusalRelay(t, "rate-limited")
+	ui := &fakeUI{}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_, err := Connect(ctx, Config{ServerURL: srv.URL, UI: ui, WakeBudget: 300 * time.Millisecond, retryBackoff: 10 * time.Millisecond})
+	if err == nil {
+		t.Fatal("Connect returned nil error")
+	}
+	if strings.Contains(err.Error(), "协议不匹配") {
+		t.Fatalf("transient refusal reported as permanent: %v", err)
+	}
+	if !strings.Contains(err.Error(), "服务端在") {
+		t.Fatalf("error = %v, want the wake-budget message", err)
 	}
 }

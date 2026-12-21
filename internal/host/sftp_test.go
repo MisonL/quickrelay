@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 	"unicode"
@@ -464,11 +465,22 @@ type stubAuditor struct {
 	failFinish bool
 	cmdStarts  []auditFrame
 	finished   []auditFrame
+	fileStarts int
+	abandoned  int
+	// onBegin runs inside BeginFile, so a test can end the session or the
+	// channel while the audit handshake is still in flight.
+	onBegin func()
+	// abandoned records the transfers settled without an outcome.
+	abandonedPaths []string
 }
 
 func (s *stubAuditor) BeginFile(context.Context, string, string) (uint64, error) {
 	if s.beginErr != nil {
 		return 0, s.beginErr
+	}
+	s.fileStarts++
+	if s.onBegin != nil {
+		s.onBegin()
 	}
 	return 7, nil
 }
@@ -498,7 +510,10 @@ func (s *stubAuditor) FinishFileCmd(_ context.Context, id uint64, op, path, targ
 	return !s.failFinish
 }
 
-func (s *stubAuditor) AbandonFile(context.Context, uint64, string, string, string) {}
+func (s *stubAuditor) AbandonFile(_ context.Context, _ uint64, _ string, path, reason string) {
+	s.abandoned++
+	s.abandonedPaths = append(s.abandonedPaths, path+": "+reason)
+}
 
 func TestLocalPath(t *testing.T) {
 	cases := []struct{ in, windows string }{
@@ -1748,5 +1763,1173 @@ func TestInterruptedTransferAtSessionEndLeavesResultToSweep(t *testing.T) {
 	}
 	if got := gate.openTransfers.Load(); got != 0 {
 		t.Fatalf("open transfers = %d, want 0", got)
+	}
+}
+
+// TestConcurrentPushSamePathIsRefusedBusy pins the per-path write gate on the
+// transfer path after F1: while one write handle for a local path is open, a
+// second push to the same path (from the same subsystem or another one in the
+// same host process) is refused at once with errPathGateBusy, without opening
+// (and therefore without truncating) the file and without writing an audit
+// start record. Once the first handle closes, the path is open again.
+func TestConcurrentPushSamePathIsRefusedBusy(t *testing.T) {
+	dir := t.TempDir()
+	local := filepath.Join(dir, "target.bin")
+	remote := realPath(local)
+	key := writeLockKey(local)
+	auditor := &stubAuditor{}
+	h1 := &transferHandler{ctx: context.Background(), audit: auditor, fs: localFileSystem{}}
+	// A second handler stands in for another SFTP subsystem (channel) of the
+	// same host process: the gate is process-wide, so it contends too.
+	h2 := &transferHandler{ctx: context.Background(), audit: auditor, fs: localFileSystem{}}
+
+	open := func() (io.WriterAt, io.ReaderAt, error) {
+		f, err := os.OpenFile(local, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+		return f, nil, err
+	}
+	tr1, err := h1.begin("push", true, sftp.NewRequest("Put", remote), open)
+	if err != nil {
+		t.Fatalf("first begin: %v", err)
+	}
+	if _, err := tr1.WriteAt([]byte("AAAA"), 0); err != nil {
+		t.Fatalf("first write: %v", err)
+	}
+
+	for _, tc := range []struct {
+		name string
+		h    *transferHandler
+	}{{"same subsystem", h1}, {"other subsystem", h2}} {
+		opened := false
+		tr2, err := tc.h.begin("push", true, sftp.NewRequest("Put", remote), func() (io.WriterAt, io.ReaderAt, error) {
+			opened = true
+			return open()
+		})
+		if tr2 != nil {
+			_ = tr2.Close()
+			t.Fatalf("%s: second begin succeeded while the first handle was open", tc.name)
+		}
+		if !errors.Is(err, errPathGateBusy) {
+			t.Fatalf("%s: second begin = %v, want errPathGateBusy", tc.name, err)
+		}
+		if opened {
+			t.Fatalf("%s: contended begin opened (and truncated) the file", tc.name)
+		}
+	}
+	if got := writePaths.waiting(key); got != 1 {
+		t.Fatalf("path gate refs = %d with one holder and refused contenders, want 1", got)
+	}
+	if got := auditor.fileStarts; got != 1 {
+		t.Fatalf("audit starts = %d, want only the first handle's start record", got)
+	}
+	if got := auditor.abandoned; got != 0 {
+		t.Fatalf("audit abandon count = %d, want 0", got)
+	}
+
+	if err := tr1.Close(); err != nil {
+		t.Fatalf("first close: %v", err)
+	}
+	if got := writePaths.waiting(key); got != 0 {
+		t.Fatalf("path slot still has %d refs after the handle closed", got)
+	}
+
+	tr3, err := h2.begin("push", true, sftp.NewRequest("Put", remote), open)
+	if err != nil {
+		t.Fatalf("begin after the first handle closed: %v", err)
+	}
+	if _, err := tr3.WriteAt([]byte("BB"), 0); err != nil {
+		t.Fatalf("second transfer write: %v", err)
+	}
+	if err := tr3.Close(); err != nil {
+		t.Fatalf("second transfer close: %v", err)
+	}
+	raw, err := os.ReadFile(local)
+	if err != nil {
+		t.Fatalf("read final content: %v", err)
+	}
+	if string(raw) != "BB" {
+		t.Fatalf("final content = %q, want the second transfer alone (no interleaving)", raw)
+	}
+}
+
+// TestCancelledPushDoesNotOpenTargetFile pins F8: a write handle whose
+// session (or SFTP channel) ends while the audit handshake is still in
+// flight must not open the target. Opening a push handle truncates the
+// file, so a transfer that can never finish would otherwise wipe the
+// previous content; the path slot must be handed back as well.
+//
+// The only wait left inside the request handler after F1 (the path gate is a
+// try-lock now) is the audit handshake, so that is where the cancellation is
+// injected.
+func TestCancelledPushDoesNotOpenTargetFile(t *testing.T) {
+	dir := t.TempDir()
+	local := filepath.Join(dir, "target.bin")
+	if err := os.WriteFile(local, []byte("previous content"), 0o600); err != nil {
+		t.Fatalf("write fixture: %v", err)
+	}
+	remote := realPath(local)
+	key := writeLockKey(local)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	auditor := &stubAuditor{onBegin: cancel}
+	h := &transferHandler{ctx: ctx, audit: auditor, fs: localFileSystem{}}
+
+	opened := false
+	tr, err := h.begin("push", true, sftp.NewRequest("Put", remote), func() (io.WriterAt, io.ReaderAt, error) {
+		opened = true
+		f, err := os.OpenFile(local, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+		return f, nil, err
+	})
+	if tr != nil {
+		_ = tr.Close()
+		t.Fatal("cancelled push returned a transfer")
+	}
+	if !errors.Is(err, errPathGateCanceled) {
+		t.Fatalf("cancelled push = %v, want errPathGateCanceled", err)
+	}
+	if opened {
+		t.Fatal("cancelled push opened (and truncated) the target file")
+	}
+	raw, err := os.ReadFile(local)
+	if err != nil {
+		t.Fatalf("read target: %v", err)
+	}
+	if string(raw) != "previous content" {
+		t.Fatalf("target content = %q, want the previous content untouched", raw)
+	}
+	if got := writePaths.waiting(key); got != 0 {
+		t.Fatalf("path slot still has %d refs after the cancelled push, want 0", got)
+	}
+}
+
+// TestReadOnlyPullDoesNotTakePathGate pins that read-only pulls are not
+// serialised behind a write handle: only write-intent handles take the gate.
+func TestReadOnlyPullDoesNotTakePathGate(t *testing.T) {
+	dir := t.TempDir()
+	local := filepath.Join(dir, "read.bin")
+	if err := os.WriteFile(local, []byte("data"), 0o600); err != nil {
+		t.Fatalf("write fixture: %v", err)
+	}
+	remote := realPath(local)
+	key := writeLockKey(local)
+	auditor := &stubAuditor{}
+	h := &transferHandler{ctx: context.Background(), audit: auditor, fs: localFileSystem{}}
+
+	tr, err := h.begin("pull", true, sftp.NewRequest("Get", remote), func() (io.WriterAt, io.ReaderAt, error) {
+		f, err := os.Open(local)
+		return nil, f, err
+	})
+	if err != nil {
+		t.Fatalf("pull begin: %v", err)
+	}
+	defer tr.Close()
+	if got := writePaths.waiting(key); got != 0 {
+		t.Fatalf("pull registered on the write gate: %d refs", got)
+	}
+}
+
+// startAuditAutoAck acknowledges every audit frame the fake relay receives, so
+// an auditGate driven over a real SFTP connection behaves like a healthy
+// relay. The returned function stops the pump.
+func startAuditAutoAck(t *testing.T, gate *auditGate, fc *fakeFC) func() {
+	t.Helper()
+	stop := make(chan struct{})
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		pumped := 0
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			frames := fc.snapshot()
+			for ; pumped < len(frames); pumped++ {
+				var a auditFrame
+				if err := json.Unmarshal(frames[pumped].JSON, &a); err == nil && a.ID != 0 {
+					gate.ack(a.Kind, a.ID, a.Phase)
+				}
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}()
+	return func() {
+		close(stop)
+		<-stopped
+	}
+}
+
+// TestSFTPConflictWriteOpenIsBusyNotDeadlock is the F1 wire-level regression,
+// run through the real pkg/sftp request server and client. pkg/sftp serves
+// every non-READ/WRITE packet (OPEN, CLOSE, REMOVE, STAT) on one sequential
+// command worker per connection, so a write OPEN that blocked inside the path
+// gate also blocked the very CLOSE that would free the gate: the second OPEN of
+// a contended path wedged the whole channel instead of failing, and the client
+// could not even close the handle it already had. The gate must refuse a
+// contended write OPEN immediately and leave the channel usable.
+func TestSFTPConflictWriteOpenIsBusyNotDeadlock(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "contended.bin")
+	remote := realPath(target)
+
+	conn, fc := newAuditTestConn()
+	gate := newAuditGate(conn, 5*time.Second)
+	stopAck := startAuditAutoAck(t, gate, fc)
+	defer stopAck()
+
+	serverSide, clientSide := net.Pipe()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		_ = SFTPSubsystem(ctx, &pipeChannel{Conn: serverSide, stderr: discardReadWriter{}}, gate)
+	}()
+	client, err := sftp.NewClientPipe(clientSide, clientSide)
+	if err != nil {
+		t.Fatalf("sftp client pipe: %v", err)
+	}
+	defer client.Close()
+
+	first, err := client.Create(remote)
+	if err != nil {
+		t.Fatalf("first Create: %v", err)
+	}
+	if _, err := first.Write([]byte("AAAA")); err != nil {
+		t.Fatalf("first write: %v", err)
+	}
+
+	// Nothing here releases the slot before the CLOSE below, so a gate that
+	// waits in the handler never returns from this OPEN.
+	refused := make(chan error, 1)
+	go func() {
+		f, err := client.Create(remote)
+		if f != nil {
+			_ = f.Close()
+		}
+		refused <- err
+	}()
+	framesBefore := len(fc.snapshot())
+	select {
+	case err := <-refused:
+		if err == nil || !strings.Contains(err.Error(), "同一路径正在被写入") {
+			t.Fatalf("contended Create = %v, want the busy refusal", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("contended Create did not return: the write gate blocks inside the SFTP request handler")
+	}
+	if got := len(fc.snapshot()); got != framesBefore {
+		t.Fatalf("contended Create wrote %d audit frames, want 0: it must be refused before the start record", got-framesBefore)
+	}
+
+	// CLOSE is dispatched by the same worker that just refused the OPEN; a
+	// parked worker would hang here instead.
+	if err := first.Close(); err != nil {
+		t.Fatalf("close first handle: %v", err)
+	}
+	if got := writePaths.waiting(writeLockKey(target)); got != 0 {
+		t.Fatalf("path slot has %d refs after the handle closed, want 0", got)
+	}
+
+	// The channel and the path both stay usable.
+	second, err := client.Create(remote)
+	if err != nil {
+		t.Fatalf("Create after the first handle closed: %v", err)
+	}
+	if _, err := second.Write([]byte("BB")); err != nil {
+		t.Fatalf("second write: %v", err)
+	}
+	if err := second.Close(); err != nil {
+		t.Fatalf("second close: %v", err)
+	}
+	raw, err := os.ReadFile(target)
+	if err != nil {
+		t.Fatalf("read final content: %v", err)
+	}
+	if string(raw) != "BB" {
+		t.Fatalf("final content = %q, want the second transfer alone", raw)
+	}
+}
+
+// TestSFTPDroppedChannelDoesNotTruncateTarget pins F8 at the wire level: a
+// push whose audit handshake is still in flight when the peer drops the SFTP
+// channel must not open the target. Opening a push handle truncates the
+// file, so a transfer whose channel is gone would wipe the previous content
+// even though not a single byte was transferred. The path slot has to come
+// back with it.
+//
+// The handshake is left pending on purpose (the relay never acknowledges it),
+// so the channel ending is the only way out of the wait.
+func TestSFTPDroppedChannelDoesNotTruncateTarget(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "dropped.bin")
+	if err := os.WriteFile(target, []byte("previous content"), 0o600); err != nil {
+		t.Fatalf("write fixture: %v", err)
+	}
+	remote := realPath(target)
+
+	conn, fc := newAuditTestConn()
+	// No acknowledgement is ever sent, so the handshake stays pending.
+	gate := newAuditGate(conn, 30*time.Second)
+
+	serverSide, clientSide := net.Pipe()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	served := make(chan struct{})
+	go func() {
+		defer close(served)
+		_ = SFTPSubsystem(ctx, &pipeChannel{Conn: serverSide, stderr: discardReadWriter{}}, gate)
+	}()
+	client, err := sftp.NewClientPipe(clientSide, clientSide)
+	if err != nil {
+		t.Fatalf("sftp client pipe: %v", err)
+	}
+	openErr := make(chan error, 1)
+	go func() {
+		f, err := client.Create(remote)
+		if f != nil {
+			_ = f.Close()
+		}
+		openErr <- err
+	}()
+
+	// Wait for the start record to reach the relay: the OPEN is on the wire
+	// and the handshake is pending.
+	deadline := time.Now().Add(5 * time.Second)
+	for len(fc.snapshot()) == 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if len(fc.snapshot()) == 0 {
+		t.Fatal("the push never reached the audit gate")
+	}
+
+	// The peer drops the channel while the handshake is still pending.
+	if err := client.Close(); err != nil {
+		t.Fatalf("close client: %v", err)
+	}
+	select {
+	case <-served:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the subsystem did not return after the channel was dropped")
+	}
+	raw, err := os.ReadFile(target)
+	if err != nil {
+		t.Fatalf("read target: %v", err)
+	}
+	if string(raw) != "previous content" {
+		t.Fatalf("target content = %q, want the previous content untouched", raw)
+	}
+	if got := writePaths.waiting(writeLockKey(target)); got != 0 {
+		t.Fatalf("path slot has %d refs after the channel was dropped, want 0", got)
+	}
+}
+
+// TestConcurrentPushThroughDanglingSymlinkIsRefusedBusy pins G2 at the
+// handler level: a write handle opened through a dangling symlink and one
+// opened through that symlink's target name the same file, so the second
+// must be refused with errPathGateBusy instead of interleaving bytes.
+//
+// The first begin creates the target through the link (O_CREATE on the
+// dangling link creates its target), so by the time the second begin runs the
+// target exists: both spellings have to produce the same key for the gate to
+// catch it.
+func TestConcurrentPushThroughDanglingSymlinkIsRefusedBusy(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "data.bin")
+	link := filepath.Join(dir, "upload.bin")
+	if err := os.Symlink(target, link); err != nil {
+		t.Skipf("symlinks are not available here: %v", err)
+	}
+	auditor := &stubAuditor{}
+	h := &transferHandler{ctx: context.Background(), audit: auditor, fs: localFileSystem{}}
+
+	open := func(path string) func() (io.WriterAt, io.ReaderAt, error) {
+		return func() (io.WriterAt, io.ReaderAt, error) {
+			f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+			return f, nil, err
+		}
+	}
+	tr1, err := h.begin("push", true, sftp.NewRequest("Put", realPath(link)), open(link))
+	if err != nil {
+		t.Fatalf("first begin through the dangling link: %v", err)
+	}
+
+	opened := false
+	tr2, err := h.begin("push", true, sftp.NewRequest("Put", realPath(target)), func() (io.WriterAt, io.ReaderAt, error) {
+		opened = true
+		f, err := os.OpenFile(target, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+		return f, nil, err
+	})
+	if tr2 != nil {
+		_ = tr2.Close()
+		t.Fatal("second begin through the target succeeded while the link handle was open")
+	}
+	if !errors.Is(err, errPathGateBusy) {
+		t.Fatalf("second begin = %v, want errPathGateBusy", err)
+	}
+	if opened {
+		t.Fatal("contended begin opened (and truncated) the target file")
+	}
+	if err := tr1.Close(); err != nil {
+		t.Fatalf("first close: %v", err)
+	}
+}
+
+// cancelAfterBeginAuditor ends the session context right after the audit
+// start was acknowledged: the start record is durable on the relay and the
+// transfer is cut off before the file is opened. It is the deterministic
+// shape of the race where the relay's acknowledgement and the context's
+// cancellation land together.
+type cancelAfterBeginAuditor struct {
+	inner  FileAuditor
+	cancel context.CancelFunc
+}
+
+func (c *cancelAfterBeginAuditor) BeginFile(ctx context.Context, dir, path string) (uint64, error) {
+	id, err := c.inner.BeginFile(ctx, dir, path)
+	if err == nil {
+		c.cancel()
+	}
+	return id, err
+}
+
+func (c *cancelAfterBeginAuditor) FinishFile(ctx context.Context, id uint64, dir, path string, bytes int64, sha, skipped, status, reason string) bool {
+	return c.inner.FinishFile(ctx, id, dir, path, bytes, sha, skipped, status, reason)
+}
+
+func (c *cancelAfterBeginAuditor) BeginFileCmd(ctx context.Context, op, path, target string) (uint64, error) {
+	return c.inner.BeginFileCmd(ctx, op, path, target)
+}
+
+func (c *cancelAfterBeginAuditor) FinishFileCmd(ctx context.Context, id uint64, op, path, target, status, reason string) bool {
+	return c.inner.FinishFileCmd(ctx, id, op, path, target, status, reason)
+}
+
+func (c *cancelAfterBeginAuditor) AbandonFile(ctx context.Context, id uint64, dir, path, reason string) {
+	c.inner.AbandonFile(ctx, id, dir, path, reason)
+}
+
+// TestCancelledBeginSettlesPersistedAuditStart pins G3: when the audit start
+// record was already acknowledged and the session (or channel) ends right
+// after, the transfer must still be settled. The host's transfer slot and the
+// relay's pending record both leak otherwise: the slot is one of the
+// session's 64, and a pending record that is never cleared blocks the
+// session's file operations once 64 of them pile up.
+func TestCancelledBeginSettlesPersistedAuditStart(t *testing.T) {
+	dir := t.TempDir()
+	local := filepath.Join(dir, "target.bin")
+	if err := os.WriteFile(local, []byte("previous content"), 0o600); err != nil {
+		t.Fatalf("write fixture: %v", err)
+	}
+	remote := realPath(local)
+
+	conn, fc := newAuditTestConn()
+	gate := newAuditGate(conn, 5*time.Second)
+	stopAck := startAuditAutoAck(t, gate, fc)
+	defer stopAck()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	auditor := &cancelAfterBeginAuditor{inner: gate, cancel: cancel}
+	// The session context stays alive: only the transfer's channel died.
+	h := &transferHandler{ctx: ctx, sessionCtx: context.Background(), audit: auditor, fs: localFileSystem{}}
+
+	opened := false
+	tr, err := h.begin("push", true, sftp.NewRequest("Put", remote), func() (io.WriterAt, io.ReaderAt, error) {
+		opened = true
+		f, err := os.OpenFile(local, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+		return f, nil, err
+	})
+	if tr != nil {
+		_ = tr.Close()
+		t.Fatal("cancelled begin returned a transfer")
+	}
+	if !errors.Is(err, errPathGateCanceled) {
+		t.Fatalf("cancelled begin = %v, want errPathGateCanceled", err)
+	}
+	if opened {
+		t.Fatal("cancelled begin opened (and truncated) the target file")
+	}
+	raw, err := os.ReadFile(local)
+	if err != nil {
+		t.Fatalf("read target: %v", err)
+	}
+	if string(raw) != "previous content" {
+		t.Fatalf("target content = %q, want the previous content untouched", raw)
+	}
+	// The host's transfer slot is one of the session's 64: it has to be back.
+	if got := gate.openTransfers.Load(); got != 0 {
+		t.Fatalf("host transfer slots = %d after the cancelled begin, want 0", got)
+	}
+	// The relay has to receive the unknown result for that id.
+	var startID uint64
+	var result *auditFrame
+	for _, f := range fc.snapshot() {
+		var a auditFrame
+		if err := json.Unmarshal(f.JSON, &a); err != nil {
+			t.Fatalf("decode audit frame: %v", err)
+		}
+		if a.Kind != auditKindFile {
+			continue
+		}
+		switch a.Phase {
+		case "start":
+			startID = a.ID
+		case "result":
+			frame := a
+			result = &frame
+		}
+	}
+	if startID == 0 {
+		t.Fatalf("the relay received no file start record")
+	}
+	if result == nil {
+		t.Fatalf("the relay received no file result for the cancelled transfer")
+	}
+	if result.ID != startID {
+		t.Fatalf("result id = %d, want the start record's id %d", result.ID, startID)
+	}
+	if result.Status != "unknown" {
+		t.Fatalf("result status = %q, want unknown", result.Status)
+	}
+	if result.Reason != "会话或通道已结束" {
+		t.Fatalf("result reason = %q, want the cancellation reason", result.Reason)
+	}
+}
+
+// TestPathSlotIsFreedWhenSFTPChannelEnds pins G7: the write slot belongs to
+// the SFTP channel, not to the session. When the channel ends - the client
+// closes the SFTP subsystem, or the connection drops - the slot comes back
+// right away, even while the session lives on and even while the handle's
+// own close is still pending. The README used to name the session as the
+// slot's owner; the implementation has always released it with the channel,
+// and the wording now says so.
+func TestPathSlotIsFreedWhenSFTPChannelEnds(t *testing.T) {
+	dir := t.TempDir()
+	local := filepath.Join(dir, "slot.bin")
+	remote := realPath(local)
+
+	channelCtx, endChannel := context.WithCancel(context.Background())
+	h := &transferHandler{
+		ctx:        channelCtx,
+		sessionCtx: context.Background(),
+		audit:      &stubAuditor{},
+		fs:         localFileSystem{},
+	}
+	open := func() (io.WriterAt, io.ReaderAt, error) {
+		f, err := os.OpenFile(local, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+		return f, nil, err
+	}
+	tr, err := h.begin("push", true, sftp.NewRequest("Put", remote), open)
+	if err != nil {
+		t.Fatalf("begin: %v", err)
+	}
+	if got := writePaths.waiting(writeLockKey(local)); got != 1 {
+		t.Fatalf("path slot has %d refs while the handle is open, want 1", got)
+	}
+
+	// The SFTP channel ends while the session lives on.
+	endChannel()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) && writePaths.waiting(writeLockKey(local)) != 0 {
+		time.Sleep(time.Millisecond)
+	}
+	if got := writePaths.waiting(writeLockKey(local)); got != 0 {
+		t.Fatalf("path slot has %d refs after the channel ended, want 0", got)
+	}
+
+	// Another session can write the same path right away.
+	other := &transferHandler{ctx: context.Background(), sessionCtx: context.Background(), audit: &stubAuditor{}, fs: localFileSystem{}}
+	tr2, err := other.begin("push", true, sftp.NewRequest("Put", remote), open)
+	if err != nil {
+		t.Fatalf("another session could not take the path slot: %v", err)
+	}
+	// The stale handle's own close must not release the slot the new handle
+	// owns.
+	if err := tr.Close(); err != nil {
+		t.Fatalf("close the first transfer: %v", err)
+	}
+	if got := writePaths.waiting(writeLockKey(local)); got != 1 {
+		t.Fatalf("path slot has %d refs after the stale close, want the new holder (1)", got)
+	}
+	if err := tr2.Close(); err != nil {
+		t.Fatalf("close the second transfer: %v", err)
+	}
+	if got := writePaths.waiting(writeLockKey(local)); got != 0 {
+		t.Fatalf("path slot has %d refs after both transfers closed, want 0", got)
+	}
+}
+
+// blockingFinishAuditor holds the audit result back until the test releases
+// it: the shape of a relay that takes its time to acknowledge a result.
+type blockingFinishAuditor struct {
+	inner   FileAuditor
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (b *blockingFinishAuditor) BeginFile(ctx context.Context, dir, path string) (uint64, error) {
+	return b.inner.BeginFile(ctx, dir, path)
+}
+
+func (b *blockingFinishAuditor) FinishFile(ctx context.Context, id uint64, dir, path string, bytes int64, sha, skipped, status, reason string) bool {
+	b.once.Do(func() { close(b.entered) })
+	<-b.release
+	return b.inner.FinishFile(ctx, id, dir, path, bytes, sha, skipped, status, reason)
+}
+
+func (b *blockingFinishAuditor) BeginFileCmd(ctx context.Context, op, path, target string) (uint64, error) {
+	return b.inner.BeginFileCmd(ctx, op, path, target)
+}
+
+func (b *blockingFinishAuditor) FinishFileCmd(ctx context.Context, id uint64, op, path, target, status, reason string) bool {
+	return b.inner.FinishFileCmd(ctx, id, op, path, target, status, reason)
+}
+
+func (b *blockingFinishAuditor) AbandonFile(ctx context.Context, id uint64, dir, path, reason string) {
+	b.inner.AbandonFile(ctx, id, dir, path, reason)
+}
+
+// TestPathSlotIsFreedBeforeTheAuditResultIsConfirmed pins the N6/G11 side of
+// the release point (H1 pins the other side): the write slot goes back once
+// the transfer's self-check (stat, size check, sha256) is done, and not
+// later - not after the relay has acknowledged the audit result. With the
+// slot held through the acknowledgement, an immediate retry on the same path
+// was refused with a bogus "the path is being written" even though nothing
+// was writing it any more.
+func TestPathSlotIsFreedBeforeTheAuditResultIsConfirmed(t *testing.T) {
+	dir := t.TempDir()
+	local := filepath.Join(dir, "slot.bin")
+	remote := realPath(local)
+
+	auditor := &blockingFinishAuditor{inner: &stubAuditor{}, entered: make(chan struct{}), release: make(chan struct{})}
+	var releaseOnce sync.Once
+	releaseAudit := func() { releaseOnce.Do(func() { close(auditor.release) }) }
+	t.Cleanup(releaseAudit)
+
+	h := &transferHandler{ctx: context.Background(), sessionCtx: context.Background(), audit: auditor, fs: localFileSystem{}}
+	open := func() (io.WriterAt, io.ReaderAt, error) {
+		f, err := os.OpenFile(local, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+		return f, nil, err
+	}
+	tr, err := h.begin("push", true, sftp.NewRequest("Put", remote), open)
+	if err != nil {
+		t.Fatalf("begin: %v", err)
+	}
+	closed := make(chan error, 1)
+	go func() { closed <- tr.Close() }()
+
+	// The close reached the audit result and waits for the acknowledgement.
+	select {
+	case <-auditor.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the audit result never started; the close did not get past the data handle")
+	}
+
+	// The data handle is closed by now, so the path slot must be free while
+	// the result is still pending.
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) && writePaths.waiting(writeLockKey(local)) != 0 {
+		time.Sleep(time.Millisecond)
+	}
+	if got := writePaths.waiting(writeLockKey(local)); got != 0 {
+		t.Fatalf("path slot has %d refs while the audit result is pending, want 0 (the data handle is closed)", got)
+	}
+
+	// An immediate retry on the same path must not be refused as busy.
+	other := &transferHandler{ctx: context.Background(), sessionCtx: context.Background(), audit: &stubAuditor{}, fs: localFileSystem{}}
+	tr2, err := other.begin("push", true, sftp.NewRequest("Put", remote), open)
+	if err != nil {
+		t.Fatalf("an immediate retry on the same path was refused: %v", err)
+	}
+	releaseAudit()
+	if err := <-closed; err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	if err := tr2.Close(); err != nil {
+		t.Fatalf("close the retry: %v", err)
+	}
+	if got := writePaths.waiting(writeLockKey(local)); got != 0 {
+		t.Fatalf("path slot has %d refs after both transfers closed, want 0", got)
+	}
+}
+
+// TestTransferChecksumIsComputedUnderThePathLock pins H1: the audit record's
+// sha256 has to describe the bytes this transfer wrote, so the checksum is
+// computed while the path's write slot is still held. A slot that went back
+// at the data handle's close let a second writer truncate the file while the
+// checksum was still being computed: the record then described neither the
+// transferred bytes nor the file on disk, and the size check even reported
+// the transfer as short.
+//
+// The second writer retries until it gets the slot, so the test reads the
+// same on both sides of the fix: with the slot released after the checksum
+// the second writer only gets in once the checksum is done, and the recorded
+// sha256 is the content's.
+func TestTransferChecksumIsComputedUnderThePathLock(t *testing.T) {
+	dir := t.TempDir()
+	local := filepath.Join(dir, "hashed.bin")
+	remote := realPath(local)
+
+	// 48 MiB: the checksum takes long enough for a second writer to land in
+	// the middle of it when the slot is released too early.
+	const size = 48 << 20
+	content := make([]byte, size)
+	for i := range content {
+		content[i] = byte(i * 7)
+	}
+	want := sha256.Sum256(content)
+
+	auditor := &stubAuditor{}
+	h := &transferHandler{ctx: context.Background(), sessionCtx: context.Background(), audit: auditor, fs: localFileSystem{}}
+	open := func() (io.WriterAt, io.ReaderAt, error) {
+		f, err := os.OpenFile(local, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+		return f, nil, err
+	}
+	tr, err := h.begin("push", true, sftp.NewRequest("Put", remote), open)
+	if err != nil {
+		t.Fatalf("begin: %v", err)
+	}
+	if _, err := tr.WriteAt(content, 0); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+
+	closed := make(chan error, 1)
+	go func() { closed <- tr.Close() }()
+
+	// A second writer wants the same path. It retries while the first
+	// transfer still owns the slot.
+	second := &transferHandler{ctx: context.Background(), sessionCtx: context.Background(), audit: &stubAuditor{}, fs: localFileSystem{}}
+	var tr2 *fileTransfer
+	deadline := time.Now().Add(60 * time.Second)
+	for time.Now().Before(deadline) {
+		tr2, err = second.begin("push", true, sftp.NewRequest("Put", remote), open)
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, errPathGateBusy) {
+			t.Fatalf("second begin: %v", err)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if tr2 == nil {
+		t.Fatal("the second writer never got the path slot")
+	}
+
+	if err := <-closed; err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	if err := tr2.Close(); err != nil {
+		t.Fatalf("close the second transfer: %v", err)
+	}
+
+	if len(auditor.finished) != 1 {
+		t.Fatalf("the first transfer produced %d results, want 1", len(auditor.finished))
+	}
+	result := auditor.finished[0]
+	if result.Status != "completed" {
+		t.Fatalf("status = %q, want completed (reason %q)", result.Status, result.Reason)
+	}
+	if result.Bytes != int64(size) {
+		t.Fatalf("bytes = %d, want %d", result.Bytes, size)
+	}
+	if result.SHA256 != hex.EncodeToString(want[:]) {
+		t.Fatalf("recorded sha256 = %q, want the sha256 of the transferred bytes (%q)", result.SHA256, hex.EncodeToString(want[:]))
+	}
+}
+
+// TestConcurrentPushThroughNestedAliasIsRefusedBusy pins H4 at the handler
+// level: a write handle opened through the nested alias (alias ->
+// jump/../target.bin, jump -> real/sub) and one opened through the file's
+// real name are the same file, so the second must be refused with
+// errPathGateBusy instead of interleaving bytes.
+//
+// The first handle computes its key before the file exists - that is the
+// moment the ".." has to be resolved the way the filesystem resolves it.
+func TestConcurrentPushThroughNestedAliasIsRefusedBusy(t *testing.T) {
+	dir := t.TempDir()
+	real := filepath.Join(dir, "real")
+	if err := os.MkdirAll(filepath.Join(real, "sub"), 0o700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	jump := filepath.Join(dir, "jump")
+	if err := os.Symlink(filepath.Join("real", "sub"), jump); err != nil {
+		t.Skipf("symlinks are not available here: %v", err)
+	}
+	alias := filepath.Join(dir, "alias")
+	// The target keeps the ".." as it is: filepath.Join would clean it
+	// away, and the whole point is that the filesystem resolves it after
+	// the jump link.
+	aliasTarget := "jump" + string(filepath.Separator) + ".." + string(filepath.Separator) + "target.bin"
+	if err := os.Symlink(aliasTarget, alias); err != nil {
+		t.Skipf("symlinks are not available here: %v", err)
+	}
+	target := filepath.Join(real, "target.bin")
+
+	auditor := &stubAuditor{}
+	h := &transferHandler{ctx: context.Background(), audit: auditor, fs: localFileSystem{}}
+	open := func(path string) func() (io.WriterAt, io.ReaderAt, error) {
+		return func() (io.WriterAt, io.ReaderAt, error) {
+			f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+			return f, nil, err
+		}
+	}
+	tr1, err := h.begin("push", true, sftp.NewRequest("Put", realPath(alias)), open(alias))
+	if err != nil {
+		t.Fatalf("first begin through the alias: %v", err)
+	}
+
+	opened := false
+	tr2, err := h.begin("push", true, sftp.NewRequest("Put", realPath(target)), func() (io.WriterAt, io.ReaderAt, error) {
+		opened = true
+		f, err := os.OpenFile(target, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+		return f, nil, err
+	})
+	if tr2 != nil {
+		_ = tr2.Close()
+		t.Fatal("second begin through the real target succeeded while the alias handle was open")
+	}
+	if !errors.Is(err, errPathGateBusy) {
+		t.Fatalf("second begin = %v, want errPathGateBusy", err)
+	}
+	if opened {
+		t.Fatal("contended begin opened (and truncated) the target file")
+	}
+	if err := tr1.Close(); err != nil {
+		t.Fatalf("first close: %v", err)
+	}
+}
+
+// cancelErrCtx reports a cancellation through Err while its Done channel
+// stays open. The path gate hands a slot back through a context callback,
+// and that callback only fires when Done is closed: this context keeps the
+// gate's own release from running, so the explicit release in begin() is the
+// only thing that frees the slot. It makes the order of the release and the
+// audit settle observable.
+type cancelErrCtx struct {
+	context.Context
+}
+
+func (cancelErrCtx) Err() error { return context.Canceled }
+
+// slowAbandonAuditor holds the settle of an abandoned transfer until the
+// test releases it: the shape of a relay that takes its time to acknowledge
+// the unknown result.
+type slowAbandonAuditor struct {
+	inner   FileAuditor
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (b *slowAbandonAuditor) BeginFile(ctx context.Context, dir, path string) (uint64, error) {
+	return b.inner.BeginFile(ctx, dir, path)
+}
+
+func (b *slowAbandonAuditor) FinishFile(ctx context.Context, id uint64, dir, path string, bytes int64, sha, skipped, status, reason string) bool {
+	return b.inner.FinishFile(ctx, id, dir, path, bytes, sha, skipped, status, reason)
+}
+
+func (b *slowAbandonAuditor) BeginFileCmd(ctx context.Context, op, path, target string) (uint64, error) {
+	return b.inner.BeginFileCmd(ctx, op, path, target)
+}
+
+func (b *slowAbandonAuditor) FinishFileCmd(ctx context.Context, id uint64, op, path, target, status, reason string) bool {
+	return b.inner.FinishFileCmd(ctx, id, op, path, target, status, reason)
+}
+
+func (b *slowAbandonAuditor) AbandonFile(ctx context.Context, id uint64, dir, path, reason string) {
+	b.once.Do(func() { close(b.entered) })
+	<-b.release
+	b.inner.AbandonFile(ctx, id, dir, path, reason)
+}
+
+// TestCancelledBeginReleasesPathSlotBeforeSettlingTheRecord pins H8: when the
+// audit start record was acknowledged and the channel or the session ended
+// right after, the host settles the record as unknown - and it hands the
+// path's write slot back before that settle, which waits for the relay's
+// acknowledgement. The cancelled write never opened the file, so nothing of
+// it can reach the path: a later writer of the same path must be able to
+// take the slot while the settle is still in flight, instead of being
+// refused with a bogus "the path is being written".
+func TestCancelledBeginReleasesPathSlotBeforeSettlingTheRecord(t *testing.T) {
+	dir := t.TempDir()
+	local := filepath.Join(dir, "target.bin")
+	remote := realPath(local)
+
+	inner := &stubAuditor{}
+	auditor := &slowAbandonAuditor{inner: inner, entered: make(chan struct{}), release: make(chan struct{})}
+	var releaseOnce sync.Once
+	releaseSettle := func() { releaseOnce.Do(func() { close(auditor.release) }) }
+	t.Cleanup(releaseSettle)
+
+	h := &transferHandler{ctx: cancelErrCtx{context.Background()}, sessionCtx: context.Background(), audit: auditor, fs: localFileSystem{}}
+	opened := false
+	first := make(chan error, 1)
+	go func() {
+		_, err := h.begin("push", true, sftp.NewRequest("Put", remote), func() (io.WriterAt, io.ReaderAt, error) {
+			opened = true
+			f, err := os.OpenFile(local, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+			return f, nil, err
+		})
+		first <- err
+	}()
+
+	select {
+	case <-auditor.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the cancelled begin never reached the audit settle")
+	}
+
+	// The settle is waiting for the relay's acknowledgement. A later writer
+	// of the same path must still get the slot: the cancelled write never
+	// opened the file, so it holds nothing on the path.
+	other := &transferHandler{ctx: context.Background(), sessionCtx: context.Background(), audit: &stubAuditor{}, fs: localFileSystem{}}
+	tr, err := other.begin("push", true, sftp.NewRequest("Put", remote), func() (io.WriterAt, io.ReaderAt, error) {
+		f, err := os.OpenFile(local, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+		return f, nil, err
+	})
+	if err != nil {
+		t.Fatalf("a later writer of the path was refused while the cancelled transfer settled its record: %v", err)
+	}
+	if err := tr.Close(); err != nil {
+		t.Fatalf("close the later writer: %v", err)
+	}
+
+	releaseSettle()
+	if err := <-first; !errors.Is(err, errPathGateCanceled) {
+		t.Fatalf("cancelled begin = %v, want errPathGateCanceled", err)
+	}
+	if opened {
+		t.Fatal("the cancelled begin opened (and truncated) the target file")
+	}
+	if inner.abandoned != 1 {
+		t.Fatalf("abandoned records = %d, want 1", inner.abandoned)
+	}
+}
+
+// TestChannelEndDuringChecksumKeepsResultUnverified pins H9: the path's
+// write slot is handed back to the gate through a context callback, so the
+// channel ending while the checksum runs leaves the file open to a later
+// writer. The checksum would then describe that writer's bytes rather than
+// this transfer's, so the result must not be a completed transfer with a
+// checksum.
+func TestChannelEndDuringChecksumKeepsResultUnverified(t *testing.T) {
+	dir := t.TempDir()
+	local := filepath.Join(dir, "channel-end.bin")
+	remote := realPath(local)
+
+	channelCtx, endChannel := context.WithCancel(context.Background())
+	auditor := &stubAuditor{}
+	h := &transferHandler{ctx: channelCtx, sessionCtx: context.Background(), audit: auditor, fs: localFileSystem{}}
+	open := func() (io.WriterAt, io.ReaderAt, error) {
+		f, err := os.OpenFile(local, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+		return f, nil, err
+	}
+	tr, err := h.begin("push", true, sftp.NewRequest("Put", remote), open)
+	if err != nil {
+		t.Fatalf("begin: %v", err)
+	}
+	if _, err := tr.WriteAt([]byte("payload"), 0); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+
+	// The checksum blocks until the channel ends: the gate hands the path's
+	// write slot back with the channel, so a later writer may replace the
+	// file while the checksum is still running.
+	hashing := make(chan struct{})
+	tr.hashFile = func(string) (string, string) {
+		close(hashing)
+		<-channelCtx.Done()
+		// A checksum of bytes this transfer never wrote.
+		return "0000000000000000000000000000000000000000000000000000000000000000", ""
+	}
+
+	closed := make(chan error, 1)
+	go func() { closed <- tr.Close() }()
+
+	select {
+	case <-hashing:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the checksum never started")
+	}
+	endChannel()
+
+	if err := <-closed; err != nil {
+		t.Fatalf("close: %v", err)
+	}
+
+	if len(auditor.finished) != 0 {
+		t.Fatalf("the transfer produced %d result records, want none: %+v", len(auditor.finished), auditor.finished)
+	}
+	if auditor.abandoned != 1 {
+		t.Fatalf("abandoned records = %d, want 1", auditor.abandoned)
+	}
+	if !strings.Contains(auditor.abandonedPaths[0], reasonUnverified) {
+		t.Fatalf("abandoned reason = %q, want it to name %q", auditor.abandonedPaths[0], reasonUnverified)
+	}
+}
+
+// TestChannelEndBeforeChecksumKeepsResultUnverified pins the other side of
+// the same race: the channel is already gone when the transfer starts its
+// self-check, so the path's write slot went back with it and the file on
+// disk may already belong to a later writer. The transfer must not report a
+// verified result either.
+func TestChannelEndBeforeChecksumKeepsResultUnverified(t *testing.T) {
+	dir := t.TempDir()
+	local := filepath.Join(dir, "channel-gone.bin")
+	remote := realPath(local)
+
+	channelCtx, endChannel := context.WithCancel(context.Background())
+	auditor := &stubAuditor{}
+	h := &transferHandler{ctx: channelCtx, sessionCtx: context.Background(), audit: auditor, fs: localFileSystem{}}
+	open := func() (io.WriterAt, io.ReaderAt, error) {
+		f, err := os.OpenFile(local, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+		return f, nil, err
+	}
+	tr, err := h.begin("push", true, sftp.NewRequest("Put", remote), open)
+	if err != nil {
+		t.Fatalf("begin: %v", err)
+	}
+	if _, err := tr.WriteAt([]byte("payload"), 0); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+
+	endChannel()
+
+	// The checksum must not run at all: the file on disk may already belong
+	// to a later writer, so hashing it would produce a checksum that says
+	// nothing about this transfer.
+	hashed := false
+	tr.hashFile = func(string) (string, string) {
+		hashed = true
+		return "", ""
+	}
+
+	if err := tr.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	if hashed {
+		t.Fatal("the checksum ran although the channel was already gone")
+	}
+
+	if len(auditor.finished) != 0 {
+		t.Fatalf("the transfer produced %d result records, want none: %+v", len(auditor.finished), auditor.finished)
+	}
+	if auditor.abandoned != 1 {
+		t.Fatalf("abandoned records = %d, want 1", auditor.abandoned)
+	}
+	if !strings.Contains(auditor.abandonedPaths[0], reasonUnverified) {
+		t.Fatalf("abandoned reason = %q, want it to name %q", auditor.abandonedPaths[0], reasonUnverified)
+	}
+}
+
+// TestNormalCompletionKeepsItsChecksum is the other side of the H9 rule: a
+// transfer whose channel is still alive when it verifies its own result
+// keeps its completed status and its checksum. The channel-end checks must
+// not turn ordinary transfers into unknown results.
+func TestNormalCompletionKeepsItsChecksum(t *testing.T) {
+	dir := t.TempDir()
+	local := filepath.Join(dir, "normal.bin")
+	remote := realPath(local)
+
+	auditor := &stubAuditor{}
+	h := &transferHandler{ctx: context.Background(), sessionCtx: context.Background(), audit: auditor, fs: localFileSystem{}}
+	open := func() (io.WriterAt, io.ReaderAt, error) {
+		f, err := os.OpenFile(local, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+		return f, nil, err
+	}
+	tr, err := h.begin("push", true, sftp.NewRequest("Put", remote), open)
+	if err != nil {
+		t.Fatalf("begin: %v", err)
+	}
+	content := []byte("payload")
+	if _, err := tr.WriteAt(content, 0); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	if err := tr.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+
+	if len(auditor.finished) != 1 {
+		t.Fatalf("the transfer produced %d result records, want 1: %+v", len(auditor.finished), auditor.finished)
+	}
+	result := auditor.finished[0]
+	if result.Status != "completed" {
+		t.Fatalf("result = %+v, want completed", result)
+	}
+	want := sha256.Sum256(content)
+	if result.SHA256 != hex.EncodeToString(want[:]) {
+		t.Fatalf("result checksum = %q, want %q", result.SHA256, hex.EncodeToString(want[:]))
+	}
+	if auditor.abandoned != 0 {
+		t.Fatalf("abandoned records = %d, want 0", auditor.abandoned)
+	}
+}
+
+// TestConcurrentPushThroughSymlinkThenDotDotIsRefusedBusy pins I1 at the
+// handler level: a write handle opened through "/a/link/../f.bin" (link ->
+// /a/real/sub) and one opened through the file's real name are the same
+// file, so the second must be refused with errPathGateBusy instead of
+// interleaving bytes.
+//
+// The first handle computes its key before the file exists - that is the
+// moment the ".." after the symlink has to be resolved the way the
+// filesystem resolves it.
+//
+// The Requests are built as values rather than with sftp.NewRequest: that
+// constructor runs the path through pkg/sftp's cleanPath, which resolves
+// the ".." lexically before the gate ever sees it. The SFTP server layer
+// cleans every incoming path the same way, so this spelling cannot reach
+// begin() from a client; the case pins the gate's own contract for a path
+// that carries the "..".
+func TestConcurrentPushThroughSymlinkThenDotDotIsRefusedBusy(t *testing.T) {
+	dir := t.TempDir()
+	a := filepath.Join(dir, "a")
+	real := filepath.Join(a, "real")
+	if err := os.MkdirAll(filepath.Join(real, "sub"), 0o700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	link := filepath.Join(a, "link")
+	if err := os.Symlink(filepath.Join("real", "sub"), link); err != nil {
+		t.Skipf("symlinks are not available here: %v", err)
+	}
+	// The path keeps the ".." as it is: filepath.Join would clean it away,
+	// and the cleaned path is not the path the filesystem resolves.
+	messy := a + string(filepath.Separator) + "link" + string(filepath.Separator) +
+		".." + string(filepath.Separator) + "f.bin"
+	target := filepath.Join(real, "f.bin")
+
+	auditor := &stubAuditor{}
+	h := &transferHandler{ctx: context.Background(), audit: auditor, fs: localFileSystem{}}
+	open := func(path string) func() (io.WriterAt, io.ReaderAt, error) {
+		return func() (io.WriterAt, io.ReaderAt, error) {
+			f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+			return f, nil, err
+		}
+	}
+	tr1, err := h.begin("push", true, &sftp.Request{Method: "Put", Filepath: realPath(messy)}, open(messy))
+	if err != nil {
+		t.Fatalf("first begin through the link: %v", err)
+	}
+
+	opened := false
+	tr2, err := h.begin("push", true, &sftp.Request{Method: "Put", Filepath: realPath(target)}, func() (io.WriterAt, io.ReaderAt, error) {
+		opened = true
+		f, err := os.OpenFile(target, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+		return f, nil, err
+	})
+	if tr2 != nil {
+		_ = tr2.Close()
+		t.Fatal("second begin through the real target succeeded while the link handle was open")
+	}
+	if !errors.Is(err, errPathGateBusy) {
+		t.Fatalf("second begin = %v, want errPathGateBusy", err)
+	}
+	if opened {
+		t.Fatal("contended begin opened (and truncated) the target file")
+	}
+	if err := tr1.Close(); err != nil {
+		t.Fatalf("first close: %v", err)
 	}
 }

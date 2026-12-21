@@ -127,6 +127,67 @@ func TestRunPrintsBakedServer(t *testing.T) {
 	}
 }
 
+// TestRunPrintServerPrintsResolvedValue pins the documented contract: the
+// printed value is the effective one (an explicit --server or
+// QUICKRELAY_SERVER override wins over the baked address), not the baked
+// value itself — README described it as printing the baked value.
+func TestRunPrintServerPrintsResolvedValue(t *testing.T) {
+	t.Setenv("QUICKRELAY_SERVER", "")
+	saved := hostDefaultServerURL()
+	defer setHostDefaultServerURL(saved)
+	setHostDefaultServerURL("https://relay.example.test")
+
+	var out, errOut bytes.Buffer
+	if got := run([]string{"--print-server", "--server", "http://127.0.0.1:9000"}, &out, &errOut); got != 0 {
+		t.Fatalf("print-server with --server exit = %d, want 0 (stderr=%q)", got, errOut.String())
+	}
+	if out.String() != "http://127.0.0.1:9000\n" {
+		t.Fatalf("print-server with --server output = %q, want the override", out.String())
+	}
+
+	t.Setenv("QUICKRELAY_SERVER", "http://127.0.0.1:9001")
+	out.Reset()
+	if got := run([]string{"--print-server"}, &out, &errOut); got != 0 {
+		t.Fatalf("print-server with env exit = %d, want 0", got)
+	}
+	if out.String() != "http://127.0.0.1:9001\n" {
+		t.Fatalf("print-server with env output = %q, want the env override", out.String())
+	}
+}
+
+// TestRunRejectsPositionalArgs covers B9: host takes no positional arguments.
+// The flag package stops at the first positional, so `host extra
+// --print-server` used to silently ignore the stray argument and the flag
+// after it. Any positional argument must be a usage error (exit 2) that
+// names the problem instead of running a different configuration.
+func TestRunRejectsPositionalArgs(t *testing.T) {
+	t.Setenv("QUICKRELAY_SERVER", "")
+	saved := hostDefaultServerURL()
+	defer setHostDefaultServerURL(saved)
+	setHostDefaultServerURL("https://relay.example.test")
+	stubElevation(t)
+	prevConnect := hostConnect
+	hostConnect = func(context.Context, host.Config) (*host.Conn, error) {
+		return nil, errors.New("host: injected connect failure")
+	}
+	t.Cleanup(func() { hostConnect = prevConnect })
+
+	for _, args := range [][]string{
+		{"extra"},
+		{"--print-server", "extra"},
+		{"extra", "--print-server"},
+		{"--", "--print-server"},
+	} {
+		var out, errOut bytes.Buffer
+		if got := run(args, &out, &errOut); got != 2 {
+			t.Fatalf("run(%v) = %d, want 2 (stdout=%q stderr=%q)", args, got, out.String(), errOut.String())
+		}
+		if !strings.Contains(errOut.String(), "位置参数") {
+			t.Fatalf("run(%v) stderr = %q, want a positional-argument error", args, errOut.String())
+		}
+	}
+}
+
 func stubElevation(t *testing.T) {
 	t.Helper()
 	prevElevated, prevEnsure := hostIsElevated, hostEnsureElevated

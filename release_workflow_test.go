@@ -297,6 +297,7 @@ func TestReleaseWorkflowRequiresServerURL(t *testing.T) {
 			"https://relay.example.com:wrong",     // non-numeric port
 			"https://user:pass@relay.example.com", // userinfo must not be baked in
 			"https://u@relay.example.com",         // userinfo without a password
+			`https://relay.example.com/a\b`,       // backslash at the path position
 			"https://relay.example.com:0",         // port 0 is not reachable
 			"https://relay.example.com:65536",     // port above the 16-bit range
 			"https://relay.example.com:",          // dangling colon, empty port
@@ -319,6 +320,12 @@ func TestReleaseWorkflowRequiresServerURL(t *testing.T) {
 			res := runWorkflowStep(t, script, env)
 			if res.exitCode == 0 {
 				t.Fatalf("tag release with malformed QUICKRELAY_SERVER_URL (%q) exited 0; output:\n%s", raw, res.output)
+			}
+			// The failure log must not echo credential-shaped fragments: the
+			// metadata step prints checkurl's message, and that message must
+			// carry only fixed categories (internal/serverurl, A8).
+			if strings.Contains(res.output, "user:pass") {
+				t.Errorf("malformed URL %q failure output echoes the userinfo value:\n%s", raw, res.output)
 			}
 		}
 	})

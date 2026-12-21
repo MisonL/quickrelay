@@ -3,6 +3,7 @@
 package host
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -138,12 +139,29 @@ func TestInterruptedCommandsClearAuditPending(t *testing.T) {
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
-	for i, raw := range rig.audit.commandResults()[:interrupts] {
+	// The interrupted commands are matched by their command id, not by their
+	// position in the list: every interrupted command runs on its own channel
+	// and the host reports the outcome when that channel closes, so a later
+	// command's result can be written before an earlier one's. The order of
+	// the records says nothing about which command they belong to.
+	resultsByID := make(map[uint64]json.RawMessage)
+	for _, raw := range rig.audit.commandResults() {
+		var f auditFrame
+		if err := json.Unmarshal(raw, &f); err != nil {
+			t.Fatalf("decode command result: %v", err)
+		}
+		resultsByID[f.ID] = raw
+	}
+	for id := uint64(1); id <= interrupts; id++ {
+		raw, ok := resultsByID[id]
+		if !ok {
+			t.Fatalf("interrupted command %d has no result record", id)
+		}
 		if !strings.Contains(string(raw), `"status":"unknown"`) {
-			t.Fatalf("interrupted result %d lacks status unknown: %s", i+1, raw)
+			t.Fatalf("interrupted result %d lacks status unknown: %s", id, raw)
 		}
 		if !strings.Contains(string(raw), `"reason":"命令被中断"`) {
-			t.Fatalf("interrupted result %d lacks the reason: %s", i+1, raw)
+			t.Fatalf("interrupted result %d lacks the reason: %s", id, raw)
 		}
 	}
 }

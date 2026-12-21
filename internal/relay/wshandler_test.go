@@ -17,6 +17,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/coder/websocket"
 
@@ -128,6 +129,17 @@ type fakeAudit struct {
 	failFile     bool
 	startGate    chan struct{}
 	startEntered chan struct{}
+	// sessionGates holds per-session start blockers from blockStartFor, so a
+	// test can hold one session's durable write in flight while another
+	// session's audit path must keep moving.
+	sessionGates map[string]*startBlock
+}
+
+// startBlock is one held start write: entered is signalled when the record
+// reaches the sink, and the record waits for gate to close.
+type startBlock struct {
+	entered chan struct{}
+	gate    chan struct{}
 }
 
 // blockStart makes the next start record signal entry and then wait until
@@ -143,11 +155,34 @@ func (a *fakeAudit) blockStart() (entered <-chan struct{}, release func()) {
 	return enteredCh, func() { once.Do(func() { close(gate) }) }
 }
 
-func (a *fakeAudit) waitStartGate() {
+// blockStartFor is blockStart limited to one session: other sessions' start
+// records keep passing through.
+func (a *fakeAudit) blockStartFor(sessionID string) (entered <-chan struct{}, release func()) {
+	sb := &startBlock{entered: make(chan struct{}, 1), gate: make(chan struct{})}
+	a.mu.Lock()
+	if a.sessionGates == nil {
+		a.sessionGates = make(map[string]*startBlock)
+	}
+	a.sessionGates[sessionID] = sb
+	a.mu.Unlock()
+	var once sync.Once
+	return sb.entered, func() { once.Do(func() { close(sb.gate) }) }
+}
+
+func (a *fakeAudit) waitStartGate(sessionID string) {
 	a.mu.Lock()
 	entered := a.startEntered
 	gate := a.startGate
+	sb := a.sessionGates[sessionID]
 	a.mu.Unlock()
+	if sb != nil {
+		select {
+		case sb.entered <- struct{}{}:
+		default:
+		}
+		<-sb.gate
+		return
+	}
 	if entered != nil {
 		select {
 		case entered <- struct{}{}:
@@ -184,7 +219,7 @@ func (a *fakeAudit) setFailResult(fail bool) {
 }
 
 func (a *fakeAudit) RecordCommandStart(sessionID string, payload json.RawMessage) error {
-	a.waitStartGate()
+	a.waitStartGate(sessionID)
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.failStart {
@@ -216,7 +251,7 @@ func (a *fakeAudit) RecordCommandUnknown(sessionID string, commandID uint64) err
 }
 
 func (a *fakeAudit) RecordFileStart(sessionID string, payload json.RawMessage) error {
-	a.waitStartGate()
+	a.waitStartGate(sessionID)
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.failFile {
@@ -656,6 +691,40 @@ func TestAuditWriteFailureWithholdsAck(t *testing.T) {
 	}
 }
 
+// TestNilAuditSinkRefusesFrames pins the fail-closed contract for a handler
+// built without an audit sink: an audit start frame gets a cmd-error
+// (audit-unavailable) and no ack, so an unaudited command cannot run, instead
+// of the record being acknowledged without being persisted.
+func TestNilAuditSinkRefusesFrames(t *testing.T) {
+	st := NewStore(Config{
+		SessionTTL:    time.Minute,
+		TokenTTL:      time.Minute,
+		ExternalURL:   "https://relay.example.test",
+		RegisterBurst: 100,
+	})
+	defer st.Stop()
+	_, mux := newHandler(st, HandlerConfig{})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	rig := &testRig{store: st, srv: srv}
+	host, reg := rig.registerHost(t, wsHostPubkey)
+	defer host.close()
+	token := rig.approve(t, reg)
+	agent, _ := rig.connectAgent(t, token)
+	defer agent.close()
+	_ = readFrame(t, host)
+
+	writeJSON(t, host.fc, proto.FrameCmd, auditPayload{Phase: "start", ID: 5, Text: "echo hi"})
+	f := readFrame(t, host)
+	if f.Type != proto.FrameCmdError {
+		t.Fatalf("nil audit sink start got %q, want cmd-error (no ack without persistence)", f.Type)
+	}
+	var cmdErr map[string]string
+	if err := json.Unmarshal(f.JSON, &cmdErr); err != nil || cmdErr["reason"] != "audit-unavailable" {
+		t.Fatalf("cmd-error payload = %+v (err %v), want reason audit-unavailable", cmdErr, err)
+	}
+}
+
 func TestAuditResultFailureWithholdsAck(t *testing.T) {
 	rig := newTestRig(t)
 	rig.audit.setFailResult(true)
@@ -712,9 +781,19 @@ func TestAuditResultRequiresStart(t *testing.T) {
 			if f.Type != proto.FrameCmdError {
 				t.Fatalf("result without start got %q, want cmd-error", f.Type)
 			}
-			var refused map[string]string
-			if err := json.Unmarshal(f.JSON, &refused); err != nil || refused["reason"] != "result-without-start" {
+			var refused struct {
+				Reason string `json:"reason"`
+				Kind   string `json:"kind"`
+				ID     uint64 `json:"id"`
+			}
+			if err := json.Unmarshal(f.JSON, &refused); err != nil || refused.Reason != "result-without-start" {
 				t.Fatalf("refusal = %+v (err %v), want reason result-without-start", refused, err)
+			}
+			// The refusal names the record so the host settles this one wait
+			// instead of treating the reply as an audit outage and hard-pausing
+			// the session (during teardown the record is already closed out).
+			if refused.Kind != tc.kind || refused.ID != 9 {
+				t.Fatalf("refusal names (%q, %d), want (%q, 9)", refused.Kind, refused.ID, tc.kind)
 			}
 			if tc.kind == auditKindFile {
 				if starts, results := rig.audit.fileCounts(); starts != 0 || results != 0 {
@@ -1546,6 +1625,99 @@ func readAck(t *testing.T, p wsPair) ackPayload {
 	return ack
 }
 
+// TestSanitizeAuditReason pins the shared bound for host-reported failure
+// reasons: format characters such as a bidi override are dropped, whitespace
+// collapses to single spaces, and an over-long reason is cut on a rune
+// boundary inside maxAuditReasonBytes with the truncation marker. The result
+// is idempotent, so the console applying the same rule again cannot change a
+// reason the relay already cleaned.
+func TestSanitizeAuditReason(t *testing.T) {
+	if got := SanitizeAuditReason("传输‮失败"); got != "传输 失败" {
+		t.Fatalf("bidi override reason = %q, want it folded to a space (host basis)", got)
+	}
+	if got := SanitizeAuditReason("disk\n\tfull\x01 now "); got != "disk full now" {
+		t.Fatalf("folded reason = %q, want %q", got, "disk full now")
+	}
+	long := strings.Repeat("文件不存在", 200)
+	got := SanitizeAuditReason(long)
+	if len(got) > maxAuditReasonBytes {
+		t.Fatalf("truncated reason = %d bytes, want <= %d", len(got), maxAuditReasonBytes)
+	}
+	if !strings.HasSuffix(got, auditReasonTruncatedMark) {
+		t.Fatalf("truncated reason = %q, want the marker %q", got, auditReasonTruncatedMark)
+	}
+	if !utf8.ValidString(got) {
+		t.Fatalf("truncated reason = %q, want valid UTF-8 without a half rune", got)
+	}
+	if again := SanitizeAuditReason(got); again != got {
+		t.Fatalf("sanitize is not idempotent: %q -> %q", got, again)
+	}
+}
+
+// TestSanitizeAuditFrameReasonKeepsOtherFields pins that the entry rewrite
+// only replaces the reason value: fields the relay does not model (target)
+// must still reach the audit sink, because the sink parses the raw frame.
+func TestSanitizeAuditFrameReasonKeepsOtherFields(t *testing.T) {
+	reason := "改名‮失败"
+	raw := json.RawMessage(`{"kind":"file","phase":"result","id":4,"dir":"rename","path":"/a","target":"/b","status":"failed","reason":"` + reason + `"}`)
+	out := sanitizeAuditFrameReason(raw, reason)
+	var decoded map[string]any
+	if err := json.Unmarshal(out, &decoded); err != nil {
+		t.Fatalf("decode rewritten frame: %v", err)
+	}
+	if decoded["target"] != "/b" || decoded["dir"] != "rename" || decoded["path"] != "/a" {
+		t.Fatalf("rewritten frame lost fields: %v", decoded)
+	}
+	if decoded["reason"] != "改名 失败" {
+		t.Fatalf("rewritten reason = %v, want cleaned text", decoded["reason"])
+	}
+	// A clean reason leaves the frame untouched.
+	clean := json.RawMessage(`{"reason":"传输未完成"}`)
+	if got := sanitizeAuditFrameReason(clean, "传输未完成"); !bytes.Equal(got, clean) {
+		t.Fatalf("clean frame rewritten: %s", got)
+	}
+}
+
+// TestAuditReasonSanitizedAtRelayEntry pins the wire path: a (potentially
+// modified) host that reports an oversized reason carrying a bidi override
+// must not get it into the audit sink. The console renders the same value it
+// stores, so the sink boundary is the page boundary.
+func TestAuditReasonSanitizedAtRelayEntry(t *testing.T) {
+	rig := newTestRig(t)
+	host, reg := rig.registerHost(t, wsHostPubkey)
+	defer host.close()
+	token := rig.approve(t, reg)
+	agent, _ := rig.connectAgent(t, token)
+	defer agent.close()
+	_ = readFrame(t, host)
+
+	dirty := strings.Repeat("长", 300) + "‮"
+	writeJSON(t, host.fc, proto.FrameCmd, auditPayload{Phase: "start", ID: 21, Text: "echo hi"})
+	if ack := readAck(t, host); ack.Phase != "start" {
+		t.Fatalf("start ack = %+v", ack)
+	}
+	writeJSON(t, host.fc, proto.FrameCmd, auditPayload{Phase: "result", ID: 21, Status: "unknown", Reason: dirty})
+	if ack := readAck(t, host); ack.Phase != "result" {
+		t.Fatalf("result ack = %+v", ack)
+	}
+
+	rig.audit.mu.Lock()
+	defer rig.audit.mu.Unlock()
+	if len(rig.audit.results) != 1 {
+		t.Fatalf("sink results = %d, want 1", len(rig.audit.results))
+	}
+	got := rig.audit.results[0].Reason
+	if strings.Contains(got, "‮") {
+		t.Fatalf("sink reason carries the bidi override: %q", got)
+	}
+	if len(got) > maxAuditReasonBytes {
+		t.Fatalf("sink reason = %d bytes, want <= %d", len(got), maxAuditReasonBytes)
+	}
+	if !strings.HasSuffix(got, auditReasonTruncatedMark) {
+		t.Fatalf("sink reason = %q, want the truncation marker", got)
+	}
+}
+
 func TestFileAuditKeepsSeparateIDSpace(t *testing.T) {
 	rig := newTestRig(t)
 	host, reg := rig.registerHost(t, wsHostPubkey)
@@ -1775,6 +1947,98 @@ func TestAuditStartPersistedDuringCloseIsMarkedUnknown(t *testing.T) {
 	}
 }
 
+// TestAuditRecordsOfDifferentSessionsDoNotBlockEachOther pins the per-session
+// audit lock: a start record held in the sink by one session (a slow disk
+// fsync, which is what the durable write costs in production) must not stop
+// another session's audit record from being persisted and acked. Sessions share
+// only the pending bookkeeping lock, which no sink call is made under.
+func TestAuditRecordsOfDifferentSessionsDoNotBlockEachOther(t *testing.T) {
+	st := NewStore(Config{
+		SessionTTL:    time.Minute,
+		TokenTTL:      time.Minute,
+		ExternalURL:   "https://relay.example.test",
+		RegisterBurst: 100,
+	})
+	t.Cleanup(st.Stop)
+	audit := &fakeAudit{}
+	h, _ := newHandler(st, HandlerConfig{Audit: audit})
+
+	sessA, err := st.Register(HostInfo{Hostname: "PC-A", OS: "windows", Arch: "amd64", Version: "test", HostPubkey: wsHostPubkey})
+	if err != nil {
+		t.Fatalf("Register A: %v", err)
+	}
+	sessB, err := st.Register(HostInfo{Hostname: "PC-B", OS: "windows", Arch: "amd64", Version: "test", HostPubkey: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOTHERKEY ws-host"})
+	if err != nil {
+		t.Fatalf("Register B: %v", err)
+	}
+
+	// Session A's start record reaches the sink and stays there, as a write
+	// waiting on a slow fsync would.
+	entered, release := audit.blockStartFor(sessA.ID)
+	type outcome struct {
+		closed bool
+		err    error
+	}
+	doneA := make(chan outcome, 1)
+	go func() {
+		closed, err := h.beginAuditRecord(sessA.ID, auditKindCommand, 1, mustAuditRaw(t, auditPayload{Kind: auditKindCommand, Phase: "start", ID: 1, Text: "echo a"}))
+		doneA <- outcome{closed, err}
+	}()
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("session A never reached the audit sink")
+	}
+
+	doneB := make(chan outcome, 1)
+	go func() {
+		closed, err := h.beginAuditRecord(sessB.ID, auditKindCommand, 1, mustAuditRaw(t, auditPayload{Kind: auditKindCommand, Phase: "start", ID: 1, Text: "echo b"}))
+		doneB <- outcome{closed, err}
+	}()
+	select {
+	case res := <-doneB:
+		if res.err != nil {
+			t.Fatalf("session B audit record: %v", res.err)
+		}
+		if res.closed {
+			t.Fatal("session B reported closed while its session is live")
+		}
+	case <-time.After(2 * time.Second):
+		release()
+		t.Fatal("session B waited for session A's blocked audit write")
+	}
+
+	release()
+	select {
+	case res := <-doneA:
+		if res.err != nil {
+			t.Fatalf("session A audit record after release: %v", res.err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("session A's record never completed after the sink was released")
+	}
+	if starts, _ := audit.counts(); starts != 2 {
+		t.Fatalf("audit sink holds %d starts, want 2", starts)
+	}
+	// The gates are refcounted: once the records settle the map holds no entry
+	// for either session, so long-running relays do not accumulate locks.
+	h.mu.Lock()
+	gates := len(h.auditGates)
+	h.mu.Unlock()
+	if gates != 0 {
+		t.Fatalf("audit gate map holds %d entries after both records finished, want 0", gates)
+	}
+}
+
+func mustAuditRaw(t *testing.T, p auditPayload) json.RawMessage {
+	t.Helper()
+	raw, err := json.Marshal(p)
+	if err != nil {
+		t.Fatalf("marshal audit payload: %v", err)
+	}
+	return raw
+}
+
 // TestAuditStartAfterSessionCloseIsUnknownWithoutAck pins the ordering that
 // the close race fix guarantees and the sweep alone cannot: a start record
 // that becomes durable after the session already closed is marked unknown in
@@ -1882,6 +2146,51 @@ func TestAuditAckFailureIsVisibleInLog(t *testing.T) {
 	}
 	if starts, _ := audit.fileCounts(); starts != 1 {
 		t.Fatalf("start records = %d, want 1", starts)
+	}
+}
+
+// TestFileResultClearsPendingRecord pins the relay's in-flight bookkeeping
+// for a settled file transfer: the session's pending set must be empty again
+// once the result is persisted. The chain test (relay_test) can only see the
+// audit line, so a relay that kept the pending entry would still pass it while
+// its 64-record per-session budget leaked one record per transfer. An
+// interrupted transfer reports its result as status "unknown" (the host sends
+// it when the handle is cleaned up), and that result must release the record
+// exactly like a completed one.
+func TestFileResultClearsPendingRecord(t *testing.T) {
+	rig := newTestRig(t)
+	host, reg := rig.registerHost(t, wsHostPubkey)
+	defer host.close()
+	token := rig.approve(t, reg)
+	agent, _ := rig.connectAgent(t, token)
+	defer agent.close()
+	_ = readFrame(t, host)
+
+	sessionID := reg.SessionID
+	pending := func() int {
+		rig.handler.mu.Lock()
+		defer rig.handler.mu.Unlock()
+		return len(rig.handler.pending[sessionID])
+	}
+
+	start := auditPayload{Kind: auditKindFile, Phase: "start", ID: 21, Dir: "push", Path: "/srv/interrupted.bin"}
+	writeJSON(t, host.fc, proto.FrameCmd, start)
+	if ack := readAck(t, host); ack.Kind != auditKindFile || ack.ID != 21 || ack.Phase != "start" {
+		t.Fatalf("start ack = %+v", ack)
+	}
+	if got := pending(); got != 1 {
+		t.Fatalf("pending records after the start = %d, want 1", got)
+	}
+
+	// The interrupted transfer reports an unknown result; the relay must drop
+	// the in-flight record with it.
+	result := auditPayload{Kind: auditKindFile, Phase: "result", ID: 21, Dir: "push", Path: "/srv/interrupted.bin", Status: "unknown", Reason: "传输被中断"}
+	writeJSON(t, host.fc, proto.FrameCmd, result)
+	if ack := readAck(t, host); ack.Kind != auditKindFile || ack.ID != 21 || ack.Phase != "result" {
+		t.Fatalf("result ack = %+v", ack)
+	}
+	if got := pending(); got != 0 {
+		t.Fatalf("pending records after the result = %d, want 0", got)
 	}
 }
 

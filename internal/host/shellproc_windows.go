@@ -35,27 +35,38 @@ func startPersistentShell() (*persistentShell, error) {
 	if err != nil {
 		return nil, fmt.Errorf("host: shell stderr: %w", err)
 	}
+	// Take the console output code page lease before the child exists: the
+	// UTF-8 preamble below switches the code page for every process sharing
+	// this console, and the child cannot put it back when it is killed or
+	// runs `exit N`; the host restores it once the child is gone.
+	releaseCP := consoleCodePages.acquire()
 	if err := cmd.Start(); err != nil {
+		releaseCP()
 		return nil, fmt.Errorf("host: start powershell: %w", err)
 	}
 	if _, err := io.WriteString(stdin, psUTF8ConsolePreamble); err != nil {
 		killProcessTree(cmd)
+		reapCommand(cmd, shellReapTimeout)
+		releaseCP()
 		return nil, fmt.Errorf("host: powershell utf8 preamble: %w", err)
 	}
 	return &persistentShell{
-		cmd:    cmd,
-		stdin:  stdin,
-		stdout: bufio.NewReader(stdout),
-		stderr: bufio.NewReader(stderr),
+		cmd:              cmd,
+		stdin:            stdin,
+		stdout:           bufio.NewReader(stdout),
+		stderr:           bufio.NewReader(stderr),
+		releaseConsoleCP: releaseCP,
 	}, nil
 }
 
 // freshExecCmd builds a one-shot PowerShell command for the exec request. The
 // process exit code follows the same rules as the persistent shell sentinel: a
 // native command's $LASTEXITCODE, otherwise an error recorded during the
-// command or a failed final statement maps to 1. The script goes to stdin
-// rather than the command line: proto.MaxCommandBytes allows a 60 KiB command,
-// which would not fit the 32767-character CreateProcess limit.
+// command or a failed final statement maps to 1. The user command goes to
+// stdin rather than the command line: proto.MaxCommandBytes allows a 60 KiB
+// command, which would not fit the 32767-character CreateProcess limit. Only
+// the small framing script rides the command line, as -EncodedCommand (see
+// psFreshCommand).
 func freshExecCmd(command string) *exec.Cmd {
 	return psFreshCommand("powershell.exe", command)
 }

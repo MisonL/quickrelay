@@ -31,12 +31,19 @@ func TestParseRejectsWhatHostCannotDial(t *testing.T) {
 		"https://relay.example.com:65536",     // port above the 16-bit range
 		"https://relay.example.com:",          // dangling colon, empty port
 		`https://relay.example.com\bad`,       // backslash breaks the authority
+		`https://relay.example.com/a\b`,       // backslash at the path position
 		"https://relay.example.com/%zz",       // bad percent escape in the path
 		"https://relay.example.com/\x01x",     // control character in the path
 		"\x01https://relay.example.com",       // control character before the scheme
 		"https://relay.example.com/p?x=%zz",   // bad percent escape in the query
 		"https://relay.example.com/p?x=%2",    // truncated percent escape
 		"https://relay.example.com/ x",        // non-ASCII space in the path
+		"https://例え.jp",                       // non-ASCII host: u.String() percent-encodes it and DNS cannot resolve it
+		"https://%E4%BE%8B.jp",                // percent-encoded IDN decodes to the same non-ASCII host
+		"https://relay.example.com/\u200Bp",   // zero-width space (Cf) is not IsSpace/IsControl
+		"\uFEFFhttps://relay.example.com",     // BOM (Cf) prefix
+		"https://relay.example.com/\u202Ef",   // bidi override (Cf) in the path
+		"https://relay.example.com/" + strings.Repeat("a", maxServerURLLength),
 	}
 	for _, raw := range bad {
 		if u, err := Parse(raw); err == nil {
@@ -60,6 +67,8 @@ func TestParseAcceptsUsableServerURLs(t *testing.T) {
 		"https://relay.example.test/base?x=a;b",
 		"https://relay.example.test/base?a=1;b=2&c=3",
 		"https://relay.example.com/p?sig=a%2Bb&x=1", // encoded value stays valid
+		"https://xn--r8jz45g.jp",                    // punycode (ASCII) internationalized host
+		"https://relay.example.com/" + strings.Repeat("a", maxServerURLLength-len("https://relay.example.com/")), // exactly at the length cap
 	}
 	for _, raw := range good {
 		if _, err := Parse(raw); err != nil {
@@ -87,5 +96,59 @@ func TestParseSchemeAllowList(t *testing.T) {
 	}
 	if err != nil && strings.Contains(err.Error(), "user:pass") {
 		t.Fatalf("error message %q echoes credentials", err)
+	}
+}
+
+// TestReleaseSchemesReturnsFreshCopy pins that the release policy cannot be
+// mutated in place: changing the slice a caller received must not change what
+// the next call returns or what Parse accepts by default.
+func TestReleaseSchemesReturnsFreshCopy(t *testing.T) {
+	got := ReleaseSchemes()
+	if len(got) != 2 || got[0] != "http" || got[1] != "https" {
+		t.Fatalf("ReleaseSchemes() = %v, want [http https]", got)
+	}
+	got[0] = "ws"
+	got[1] = "wss"
+	again := ReleaseSchemes()
+	if len(again) != 2 || again[0] != "http" || again[1] != "https" {
+		t.Fatalf("ReleaseSchemes() after mutating a returned copy = %v, want [http https]", again)
+	}
+	if _, err := Parse("ws://relay.example.com/ws"); err == nil {
+		t.Fatal("Parse with default schemes accepted ws after a returned copy was mutated")
+	}
+}
+
+// TestParseErrorsDoNotEchoValueFragments pins that rejected URLs never copy
+// the raw value or a token-shaped fragment of it into the error text that
+// reaches CI logs: net/url's own port error echoes the ":token" tail, the
+// scheme check used to echo the scheme prefix, and the dangling-colon check
+// echoed the host.
+func TestParseErrorsDoNotEchoValueFragments(t *testing.T) {
+	const marker = "ghpSECRETISHVALUE"
+	for _, raw := range []string{
+		"https://relay.example.test:" + marker, // net/url: invalid port ":<token>" after host
+		marker + "://relay.example.test",       // scheme prefix must not be echoed
+		"https://" + marker + ":",              // dangling colon host must not be echoed
+		"https://relay.example.test/%zz" + marker,
+	} {
+		_, err := Parse(raw)
+		if err == nil {
+			t.Fatalf("Parse(%q) = nil, want an error", raw)
+		}
+		if strings.Contains(strings.ToLower(err.Error()), strings.ToLower(marker)) {
+			t.Errorf("Parse(%q) error echoes the value fragment: %v", raw, err)
+		}
+	}
+	// The sanitized messages still say what was wrong.
+	for raw, want := range map[string]string{
+		"https://relay.example.test:" + marker:    "invalid port",
+		marker + "://relay.example.test":          "unsupported server URL scheme",
+		"https://" + marker + ":":                 "ends in a colon",
+		"https://relay.example.test/%zz" + marker: "URL escape",
+	} {
+		_, err := Parse(raw)
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("Parse(%q) error = %v, want it to mention %q", raw, err, want)
+		}
 	}
 }

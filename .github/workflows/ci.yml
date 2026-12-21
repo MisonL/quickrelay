@@ -42,7 +42,12 @@ jobs:
         run: go build ./...
 
       - name: go test
-        run: go test ./... -race -count=1
+        # -v so every case is visible in the log: a POSIX case that skips -
+        # the symlink cases skip when the runner has no symlink privilege, and
+        # the POSIX-only shell assertions skip on this platform - would
+        # otherwise hide behind a package-level "ok", the same way a case
+        # that ran looks identical to one that did not.
+        run: go test ./... -race -count=1 -v
 
       - name: Build artifacts with build.sh
         # Real cross-compile + goversioninfo resource generation, so a broken
@@ -78,4 +83,9 @@ jobs:
         run: go build ./...
 
       - name: go test
-        run: go test ./... -race -count=1
+        # -v so every case is visible in the log: the Windows-only cases
+        # (the PowerShell 5.1 semantics) would otherwise hide behind a
+        # package-level "ok", and a case that skips - the console code page
+        # preparation skips when the runner has no console - would look the
+        # same as one that ran.
+        run: go test ./... -race -count=1 -v

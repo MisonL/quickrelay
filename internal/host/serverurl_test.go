@@ -21,6 +21,8 @@ func TestWSEndpointUsesSharedServerURLValidation(t *testing.T) {
 		{"https://relay.example.test\x01", "control character"},
 		{`https://relay.example.test\bad`, "backslash"},
 		{"https://relay.example.test/%zz", "URL escape"},
+		{"https://例え.jp", "ASCII"},
+		{"https://relay.example.test/\u200Bp", "format character"},
 	} {
 		end, err := wsEndpoint(tc.server, "/ws/host")
 		if err == nil {
@@ -49,6 +51,7 @@ func TestWSEndpointAcceptsUsableServerURLs(t *testing.T) {
 		// The query keeps its unencoded semicolon, exactly as net/url parsed it.
 		{"https://relay.example.test/base?x=a;b", "wss://relay.example.test/base/ws/host?x=a;b"},
 		{"http://127.0.0.1:8080/base?a=1;b=2&c=3", "ws://127.0.0.1:8080/base/ws/host?a=1;b=2&c=3"},
+		{"https://xn--r8jz45g.jp", "wss://xn--r8jz45g.jp/ws/host"},
 	} {
 		end, err := wsEndpoint(tc.server, "/ws/host")
 		if err != nil {

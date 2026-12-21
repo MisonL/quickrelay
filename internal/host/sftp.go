@@ -37,13 +37,27 @@ var errFileAuditUnavailable = errors.New("审计通道不可用，文件传输�
 // two-phase audited through the session audit gate. FileList requests and
 // non-destructive commands (mkdir, chmod/chown/times) stay unaudited, a
 // documented boundary: the audit cannot prove that no directory was listed.
+//
+// The subsystem runs on two contexts:
+//
+//   - The subsystem context ends with the channel. It is what the request
+//     handlers wait on: a peer that drops the channel must not leave a
+//     handler blocked on the audit handshake, and a write whose channel died
+//     must not open (and truncate) its target. It is cancelled as soon as the
+//     channel stops being readable and when the request server returns.
+//   - The session context outlives the channel. It settles the audit record
+//     of a transfer that was cut off (the "unknown" result): the relay still
+//     has to hear about it while the session lives. Once the session is gone
+//     the relay's close sweep owns that record.
 func SFTPSubsystem(ctx context.Context, ch ssh.Channel, audit FileAuditor) error {
+	subCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	fs := localFileSystem{}
-	base := &transferHandler{ctx: ctx, audit: audit, fs: fs}
-	server := sftp.NewRequestServer(ch, sftp.Handlers{
+	base := &transferHandler{ctx: subCtx, sessionCtx: ctx, audit: audit, fs: fs}
+	server := sftp.NewRequestServer(&cancelOnReadEnd{Channel: ch, cancel: cancel}, sftp.Handlers{
 		FileGet:  &fileGetHandler{base},
 		FilePut:  &filePutHandler{base},
-		FileCmd:  &auditedFileCmder{ctx: ctx, audit: audit, fs: fs},
+		FileCmd:  &auditedFileCmder{ctx: subCtx, sessionCtx: ctx, audit: audit, fs: fs},
 		FileList: fs,
 	})
 	defer server.Close()
@@ -51,6 +65,28 @@ func SFTPSubsystem(ctx context.Context, ch ssh.Channel, audit FileAuditor) error
 		return err
 	}
 	return nil
+}
+
+// cancelOnReadEnd cancels the subsystem context when the channel stops being
+// readable. The request server only returns after its in-flight handlers have
+// finished, so waiting for Serve to come back would leave a handler blocked
+// on the audit handshake running long after the peer dropped the channel: the
+// peer never gets the answer, and the handler may still open (and truncate)
+// the target file. The SSH channel reports EOF only after its buffer is
+// drained, so the first read error is the earliest sign that nobody is going
+// to read the answer.
+type cancelOnReadEnd struct {
+	ssh.Channel
+	cancel context.CancelFunc
+	once   sync.Once
+}
+
+func (c *cancelOnReadEnd) Read(p []byte) (int, error) {
+	n, err := c.Channel.Read(p)
+	if err != nil {
+		c.once.Do(c.cancel)
+	}
+	return n, err
 }
 
 // errFileCmdAuditUnavailable refuses a destructive FileCmd when its start
@@ -64,9 +100,23 @@ var errFileCmdAuditResult = errors.New("操作已执行，但审计确认失败"
 // auditedFileCmder audits destructive FileCmd requests before they run. The
 // operation is only executed after the start record is durable.
 type auditedFileCmder struct {
-	ctx   context.Context
-	audit FileAuditor
-	fs    localFileSystem
+	// ctx is the subsystem context: the operation must not run for a channel
+	// that is already gone.
+	ctx context.Context
+	// sessionCtx outlives the channel and settles the result record of an
+	// operation that already ran.
+	sessionCtx context.Context
+	audit      FileAuditor
+	fs         localFileSystem
+}
+
+// settleCtx returns the context that settles the audit record of a command.
+// The relay has to hear about the outcome while the session lives.
+func (h *auditedFileCmder) settleCtx() context.Context {
+	if h.sessionCtx != nil {
+		return h.sessionCtx
+	}
+	return h.ctx
 }
 
 func (h *auditedFileCmder) Filecmd(r *sftp.Request) error {
@@ -97,7 +147,7 @@ func (h *auditedFileCmder) Filecmd(r *sftp.Request) error {
 		status = "failed"
 		reason = auditReason(execErr, fileCmdPathPairs(path, target)...)
 	}
-	if !h.audit.FinishFileCmd(h.ctx, id, op, path, target, status, reason) {
+	if !h.audit.FinishFileCmd(h.settleCtx(), id, op, path, target, status, reason) {
 		// The operation already ran; the result is just not confirmed. Say so
 		// without echoing the underlying error or any local path.
 		return fmt.Errorf("%w（%s）", errFileCmdAuditResult, op)
@@ -155,9 +205,25 @@ func fileCmdPathPairs(path, target string) []auditPathPair {
 
 // transferHandler is the shared audit plumbing for FileGet/FilePut.
 type transferHandler struct {
-	ctx   context.Context
-	audit FileAuditor
-	fs    localFileSystem
+	// ctx is the subsystem context: it ends with the SFTP channel, so a
+	// handler waiting on the audit handshake stops waiting as soon as the
+	// channel is gone.
+	ctx context.Context
+	// sessionCtx outlives the channel and settles the audit record of a
+	// transfer that was cut off. It is the session context.
+	sessionCtx context.Context
+	audit      FileAuditor
+	fs         localFileSystem
+}
+
+// settleCtx returns the context that settles the audit record of a transfer.
+// The relay has to hear about the outcome while the session lives, so the
+// session context is used even when the channel is already gone.
+func (h *transferHandler) settleCtx() context.Context {
+	if h.sessionCtx != nil {
+		return h.sessionCtx
+	}
+	return h.ctx
 }
 
 type fileGetHandler struct{ *transferHandler }
@@ -199,15 +265,86 @@ func (h *filePutHandler) OpenFile(r *sftp.Request) (sftp.WriterAtReaderAt, error
 	})
 }
 
+// The fixed reasons of an unknown transfer record.
+const (
+	// reasonInterrupted marks a transfer that was cut off: the connection
+	// dropped with its handle still open, so it has no outcome to report.
+	reasonInterrupted = "传输被中断"
+	// reasonUnverified marks a transfer whose result cannot be verified any
+	// more: the SFTP channel ended while the transfer was closing, which
+	// hands the path's write slot back to the gate, so the file on disk may
+	// already belong to a later writer. The bytes were written, but nothing
+	// that is on disk now can be attributed to this transfer, so the record
+	// stays unknown instead of carrying a checksum of somebody else's file.
+	reasonUnverified = "会话或通道已结束，结果无法核实"
+)
+
+// errPathGateBusy is defined with the gate itself (pathgate.go).
+
+// errPathGateCanceled refuses a write handle whose session or SFTP channel
+// ended before the file was opened. Opening a push handle truncates the
+// target, so a cancelled transfer must not get that far.
+var errPathGateCanceled = errors.New("会话或通道已结束，本次写入已取消")
+
 // begin audits the start record before the transfer is opened, so no data
 // moves until the record is durable. A failed open is still recorded as a
 // failed transfer.
+//
+// Write-intent handles (push and read-write) first take the per-path gate
+// (writePaths): two concurrent writers of one path would otherwise both open
+// with truncate and interleave their bytes without any OS error, on Windows as
+// much as on POSIX. The gate is released when the handle closes. A contended
+// path refuses this handle at once with errPathGateBusy, before any audit slot
+// or start record: the request handler must never block waiting for another
+// handle to close (see writePaths).
+//
+// The audit handshake can take seconds, and the session or the channel may end
+// while it runs. The subsystem context (which ends with the channel) is
+// checked again before the file is opened: opening a push handle truncates
+// the target, and a transfer nobody is going to read must not truncate it.
 func (h *transferHandler) begin(dir string, verifySize bool, r *sftp.Request, open func() (io.WriterAt, io.ReaderAt, error)) (*fileTransfer, error) {
 	if h.audit == nil {
 		return nil, errFileAuditUnavailable
 	}
+	local := localPath(r.Filepath)
+	release := func() {}
+	if dir == "push" || dir == "rw" {
+		acquired, err := writePaths.tryAcquire(h.ctx, writeLockKey(local))
+		if err != nil {
+			return nil, fmt.Errorf("%w（%s）", err, r.Filepath)
+		}
+		release = acquired
+	}
+	// Wait for admission and the durable audit handshake before touching the
+	// file. The gate's admission and start send watch ctx, but neither is a
+	// hard guarantee that a transfer ending here leaves no record: the relay
+	// may already have persisted the start, so check the context immediately
+	// after the handshake and settle the record before leaving.
+	//
+	// The handshake can also succeed at the very moment the session or the
+	// channel ends: the relay's acknowledgement and the context's
+	// cancellation race in the gate, and the acknowledgement wins. Then
+	// BeginFile returned an id - the start record is durable on the relay and
+	// the host holds one of the session's transfer slots for it. Both have to
+	// be settled here, or the slot stays taken (the session runs out of its
+	// 64 handles) and the relay keeps a pending record for a transfer that
+	// never ran.
 	id, err := h.audit.BeginFile(h.ctx, dir, r.Filepath)
+	if ctxErr := h.ctx.Err(); ctxErr != nil {
+		// The path's write slot goes back before the record is settled:
+		// settling waits for the relay's acknowledgement, and holding the
+		// slot across that wait refuses every later writer of the path for
+		// as long as the relay is slow. This transfer never opened the
+		// file - the open happens below - so no byte of it can reach the
+		// path, and the slot has no duty towards this transfer left.
+		release()
+		if err == nil {
+			h.audit.AbandonFile(h.settleCtx(), id, dir, r.Filepath, "会话或通道已结束")
+		}
+		return nil, fmt.Errorf("%w: %v", errPathGateCanceled, ctxErr)
+	}
 	if err != nil {
+		release()
 		if errors.Is(err, errAuditBackpressure) {
 			// Wrap the concrete error so its message keeps the wait bound.
 			return nil, fmt.Errorf("%w，本次传输被拒", err)
@@ -221,13 +358,22 @@ func (h *transferHandler) begin(dir string, verifySize bool, r *sftp.Request, op
 	}
 	wr, rd, openErr := open()
 	if openErr != nil {
-		reason := auditReason(openErr, auditPathPair{native: localPath(r.Filepath), sftp: r.Filepath})
-		if !h.audit.FinishFile(h.ctx, id, dir, r.Filepath, 0, "", "", "failed", reason) {
+		release()
+		reason := auditReason(openErr, auditPathPair{native: local, sftp: r.Filepath})
+		if !h.audit.FinishFile(h.settleCtx(), id, dir, r.Filepath, 0, "", "", "failed", reason) {
 			return nil, fmt.Errorf("%w（%v）", errFileAuditResult, openErr)
 		}
 		return nil, openErr
 	}
-	return newFileTransfer(h.ctx, h.audit, dir, verifySize, r.Filepath, localPath(r.Filepath), id, wr, rd), nil
+	tr := newFileTransfer(h.settleCtx(), h.audit, dir, verifySize, r.Filepath, local, id, wr, rd)
+	tr.releasePath = release
+	if dir == "push" || dir == "rw" {
+		// This transfer holds the path's write slot, and the gate hands
+		// the slot back when the channel ends. The self-check reads the
+		// file from disk, so it has to know when that can happen.
+		tr.channelCtx = h.ctx
+	}
+	return tr, nil
 }
 
 // fileTransfer counts transferred bytes and finalises the audit record when
@@ -242,6 +388,16 @@ type fileTransfer struct {
 	remote string
 	local  string
 	id     uint64
+	// channelCtx is the SFTP channel's context: it ends with the channel.
+	// The path's write slot goes back when it ends - the gate hands the
+	// slot back through a context callback - so a transfer that is still
+	// verifying its result cannot vouch for the file it is reading: another
+	// writer may have replaced the content in the meantime. It is nil for a
+	// transfer that holds no slot (a pull), and then the check is skipped.
+	channelCtx context.Context
+	// hashFile computes the checksum of the transferred file. It is a field
+	// so a test can hold the checksum while the channel ends.
+	hashFile func(path string) (string, string)
 	// verifySize enables the short-transfer check; read-write handles mix
 	// reads and writes, so their byte total is not a completeness signal.
 	verifySize bool
@@ -259,6 +415,9 @@ type fileTransfer struct {
 
 	closeOnce sync.Once
 	closeErr  error
+	// releasePath hands back the writePaths slot taken for write-intent
+	// handles. It is a no-op for read-only transfers.
+	releasePath func()
 }
 
 // transferIOError boxes an I/O error so it can be kept in an atomic.Pointer.
@@ -266,7 +425,7 @@ type fileTransfer struct {
 type transferIOError struct{ err error }
 
 func newFileTransfer(ctx context.Context, audit FileAuditor, dir string, verifySize bool, remote, local string, id uint64, wr io.WriterAt, rd io.ReaderAt) *fileTransfer {
-	return &fileTransfer{ctx: ctx, audit: audit, dir: dir, verifySize: verifySize, remote: remote, local: local, id: id, wr: wr, rd: rd}
+	return &fileTransfer{ctx: ctx, audit: audit, dir: dir, verifySize: verifySize, remote: remote, local: local, id: id, wr: wr, rd: rd, releasePath: func() {}, hashFile: hashFileContent}
 }
 
 func (t *fileTransfer) ReadAt(p []byte, off int64) (int, error) {
@@ -318,7 +477,12 @@ func (t *fileTransfer) observeEnd(end int64) {
 }
 
 // TransferError is called by the request server when the connection ends
-// with the handle still open.
+// with the handle still open. pkg/sftp calls it (and Close) only after its
+// request workers have exited, so a transfer whose local I/O is blocked in a
+// kernel syscall (a FIFO with no writer, a hung NFS/SMB mount) delays this
+// call and its unknown result until the syscall returns; the relay's pending
+// slot stays occupied until then, and the relay's close sweep is the fallback
+// once the session itself ends.
 func (t *fileTransfer) TransferError(err error) {
 	if err != nil {
 		t.interrupted.Store(true)
@@ -336,13 +500,18 @@ func (t *fileTransfer) Close() error {
 
 func (t *fileTransfer) finish() error {
 	closeErr := closeTransferFiles(t.wr, t.rd)
-	if t.interrupted.Load() {
-		// A dropped transfer must still settle its audit record: while the
-		// session lives the host reports it as unknown with the interruption
-		// reason, so the relay clears the pending record instead of holding one
-		// slot per interrupt. When the session itself is ending, the relay's
-		// close sweep owns the unknown record and only the local slot is freed.
-		t.audit.AbandonFile(t.ctx, t.id, t.dir, t.remote, "传输被中断")
+	if reason := t.unverifiedReason(); reason != "" {
+		// A transfer that cannot be vouched for must still settle its audit
+		// record: while the session lives the host reports it as unknown with
+		// the reason, so the relay clears the pending record instead of holding
+		// one slot per unknown transfer. When the session itself is ending, the
+		// relay's close sweep owns the unknown record and only the local slot
+		// is freed.
+		//
+		// This is the check before the self-check: a transfer whose channel
+		// or session is already gone never reads the file, so it cannot
+		// report a checksum of a file that a later writer may have replaced.
+		t.abandon(reason)
 		return nil
 	}
 
@@ -351,7 +520,6 @@ func (t *fileTransfer) finish() error {
 	sha, skipped := "", ""
 	reason := ""
 	auditPath := auditPathPair{native: t.local, sftp: t.remote}
-	info, statErr := os.Stat(t.local)
 	ioErr := t.firstIOErr.Load()
 	switch {
 	case closeErr != nil:
@@ -364,24 +532,124 @@ func (t *fileTransfer) finish() error {
 		// link); the error itself is the reason.
 		status, skipped = "failed", "传输未完成"
 		reason = auditReason(ioErr.err, auditPath)
-	case statErr != nil:
-		// The file itself cannot be read, so it cannot be hashed either.
-		status, skipped = "failed", "无法读取文件"
-		reason = auditReason(statErr, auditPath)
-	case t.verifySize && info.Size() != t.maxEnd.Load():
-		// A short read/write (for example a local I/O error on the agent
-		// side that still closed the handle) must not look like success.
-		// No error text survives here, so the fixed wording is the reason.
-		status, skipped, reason = "failed", "传输未完成", "传输未完成"
-	case info.Size() > MaxHashedFileSize:
-		skipped = "超过 256 MiB"
 	default:
-		sha, skipped = hashFileContent(t.local)
+		// The file's state on disk is this transfer's only while the path's
+		// write slot is still held: the slot goes back to the gate when the
+		// channel or the session ends, and a later writer may then replace
+		// the file. The size and the checksum are read from that file, so
+		// they can only be reported while the slot is held. finish() checks
+		// that before the self-check - a transfer whose channel is already
+		// gone never reaches the hash - and once more after it.
+		info, statErr := os.Stat(t.local)
+		switch {
+		case statErr != nil:
+			// The file itself cannot be read, so it cannot be hashed either.
+			status, skipped = "failed", "无法读取文件"
+			reason = auditReason(statErr, auditPath)
+		case t.verifySize && info.Size() != t.maxEnd.Load():
+			// A short read/write (for example a local I/O error on the agent
+			// side that still closed the handle) must not look like success.
+			// No error text survives here, so the fixed wording is the reason.
+			status, skipped, reason = "failed", "传输未完成", "传输未完成"
+		case info.Size() > MaxHashedFileSize:
+			skipped = "超过 256 MiB"
+		default:
+			sha, skipped = t.hashFile(t.local)
+		}
+		if t.slotLost() {
+			// The channel or the session ended while the self-check ran: the
+			// path's write slot went back with it, and a later writer may have
+			// replaced the file under the checksum. The checksum may describe
+			// that writer's bytes rather than the ones this transfer wrote, so
+			// the result stays unknown - it is not a completed transfer with a
+			// checksum.
+			t.abandon(reasonUnverified)
+			return nil
+		}
 	}
+	// The transfer's own verification is done, so the path's write slot goes
+	// back here: after the checksum, not before it. A writer that truncated
+	// the file while the checksum was still being computed would leave the
+	// audit record describing neither the transferred bytes nor the file on
+	// disk - the size check would even report the transfer as short.
+	//
+	// The slot does not wait for the relay's acknowledgement of the result:
+	// that is relay bookkeeping, not the file, and holding the slot until it
+	// arrives turns an immediate retry on the same path into a bogus "the
+	// path is being written".
+	t.releasePathSlot()
 	if !t.audit.FinishFile(t.ctx, t.id, t.dir, t.remote, bytes, sha, skipped, status, reason) {
 		return errFileAuditResult
 	}
 	return nil
+}
+
+// unverifiedReason returns the reason to report this transfer as unknown, or
+// "" when its result can still be vouched for.
+//
+// A transfer that was cut off (the connection dropped with its handle still
+// open) has no outcome of its own to report. A transfer whose channel or
+// session ended while it was closing has an outcome, but the path's write
+// slot went back to the gate with the channel, so a later writer may have
+// replaced the file: the size and the checksum read from that file may
+// describe the later writer's bytes rather than this transfer's. Such a
+// transfer is reported as unknown too, with a reason that says the result
+// cannot be verified.
+func (t *fileTransfer) unverifiedReason() string {
+	if t.interrupted.Load() {
+		return reasonInterrupted
+	}
+	if t.slotLost() {
+		return reasonUnverified
+	}
+	return ""
+}
+
+// slotLost reports whether the path's write slot went back to the gate while
+// this transfer was still running, which is what the gate does when the
+// SFTP channel or the session ends.
+//
+// It is false for a transfer that holds no path write slot (a pull): nothing
+// hands a slot back there, so the channel's end changes nothing about what
+// the transfer read.
+//
+// The test is the context's Done channel, not its Err: the gate hands the
+// write slot back through a context callback, and that callback runs when
+// the context is done. A context that reports an error without being done
+// has not released the slot, so the file is still this transfer's.
+func (t *fileTransfer) slotLost() bool {
+	if t.channelCtx == nil {
+		return false
+	}
+	return ctxDone(t.channelCtx) || ctxDone(t.ctx)
+}
+
+// ctxDone reports whether ctx is finished.
+func ctxDone(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	select {
+	case <-ctx.Done():
+		return true
+	default:
+		return false
+	}
+}
+
+// abandon settles the transfer as unknown. The path's write slot goes back
+// before the record is settled: settling waits for the relay's
+// acknowledgement, and holding the slot across that wait refuses every later
+// writer of the path for as long as the relay is slow.
+func (t *fileTransfer) abandon(reason string) {
+	t.releasePathSlot()
+	t.audit.AbandonFile(t.ctx, t.id, t.dir, t.remote, reason)
+}
+
+func (t *fileTransfer) releasePathSlot() {
+	if t.releasePath != nil {
+		t.releasePath()
+	}
 }
 
 // closeTransferFiles closes the reader and writer, once each when a
@@ -426,9 +694,9 @@ func hashFileContent(path string) (string, string) {
 }
 
 // localFileSystem implements the request-server handlers on the real
-// filesystem. pkg/sftp v1.13.6 does not export one, so it lives here; the
-// semantics follow the library's built-in server (including the Setstat
-// attribute order).
+// filesystem. pkg/sftp v1.13.13 (the version go.mod pins) does not export
+// one, so it lives here; the semantics follow the library's built-in server
+// (including the Setstat attribute order).
 type localFileSystem struct{}
 
 func (localFileSystem) Fileread(r *sftp.Request) (io.ReaderAt, error) {

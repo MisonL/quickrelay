@@ -68,7 +68,9 @@ func startPersistentShell() (*persistentShell, error) {
 	if err != nil {
 		return nil, fmt.Errorf("host: shell stderr: %w", err)
 	}
+	releaseCP := consoleCodePages.acquire()
 	if err := cmd.Start(); err != nil {
+		releaseCP()
 		return nil, fmt.Errorf("host: start shell: %w", err)
 	}
 	// Duplicate the shell's stdout onto fd 9 before any command runs: the
@@ -78,13 +80,16 @@ func startPersistentShell() (*persistentShell, error) {
 	// stdout reader (hanging the command and every command after it).
 	if _, err := io.WriteString(stdin, "exec 9>&1\n"); err != nil {
 		killProcessTree(cmd)
+		reapCommand(cmd, shellReapTimeout)
+		releaseCP()
 		return nil, fmt.Errorf("host: shell sentinel fd preamble: %w", err)
 	}
 	return &persistentShell{
-		cmd:    cmd,
-		stdin:  stdin,
-		stdout: bufio.NewReader(stdout),
-		stderr: bufio.NewReader(stderr),
+		cmd:              cmd,
+		stdin:            stdin,
+		stdout:           bufio.NewReader(stdout),
+		stderr:           bufio.NewReader(stderr),
+		releaseConsoleCP: releaseCP,
 	}, nil
 }
 
