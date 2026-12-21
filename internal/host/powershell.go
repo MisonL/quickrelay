@@ -161,6 +161,12 @@ func psFreshCommand(exe, command string) *exec.Cmd {
 // skipped the same way; without the dictionary the verdict falls back to the
 // $Error count (rule two), which still sees every non-native error.
 //
+// While the command runs, a *:ErrorVariable default the operator set
+// themselves is shadowed by this capture: -ErrorVariable takes one name and
+// the wrapper has to use it to see the records. The default is restored
+// afterwards, so later commands see the operator's value again; the README's
+// exit-code section lists the shadow as a known limit.
+//
 // An error that -ErrorAction Ignore swallowed is not collected (the cmdlet
 // never reports it), so the boundary the exit-code rules document - an
 // ignored failure after a successful native command stays a success - still
