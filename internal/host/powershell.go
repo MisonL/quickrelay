@@ -170,10 +170,12 @@ func psFreshCommand(exe, command string) *exec.Cmd {
 // afterwards, so later commands see the operator's value again; the README's
 // exit-code section lists the shadow as a known limit. A cmdlet-specific key
 // (for example Get-Item:ErrorVariable) is worse: PowerShell treats the two
-// defaults as conflicting, ignores both, prints one WARNING per matching
-// cmdlet invocation to the command's output, and that cmdlet's errors then
-// miss the capture - the verdict falls back to the $Error count (pwsh 7.5.4
-// probe: no flood still 1, after a 256-record flood 0).
+// defaults as conflicting and ignores both - the operator's variable stays
+// empty too - and prints one WARNING per matching cmdlet invocation to the
+// command's output. That cmdlet's errors then miss the capture, so the
+// verdict falls back to the $Error count (pwsh 7.5.4 probe, both write
+// orders: usr=0 caught=0 err=1, no flood still 1, after a 256-record flood
+// 0).
 //
 // An error that -ErrorAction Ignore swallowed is not collected (the cmdlet
 // never reports it), so the boundary the exit-code rules document - an

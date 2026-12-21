@@ -691,6 +691,9 @@
     - `-ErrorVariable` 只接受一个变量名，没有办法「保留用户的名字并另行收集」，所以两条路都不两全：① 写进已知边界；② 发现用户已有默认值就不覆盖（代价是该会话的洪峰保护退回 `$Error` 一路）。路线 2/3 都倾向 ①，选 ①。
     - README 的退出码段与 `psErrorCaptureStart` 上方注释写明这条固有影子。
     - 六轮补（L6，pwsh 7.5.4 实测）：运维设的是 cmdlet 特有的键（`$PSDefaultParameterValues['Get-Item:ErrorVariable'] = '+global:usrvar'`）时，PowerShell 把它和包装的通配默认值视为冲突，「这些默认值已被忽略」，并每次匹配的 cmdlet 调用都往命令的 stdout 打一条 `WARNING: Multiple different default values are defined in $PSDefaultParameterValues for the parameter matching the following name or alias: ErrorVariable. These defaults have been ignored.`（实测 1/2/3 次 `Get-Item` 调用对应 1/2/3 条）。实测结果：设键那条命令退出 0；随后 `Get-Item`（`-ErrorAction SilentlyContinue`）那一版退出 1（靠 `$Error` 那一路，捕获没收到）；再 `$Error.Clear()` + 256 条记录洪峰后退出 0（捕获漏掉、缓冲又被挤空）；干净命令仍 0。README 与注释按这个实测补上「漏捕获 + WARNING 混进 stdout」这条边界。
+    - 七轮定论（M4，pwsh 7.5.4 精确探针，两种写入顺序）：设
+      `$PSDefaultParameterValues['Get-Item:ErrorVariable'] = '+global:usrvar'` 之后跑一条触发
+      `Get-Item` 错误的命令。专有键先设、包装随后写通配键（A）：`exits=[0 1 0] warnings=1 usr=0 usrType=null caught=0 err=1`；专有键在命令内后设（B）：`exits=[1 0] warnings=1 usr=0 usrType=null caught=0 err=1`。结论：两套默认值都被忽略——**专有键自己也没有收集**（`$global:usrvar` 是 null，什么都没收到），包装的捕获同样收不到；错误只留在 `$Error`，所以没有洪峰时退出 1、洪峰把它挤出后退出 0。1/2/3 次调用分别出现 1/2/3 条 WARNING。路线 4 的 `usr=1` 是 `@($null).Count` 的读数假象（`@($null)` 长度为 1），按本条为准。
 
 75. **四处旧前提跟 J2 更正同步，pwsh 7 的表述按实测改准（K8）**（2026-12-21，PR #33 五轮 delta 复评）：
     - 与 J2 更正后的口径打架的地方：备案第 63 条的开头仍写「5.1 上原生命令的 stderr 变成 NativeCommandError 记录写进 $Error，256 行诊断就能把早先的真实错误挤出缓冲」（persistent 不并流，不会被原生 stderr 灌满）；`psErrorCaptureStart` 上方注释写「on 5.1 the native stderr fills the buffer」缺「并流时」；`powershell_test.go` 的 H6 用例注释同样缺限定。三处统一成：5.1 并流 ✓ / persistent 不并流 ✗ / 任何主机 256+ 条错误记录都能挤掉缓冲；persistent 的判定靠 `-ErrorVariable`，不依赖这条前提。
