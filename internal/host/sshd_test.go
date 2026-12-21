@@ -384,6 +384,36 @@ func waitServe(t *testing.T, rig *secureRig) {
 	}
 }
 
+// waitConnClosed waits until the host's connection reports its own closure -
+// the event that makes Serve tear the session down. The disconnect tests use
+// it instead of folding "the relay delivered the close" and "Serve finished
+// its local teardown" into one wall-clock deadline: under a load spike the
+// first can be slow while the second is prompt, and a single deadline made
+// the session look hung (TestDisconnectKillsRunningCommand/fresh saw
+// "Serve did not return" once in whole-suite runs; Serve returns in ~1.5ms
+// normally and the wait had already been event-driven).
+func waitConnClosed(t *testing.T, rig *secureRig) {
+	t.Helper()
+	select {
+	case <-rig.conn.Done():
+	case <-time.After(10 * time.Second):
+		t.Fatal("the host connection did not close after the agent disconnected")
+	}
+}
+
+// requireServeReturned is a liveness guard, not a timing assertion: once the
+// connection is closed Serve must return, but the test's product assertions
+// (the killed process, the audit record) run against the observed teardown
+// rather than against this deadline.
+func requireServeReturned(t *testing.T, rig *secureRig) {
+	t.Helper()
+	select {
+	case <-rig.serveErr:
+	case <-time.After(30 * time.Second):
+		t.Fatal("Serve did not return after the connection closed")
+	}
+}
+
 func (c *shellClient) send(t *testing.T, id uint64, command string, fresh bool) {
 	t.Helper()
 	raw, _ := json.Marshal(shellRequest{ID: id, Cmd: command, Fresh: fresh})
@@ -503,7 +533,7 @@ func TestDisconnectKillsRunningCommand(t *testing.T) {
 			}
 
 			_ = rig.agentWS.Close(websocket.StatusNormalClosure, "probe")
-			waitServe(t, rig)
+			waitConnClosed(t, rig)
 
 			deadline = time.Now().Add(3 * time.Second)
 			for !processGone(pid) {
@@ -513,6 +543,7 @@ func TestDisconnectKillsRunningCommand(t *testing.T) {
 				time.Sleep(20 * time.Millisecond)
 			}
 			waitAudit(t, rig.audit, 1, 0, 1)
+			requireServeReturned(t, rig)
 		})
 	}
 }
@@ -1107,7 +1138,7 @@ func TestDisconnectKillsEveryAcceptedShell(t *testing.T) {
 	pids = append(pids, waitShellPID(t, second, pidFiles[1]))
 
 	_ = rig.agentWS.Close(websocket.StatusNormalClosure, "probe")
-	waitServe(t, rig)
+	waitConnClosed(t, rig)
 
 	for _, pid := range pids {
 		deadline := time.Now().Add(3 * time.Second)

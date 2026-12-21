@@ -698,3 +698,9 @@
     - `powershell_windows_test.go` 的父测试与 persistent 子用例注释按 K4 改准（只有并流的原生 stderr 才成记录）。README 退出码段核过，已与这个口径一致，不改。
     - 只改注释与文档，不改行为。
     - 六轮补（L4）：`powershell_windows_test.go` 的 `TestWindowsPowerShellNativeStderrReachesTheErrorBuffer` 注释还留着「pwsh 7 的并流 stderr 直通为文本」的旧口径，按本条改准。
+
+76. **两条既有脆用例改成事件驱动同步（L8）**（2026-12-21，PR #33 六轮 delta 复评）：
+    - `TestLoginInflightVerificationBudget`（console）：用 `time.Sleep(100ms)` 当作「多余的尝试已被拒绝」的同步。机器负载高时，8 个超出预算的请求可能在窗口内还没被调度到，测试放开两路验证后它们才到，此时槽位已空 → 被放行 → `redirects=9 throttled=1` 型假红。现在改成「在持有两个槽位期间等待 8 个 429 响应」：还在等槽位的请求产生不了响应，所以此刻收到的都只能是预算的裁决；放开两路之后只等 2 个重定向。没有墙钟窗口参与同步（超时只是失败上限）。
+    - `TestDisconnectKillsRunningCommand/{persistent,fresh}`（host）：`waitServe` 原本用一个 5s 截止时间同时覆盖「relay 把断开送到 host」和「Serve 做完本地收尾」。实测正常收尾约 1.5ms（3 次单跑；72 个 CPU hog 下 5 次，最慢 84ms），整包并发时一旦第一段被拖慢，第二段就被误报成 `Serve did not return`。现在先等 `conn.Done()`（连接关闭这个确切事件，10s 上限），再做产品断言（进程被杀死、unknown 审计记录），最后用 30s 的存活检查确保 Serve 返回——最后这步是 liveness，不是时序断言。
+    - 复现情况：console 用例在并发 host 包 `-race` 负载下跑了 40 次同进程 + 20 次新进程，0 失败；host 的 5s 超时在 3 次单跑（1.5ms 量级）与 5 次 72-hog 运行（最慢 84ms）里都没复现。假红机制如上；两条都按「事件驱动」改写，验证方式是同样的负载场景重跑 0 失败，再加整包 `go test ./... -race -count=1` 三次全绿（两次常态、一次 16 个 CPU hog 下，host 包 253s）。
+    - 两条都不是产品时序问题：产品侧的收尾事件（连接关闭、进程被杀、审计 unknown）都有独立断言，未改产品代码。

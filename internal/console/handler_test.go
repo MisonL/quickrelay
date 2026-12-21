@@ -958,27 +958,40 @@ func TestLoginInflightVerificationBudget(t *testing.T) {
 			t.Fatal("verifications never entered")
 		}
 	}
-	time.Sleep(100 * time.Millisecond) // let the excess attempts be rejected
-	close(release)
-
-	redirects, throttled := 0, 0
-	for i := 0; i < attempts; i++ {
+	// The two slots are held open here, so every other attempt has to be
+	// rejected while they are: wait for those rejections instead of giving
+	// them a wall-clock window to arrive in. A request still waiting for a
+	// slot cannot produce a response, so whatever comes back now is the
+	// budget's verdict (under load the old 100ms sleep let a late request
+	// find a freed slot after the release and turn into a redirect).
+	throttled := 0
+	for i := 0; i < attempts-2; i++ {
 		select {
 		case code := <-codes:
-			switch code {
-			case http.StatusFound, http.StatusSeeOther:
-				redirects++
-			case http.StatusTooManyRequests:
-				throttled++
-			default:
-				t.Fatalf("unexpected login status %d", code)
+			if code != http.StatusTooManyRequests {
+				t.Fatalf("a request beyond the budget got status %d, want %d", code, http.StatusTooManyRequests)
 			}
-		case <-time.After(3 * time.Second):
-			t.Fatal("login request never completed")
+			throttled++
+		case <-time.After(5 * time.Second):
+			t.Fatalf("only %d of %d excess attempts were rejected while the budget was full", throttled, attempts-2)
 		}
 	}
-	if redirects != 2 || throttled != attempts-2 {
-		t.Fatalf("redirects=%d throttled=%d, want 2/%d", redirects, throttled, attempts-2)
+	close(release)
+
+	redirects := 0
+	for i := 0; i < 2; i++ {
+		select {
+		case code := <-codes:
+			if code != http.StatusFound && code != http.StatusSeeOther {
+				t.Fatalf("an admitted request got status %d, want a redirect", code)
+			}
+			redirects++
+		case <-time.After(3 * time.Second):
+			t.Fatal("an admitted login request never completed")
+		}
+	}
+	if redirects != 2 {
+		t.Fatalf("redirects=%d, want 2", redirects)
 	}
 	if len(entered) != 0 {
 		t.Fatalf("%d extra verifications entered Argon2id", len(entered))
