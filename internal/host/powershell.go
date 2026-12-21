@@ -184,8 +184,12 @@ func psFreshCommand(exe, command string) *exec.Cmd {
 // variable the exception, whose FullyQualifiedErrorId is empty), so that
 // type counts too - otherwise a later error flood that pushes the record out
 // of $Error would drop the verdict to 0. A `throw` the command caught
-// reaches neither the variable nor the stream, and the fresh pipeline never
-// sees a caught error at all; the README lists both boundaries. The records
+// reaches neither the variable nor the stream, but the terminating error
+// still lands in $Error, so without a flood the $Error path reports it and a
+// flood pushes the verdict back to 0; the fresh pipeline never sees a caught
+// error at all. The README lists both boundaries, and the collection being
+// independent of $Error is why `$Error.Clear()` after a caught -EA Stop
+// keeps the persistent verdict at 1 while fresh reports 0. The records
 // are walked in place instead of being filtered into a new array, so the
 // epilogue does not copy the whole collection; the collection itself is
 // dropped once the command ends (the next capture start would replace it
