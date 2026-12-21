@@ -31,8 +31,17 @@ import (
 // short-name expansion, so it cannot be used for this lookup. A path that
 // long is therefore resolved by listing the parent directory (os.ReadDir
 // applies the prefix itself).
+// canonicalComponent returns the spelling the file system uses for one path
+// component, so the two spellings of a name (8.3 short name, case) fold into
+// one key.
+//
+// The lookup goes through FindFirstFile, which takes a pattern: besides "*"
+// and "?" Win32 treats '"' (DOS_DOT), "<" (DOS_STAR) and ">" (DOS_QM) as
+// pattern characters ([MS-FSA] 2.1.4.4), so a component that holds any of
+// them could match some other file and the key would land on that file. Such
+// a component is left alone instead.
 func canonicalComponent(path string) (string, bool) {
-	if strings.ContainsAny(pathBase(path), "*?") {
+	if strings.ContainsAny(pathBase(path), "*?\"<>") {
 		return "", false
 	}
 	if name, ok := findFirstFileName(path); ok {

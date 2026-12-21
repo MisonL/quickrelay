@@ -644,6 +644,7 @@
     - 现在归一前先看分量里有没有 `*` / `?`，有就原样保留。
     - 测试：`TestCanonicalComponentKeepsWildcardComponents`（Windows：含通配符的分量原样保留，且模式路径的键不等于它匹配到的文件的键）。
     - 变异检查：Windows CI 实测红（`canonicalComponent("...\*.bin") = "a.bin"`）——修复前这条用例在 CI 上真的失败过。
+    - 五轮补（K5）：Win32 的模式字符除 `*` / `?` 外还有 `"`（DOS_DOT）、`<`（DOS_STAR）、`>`（DOS_QM）（[MS-FSA] 2.1.4.4），同样会让键落到被匹配的文件上。代码与用例补上这三个字符；缺口是已验证的（旧代码只查 `*?`），Windows 上的匹配行为是推断（本机非 Windows），用例钉的是「这些字符永不当作模式」这条契约。
 
 68. **CI 的 check job 也用 -v 跑测试（J6）**（2026-12-20，PR #33 四轮 delta 复评）：
     - 上一轮只在 windows job 上加了 `-v`，check job 里 POSIX 用例的静默 skip（例如没有软链权限时的 `t.Skipf`）仍然看不出来——包级 `ok` 一样。
