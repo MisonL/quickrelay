@@ -447,13 +447,55 @@ func TestWindowsPowerShellSilentlyIgnoredFailureAfterNativeSuccess(t *testing.T)
 	}
 }
 
+// runWindowsPersistentWithStderr runs one command in a fresh persistent
+// powershell.exe shell and returns the result plus everything the shell wrote
+// to stderr. The stderr reader runs in the background, so it writes through
+// lockedBuffer and the shell is stopped (and the reader drained) before the
+// buffer is read.
+func runWindowsPersistentWithStderr(t *testing.T, command string, timeout time.Duration) (shellResult, string) {
+	t.Helper()
+	svc := &sshService{}
+	sh, err := startPersistentShell()
+	if err != nil {
+		t.Fatalf("startPersistentShell: %v", err)
+	}
+	stopped := false
+	t.Cleanup(func() {
+		if !stopped {
+			svc.stopPersistentShell(sh)
+		}
+	})
+	errBuf := &lockedBuffer{}
+	stderrDone := make(chan struct{})
+	go func() {
+		defer close(stderrDone)
+		_, _ = io.Copy(errBuf, sh.stderr)
+	}()
+	res := runShellCommandWithin(t, sh, "win-flood", 1, command, timeout)
+	// Stop the shell and wait for the stderr reader to finish before
+	// asserting: the test must not leave a background reader behind, and the
+	// reader is the only writer of the buffer.
+	svc.stopPersistentShell(sh)
+	stopped = true
+	select {
+	case <-stderrDone:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the stderr reader did not stop after the shell was stopped")
+	}
+	return res, errBuf.String()
+}
+
 // TestWindowsPowerShellRealErrorSurvivesNativeStderrFlood pins H6 on Windows
 // PowerShell 5.1: a real PowerShell error must stay visible when the native
-// command's stderr floods the rolling $Error buffer. On 5.1 the native stderr
-// becomes NativeCommandError records in $Error, and $Error keeps only the
-// last 256 of them, so 300 lines of native diagnostics push the real error
-// out of the buffer - a rule that only counts $Error would call this
-// command a success.
+// command's stderr - merged into the error stream - fills $Error with
+// NativeCommandError records and $Error keeps only the last 256 of them, so
+// 300 lines of native diagnostics push the real error out of the buffer. A
+// rule that only counts $Error would call this command a success.
+//
+// Only a merged native stderr produces those records. The fresh wrapper
+// merges it (2>&1); the persistent wrapper does not, so in a persistent
+// session only a command that merges it itself (2>&1) can flood $Error. Both
+// shapes are exercised below.
 func TestWindowsPowerShellRealErrorSurvivesNativeStderrFlood(t *testing.T) {
 	// No console code page preparation: this case is about the exit code
 	// (H7).
@@ -473,47 +515,33 @@ func TestWindowsPowerShellRealErrorSurvivesNativeStderrFlood(t *testing.T) {
 		}
 	})
 
-	// The persistent wrapper is the default mode for an agent command, and
-	// it counts the real errors where the cmdlet reports them: on 5.1 the
-	// native stderr fills the rolling $Error buffer with
-	// NativeCommandError records, so the real error is pushed out of it
-	// before the epilogue reads it.
-	t.Run("persistent", func(t *testing.T) {
-		svc := &sshService{}
-		sh, err := startPersistentShell()
-		if err != nil {
-			t.Fatalf("startPersistentShell: %v", err)
-		}
-		stopped := false
-		t.Cleanup(func() {
-			if !stopped {
-				svc.stopPersistentShell(sh)
-			}
-		})
-		// The stderr reader runs in the background, so the buffer it writes
-		// has to be safe to read while it runs.
-		errBuf := &lockedBuffer{}
-		stderrDone := make(chan struct{})
-		go func() {
-			defer close(stderrDone)
-			_, _ = io.Copy(errBuf, sh.stderr)
-		}()
-		res := runShellCommandWithin(t, sh, "win-real-err", 1, command, 60*time.Second)
-		// Stop the shell and wait for the stderr reader to finish before
-		// asserting: the test must not leave a background reader behind, and
-		// the reader is the only writer of the buffer.
-		svc.stopPersistentShell(sh)
-		stopped = true
-		select {
-		case <-stderrDone:
-		case <-time.After(10 * time.Second):
-			t.Fatal("the stderr reader did not stop after the shell was stopped")
-		}
+	// The persistent wrapper is the default mode for an agent command. It
+	// does not merge the native stderr, so this unmerged shape alone does not
+	// flood $Error on 5.1: it passed even without the -ErrorVariable capture
+	// (four-round CI c081ef4: native=0, still=1). It is kept as the control.
+	t.Run("persistent/unmerged stderr", func(t *testing.T) {
+		res, stderr := runWindowsPersistentWithStderr(t, command, 60*time.Second)
 		if res.exit != 1 {
-			t.Fatalf("exit = %d, want 1 (output %q stderr %q)", res.exit, res.output, errBuf.String())
+			t.Fatalf("exit = %d, want 1 (output %q stderr %q)", res.exit, res.output, stderr)
 		}
-		if !strings.Contains(errBuf.String(), "real-boom") {
-			t.Fatalf("stderr lacks the real error text:\n%s", errBuf.String())
+		if !strings.Contains(stderr, "real-boom") {
+			t.Fatalf("stderr lacks the real error text:\n%s", stderr)
+		}
+	})
+
+	// The shape that does flood $Error in a persistent session is the
+	// command's own 2>&1: the native stderr becomes NativeCommandError
+	// records and pushes the real error out of the 256-entry buffer. Only the
+	// -ErrorVariable capture still sees it, so this shape pins the capture
+	// (K4; it is the persistent counterpart of the fresh case above).
+	t.Run("persistent/command merges stderr", func(t *testing.T) {
+		merged := `Write-Error "real-boom"; cmd /c "for /l %i in (1,1,300) do @echo noise 1>&2" 2>&1 | Out-Null`
+		res, stderr := runWindowsPersistentWithStderr(t, merged, 60*time.Second)
+		if res.exit != 1 {
+			t.Fatalf("exit = %d, want 1 (output %q stderr %q)", res.exit, res.output, stderr)
+		}
+		if !strings.Contains(stderr, "real-boom") {
+			t.Fatalf("stderr lacks the real error text:\n%s", stderr)
 		}
 	})
 }

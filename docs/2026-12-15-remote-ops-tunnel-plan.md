@@ -670,3 +670,8 @@
     - 评估了两个收不到的边界，写进 README：用户 catch 的 `throw` 在 `-ErrorVariable` 里没有记录（实测 0 条）、也不进错误流，两边都数不到（与 `-EA Ignore` 同类，按成功算）；fresh 包装没有 `-ErrorVariable` 收集，用户 catch 的终止错误不进外层管道，洪峰把它挤出 `$Error` 后仍判成功。
     - 没有把 `-ErrorVariable` 默认值机制加到 fresh：那会把每条错误同时收两路（管道一遍、`-ErrorVariable` 一遍），而 `-ErrorVariable` 本身无法封顶，正好把 K1 刚给 fresh 加上的 64 条上限打穿；只影响一次性进程，代价与收益不成比例。
     - 测试：`TestPowerShellCaughtTerminatingErrorSurvivesAnErrorFlood`（persistent 无洪峰 / 有洪峰都退出 1；fresh 无洪峰退出 1；fresh 有洪峰按已知限制退出 0，用例注释写明改行为时要同步 README）。旧实现在 persistent 洪峰一例上实测红（exit = 0, want 1）。
+
+72. **5.1 persistent 上真正会灌满 `$Error` 的形状补上用例（K4）**（2026-12-21，PR #33 五轮 delta 复评）：
+    - `TestWindowsPowerShellRealErrorSurvivesNativeStderrFlood` 原有的 persistent 子用例（`Write-Error` + `cmd /c` 300 行 stderr，不并流）在 5.1 上**不修 I2 也会过**（四轮 CI c081ef4 实测 `native=0`、`still=1`）：persistent 包装不并流，原生 stderr 不进 `$Error`。它钉不住 I2 的 `-ErrorVariable` 捕获。
+    - 5.1 persistent 下能把 `$Error` 灌满的形状是命令自己 `2>&1`：新增子用例 `persistent/command merges stderr`（`Write-Error "real-boom"; cmd /c "…300 行 stderr…" 2>&1 | Out-Null`，断言退出 1、stderr 里有 real-boom）。原不并流子用例保留作对照，注释按 J2 口径改准（只有并流的原生 stderr 才成记录）。
+    - 本机没有 5.1，红绿由 CI windows job 实跑；回退 I2（去掉 `-ErrorVariable` 捕获）时该形状应失败，依据是同一条记录只能靠捕获看见——与跨平台「错误缓冲被原生诊断记录灌满」一例同理（那一条在回退时实测红过）。
