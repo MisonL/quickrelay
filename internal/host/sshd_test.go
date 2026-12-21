@@ -1150,6 +1150,7 @@ func TestDisconnectKillsEveryAcceptedShell(t *testing.T) {
 		}
 	}
 	waitAudit(t, rig.audit, 2, 0, 2)
+	requireServeReturned(t, rig)
 }
 
 // waitShellPID waits for a shell command's pid file to appear. The command
