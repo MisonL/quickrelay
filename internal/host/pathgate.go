@@ -213,7 +213,12 @@ func splitPathComponents(path string) (root string, comps []string) {
 		root += string(filepath.Separator)
 		rest = strings.TrimPrefix(rest, string(filepath.Separator))
 	}
-	return root, strings.FieldsFunc(rest, func(r rune) bool { return os.IsPathSeparator(byte(r)) })
+	// The separator test runs at the rune level: casting the rune to a
+	// byte first would read the low byte of a multi-byte name, and any
+	// non-ASCII rune whose low byte is 0x2F (启 U+542F, 支 U+652F, 伯
+	// U+4F2F, Я U+042F) would be mistaken for a separator, splitting
+	// the name itself.
+	return root, strings.FieldsFunc(rest, func(r rune) bool { return r == '/' || r == rune(filepath.Separator) })
 }
 
 // pathComponent joins a root, its components and one more component.
