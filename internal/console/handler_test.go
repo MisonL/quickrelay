@@ -928,6 +928,14 @@ func TestLoginInflightVerificationBudget(t *testing.T) {
 	clock := newFakeClock()
 	entered := make(chan struct{}, 16)
 	release := make(chan struct{})
+	// Every failure below happens while the admitted verifications are still
+	// blocked on release; t.Fatalf unwinds through this defer before the rig's
+	// cleanup closes the server, so the blocked handlers cannot hold
+	// httptest.Server.Close open and turn a failed assertion into a test
+	// timeout that hides it.
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	defer unblock()
 	rig := newConsoleRigWith(t, clock, AuthConfig{
 		Now:         clock.Now,
 		MaxInflight: 2,
@@ -976,7 +984,7 @@ func TestLoginInflightVerificationBudget(t *testing.T) {
 			t.Fatalf("only %d of %d excess attempts were rejected while the budget was full", throttled, attempts-2)
 		}
 	}
-	close(release)
+	unblock()
 
 	redirects := 0
 	for i := 0; i < 2; i++ {
