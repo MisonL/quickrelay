@@ -610,10 +610,11 @@ func TestWindowsPowerShellNativeStderrFloodsTheErrorBuffer(t *testing.T) {
 // the exit-code rules rest on: on Windows PowerShell 5.1 the native
 // command's stderr - merged into the error stream, which the fresh wrapper
 // does - becomes NativeCommandError records in $Error, so a command's own
-// diagnostics can fill the 256-entry buffer. pwsh 7 does not do this (its
-// native stderr passes through as text), and neither does the persistent
-// wrapper (it does not redirect the native stderr), which is why the flood
-// only happens on 5.1 in the fresh mode.
+// diagnostics can fill the 256-entry buffer. pwsh 7 builds the same
+// NativeCommandError record for a merged stderr but does not put it in
+// $Error; only 5.1 puts it there, and only the fresh wrapper merges the
+// native stderr (the persistent wrapper leaves it alone), which is why the
+// flood happens on 5.1 in the fresh mode.
 //
 // The command below runs a native command that writes to stderr and then
 // reports how many NativeCommandError records ended up in $Error.

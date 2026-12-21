@@ -694,3 +694,4 @@
     - pwsh 7 的表述原来写「两种情况都不产生这种记录（原生命令的 stderr 是文本）」。实测（pwsh 7.5.4）并流时同样生成 `NativeCommandError` 记录（`type=ErrorRecord`，`fqid=NativeCommandError`），只是**不进 `$Error`**；不并流时直通文本。fresh 包装的 `NativeCommandError*` 过滤在 pwsh 7 上也靠这条排除原生 stderr。顶部注释与第 65 条按这个口径改。
     - `powershell_windows_test.go` 的父测试与 persistent 子用例注释按 K4 改准（只有并流的原生 stderr 才成记录）。README 退出码段核过，已与这个口径一致，不改。
     - 只改注释与文档，不改行为。
+    - 六轮补（L4）：`powershell_windows_test.go` 的 `TestWindowsPowerShellNativeStderrReachesTheErrorBuffer` 注释还留着「pwsh 7 的并流 stderr 直通为文本」的旧口径，按本条改准。
