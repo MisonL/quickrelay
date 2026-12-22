@@ -1,6 +1,6 @@
 # QuickRelay 审计记录
 
-本文收录审计记录的逐字段口径；审计文件的入口与保留策略见 [README「审计」](../README.md#审计)，服务端 flag 与环境变量总表见 [README「配置」](../README.md#配置)。
+本文收录审计记录的逐字段口径；审计文件的入口见 [README「审计」](../README.md#审计)，字段口径与保留策略见下文，服务端 flag 与环境变量总表见 [README「配置」](../README.md#配置)。
 
 审计文件是 `<data-dir>/audit.jsonl`（默认 `data/audit.jsonl`），每行一个 JSON 对象，按 `kind` 区分：
 
@@ -12,3 +12,15 @@
 - `console`：控制台操作，`login-accepted`、`login-failed`、`login-throttled`、`logout`、`approve-failed`、`approve session <指纹>`、`reissue-failed`、`reissue session <指纹>`，以及重放/冲突标记 `command-start-replay`、`command-result-replay`、`command-result-conflict`、`file-start-replay`、`file-result-replay`、`file-result-conflict`。指纹是 SHA-256 前 8 字节（16 位十六进制）。
 
 控制台 `/console/audit` 展示会话、命令与文件传输历史，但只保留最近 5 分钟关闭的会话（与 relay 的关闭会话保留期一致），完整历史以 `audit.jsonl` 为准。`audit.jsonl` 的时间戳一律为 UTC RFC3339；控制台与审计页的时间列同样按 UTC 显示并标注 `UTC`。每个会话的命令/文件表最多显示最近 200 条，更早记录查 `audit.jsonl`。命令表列为时间、命令、状态、退出码、说明（中断命令的原因，无则「-」）；文件表列为时间、操作/方向、远端路径、字节、sha256 前 16 位、状态、失败原因（无原因显示「-」）；失败原因按 HTML 转义渲染，错误文本不会被当成标记。命令全文、远端路径、改名/链接的 `target` 与文件失败原因按设计明文写入 `<data-dir>/audit.jsonl`，`data/` 需按敏感数据目录保护和备份；配对码不写入审计，token 与远程链接不写入审计，服务端日志只记 SHA-256 前 8 字节指纹。
+
+## 总体入口、两阶段确认与结算
+
+本节收录从 README「审计」下沉的总口径，与上文的逐字段说明同义；README 只留入口一句。
+
+审计文件是 `<data-dir>/audit.jsonl`（默认 `data/audit.jsonl`），每行一个 JSON 对象，按 `kind` 区分：`session`、`command-start`、`command-result`、`file-start`、`file-result`、`console`。`command-start` / `file-start` 写盘并 fsync 成功后才回 ack，未确认前 host 不执行命令、不传输文件、不改文件系统；会话存活时被中断的命令与传输由 host 回报带 `reason` 的 `unknown` 结果，结果回报前会话断开由 relay 在会话关闭时补记 `unknown`，relay 重启结算记 `reason: relay-restart`。
+
+命令/文件审计的锁按会话分：同一会话的 start/result 与其在途记录串在会话自己的一把锁上，不同会话的 fsync 互不等待，慢盘只拖住它自己的会话。机器名与 os/arch/version 在 host hello 入口与 `Store.Register` 两处按同一口径清洗，控制台、审计页与 `audit.jsonl` 使用同一份清洗后的值。只记远端路径，不记文件内容和 Agent 本地路径；目录枚举与元数据请求、`mkdir` 与非 Size 的 `Setstat` 不审计，审计不能证明没有枚举目录。控制台 `/console/audit` 只保留最近 5 分钟关闭的会话（与 relay 的关闭会话保留期一致），每个会话的命令/文件表最多显示最近 200 条，时间列按 UTC 显示并标注 `UTC`，失败原因按 HTML 转义渲染；完整历史以 `audit.jsonl` 为准。
+
+会话、控制台操作、命令与文件传输写入 `data/audit.jsonl`，写盘并 fsync 后才回 ack。
+
+审计落在服务端 `data/audit.jsonl`（会话事件、控制台操作、命令 start/result、文件传输与破坏性文件操作的 start/result），写盘并 fsync 后才回 ack；未确认时 host 暂停执行命令与文件传输，断线中断的记录记为「结果未知」。命令/文件审计的锁按会话分：同一会话的 start/result 与其在途记录串在会话自己的一把锁上，不同会话的 fsync 互不等待（写盘本体共用一把单写者锁，只覆盖写入这一步，不等 fsync），慢盘只拖住它自己的会话。relay 正常停机时按 `relay-shutdown` 关闭全部会话，重启时把上一进程遗留的 running 记录结算为 unknown、未关闭会话记 `relay-restart`。各类记录的字段、文件操作口径与已知边界见 [README「审计」](../README.md#审计) 一节与本文；用户机本地零残留。
