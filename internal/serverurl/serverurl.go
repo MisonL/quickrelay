@@ -11,11 +11,12 @@ package serverurl
 
 import (
 	"errors"
-	"fmt"
 	"net/url"
 	"strconv"
 	"strings"
 	"unicode"
+
+	"github.com/MisonL/quickrelay/internal/msg"
 )
 
 // ReleaseSchemes returns the schemes a baked server URL may use. It hands out
@@ -40,30 +41,30 @@ func Parse(raw string, schemes ...string) (*url.URL, error) {
 		schemes = ReleaseSchemes()
 	}
 	if raw == "" {
-		return nil, errors.New("server URL is empty")
+		return nil, msg.ServerURLEmpty()
 	}
 	if len(raw) > maxServerURLLength {
-		return nil, fmt.Errorf("server URL is longer than %d bytes", maxServerURLLength)
+		return nil, msg.ServerURLTooLong(maxServerURLLength)
 	}
 	// net/url tolerates whitespace and control characters outside the
 	// authority; both would be baked into the binary and then fail (or, worse,
 	// silently point at another host), so reject them here.
 	for _, r := range raw {
 		if unicode.IsSpace(r) {
-			return nil, fmt.Errorf("server URL contains whitespace (U+%04X)", r)
+			return nil, msg.ServerURLWhitespace(r)
 		}
 		if unicode.IsControl(r) {
-			return nil, fmt.Errorf("server URL contains a control character (U+%04X)", r)
+			return nil, msg.ServerURLControl(r)
 		}
 		// Format characters (Cf) are neither space nor control: a zero-width
 		// space or BOM is invisible in the value yet becomes part of the host
 		// or path that gets dialed.
 		if unicode.Is(unicode.Cf, r) {
-			return nil, fmt.Errorf("server URL contains a format character (U+%04X)", r)
+			return nil, msg.ServerURLFormatChar(r)
 		}
 	}
 	if strings.ContainsRune(raw, '\\') {
-		return nil, errors.New(`server URL contains a backslash`)
+		return nil, msg.ServerURLBackslash()
 	}
 	u, err := url.Parse(raw)
 	if err != nil {
@@ -74,26 +75,26 @@ func Parse(raw string, schemes ...string) (*url.URL, error) {
 		// a fixed category first.
 		var urlErr *url.Error
 		if errors.As(err, &urlErr) {
-			return nil, fmt.Errorf("server URL is not parseable: %s", safeURLError(urlErr.Err))
+			return nil, msg.ServerURLUnparseable(safeURLError(urlErr.Err))
 		}
-		return nil, errors.New("server URL is not parseable")
+		return nil, msg.ServerURLUnparseable(msg.URLMalformedCategory())
 	}
 	if !slicesContains(schemes, u.Scheme) {
 		// The scheme is not echoed: a pasted token like
 		// "ghpSECRET://host" would otherwise be copied into CI logs.
-		return nil, fmt.Errorf("unsupported server URL scheme (want %s)", strings.Join(schemes, " or "))
+		return nil, msg.ServerURLBadScheme(strings.Join(schemes, "、"))
 	}
 	if u.Host == "" {
-		return nil, errors.New("server URL has no host")
+		return nil, msg.ServerURLNoHost()
 	}
 	if u.User != nil {
-		return nil, errors.New("server URL must not carry credentials (userinfo)")
+		return nil, msg.ServerURLUserinfo()
 	}
 	if strings.ContainsRune(u.Host, '@') {
-		return nil, errors.New("server URL host must not contain @")
+		return nil, msg.ServerURLHostHasAt()
 	}
 	if u.Hostname() == "" {
-		return nil, errors.New("server URL has an empty hostname")
+		return nil, msg.ServerURLEmptyHostname()
 	}
 	// An internationalized hostname would pass url.Parse but host's u.String()
 	// percent-encodes it (https://例え.jp -> https://%E4%BE%8B%E3%81%88.jp),
@@ -101,17 +102,17 @@ func Parse(raw string, schemes ...string) (*url.URL, error) {
 	// connect. Require the ASCII form; punycode (xn--...) names are ASCII and
 	// pass.
 	if !isASCIIHost(u.Hostname()) {
-		return nil, errors.New("server URL host must be ASCII (use the punycode xn-- form for internationalized names)")
+		return nil, msg.ServerURLNonASCIIHost()
 	}
 	if strings.HasSuffix(u.Host, ":") {
 		// The host is not echoed: a colon-suffixed value can be a pasted
 		// "token:" fragment.
-		return nil, errors.New("server URL host ends in a colon with no port")
+		return nil, msg.ServerURLDanglingColon()
 	}
 	if port := u.Port(); port != "" {
 		n, err := strconv.Atoi(port)
 		if err != nil || n < 1 || n > 65535 {
-			return nil, fmt.Errorf("server URL port %q is outside 1-65535", port)
+			return nil, msg.ServerURLBadPort(port)
 		}
 	}
 	// url.Parse checks escapes in the path and fragment but leaves the query
@@ -121,34 +122,37 @@ func Parse(raw string, schemes ...string) (*url.URL, error) {
 	// in a URL query and the host passes it through to the dial request
 	// unchanged. QueryUnescape's result is discarded; RawQuery stays verbatim.
 	if _, err := url.QueryUnescape(u.RawQuery); err != nil {
-		return nil, fmt.Errorf("server URL query has an invalid percent escape: %v", err)
+		return nil, msg.ServerURLQueryEscape(err)
 	}
 	return u, nil
 }
 
 // safeURLError reduces a net/url parse failure to a fixed category so the
 // error text never echoes the raw value or a fragment of it. Known net/url
-// shapes map to a readable category; anything unrecognized collapses to
-// "malformed URL".
+// shapes map to a readable category; anything unrecognized collapses to the
+// generic malformed-URL category.
 func safeURLError(err error) string {
 	var esc url.EscapeError
 	if errors.As(err, &esc) {
-		return "invalid URL escape"
+		return msg.URLEscapeCategory()
 	}
-	msg := err.Error()
+	// The matcher text below is net/url's own English error output, not our
+	// copy: it stays English on purpose while the returned categories come
+	// from the msg table.
+	raw := err.Error()
 	switch {
-	case strings.Contains(msg, "invalid control character"):
-		return "invalid control character in URL"
-	case strings.Contains(msg, "invalid port"):
-		return "invalid port"
-	case strings.Contains(msg, "missing protocol scheme"):
-		return "missing protocol scheme"
-	case strings.Contains(msg, "first path segment in URL cannot contain colon"):
-		return "first path segment cannot contain colon"
-	case strings.Contains(msg, "invalid character") && strings.Contains(msg, "in host name"):
-		return "invalid character in host name"
+	case strings.Contains(raw, "invalid control character"):
+		return msg.URLControlCharCategory()
+	case strings.Contains(raw, "invalid port"):
+		return msg.URLPortCategory()
+	case strings.Contains(raw, "missing protocol scheme"):
+		return msg.URLSchemeCategory()
+	case strings.Contains(raw, "first path segment in URL cannot contain colon"):
+		return msg.URLFirstSegmentCategory()
+	case strings.Contains(raw, "invalid character") && strings.Contains(raw, "in host name"):
+		return msg.URLHostCharCategory()
 	default:
-		return "malformed URL"
+		return msg.URLMalformedCategory()
 	}
 }
 

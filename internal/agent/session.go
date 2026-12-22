@@ -7,7 +7,6 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"net"
 	"net/url"
@@ -20,36 +19,33 @@ import (
 	"github.com/pkg/sftp"
 	"golang.org/x/crypto/ssh"
 
+	"github.com/MisonL/quickrelay/internal/msg"
 	"github.com/MisonL/quickrelay/internal/proto"
 )
 
 // ErrInvalidRemoteLink reports a remote link that is not a QuickRelay link.
-var ErrInvalidRemoteLink = errors.New("agent: invalid remote link")
+var ErrInvalidRemoteLink = errors.New(msg.AgentInvalidLink())
 
 // ErrTokenRejected reports a link the relay refused (used, expired or forged).
-var ErrTokenRejected = errors.New("agent: remote link rejected by relay")
+var ErrTokenRejected = errors.New(msg.AgentLinkRejectedByRelay())
 
 // ErrHostKeyMismatch reports that the SSH host key does not match the key the
 // relay forwarded. The handshake is aborted before any command runs.
-var ErrHostKeyMismatch = errors.New("agent: host key does not match the relay-forwarded key")
-
-// commandTooLongHint is the user-facing refusal for a command over the local
-// limit. The error and the REPL response share it so the wording has one
-// source.
-const commandTooLongHint = "命令过长，超过 60 KiB 上限，请拆分后再执行"
+var ErrHostKeyMismatch = errors.New(msg.AgentHostKeyMismatch())
 
 // ErrCommandTooLong reports a command longer than proto.MaxCommandBytes. It is
 // refused locally so an over-long script reads as "command too long" instead of
-// tearing the whole session down through an oversized audit frame.
-var ErrCommandTooLong = errors.New("agent: " + commandTooLongHint)
+// tearing the whole session down through an oversized audit frame. The error
+// and the REPL response share the msg table wording.
+var ErrCommandTooLong = errors.New(msg.AgentCommandTooLong())
 
 // ErrInterrupted reports that a command was aborted by SIGINT/Ctrl-C. The REPL
 // reports it as a refusal for that one command and stays open.
-var ErrInterrupted = errors.New("agent: 当前命令已中断")
+var ErrInterrupted = errors.New(msg.AgentInterrupted())
 
 // ErrTerminated reports a session stopped by SIGTERM. It is a normal end: main
 // maps it to exit 0 after the best-effort bye.
-var ErrTerminated = errors.New("agent: 已终止")
+var ErrTerminated = errors.New(msg.AgentTerminated())
 
 // maxShellResponseBytes bounds one host response line on the agent side. A
 // correct host batches output at 32 KiB, so even worst-case JSON escaping of a
@@ -59,7 +55,7 @@ const maxShellResponseBytes = 1 << 20
 
 // errShellResponseTooLong reports a host response line over
 // maxShellResponseBytes.
-var errShellResponseTooLong = errors.New("agent: 响应行超过上限")
+var errShellResponseTooLong = errors.New(msg.AgentShellResponseTooLong())
 
 // readLineBounded reads one '\n'-terminated line from r, keeping at most max
 // bytes: an over-long line is drained to its newline (so the stream stays in
@@ -89,7 +85,7 @@ func readLineBounded(r *bufio.Reader, max int) ([]byte, error) {
 // ErrTokenRejected so existing error handling keeps working.
 type TokenError struct{ Reason string }
 
-func (e *TokenError) Error() string { return "agent: remote link rejected by relay: " + e.Reason }
+func (e *TokenError) Error() string { return msg.AgentLinkRejectedReason(e.Reason) }
 
 // Is matches ErrTokenRejected so errors.Is(err, ErrTokenRejected) still holds.
 func (e *TokenError) Is(target error) bool { return target == ErrTokenRejected }
@@ -100,41 +96,16 @@ func (e *TokenError) Is(target error) bool { return target == ErrTokenRejected }
 type SessionClosedError struct{ Reason string }
 
 func (e *SessionClosedError) Error() string {
-	if text, ok := agentCloseNotices[e.Reason]; ok {
+	if text, ok := msg.AgentCloseNotice(e.Reason); ok {
 		return text
 	}
-	return "agent: 会话已结束：" + e.Reason
-}
-
-// agentCloseNotices renders the relay close reasons an operator can act on.
-// Anything not listed keeps the relay's own reason text.
-var agentCloseNotices = map[string]string{
-	"relay-shutdown":        "服务端关闭了本会话（重启或升级），请回控制台重新获取链接。",
-	"ttl":                   "会话已到时限，请回控制台重新获取链接。",
-	"host-lost":             "用户端已断开，会话结束。",
-	"heartbeat-timeout":     "与服务端的连接心跳超时，请检查网络后重新获取链接。",
-	"stream-backpressure":   "输出量过大，服务端已结束本次会话。",
-	"control-overflow":      "控制消息积压，服务端已结束本次会话。",
-	"control-send-overflow": "控制消息积压，服务端已结束本次会话。",
-	"read-failed":           "与服务端的连接已断开，请检查网络后重新获取链接。",
-	"relay-closed":          "服务端已关闭连接。",
+	return msg.AgentSessionClosed(e.Reason)
 }
 
 // TokenRejectedNotice renders a Chinese next-step hint for a refused link. An
-// unrecognized reason keeps the English wire text.
+// unrecognized reason keeps the wire reason inside the Chinese sentence.
 func TokenRejectedNotice(reason string) string {
-	switch reason {
-	case "token-used":
-		return "链接已被使用，请回控制台重新签发。"
-	case "token-expired":
-		return "链接已过期，请回控制台重新签发。"
-	case "token-invalid":
-		return "链接无效，请回控制台重新获取。"
-	case "session-not-ready":
-		return "会话尚未就绪，请稍后重试或回控制台重新获取链接。"
-	default:
-		return "远程链接被拒绝（" + reason + "），请回控制台重新获取链接。"
-	}
+	return msg.AgentTokenRejected(reason)
 }
 
 // closeGrace bounds how long Close waits for the teardown it started. The
@@ -345,7 +316,7 @@ func Connect(ctx context.Context, remoteURL string) (*Session, error) {
 	ws, _, err := websocket.Dial(dialCtx, endpoint, nil)
 	cancelDial()
 	if err != nil {
-		return nil, fmt.Errorf("agent: dial relay: %w", err)
+		return nil, msg.AgentDialRelay(err)
 	}
 	fc := proto.NewFrameConn(ws)
 	dispatch := proto.NewDispatch(fc)
@@ -369,11 +340,11 @@ func Connect(ctx context.Context, remoteURL string) (*Session, error) {
 		Capabilities []string `json:"capabilities,omitempty"`
 	}{Token: token, Pubkey: authKey, Capabilities: []string{proto.CapabilityPong}})
 	if err := dispatch.SendControl(hsCtx, proto.Frame{Type: proto.FrameAgentHello, JSON: hello}); err != nil {
-		return nil, fmt.Errorf("agent: send agent-hello: %w", err)
+		return nil, msg.AgentSendHello(err)
 	}
 	f, err := dispatch.ReadControl(hsCtx)
 	if err != nil {
-		return nil, fmt.Errorf("agent: read ready: %w", err)
+		return nil, msg.AgentReadReady(err)
 	}
 	if f.Type == proto.FrameClose {
 		var cp closePayload
@@ -381,15 +352,15 @@ func Connect(ctx context.Context, remoteURL string) (*Session, error) {
 		return nil, &TokenError{Reason: cp.Reason}
 	}
 	if f.Type != proto.FrameReady {
-		return nil, fmt.Errorf("agent: relay sent %q, want %q", f.Type, proto.FrameReady)
+		return nil, msg.AgentUnexpectedFrame(string(f.Type), string(proto.FrameReady))
 	}
 	var ready readyPayload
 	if err := json.Unmarshal(f.JSON, &ready); err != nil || ready.HostPubkey == "" {
-		return nil, fmt.Errorf("agent: ready frame lacks the host public key: %v", err)
+		return nil, msg.AgentReadyMissingHostKey(err)
 	}
 	pinned, _, _, _, err := ssh.ParseAuthorizedKey([]byte(ready.HostPubkey))
 	if err != nil {
-		return nil, fmt.Errorf("agent: parse host public key: %w", err)
+		return nil, msg.AgentParseHostKey(err)
 	}
 
 	stream := dispatch.Stream()
@@ -408,7 +379,7 @@ func Connect(ctx context.Context, remoteURL string) (*Session, error) {
 		if errors.Is(err, ErrHostKeyMismatch) {
 			return nil, err
 		}
-		return nil, fmt.Errorf("agent: ssh handshake: %w", err)
+		return nil, msg.AgentSSHHandshake(err)
 	}
 	client := ssh.NewClient(sshConn, chans, reqs)
 
@@ -426,27 +397,27 @@ func Connect(ctx context.Context, remoteURL string) (*Session, error) {
 	if err != nil {
 		closeSFTP()
 		client.Close()
-		return nil, fmt.Errorf("agent: open shell session: %w", err)
+		return nil, msg.AgentOpenShell(err)
 	}
 	stdin, err := shell.StdinPipe()
 	if err != nil {
 		shell.Close()
 		closeSFTP()
 		client.Close()
-		return nil, fmt.Errorf("agent: shell stdin: %w", err)
+		return nil, msg.AgentShellStdin(err)
 	}
 	stdoutPipe, err := shell.StdoutPipe()
 	if err != nil {
 		shell.Close()
 		closeSFTP()
 		client.Close()
-		return nil, fmt.Errorf("agent: shell stdout: %w", err)
+		return nil, msg.AgentShellStdout(err)
 	}
 	if err := shell.Shell(); err != nil {
 		shell.Close()
 		closeSFTP()
 		client.Close()
-		return nil, fmt.Errorf("agent: request shell: %w", err)
+		return nil, msg.AgentRequestShell(err)
 	}
 
 	owned = true
@@ -537,15 +508,15 @@ func equalPublicKeys(a, b ssh.PublicKey) bool {
 func newEphemeralKey() (ssh.Signer, string, error) {
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
-		return nil, "", fmt.Errorf("agent: generate key: %w", err)
+		return nil, "", msg.AgentGenerateKey(err)
 	}
 	signer, err := ssh.NewSignerFromKey(priv)
 	if err != nil {
-		return nil, "", fmt.Errorf("agent: key signer: %w", err)
+		return nil, "", msg.AgentKeySigner(err)
 	}
 	sshPub, err := ssh.NewPublicKey(pub)
 	if err != nil {
-		return nil, "", fmt.Errorf("agent: public key: %w", err)
+		return nil, "", msg.AgentPublicKey(err)
 	}
 	return signer, strings.TrimSpace(string(ssh.MarshalAuthorizedKey(sshPub))), nil
 }
@@ -578,7 +549,7 @@ func (s *Session) execWithID(id uint64, command string, fresh bool, out io.Write
 		return -1, err
 	}
 	if _, err := in.Write(append(raw, '\n')); err != nil {
-		return -1, fmt.Errorf("agent: write command: %w", err)
+		return -1, msg.AgentWriteCommand(err)
 	}
 	for {
 		line, err := readLineBounded(reader, maxShellResponseBytes)
@@ -612,7 +583,7 @@ func (s *Session) execWithID(id uint64, command string, fresh bool, out io.Write
 			if errors.Is(err, errShellResponseTooLong) {
 				return -1, err
 			}
-			return -1, fmt.Errorf("agent: read command output: %w", err)
+			return -1, msg.AgentReadCommandOutput(err)
 		}
 	}
 }
@@ -698,21 +669,21 @@ func (s *Session) endExec() {
 func (s *Session) openShell() (shellCloser, io.WriteCloser, *bufio.Reader, error) {
 	shell, err := s.client.NewSession()
 	if err != nil {
-		return nil, nil, nil, fmt.Errorf("agent: open shell session: %w", err)
+		return nil, nil, nil, msg.AgentOpenShell(err)
 	}
 	stdin, err := shell.StdinPipe()
 	if err != nil {
 		shell.Close()
-		return nil, nil, nil, fmt.Errorf("agent: shell stdin: %w", err)
+		return nil, nil, nil, msg.AgentShellStdin(err)
 	}
 	stdoutPipe, err := shell.StdoutPipe()
 	if err != nil {
 		shell.Close()
-		return nil, nil, nil, fmt.Errorf("agent: shell stdout: %w", err)
+		return nil, nil, nil, msg.AgentShellStdout(err)
 	}
 	if err := shell.Shell(); err != nil {
 		shell.Close()
-		return nil, nil, nil, fmt.Errorf("agent: request shell: %w", err)
+		return nil, nil, nil, msg.AgentRequestShell(err)
 	}
 	return shell, stdin, bufio.NewReader(stdoutPipe), nil
 }
@@ -725,26 +696,26 @@ func (s *Session) openShell() (shellCloser, io.WriteCloser, *bufio.Reader, error
 func openSFTP(client *ssh.Client) (*sftp.Client, *ssh.Session, error) {
 	sess, err := client.NewSession()
 	if err != nil {
-		return nil, nil, fmt.Errorf("agent: start sftp subsystem: %w", err)
+		return nil, nil, msg.AgentStartSFTP(err)
 	}
 	stdin, err := sess.StdinPipe()
 	if err != nil {
 		sess.Close()
-		return nil, nil, fmt.Errorf("agent: sftp subsystem stdin: %w", err)
+		return nil, nil, msg.AgentSFTPStdin(err)
 	}
 	stdoutPipe, err := sess.StdoutPipe()
 	if err != nil {
 		sess.Close()
-		return nil, nil, fmt.Errorf("agent: sftp subsystem stdout: %w", err)
+		return nil, nil, msg.AgentSFTPStdout(err)
 	}
 	if err := sess.RequestSubsystem("sftp"); err != nil {
 		sess.Close()
-		return nil, nil, fmt.Errorf("agent: start sftp subsystem: %w", err)
+		return nil, nil, msg.AgentStartSFTP(err)
 	}
 	cl, err := sftp.NewClientPipe(stdoutPipe, stdin)
 	if err != nil {
 		sess.Close()
-		return nil, nil, fmt.Errorf("agent: start sftp subsystem: %w", err)
+		return nil, nil, msg.AgentStartSFTP(err)
 	}
 	return cl, sess, nil
 }

@@ -15,14 +15,14 @@ func TestWSEndpointUsesSharedServerURLValidation(t *testing.T) {
 		server string
 		want   string
 	}{
-		{"https://user:pass@relay.example.test", "credentials"},
+		{"https://user:pass@relay.example.test", "凭据"},
 		{"https://relay.example.test:65536", "1-65535"},
-		{"https://relay.example.test/x y", "whitespace"},
-		{"https://relay.example.test\x01", "control character"},
-		{`https://relay.example.test\bad`, "backslash"},
-		{"https://relay.example.test/%zz", "URL escape"},
+		{"https://relay.example.test/x y", "空白字符"},
+		{"https://relay.example.test\x01", "控制字符"},
+		{`https://relay.example.test\bad`, "反斜杠"},
+		{"https://relay.example.test/%zz", "URL 转义"},
 		{"https://例え.jp", "ASCII"},
-		{"https://relay.example.test/\u200Bp", "format character"},
+		{"https://relay.example.test/\u200Bp", "格式字符"},
 	} {
 		end, err := wsEndpoint(tc.server, "/ws/host")
 		if err == nil {

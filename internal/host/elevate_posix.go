@@ -4,10 +4,11 @@ package host
 
 import (
 	"errors"
-	"fmt"
 	"os"
 	"os/exec"
 	"syscall"
+
+	"github.com/MisonL/quickrelay/internal/msg"
 )
 
 // IsElevated reports whether the process already runs as root.
@@ -17,7 +18,7 @@ func IsElevated() bool {
 
 // ElevationArgs builds the sudo relaunch command for the current binary.
 func ElevationArgs(exe string, args []string) []string {
-	out := []string{"sudo", "-p", "[QuickRelay] 需要管理员权限，请输入本机密码：", "--", exe}
+	out := []string{"sudo", "-p", msg.HostSudoPrompt(), "--", exe}
 	return append(out, args...)
 }
 
@@ -33,7 +34,7 @@ func EnsureElevated(args []string) (bool, error) {
 	}
 	exe, err := os.Executable()
 	if err != nil {
-		return false, fmt.Errorf("host: resolve executable: %w", err)
+		return false, msg.HostResolveExe(err)
 	}
 	argv := ElevationArgs(exe, args)
 	cmd := exec.Command(argv[0], argv[1:]...)
@@ -47,7 +48,7 @@ func EnsureElevated(args []string) (bool, error) {
 			return true, &ExitCodeError{Code: exitCodeFor(exitErr)}
 		}
 		// sudo itself could not be started (not installed, no tty, ...).
-		return false, fmt.Errorf("host: 无法启动提权程序 sudo：%w", err)
+		return false, msg.HostSudoLaunchFailed(err)
 	}
 	return true, nil
 }

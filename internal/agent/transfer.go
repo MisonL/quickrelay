@@ -4,7 +4,6 @@ package agent
 
 import (
 	"errors"
-	"fmt"
 	"io"
 	"os"
 	"path"
@@ -12,10 +11,12 @@ import (
 	"strings"
 
 	"github.com/pkg/sftp"
+
+	"github.com/MisonL/quickrelay/internal/msg"
 )
 
 // ErrTargetExists reports that a transfer would overwrite without Force.
-var ErrTargetExists = errors.New("agent: target exists")
+var ErrTargetExists = errors.New(msg.AgentTargetExists())
 
 // TransferOptions tunes push/pull overwrite behaviour.
 type TransferOptions struct {
@@ -145,23 +146,23 @@ func Push(p *sftp.Client, local, remote string) error {
 func PushWithOptions(p *sftp.Client, local, remote string, opts TransferOptions) error {
 	src, err := os.Open(local)
 	if err != nil {
-		return fmt.Errorf("agent: open %s: %w", local, err)
+		return msg.AgentOpenLocal(local, err)
 	}
 	defer src.Close()
 
 	if remoteTargetIsDir(remote) {
-		return fmt.Errorf("agent: remote path %s names a directory; push needs a file path", remote)
+		return msg.AgentRemotePathIsDir(remote)
 	}
 	if !opts.Force {
 		if _, err := p.Stat(remote); err == nil {
-			return fmt.Errorf("%w: %s exists (use --force to overwrite)", ErrTargetExists, remote)
+			return msg.AgentTargetExistsAt(ErrTargetExists, remote)
 		} else if !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("agent: stat %s: %w", remote, err)
+			return msg.AgentStatFailed(remote, err)
 		}
 	}
 	if dir := remoteParentDir(remote); !isRootOrCurrentDir(dir) {
 		if err := p.MkdirAll(dir); err != nil {
-			return fmt.Errorf("agent: create remote directory %s: %w", dir, err)
+			return msg.AgentMkdirRemote(dir, err)
 		}
 	}
 	// Open write-only (O_WRONLY|O_CREATE|O_TRUNC) rather than Client.Create:
@@ -171,14 +172,14 @@ func PushWithOptions(p *sftp.Client, local, remote string, opts TransferOptions)
 	// against the bytes moved and records a short transfer as failed.
 	dst, err := p.OpenFile(remote, os.O_WRONLY|os.O_CREATE|os.O_TRUNC)
 	if err != nil {
-		return fmt.Errorf("agent: create %s: %w", remote, err)
+		return msg.AgentCreateFile(remote, err)
 	}
 	if _, err := io.Copy(dst, src); err != nil {
 		dst.Close()
-		return fmt.Errorf("agent: upload %s: %w", remote, err)
+		return msg.AgentUpload(remote, err)
 	}
 	if err := dst.Close(); err != nil {
-		return fmt.Errorf("agent: close %s: %w", remote, err)
+		return msg.AgentCloseFile(remote, err)
 	}
 	return nil
 }
@@ -192,32 +193,32 @@ func Pull(p *sftp.Client, remote, local string) error {
 func PullWithOptions(p *sftp.Client, remote, local string, opts TransferOptions) error {
 	src, err := p.Open(remote)
 	if err != nil {
-		return fmt.Errorf("agent: open %s: %w", remote, err)
+		return msg.AgentOpenRemote(remote, err)
 	}
 	defer src.Close()
 
 	if !opts.Force {
 		if _, err := os.Stat(local); err == nil {
-			return fmt.Errorf("%w: %s exists (use --force to overwrite)", ErrTargetExists, local)
+			return msg.AgentTargetExistsAt(ErrTargetExists, local)
 		} else if !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("agent: stat %s: %w", local, err)
+			return msg.AgentStatFailed(local, err)
 		}
 	}
 	if dir := filepath.Dir(local); dir != "" && dir != "." {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
-			return fmt.Errorf("agent: create local directory %s: %w", dir, err)
+			return msg.AgentMkdirLocal(dir, err)
 		}
 	}
 	dst, err := os.Create(local)
 	if err != nil {
-		return fmt.Errorf("agent: create %s: %w", local, err)
+		return msg.AgentCreateFile(local, err)
 	}
 	if _, err := io.Copy(dst, src); err != nil {
 		dst.Close()
-		return fmt.Errorf("agent: download %s: %w", remote, err)
+		return msg.AgentDownload(remote, err)
 	}
 	if err := dst.Close(); err != nil {
-		return fmt.Errorf("agent: close %s: %w", local, err)
+		return msg.AgentCloseFile(local, err)
 	}
 	return nil
 }

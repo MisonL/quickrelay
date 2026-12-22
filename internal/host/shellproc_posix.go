@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+
+	"github.com/MisonL/quickrelay/internal/msg"
 	"syscall"
 )
 
@@ -46,7 +48,7 @@ func shellPath() (path, rejected string) {
 // fallback is announced once instead of surfacing later as a hung command.
 func shellFallbackNotice() string {
 	if _, rejected := shellPath(); rejected != "" {
-		return fmt.Sprintf("忽略不支持的 SHELL=%s（会话哨兵依赖 POSIX shell 的 fd 9 重定向，csh/tcsh 等不适用），改用 /bin/sh", rejected)
+		return msg.HostShellFallback(rejected)
 	}
 	return ""
 }

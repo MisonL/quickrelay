@@ -54,7 +54,7 @@ def decode_manifest(raw):
             return ET.fromstring(text.encode("utf-8")), text
         except ET.ParseError:
             continue
-    raise ManifestError("an embedded manifest is not parseable XML")
+    raise ManifestError("内嵌 manifest 不是可解析的 XML")
 
 
 def split_tag(tag):
@@ -96,22 +96,22 @@ def check_manifest(raw, index):
     if not levels:
         if candidates:
             raise ManifestError(
-                f"manifest resource {index} has no requestedExecutionLevel under "
-                "assembly/trustInfo/security/requestedPrivileges in the "
-                f"{ASM_V3} namespace; found one outside that path"
+                f"manifest 资源 {index} 在 {ASM_V3} 命名空间下没有位于 "
+                "assembly/trustInfo/security/requestedPrivileges 路径上的 "
+                "requestedExecutionLevel；在该路径之外发现了一个"
             )
-        raise ManifestError(f"manifest resource {index} has no requestedExecutionLevel element")
+        raise ManifestError(f"manifest 资源 {index} 缺少 requestedExecutionLevel 元素")
     for el in levels:
         level = el.get("level") or ""
         ui_access = el.get("uiAccess") or ""
         if level != "requireAdministrator" or ui_access != "false":
             raise ManifestError(
-                f'manifest resource {index} requests level="{level}" uiAccess="{ui_access}"; '
-                'want level="requireAdministrator" uiAccess="false"'
+                f'manifest 资源 {index} 请求 level="{level}" uiAccess="{ui_access}"；'
+                '期望 level="requireAdministrator" uiAccess="false"'
             )
     for forbidden in FORBIDDEN_LEVELS:
         if forbidden in text:
-            raise ManifestError(f'manifest resource {index} also declares "{forbidden}"')
+            raise ManifestError(f'manifest 资源 {index} 还声明了 "{forbidden}"')
     return len(levels)
 
 
@@ -124,7 +124,7 @@ def check_file(path):
     except ResourceError as exc:
         raise ManifestError(str(exc))
     if not resources:
-        raise ManifestError("no RT_MANIFEST resource in the binary")
+        raise ManifestError("二进制中没有 RT_MANIFEST 资源")
     total = 0
     for index, raw in enumerate(resources, start=1):
         total += check_manifest(raw, index)
@@ -132,22 +132,26 @@ def check_file(path):
 
 
 def main(argv):
+    # Windows pipes default to the ANSI code page; force UTF-8 so build.sh and
+    # go test read the Chinese messages under any console encoding.
+    sys.stdout.reconfigure(encoding="utf-8")
+    sys.stderr.reconfigure(encoding="utf-8")
     if len(argv) < 2:
-        print("usage: check_manifest.py <file.exe> [...]", file=sys.stderr)
+        print("用法：check_manifest.py <file.exe> [...]", file=sys.stderr)
         return 2
     failed = False
     for path in argv[1:]:
         try:
             count, levels = check_file(path)
         except OSError as exc:
-            print(f"manifest check failed: {path}: {exc}", file=sys.stderr)
+            print(f"manifest 校验失败：{path}：{exc}", file=sys.stderr)
             failed = True
             continue
         except (ManifestError, ET.ParseError) as exc:
-            print(f"manifest check failed: {path}: {exc}", file=sys.stderr)
+            print(f"manifest 校验失败：{path}：{exc}", file=sys.stderr)
             failed = True
             continue
-        print(f"manifest ok: {path}: {count} RT_MANIFEST resource(s), {levels} requestedExecutionLevel, "
+        print(f"manifest 校验通过：{path}：{count} 个 RT_MANIFEST 资源，{levels} 个 requestedExecutionLevel，"
               'level="requireAdministrator" uiAccess="false"')
     return 1 if failed else 0
 

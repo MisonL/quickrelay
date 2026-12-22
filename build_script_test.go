@@ -155,7 +155,7 @@ func (sb *buildScriptSandbox) assertRefused(name string, out string, code int, m
 	if code == 0 {
 		sb.t.Errorf("%s: build.sh exited 0, want refusal\n%s", name, out)
 	}
-	if !strings.Contains(out, "refusing OUT") {
+	if !strings.Contains(out, "拒绝 OUT") {
 		sb.t.Errorf("%s: output does not explain the OUT refusal\n%s", name, out)
 	}
 	if marker != "" {
@@ -244,13 +244,13 @@ func TestBuildScriptRejectsUnsafeOut(t *testing.T) {
 	t.Run("valid in-repo out reaches build", func(t *testing.T) {
 		sb := newBuildScriptSandbox(t)
 		combined, code := sb.run("OUT=dist")
-		if strings.Contains(combined, "refusing OUT") {
+		if strings.Contains(combined, "拒绝 OUT") {
 			t.Fatalf("valid OUT=dist was refused\n%s", combined)
 		}
 		if code != 43 {
 			t.Fatalf("valid OUT=dist: exit code = %d, want 43 from the stub go build\n%s", code, combined)
 		}
-		if !strings.Contains(combined, "building host_windows_amd64") {
+		if !strings.Contains(combined, "构建 host_windows_amd64") {
 			t.Fatalf("valid OUT=dist never reached the build phase\n%s", combined)
 		}
 	})
@@ -271,7 +271,7 @@ func TestBuildScriptRefusesExistingNonArtifactOut(t *testing.T) {
 			sb := newBuildScriptSandbox(t)
 			marker := sb.placeMarker(filepath.Join(sb.repo, dir))
 			combined, code := sb.run("OUT=" + dir)
-			if code == 0 || !strings.Contains(combined, "refusing OUT") {
+			if code == 0 || !strings.Contains(combined, "拒绝 OUT") {
 				t.Fatalf("OUT=%s was not refused (exit %d):\n%s", dir, code, combined)
 			}
 			if _, err := os.Stat(marker); err != nil {
@@ -293,7 +293,7 @@ func TestBuildScriptRefusesExistingNonArtifactOut(t *testing.T) {
 			t.Fatalf("mkdir dist: %v", err)
 		}
 		combined, code := sb.run("OUT=dist", "QSTUB_TRACKED=dist/checked-in.txt")
-		if code == 0 || !strings.Contains(combined, "refusing OUT") {
+		if code == 0 || !strings.Contains(combined, "拒绝 OUT") {
 			t.Fatalf("tracked OUT=dist was not refused (exit %d):\n%s", code, combined)
 		}
 		if _, err := os.Stat(filepath.Join(sb.repo, "dist")); err != nil {
@@ -305,7 +305,7 @@ func TestBuildScriptRefusesExistingNonArtifactOut(t *testing.T) {
 		sb := newBuildScriptSandbox(t)
 		marker := sb.placeMarker(filepath.Join(sb.repo, "scratch"))
 		combined, code := sb.run("OUT=scratch")
-		if code == 0 || !strings.Contains(combined, "refusing OUT") {
+		if code == 0 || !strings.Contains(combined, "拒绝 OUT") {
 			t.Fatalf("existing non-artifact OUT=scratch was not refused (exit %d):\n%s", code, combined)
 		}
 		if _, err := os.Stat(marker); err != nil {
@@ -330,7 +330,7 @@ func TestBuildScriptRefusesExistingNonArtifactOut(t *testing.T) {
 				continue
 			}
 			combined, code := sb.run("OUT=" + out)
-			if strings.Contains(combined, "refusing OUT") {
+			if strings.Contains(combined, "拒绝 OUT") {
 				t.Fatalf("artifact-name OUT=%s was refused\n%s", out, combined)
 			}
 			if code != 43 {

@@ -26,7 +26,7 @@ func TestEndLineWording(t *testing.T) {
 		{"relay ttl", &host.RelayCloseError{Reason: "ttl"}, expired},
 		{"stream backpressure", &host.RelayCloseError{Reason: "stream-backpressure"}, "输出量超过安全上限，会话已结束。请缩小输出范围（例如分页查看、用 grep 过滤或重定向到文件）后重新运行本程序。"},
 		{"local session expiry", host.ErrSessionExpired, expired},
-		{"unknown reason keeps prefix", &host.RelayCloseError{Reason: "some-unknown-reason"}, "会话已结束：host: relay closed the session: some-unknown-reason"},
+		{"unknown reason keeps prefix", &host.RelayCloseError{Reason: "some-unknown-reason"}, "会话已结束：host: 服务端结束了会话：some-unknown-reason"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

@@ -52,7 +52,7 @@ func TestInvalidLinkHasSingleAgentPrefix(t *testing.T) {
 	if strings.Contains(stderr.String(), "agent: agent:") {
 		t.Fatalf("stderr repeats the agent prefix: %q", stderr.String())
 	}
-	if !strings.Contains(stderr.String(), "agent: invalid remote link") {
+	if !strings.Contains(stderr.String(), "agent: 远程链接无效") {
 		t.Fatalf("stderr missing the diagnostic: %q", stderr.String())
 	}
 }
@@ -147,7 +147,7 @@ func TestAgentErrorMessageAddsPrefixOnce(t *testing.T) {
 	if got := agentError(errors.New("boom")); got != "agent: boom" {
 		t.Fatalf("agentError(boom) = %q", got)
 	}
-	if got := agentError(errors.New("agent: invalid remote link")); got != "agent: invalid remote link" {
+	if got := agentError(errors.New("agent: 远程链接无效")); got != "agent: 远程链接无效" {
 		t.Fatalf("agentError(prefixed) = %q", got)
 	}
 }
@@ -318,8 +318,8 @@ func TestConnectHelpPrintsUsage(t *testing.T) {
 }
 
 // TestConnectEmptyLinkReportsMissing covers P3: an empty positional argument
-// is reported as a missing remote link with usage, not as an English invalid
-// link error.
+// is reported as a missing remote link with usage, not as an invalid-link
+// error.
 func TestConnectEmptyLinkReportsMissing(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	code := run([]string{"connect", ""}, strings.NewReader(""), &stdout, &stderr)
@@ -329,7 +329,7 @@ func TestConnectEmptyLinkReportsMissing(t *testing.T) {
 	if !strings.Contains(stderr.String(), "agent: 缺少远程链接") {
 		t.Fatalf("stderr lacks the missing-link diagnostic: %q", stderr.String())
 	}
-	if strings.Contains(stderr.String(), "invalid remote link") {
+	if strings.Contains(stderr.String(), "远程链接无效") {
 		t.Fatalf("empty link fell through to the invalid-link error: %q", stderr.String())
 	}
 	if !strings.Contains(stderr.String(), "用法: agent connect") {

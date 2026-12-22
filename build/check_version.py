@@ -61,10 +61,10 @@ def parse_node(data, off, end):
     VS_VERSIONINFO grammar.
     """
     if off + 6 > end:
-        raise VersionError(f"truncated VS_VERSIONINFO node at offset {off}")
+        raise VersionError(f"VS_VERSIONINFO 节点在偏移 {off} 处被截断")
     w_length, w_value, w_type = struct.unpack_from("<HHH", data, off)
     if w_length < 6 or off + w_length > end:
-        raise VersionError(f"VS_VERSIONINFO node at offset {off} has out-of-range length {w_length}")
+        raise VersionError(f"偏移 {off} 处的 VS_VERSIONINFO 节点长度 {w_length} 越界")
     node_end = off + w_length
     key_end = None
     pos = off + 6
@@ -74,12 +74,12 @@ def parse_node(data, off, end):
             break
         pos += 2
     if key_end is None:
-        raise VersionError(f"VS_VERSIONINFO szKey at offset {off} is not NUL-terminated")
+        raise VersionError(f"偏移 {off} 处的 VS_VERSIONINFO szKey 未以 NUL 结尾")
     key = data[off + 6:key_end].decode("utf-16le", "replace")
     value_off = align4(key_end + 2)
     value_size = w_value * 2 if w_type == 1 else w_value
     if value_off + value_size > node_end:
-        raise VersionError(f"VS_VERSIONINFO node {key!r} value runs past its end")
+        raise VersionError(f"VS_VERSIONINFO 节点 {key!r} 的值越过节点末尾")
     value = data[value_off:value_off + value_size]
     children = []
     child_off = align4(value_off + value_size)
@@ -94,23 +94,23 @@ def check_fixed_file_info(root, index):
     """The root VS_VERSION_INFO value must be a valid VS_FIXEDFILEINFO."""
     if root["type"] != 0:
         raise VersionError(
-            f"RT_VERSION resource {index}: VS_VERSION_INFO is not a binary node"
+            f"RT_VERSION 资源 {index}：VS_VERSION_INFO 不是二进制节点"
         )
     value = root["value"]
     if len(value) != FIXED_SIZE:
         raise VersionError(
-            f"RT_VERSION resource {index}: VS_FIXEDFILEINFO is {len(value)} bytes, want {FIXED_SIZE}"
+            f"RT_VERSION 资源 {index}：VS_FIXEDFILEINFO 为 {len(value)} 字节，期望 {FIXED_SIZE} 字节"
         )
     signature, struc_version = struct.unpack_from("<II", value, 0)
     if signature != FIXED_SIGNATURE:
         raise VersionError(
-            f"RT_VERSION resource {index}: VS_FIXEDFILEINFO signature is 0x{signature:08x}, "
-            f"want 0x{FIXED_SIGNATURE:08x}"
+            f"RT_VERSION 资源 {index}：VS_FIXEDFILEINFO 签名是 0x{signature:08x}，"
+            f"期望 0x{FIXED_SIGNATURE:08x}"
         )
     if struc_version != FIXED_STRUC_VERSION:
         raise VersionError(
-            f"RT_VERSION resource {index}: VS_FIXEDFILEINFO structure version is "
-            f"0x{struc_version:08x}, want 0x{FIXED_STRUC_VERSION:08x}"
+            f"RT_VERSION 资源 {index}：VS_FIXEDFILEINFO 结构版本是 "
+            f"0x{struc_version:08x}，期望 0x{FIXED_STRUC_VERSION:08x}"
         )
 
 
@@ -140,27 +140,27 @@ def check_string_file_info(root, expected, index):
     infos = [child for child in root["children"] if child["key"] == "StringFileInfo"]
     if not infos:
         raise VersionError(
-            f"RT_VERSION resource {index} has no StringFileInfo under VS_VERSION_INFO"
+            f"RT_VERSION 资源 {index} 的 VS_VERSION_INFO 下没有 StringFileInfo"
         )
     if len(infos) != 1:
         raise VersionError(
-            f"RT_VERSION resource {index} has {len(infos)} StringFileInfo nodes, want exactly one"
+            f"RT_VERSION 资源 {index} 有 {len(infos)} 个 StringFileInfo 节点，期望恰好 1 个"
         )
     tables = infos[0]["children"]
     if not tables:
         raise VersionError(
-            f"RT_VERSION resource {index}: StringFileInfo has no StringTable"
+            f"RT_VERSION 资源 {index}：StringFileInfo 没有 StringTable"
         )
     entry_count = 0
     for table in tables:
         if not STRING_TABLE_KEY.match(table["key"]):
             raise VersionError(
-                f"RT_VERSION resource {index}: StringTable key {table['key']!r} is not an "
-                "8-digit hex language/code page"
+                f"RT_VERSION 资源 {index}：StringTable 键 {table['key']!r} 不是 "
+                "8 位十六进制的语言/代码页"
             )
         if table["type"] != 1:
             raise VersionError(
-                f"RT_VERSION resource {index}: StringTable {table['key']} is not a text node"
+                f"RT_VERSION 资源 {index}：StringTable {table['key']} 不是文本节点"
             )
         seen_fields = set()
         found = set()
@@ -169,13 +169,13 @@ def check_string_file_info(root, expected, index):
             key = string["key"]
             if key.lower() in seen_fields:
                 raise VersionError(
-                    f"RT_VERSION resource {index}: StringTable {table['key']} repeats the field {key!r}"
+                    f"RT_VERSION 资源 {index}：StringTable {table['key']} 重复了字段 {key!r}"
                 )
             seen_fields.add(key.lower())
             if string["type"] != 1:
                 raise VersionError(
-                    f"RT_VERSION resource {index}: String {key!r} in StringTable "
-                    f"{table['key']} is not a text node"
+                    f"RT_VERSION 资源 {index}：StringTable {table['key']} 中的字符串 "
+                    f"{key!r} 不是文本节点"
                 )
             text = string["value"].decode("utf-16le", "replace").rstrip("\x00")
             canonical = required_name(key)
@@ -183,14 +183,14 @@ def check_string_file_info(root, expected, index):
                 continue
             if text != expected:
                 raise VersionError(
-                    f"RT_VERSION resource {index}: {canonical} = {text!r}, want {expected!r} "
-                    f"(field {key!r} in StringTable {table['key']})"
+                    f"RT_VERSION 资源 {index}：{canonical} = {text!r}，期望 {expected!r}"
+                    f"（字段 {key!r}，位于 StringTable {table['key']}）"
                 )
             found.add(canonical)
         missing = [name for name in STRINGS if name not in found]
         if missing:
             raise VersionError(
-                f"RT_VERSION resource {index}: StringTable {table['key']} is missing "
+                f"RT_VERSION 资源 {index}：StringTable {table['key']} 缺少 "
                 f"{', '.join(missing)}"
             )
     return entry_count
@@ -199,7 +199,7 @@ def check_string_file_info(root, expected, index):
 def check_rt_version(body, expected, index):
     root = parse_node(body, 0, len(body))
     if root["key"] != "VS_VERSION_INFO":
-        raise VersionError(f"RT_VERSION resource {index} root key is {root['key']!r}, want VS_VERSION_INFO")
+        raise VersionError(f"RT_VERSION 资源 {index} 的根键是 {root['key']!r}，期望 VS_VERSION_INFO")
     check_fixed_file_info(root, index)
     return check_string_file_info(root, expected, index)
 
@@ -213,7 +213,7 @@ def check_file(path, expected):
     except ResourceError as exc:
         raise VersionError(str(exc))
     if not resources:
-        raise VersionError("no RT_VERSION resource in the binary")
+        raise VersionError("二进制中没有 RT_VERSION 资源")
     total = 0
     for index, body in enumerate(resources, start=1):
         total += check_rt_version(body, expected, index)
@@ -221,17 +221,21 @@ def check_file(path, expected):
 
 
 def main(argv):
+    # Windows pipes default to the ANSI code page; force UTF-8 so build.sh and
+    # go test read the Chinese messages under any console encoding.
+    sys.stdout.reconfigure(encoding="utf-8")
+    sys.stderr.reconfigure(encoding="utf-8")
     if len(argv) != 3 or not argv[2]:
-        print("usage: check_version.py <file.exe> <expected-version>", file=sys.stderr)
+        print("用法：check_version.py <file.exe> <expected-version>", file=sys.stderr)
         return 2
     path, expected = argv[1], argv[2]
     try:
         count, entries = check_file(path, expected)
     except OSError as exc:
-        print(f"version check failed: {path}: {exc}", file=sys.stderr)
+        print(f"版本校验失败：{path}：{exc}", file=sys.stderr)
         return 1
     except (VersionError, ResourceError) as exc:
-        print(f"version check failed: {path}: {exc}", file=sys.stderr)
+        print(f"版本校验失败：{path}：{exc}", file=sys.stderr)
         return 1
     except RecursionError:
         # The VS_VERSIONINFO grammar is recursive on its own (the PE resource
@@ -240,11 +244,11 @@ def main(argv):
         # Report it as a one-line failure like every other rejection instead of
         # letting the traceback reach the build log.
         print(
-            f"version check failed: {path}: version resource nests too deep",
+            f"版本校验失败：{path}：版本资源嵌套过深",
             file=sys.stderr,
         )
         return 1
-    print(f'version ok: {path}: {count} RT_VERSION resource(s), {entries} string(s), '
+    print(f'版本校验通过：{path}：{count} 个 RT_VERSION 资源，{entries} 个字符串，'
           f'FileVersion/ProductVersion = "{expected}"')
     return 0
 

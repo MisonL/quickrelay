@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/MisonL/quickrelay/internal/console"
+	"github.com/MisonL/quickrelay/internal/msg"
 	"github.com/MisonL/quickrelay/internal/relay"
 	"github.com/MisonL/quickrelay/internal/serverurl"
 )
@@ -70,7 +71,7 @@ func portFromEnv(getenv func(string) string, fallback int) (int, error) {
 	}
 	p, err := strconv.Atoi(raw)
 	if err != nil {
-		return 0, fmt.Errorf("PORT must be an integer: %w", err)
+		return 0, msg.ServerPortEnvInt(err)
 	}
 	if err := validatePort(p, "PORT"); err != nil {
 		return 0, err
@@ -81,7 +82,7 @@ func portFromEnv(getenv func(string) string, fallback int) (int, error) {
 // validatePort rejects a listen port outside the TCP range.
 func validatePort(port int, source string) error {
 	if port < 1 || port > 65535 {
-		return fmt.Errorf("%s must be within 1-65535, got %d", source, port)
+		return msg.ServerPortRange(source, port)
 	}
 	return nil
 }
@@ -101,26 +102,30 @@ func newServerFlagSet() (*flag.FlagSet, *serverOptions) {
 		defaultPort = 8080
 	}
 	fs := flag.NewFlagSet("quickrelay-server", flag.ExitOnError)
-	fs.IntVar(&opts.port, "port", defaultPort, "plain HTTP/WS listen port (TLS is terminated by the edge)")
-	fs.StringVar(&opts.externalURL, "external-url", os.Getenv("QUICKRELAY_EXTERNAL_URL"), "public base URL used in remote links, e.g. https://relay.example.com")
-	fs.StringVar(&opts.downloadsDir, "downloads-dir", os.Getenv("QUICKRELAY_DOWNLOADS_DIR"), "directory with host/agent binaries served by the download page")
-	fs.StringVar(&opts.dataDir, "data-dir", envOr("QUICKRELAY_DATA_DIR", "data"), "directory for the persisted audit log")
-	fs.DurationVar(&opts.sessionTTL, "session-ttl", defaultSessionTTL, "session lifetime before automatic teardown")
-	fs.DurationVar(&opts.tokenTTL, "token-ttl", defaultTokenTTL, "one-time remote link token lifetime")
-	fs.DurationVar(&opts.codeTTL, "code-ttl", defaultCodeTTL, "pairing-code validity before a pending session expires")
+	fs.Usage = func() {
+		fmt.Fprintln(fs.Output(), msg.ServerUsageHeader())
+		fs.PrintDefaults()
+	}
+	fs.IntVar(&opts.port, "port", defaultPort, msg.ServerFlagPortUsage())
+	fs.StringVar(&opts.externalURL, "external-url", os.Getenv("QUICKRELAY_EXTERNAL_URL"), msg.ServerFlagExternalURLUsage())
+	fs.StringVar(&opts.downloadsDir, "downloads-dir", os.Getenv("QUICKRELAY_DOWNLOADS_DIR"), msg.ServerFlagDownloadsDirUsage())
+	fs.StringVar(&opts.dataDir, "data-dir", envOr("QUICKRELAY_DATA_DIR", "data"), msg.ServerFlagDataDirUsage())
+	fs.DurationVar(&opts.sessionTTL, "session-ttl", defaultSessionTTL, msg.ServerFlagSessionTTLUsage())
+	fs.DurationVar(&opts.tokenTTL, "token-ttl", defaultTokenTTL, msg.ServerFlagTokenTTLUsage())
+	fs.DurationVar(&opts.codeTTL, "code-ttl", defaultCodeTTL, msg.ServerFlagCodeTTLUsage())
 	// The trusted header keeps its plain environment default: an empty value
 	// there means "do not trust any forwarded header", which must stay
 	// distinguishable from "unset".
-	fs.StringVar(&opts.trustedProxy, "trusted-proxy-header", os.Getenv("QUICKRELAY_TRUSTED_PROXY_HEADER"), "optional header carrying the real client IP behind a trusted proxy; empty ignores forwarded headers")
-	fs.DurationVar(&opts.handshakeTimeout, "handshake-timeout", relay.DefaultHandshakeTimeout, "first-frame handshake timeout for host/agent registrations (QUICKRELAY_HANDSHAKE_TIMEOUT)")
-	fs.IntVar(&opts.maxInflightHandshakes, "max-inflight-handshakes", relay.DefaultMaxInflightHandshakes, "global cap on upgrades awaiting their first frame, counted per endpoint (QUICKRELAY_MAX_INFLIGHT_HANDSHAKES)")
-	fs.IntVar(&opts.maxHandshakesPerSource, "max-handshakes-per-source", relay.DefaultMaxHandshakesPerSource, "per-source cap on upgrades awaiting their first frame, counted per endpoint (QUICKRELAY_MAX_HANDSHAKES_PER_SOURCE)")
-	fs.IntVar(&opts.registerBurst, "register-burst", relay.DefaultRegisterBurst, "per-source registration token bucket size (QUICKRELAY_REGISTER_BURST)")
-	fs.DurationVar(&opts.registerRefill, "register-refill", relay.DefaultRegisterRefill, "time to regain one registration token (QUICKRELAY_REGISTER_REFILL)")
-	fs.IntVar(&opts.maxPending, "max-pending", relay.DefaultMaxPendingSessions, "cap on sessions waiting for approval (QUICKRELAY_MAX_PENDING)")
-	fs.IntVar(&opts.maxAuthFailures, "max-auth-failures", relay.DefaultAuthBurst, "per-source agent authentication failures allowed per minute (QUICKRELAY_MAX_AUTH_FAILURES)")
-	fs.DurationVar(&opts.heartbeatInterval, "heartbeat-interval", relay.DefaultHeartbeatInterval, "heartbeat ping interval for live host/agent peers (QUICKRELAY_HEARTBEAT_INTERVAL)")
-	fs.DurationVar(&opts.heartbeatTimeout, "heartbeat-timeout", relay.DefaultHeartbeatTimeout, "how long a heartbeat ping write or pong wait may take before the peer closes as heartbeat-timeout (QUICKRELAY_HEARTBEAT_TIMEOUT)")
+	fs.StringVar(&opts.trustedProxy, "trusted-proxy-header", os.Getenv("QUICKRELAY_TRUSTED_PROXY_HEADER"), msg.ServerFlagTrustedProxyUsage())
+	fs.DurationVar(&opts.handshakeTimeout, "handshake-timeout", relay.DefaultHandshakeTimeout, msg.ServerFlagHandshakeTimeoutUsage())
+	fs.IntVar(&opts.maxInflightHandshakes, "max-inflight-handshakes", relay.DefaultMaxInflightHandshakes, msg.ServerFlagMaxInflightUsage())
+	fs.IntVar(&opts.maxHandshakesPerSource, "max-handshakes-per-source", relay.DefaultMaxHandshakesPerSource, msg.ServerFlagMaxPerSourceUsage())
+	fs.IntVar(&opts.registerBurst, "register-burst", relay.DefaultRegisterBurst, msg.ServerFlagRegisterBurstUsage())
+	fs.DurationVar(&opts.registerRefill, "register-refill", relay.DefaultRegisterRefill, msg.ServerFlagRegisterRefillUsage())
+	fs.IntVar(&opts.maxPending, "max-pending", relay.DefaultMaxPendingSessions, msg.ServerFlagMaxPendingUsage())
+	fs.IntVar(&opts.maxAuthFailures, "max-auth-failures", relay.DefaultAuthBurst, msg.ServerFlagMaxAuthFailuresUsage())
+	fs.DurationVar(&opts.heartbeatInterval, "heartbeat-interval", relay.DefaultHeartbeatInterval, msg.ServerFlagHeartbeatIntervalUsage())
+	fs.DurationVar(&opts.heartbeatTimeout, "heartbeat-timeout", relay.DefaultHeartbeatTimeout, msg.ServerFlagHeartbeatTimeoutUsage())
 	return fs, opts
 }
 
@@ -152,13 +157,13 @@ func main() {
 	}
 
 	if opts.externalURL == "" {
-		fatal("server: --external-url or QUICKRELAY_EXTERNAL_URL is required")
+		fatal("server: " + msg.ServerMissingExternalURL())
 	}
 	if err := validateExternalURL(opts.externalURL); err != nil {
-		fatal("server: invalid --external-url: " + err.Error())
+		fatal("server: " + msg.ServerInvalidExternalURL(err).Error())
 	}
 	if opts.adminPassword == "" {
-		fatal("server: ADMIN_PASSWORD is required")
+		fatal("server: " + msg.ServerMissingAdminPassword())
 	}
 	if err := prepareDataDir(opts.dataDir); err != nil {
 		fatal("server: " + err.Error())
@@ -187,7 +192,7 @@ func main() {
 	webConsole.SetLogger(logger)
 	if opts.downloadsDir != "" {
 		if err := webConsole.EnableDownloads(opts.downloadsDir); err != nil {
-			fatal("server: scan downloads directory: " + err.Error())
+			fatal("server: " + msg.ServerScanDownloads(err).Error())
 		}
 	}
 
@@ -455,18 +460,18 @@ func (l serverLimits) validate() error {
 		ok  bool
 		msg string
 	}{
-		{l.sessionTTL > 0, "--session-ttl must be positive"},
-		{l.tokenTTL > 0, "--token-ttl must be positive"},
-		{l.codeTTL > 0, "--code-ttl must be positive"},
-		{l.handshakeTimeout > 0, "--handshake-timeout must be positive"},
-		{l.maxInflightHandshakes > 0, "--max-inflight-handshakes must be positive"},
-		{l.maxHandshakesPerSource > 0, "--max-handshakes-per-source must be positive"},
-		{l.registerBurst > 0, "--register-burst must be positive"},
-		{l.registerRefill > 0, "--register-refill must be positive"},
-		{l.maxPending > 0, "--max-pending must be positive"},
-		{l.maxAuthFailures > 0, "--max-auth-failures must be positive"},
-		{l.heartbeatInterval > 0, "--heartbeat-interval must be positive"},
-		{l.heartbeatTimeout > 0, "--heartbeat-timeout must be positive"},
+		{l.sessionTTL > 0, msg.ServerFlagMustBePositive("--session-ttl").Error()},
+		{l.tokenTTL > 0, msg.ServerFlagMustBePositive("--token-ttl").Error()},
+		{l.codeTTL > 0, msg.ServerFlagMustBePositive("--code-ttl").Error()},
+		{l.handshakeTimeout > 0, msg.ServerFlagMustBePositive("--handshake-timeout").Error()},
+		{l.maxInflightHandshakes > 0, msg.ServerFlagMustBePositive("--max-inflight-handshakes").Error()},
+		{l.maxHandshakesPerSource > 0, msg.ServerFlagMustBePositive("--max-handshakes-per-source").Error()},
+		{l.registerBurst > 0, msg.ServerFlagMustBePositive("--register-burst").Error()},
+		{l.registerRefill > 0, msg.ServerFlagMustBePositive("--register-refill").Error()},
+		{l.maxPending > 0, msg.ServerFlagMustBePositive("--max-pending").Error()},
+		{l.maxAuthFailures > 0, msg.ServerFlagMustBePositive("--max-auth-failures").Error()},
+		{l.heartbeatInterval > 0, msg.ServerFlagMustBePositive("--heartbeat-interval").Error()},
+		{l.heartbeatTimeout > 0, msg.ServerFlagMustBePositive("--heartbeat-timeout").Error()},
 	}
 	for _, c := range checks {
 		if !c.ok {
@@ -483,10 +488,10 @@ func envInt(getenv func(string) string, key string, fallback int) (int, error) {
 	}
 	v, err := strconv.Atoi(raw)
 	if err != nil {
-		return 0, fmt.Errorf("%s must be an integer: %w", key, err)
+		return 0, msg.ServerEnvInt(key, err)
 	}
 	if v <= 0 {
-		return 0, fmt.Errorf("%s must be positive, got %d", key, v)
+		return 0, msg.ServerEnvIntPositive(key, v)
 	}
 	return v, nil
 }
@@ -498,10 +503,10 @@ func envDuration(getenv func(string) string, key string, fallback time.Duration)
 	}
 	v, err := time.ParseDuration(raw)
 	if err != nil {
-		return 0, fmt.Errorf("%s must be a duration: %w", key, err)
+		return 0, msg.ServerEnvDuration(key, err)
 	}
 	if v <= 0 {
-		return 0, fmt.Errorf("%s must be positive, got %s", key, v)
+		return 0, msg.ServerEnvDurationPositive(key, v)
 	}
 	return v, nil
 }
@@ -518,7 +523,7 @@ func rateLimitWarning(trustedHeader string) string {
 	if trustedHeader != "" {
 		return ""
 	}
-	return "warning: QUICKRELAY_TRUSTED_PROXY_HEADER is empty; clients behind a reverse proxy all share one rate-limit key, so a single anonymous client can exhaust registration and handshake budgets for everyone. Set --trusted-proxy-header X-Forwarded-For (or QUICKRELAY_TRUSTED_PROXY_HEADER) when a single trusted proxy overwrites that header."
+	return msg.ServerTrustedProxyWarning()
 }
 
 // trustedProxyNotice is the startup note for a configured trusted header.
@@ -530,7 +535,7 @@ func trustedProxyNotice(trustedHeader string) string {
 	if trustedHeader == "" {
 		return ""
 	}
-	return "info: trusting " + trustedHeader + " for the client source address; the edge in front must overwrite that header, never append client-supplied values. Do not enable it behind a multi-hop proxy or a PaaS router that passes client values through."
+	return msg.ServerTrustedProxyNotice(trustedHeader)
 }
 
 // startupRateLimitNotice picks the startup disclosure: the collapsed-key
@@ -614,20 +619,20 @@ func newHTTPServer(addr string, handler http.Handler) *http.Server {
 // contents: the operator may have placed readable backups or files there.
 func prepareDataDir(dir string) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return fmt.Errorf("create data directory: %w", err)
+		return msg.ServerCreateDataDir(err)
 	}
 	info, err := os.Lstat(dir)
 	if err != nil {
-		return fmt.Errorf("inspect data directory: %w", err)
+		return msg.ServerInspectDataDir(err)
 	}
 	if info.Mode()&os.ModeSymlink != 0 {
-		return fmt.Errorf("data directory %q is a symbolic link; refusing to change the target's permissions", dir)
+		return msg.ServerDataDirSymlink(dir)
 	}
 	if !info.IsDir() {
-		return fmt.Errorf("data directory %q is not a directory", dir)
+		return msg.ServerDataDirNotDir(dir)
 	}
 	if err := os.Chmod(dir, 0o700); err != nil {
-		return fmt.Errorf("tighten data directory permissions: %w", err)
+		return msg.ServerTightenDataDir(err)
 	}
 	return nil
 }
@@ -643,7 +648,7 @@ func newRootHandlerWithTimeout(wsHandler, webConsole http.Handler, timeout time.
 }
 
 func newRootHandlerWithTimeouts(wsHandler, webConsole http.Handler, requestTimeout, readTimeout time.Duration) http.Handler {
-	timedConsole := http.TimeoutHandler(webConsole, requestTimeout, "请求超时，请重试")
+	timedConsole := http.TimeoutHandler(webConsole, requestTimeout, msg.ConsoleTimeout())
 	// The read deadline is set only on console requests (not /ws or /dl):
 	// it bounds a stalled request body, and a hijacked WebSocket connection
 	// never sees this wrapper. Clearing it on return keeps a keep-alive

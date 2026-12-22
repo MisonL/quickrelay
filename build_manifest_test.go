@@ -163,8 +163,51 @@ func TestManifestCheckAcceptsRequireAdministrator(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("check_manifest.py = %d, want 0\n%s", code, out)
 	}
-	if !strings.Contains(out, "manifest ok") || !strings.Contains(out, "requireAdministrator") {
+	if !strings.Contains(out, "manifest 校验通过") || !strings.Contains(out, "requireAdministrator") {
 		t.Fatalf("unexpected output: %s", out)
+	}
+}
+
+// runPythonScriptWithEnv runs build/<script> with extra environment entries so
+// a test can emulate a non-UTF-8 console (Windows pipes default to the ANSI
+// code page).
+func runPythonScriptWithEnv(t *testing.T, extraEnv []string, script string, args ...string) (string, int) {
+	t.Helper()
+	python, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 not installed")
+	}
+	cmdArgs := append([]string{filepath.Join("build", script)}, args...)
+	cmd := exec.Command(python, cmdArgs...)
+	cmd.Env = append(os.Environ(), extraEnv...)
+	out, err := cmd.CombinedOutput()
+	code := 0
+	if err != nil {
+		var exitErr *exec.ExitError
+		if asExitError(err, &exitErr) {
+			code = exitErr.ExitCode()
+		} else {
+			t.Fatalf("run %s: %v\n%s", script, err, out)
+		}
+	}
+	return string(out), code
+}
+
+// TestManifestCheckWritesUTF8UnderWindowsCodePage pins that the checker's
+// Chinese output survives a non-UTF-8 stdout encoding: build.sh and go test
+// read it as UTF-8, so a Windows pipe (ANSI code page) must not crash the
+// print or escape the copy.
+func TestManifestCheckWritesUTF8UnderWindowsCodePage(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "sample.exe")
+	if err := os.WriteFile(path, buildSyntheticPE([][]byte{validManifest(t)}, nil), 0o644); err != nil {
+		t.Fatalf("write sample PE: %v", err)
+	}
+	out, code := runPythonScriptWithEnv(t, []string{"PYTHONIOENCODING=cp1252"}, "check_manifest.py", path)
+	if code != 0 {
+		t.Fatalf("check_manifest.py = %d under PYTHONIOENCODING=cp1252, want 0\n%s", code, out)
+	}
+	if !strings.Contains(out, "manifest 校验通过") {
+		t.Fatalf("output = %q, want the UTF-8 Chinese summary", out)
 	}
 }
 
@@ -203,17 +246,17 @@ func TestManifestCheckRejectsNonElevatedManifests(t *testing.T) {
 				validManifest(t),
 				manifestWithLevel(t, "asInvoker", "false"),
 			}, nil),
-			want: "manifest resource 2",
+			want: "manifest 资源 2",
 		},
 		{
 			name: "no requestedExecutionLevel element",
 			pe:   buildSyntheticPE([][]byte{[]byte(`<?xml version="1.0"?><assembly xmlns="urn:schemas-microsoft-com:asm.v1"></assembly>`)}, nil),
-			want: "no requestedExecutionLevel",
+			want: "缺少 requestedExecutionLevel",
 		},
 		{
 			name: "manifest is not XML",
 			pe:   buildSyntheticPE([][]byte{[]byte("requireAdministrator")}, nil),
-			want: "not parseable XML",
+			want: "不是可解析的 XML",
 		},
 	}
 	for _, tc := range cases {
@@ -304,7 +347,7 @@ func TestManifestCheckRejectsMissingResource(t *testing.T) {
 	if code == 0 {
 		t.Fatalf("check_manifest.py accepted a PE without a resource directory:\n%s", out)
 	}
-	if !strings.Contains(out, "no resource directory") {
+	if !strings.Contains(out, "未声明资源目录") {
 		t.Fatalf("output %q does not mention the missing resource directory", out)
 	}
 
@@ -313,7 +356,7 @@ func TestManifestCheckRejectsMissingResource(t *testing.T) {
 	if code == 0 {
 		t.Fatalf("check_manifest.py accepted a non-PE file:\n%s", out)
 	}
-	if !strings.Contains(out, "manifest check failed") {
+	if !strings.Contains(out, "manifest 校验失败") {
 		t.Fatalf("output %q does not report the failure", out)
 	}
 }
@@ -395,7 +438,7 @@ func TestManifestCheckOnRealGoversioninfoArtifact(t *testing.T) {
 	if err != nil {
 		t.Fatalf("check_manifest.py rejected the real requireAdministrator artifact: %v\n%s", err, out)
 	}
-	if !strings.Contains(string(out), "manifest ok") {
+	if !strings.Contains(string(out), "manifest 校验通过") {
 		t.Fatalf("unexpected output: %s", out)
 	}
 

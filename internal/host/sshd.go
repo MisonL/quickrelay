@@ -19,6 +19,8 @@ import (
 	"time"
 
 	"golang.org/x/crypto/ssh"
+
+	"github.com/MisonL/quickrelay/internal/msg"
 )
 
 // Options configure the embedded SSH server.
@@ -286,7 +288,7 @@ func Serve(ctx context.Context, conn *Conn, opts Options) error {
 	}
 	authorized, _, _, _, err := ssh.ParseAuthorizedKey([]byte(approval.Pubkey))
 	if err != nil {
-		return fmt.Errorf("host: parse agent public key: %w", err)
+		return msg.HostParseAgentKey(err)
 	}
 
 	// parent keeps the caller's context so a Ctrl-C stays distinguishable
@@ -312,16 +314,16 @@ func Serve(ctx context.Context, conn *Conn, opts Options) error {
 	}
 	if conn.ui != nil {
 		if deadline.IsZero() {
-			conn.ui.ShowStatus("运维已接入，会话进行中。")
+			conn.ui.ShowStatus(msg.HostAgentJoined())
 		} else {
-			conn.ui.ShowStatus(fmt.Sprintf("运维已接入，会话进行中（截止 %s）。", deadline.Local().Format("15:04")))
+			conn.ui.ShowStatus(msg.HostAgentJoinedUntil(deadline.Local().Format("15:04")))
 		}
 	}
 
 	serverConfig := &ssh.ServerConfig{
 		PublicKeyCallback: func(meta ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error) {
 			if !equalPublicKeys(key, authorized) {
-				return nil, errors.New("host: unauthorized public key")
+				return nil, msg.HostUnauthorizedKey()
 			}
 			return nil, nil
 		},
@@ -417,7 +419,7 @@ const handshakeSettleWait = 500 * time.Millisecond
 func handshakeFailure(conn *Conn, ctx, parent context.Context, deadline time.Time, handshakeErr error) error {
 	if parent.Err() != nil {
 		// The user interrupted the session; main keeps the generic line.
-		return fmt.Errorf("host: ssh handshake: %w", handshakeErr)
+		return msg.HostSSHHandshake(handshakeErr)
 	}
 	cause := conn.Err()
 	if cause == nil && streamEnded(handshakeErr) {
@@ -430,7 +432,7 @@ func handshakeFailure(conn *Conn, ctx, parent context.Context, deadline time.Tim
 	if !deadline.IsZero() && errors.Is(ctx.Err(), context.DeadlineExceeded) {
 		return fmt.Errorf("%w: %w", ErrHandshakeEnded, ErrSessionExpired)
 	}
-	return fmt.Errorf("host: ssh handshake: %w", handshakeErr)
+	return msg.HostSSHHandshake(handshakeErr)
 }
 
 // streamEnded reports whether a handshake error comes from the transport
@@ -607,9 +609,9 @@ func (s *sshService) runShell(ch ssh.Channel) {
 			if len(trimmed) > 0 {
 				var req shellRequest
 				if jsonErr := json.Unmarshal(line, &req); jsonErr != nil {
-					_ = enc.encode(shellResponse{Error: "invalid json request"})
+					_ = enc.encode(shellResponse{Error: msg.HostCmdBadJSON()})
 				} else if req.ID == 0 || req.Cmd == "" {
-					_ = enc.encode(shellResponse{ID: req.ID, Error: "request needs id and cmd"})
+					_ = enc.encode(shellResponse{ID: req.ID, Error: msg.HostCmdNeedsIDAndCmd()})
 				} else {
 					s.handleShellRequest(enc, req, &sh, startShell, &currentID, readDone)
 				}
@@ -821,13 +823,13 @@ func (s *sshService) handleShellRequest(enc *jsonLineWriter, req shellRequest, s
 	rec, admission := s.beginRequest(req)
 	switch admission {
 	case admitConflict:
-		_ = enc.encode(shellResponse{ID: req.ID, Done: true, Exit: -1, Error: "命令 ID 已绑定不同内容，拒绝重放"})
+		_ = enc.encode(shellResponse{ID: req.ID, Done: true, Exit: -1, Error: msg.HostCmdReplayConflict()})
 		return
 	case admitStale:
-		_ = enc.encode(shellResponse{ID: req.ID, Done: true, Exit: -1, Error: "旧命令 ID 的结果已不在回放窗口内，拒绝执行"})
+		_ = enc.encode(shellResponse{ID: req.ID, Done: true, Exit: -1, Error: msg.HostCmdReplayStale()})
 		return
 	case admitBusy:
-		_ = enc.encode(shellResponse{ID: req.ID, Done: true, Exit: -1, Error: "未完成请求过多，请稍后重试"})
+		_ = enc.encode(shellResponse{ID: req.ID, Done: true, Exit: -1, Error: msg.HostCmdTooManyPending()})
 		return
 	}
 	if admission == admitReplay {
@@ -848,7 +850,7 @@ func (s *sshService) handleShellRequest(enc *jsonLineWriter, req shellRequest, s
 
 	auditErr := s.audit.startCommand(s.ctx, req.ID, req.Cmd)
 	if auditErr != nil {
-		_ = enc.encode(shellResponse{ID: req.ID, Done: true, Exit: -1, Error: auditErr.Error() + "，命令未执行"})
+		_ = enc.encode(shellResponse{ID: req.ID, Done: true, Exit: -1, Error: msg.HostCmdNotExecuted(auditErr.Error())})
 		s.completeRequest(rec, -1, auditErr.Error())
 		return
 	}
@@ -963,7 +965,7 @@ func (s *sshService) pumpStderr(enc *jsonLineWriter, lines *linePump, currentID 
 
 func (s *sshService) runPersistent(req shellRequest, sh *persistentShell, enc *jsonLineWriter, readDone <-chan struct{}) (exit int, alive, aborted bool) {
 	if _, err := io.WriteString(sh.stdin, wrapShellCommand(req.Cmd, s.uuid, req.ID)+"\n"); err != nil {
-		_ = enc.encode(shellResponse{ID: req.ID, Done: true, Exit: 127, Error: fmt.Sprintf("write shell: %v", err)})
+		_ = enc.encode(shellResponse{ID: req.ID, Done: true, Exit: 127, Error: msg.HostCmdWriteShell(err)})
 		return 127, false, false
 	}
 	var out bytes.Buffer

@@ -9,7 +9,6 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -22,6 +21,7 @@ import (
 	"github.com/coder/websocket"
 	"golang.org/x/crypto/ssh"
 
+	"github.com/MisonL/quickrelay/internal/msg"
 	"github.com/MisonL/quickrelay/internal/proto"
 	"github.com/MisonL/quickrelay/internal/serverurl"
 )
@@ -49,13 +49,13 @@ type Config struct {
 }
 
 // ErrConnClosed reports that the relay connection ended before approval.
-var ErrConnClosed = errors.New("host: connection to relay closed")
+var ErrConnClosed = msg.HostConnClosed()
 
 // ErrSessionExpired reports that the session hit its deadline locally. The
 // relay tears the session down as well, but the host usually notices its own
 // deadline first, so this sentinel is what tells the end apart from a lost
 // connection.
-var ErrSessionExpired = errors.New("host: session expired")
+var ErrSessionExpired = errors.New(msg.HostSessionExpired())
 
 // RelayCloseError reports that the relay closed the session and carries the
 // relay's wire-level close reason (for example "code-expired").
@@ -64,38 +64,15 @@ type RelayCloseError struct {
 }
 
 func (e *RelayCloseError) Error() string {
-	return "host: relay closed the session: " + e.Reason
+	return msg.HostRelayClosedSession(e.Reason)
 }
 
 // closeNotices explains the relay close reasons we can act on in the final
 // stdout line. Reasons not listed here keep the relay's own text.
-var closeNotices = map[string]string{
-	"code-expired": "配对码已过期，请重新运行本程序获取新配对码。",
-	// "agent-quit" is the agent's orderly exit (quit/EOF sends bye); it must
-	// read differently from an abnormal disconnect, which the relay reports
-	// as "agent-lost".
-	"agent-quit": "运维端已结束会话。",
-	"agent-lost": "运维端已断开，会话结束。",
-	// "host-lost" is the relay's view of the host side disconnecting; it is a
-	// normal end (exit 0) and gets the same Chinese wording the agent sees.
-	"host-lost": "用户端已断开，会话结束。",
-	// "ttl" is the relay's own deadline teardown; the host normally returns
-	// ErrSessionExpired first, but whichever side fires first must read the
-	// same to the user.
-	"ttl": "会话已到时限，已自动结束。如需继续，请重新运行本程序获取新配对码。",
-	// Output floods used to look like a peer disconnect; the relay now names
-	// the backpressure guard. The hint tells the operator how to continue.
-	"stream-backpressure": "输出量超过安全上限，会话已结束。请缩小输出范围（例如分页查看、用 grep 过滤或重定向到文件）后重新运行本程序。",
-	// Control-queue overflows are relay-side resource protection, not an
-	// action the host can retry in place; a fresh session is the next step.
-	"control-overflow":      "控制通道过载，会话已结束。请重新运行本程序获取新配对码后重试。",
-	"control-send-overflow": "控制通道过载，会话已结束。请重新运行本程序获取新配对码后重试。",
-	// A relay restart or upgrade closes the session normally: act on it by
-	// starting a fresh session.
-	"relay-shutdown": "服务端已关闭会话（重启或升级），请重新运行本程序获取新配对码。",
-	// Connection failures are not a normal end; each still names what to check.
-	"heartbeat-timeout": "与服务端的连接心跳超时，会话已结束；请检查网络后重新运行本程序。",
-	"read-failed":       "与服务端的连接已断开；请检查网络后重新运行本程序。",
+// closeNotices is a thin pointer into the msg table: the copy lives in
+// internal/msg/host.go so a second language changes exactly one place.
+func closeNotices(reason string) (string, bool) {
+	return msg.HostCloseNotice(reason)
 }
 
 // relayEndReasons are the relay close reasons that are a normal end of the
@@ -121,11 +98,11 @@ var relayEndReasons = map[string]bool{
 // error (or nil) keeps its own text and reports known=false.
 func CloseNotice(err error) (text string, known bool) {
 	if errors.Is(err, ErrSessionExpired) {
-		return "会话已到时限，已自动结束。如需继续，请重新运行本程序获取新配对码。", true
+		return msg.HostSessionExpiredNotice(), true
 	}
 	var closed *RelayCloseError
 	if errors.As(err, &closed) {
-		if text, ok := closeNotices[closed.Reason]; ok {
+		if text, ok := closeNotices(closed.Reason); ok {
 			return text, true
 		}
 	}
@@ -138,7 +115,7 @@ func CloseNotice(err error) (text string, known bool) {
 // ErrHandshakeEnded marks an SSH handshake that stopped because the session
 // itself ended (the relay closed it, or its deadline passed) rather than a
 // protocol or key failure. The wrapped cause carries the close reason.
-var ErrHandshakeEnded = errors.New("host: ssh handshake ended with the session")
+var ErrHandshakeEnded = errors.New(msg.HostHandshakeEnded())
 
 // IsSessionExpired reports whether err means the session ran out of time,
 // whether the host noticed its own deadline or the relay reported it. A pairing
@@ -282,25 +259,25 @@ func (e *permanentConnectError) Unwrap() error { return e.err }
 func dialFailure(err error, resp *http.Response) error {
 	if isConnRefused(err) {
 		return &permanentConnectError{
-			hint: "服务端拒绝连接（服务未启动或地址、端口不对），不再重试",
+			hint: msg.HostHintConnRefused(),
 			err:  err,
 		}
 	}
 	var dnsErr *net.DNSError
 	if errors.As(err, &dnsErr) && dnsErr.IsNotFound {
 		return &permanentConnectError{
-			hint: "服务端域名无法解析，请检查服务端地址，不再重试",
+			hint: msg.HostHintDNSNotFound(),
 			err:  err,
 		}
 	}
 	if resp != nil && resp.StatusCode >= 400 && resp.StatusCode < 500 &&
 		resp.StatusCode != http.StatusRequestTimeout && resp.StatusCode != http.StatusTooManyRequests {
 		return &permanentConnectError{
-			hint: fmt.Sprintf("服务端返回 HTTP %d，请检查服务端地址或边缘配置，不再重试", resp.StatusCode),
+			hint: msg.HostHintHTTPStatus(resp.StatusCode),
 			err:  err,
 		}
 	}
-	return fmt.Errorf("host: dial relay: %w", err)
+	return msg.HostDialRelay(err)
 }
 
 // Connect dials the relay, registers the machine and waits up to the wake
@@ -311,7 +288,7 @@ func Connect(ctx context.Context, cfg Config) (*Conn, error) {
 		server = strings.TrimSpace(DefaultServerURL)
 	}
 	if server == "" {
-		return nil, errors.New("host: build has no server URL; rebuild with --server-url or pass --server")
+		return nil, errors.New(msg.HostNoBakedServer())
 	}
 	endpoint, err := wsEndpoint(server, "/ws/host")
 	if err != nil {
@@ -319,15 +296,15 @@ func Connect(ctx context.Context, cfg Config) (*Conn, error) {
 	}
 	_, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
-		return nil, fmt.Errorf("host: generate host key: %w", err)
+		return nil, msg.HostGenerateKey(err)
 	}
 	signer, err := ssh.NewSignerFromKey(priv)
 	if err != nil {
-		return nil, fmt.Errorf("host: host key signer: %w", err)
+		return nil, msg.HostKeySigner(err)
 	}
 	pub, err := ssh.NewPublicKey(priv.Public())
 	if err != nil {
-		return nil, fmt.Errorf("host: host public key: %w", err)
+		return nil, msg.HostPublicKey(err)
 	}
 	hostPubkey := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(pub)))
 
@@ -357,10 +334,10 @@ func Connect(ctx context.Context, cfg Config) (*Conn, error) {
 			return nil, ctx.Err()
 		}
 		if time.Now().Add(backoff).After(deadline) {
-			return nil, fmt.Errorf("host: 服务端在 %s 内未唤醒（已重试 %d 次）: %w", budget, attempt, lastErr)
+			return nil, msg.HostWakeTimeout(budget, attempt, lastErr)
 		}
 		if cfg.UI != nil {
-			cfg.UI.ShowStatus(fmt.Sprintf("服务端唤醒中(第 %d 次尝试)", attempt+1))
+			cfg.UI.ShowStatus(msg.HostWakeStatus(attempt + 1))
 		}
 		select {
 		case <-time.After(backoff):
@@ -387,7 +364,7 @@ func wsEndpoint(serverURL, path string) (string, error) {
 	// gets baked is a value this host will actually dial.
 	u, err := serverurl.Parse(serverURL, "http", "https", "ws", "wss")
 	if err != nil {
-		return "", fmt.Errorf("host: server URL: %w", err)
+		return "", msg.HostServerURLInvalid(err)
 	}
 	switch u.Scheme {
 	case "http":
@@ -426,29 +403,29 @@ func connectOnce(parent context.Context, endpoint string, ui UI, signer ssh.Sign
 	hsCtx, cancelHS := context.WithTimeout(parent, 10*time.Second)
 	defer cancelHS()
 	if err := dispatch.SendControl(hsCtx, proto.Frame{Type: proto.FrameHello, JSON: hello}); err != nil {
-		return nil, fmt.Errorf("host: send hello: %w", err)
+		return nil, msg.HostSendHello(err)
 	}
 	f, err := dispatch.ReadControl(hsCtx)
 	if err != nil {
-		return nil, fmt.Errorf("host: read registered: %w", err)
+		return nil, msg.HostReadRegistered(err)
 	}
 	if f.Type == proto.FrameClose {
 		var cp closePayload
 		_ = json.Unmarshal(f.JSON, &cp)
 		if permanentRegistrationReason(cp.Reason) {
 			return nil, &permanentConnectError{
-				hint: "服务端拒绝了注册（协议不匹配，检查 host 与服务端版本），不再重试",
-				err:  fmt.Errorf("relay refused registration: %s", cp.Reason),
+				hint: msg.HostHintProtocolMismatch(),
+				err:  msg.HostRegistrationRefusedCause(cp.Reason),
 			}
 		}
-		return nil, fmt.Errorf("host: relay refused registration: %s", cp.Reason)
+		return nil, msg.HostRegistrationRefused(cp.Reason)
 	}
 	if f.Type != proto.FrameRegistered {
-		return nil, fmt.Errorf("host: relay sent %q, want %q", f.Type, proto.FrameRegistered)
+		return nil, msg.HostUnexpectedFrame(f.Type, string(proto.FrameRegistered))
 	}
 	var reg registeredPayload
 	if err := json.Unmarshal(f.JSON, &reg); err != nil || reg.Code == "" || reg.SessionID == "" {
-		return nil, fmt.Errorf("host: malformed registered frame: %v", err)
+		return nil, msg.HostMalformedRegistered(err)
 	}
 
 	c := &Conn{
@@ -523,7 +500,7 @@ func (c *Conn) readLoop() {
 			if c.ctx.Err() != nil {
 				c.setErr(c.ctx.Err())
 			} else {
-				c.setErr(fmt.Errorf("host: relay connection lost: %w", err))
+				c.setErr(msg.HostConnectionLost(err))
 			}
 			return
 		}
@@ -531,7 +508,7 @@ func (c *Conn) readLoop() {
 		case proto.FrameAgentPubkey:
 			var ap approvalPayload
 			if err := json.Unmarshal(f.JSON, &ap); err != nil || ap.Pubkey == "" {
-				c.setErr(errors.New("host: malformed agent-pubkey frame"))
+				c.setErr(msg.HostMalformedPubkey())
 				return
 			}
 			deadline, _ := time.Parse(time.RFC3339, ap.Deadline)
@@ -576,7 +553,7 @@ func (c *Conn) readLoop() {
 			c.auditFail = true
 			c.mu.Unlock()
 			if c.ui != nil {
-				c.ui.ShowStatus("审计通道不可用，已暂停执行新命令：" + cp.Reason)
+				c.ui.ShowStatus(msg.HostAuditPaused(cp.Reason))
 			}
 			c.noteAuditFailure(cp.Reason)
 		case proto.FrameClose:

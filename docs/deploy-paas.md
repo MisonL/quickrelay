@@ -35,10 +35,10 @@ WebSocket 不需要额外配置：所有平台都支持 HTTP/1.1 Upgrade，relay
 - **来源 IP 与限速**：PaaS 边缘通常自行设置 `X-Forwarded-For`，但追加/覆盖行为各平台
   不同。默认保持 `--trusted-proxy-header` 为空（按平台边缘地址计数）；只有确认平台
   是唯一一层并覆盖该头时才开启，否则按来源限速会退化或可被伪造首项绕过。开启后启动
-  日志会多一条 info，提示边缘必须覆盖该头；直接起进程时，不设置该变量与显式设为空串
+  日志会多一条「提示」，说明边缘必须覆盖该头；直接起进程时，不设置该变量与显式设为空串
   （`QUICKRELAY_TRUSTED_PROXY_HEADER=`）都等于关闭信任（compose 示例用单横线插值，
   未设置才套用默认的 `X-Forwarded-For`，要关闭就显式设空）。未开启时启动
-  日志会出现一条「单 key 限速」warning，属预期；预算可用 `--register-burst`、
+  日志会出现一条「警告」（单 key 限速），属预期；预算可用 `--register-burst`、
   `--max-inflight-handshakes`、`--max-handshakes-per-source`、`--max-auth-failures`
   等调整（见 README「配置」表）。若平台只给一个出口地址且不覆盖该头，任何人都能
   用少量匿名连接打满所有人的注册与握手预算——优先选会覆盖该头的平台，或接受这一

@@ -32,14 +32,14 @@ TLS 边缘。
 示例输出（实测，末段是整个产物清单）：
 
 ```text
-building host_windows_amd64-lan-test.exe (windows/amd64)
-building host_darwin_arm64-lan-test (darwin/arm64)
-building host_darwin_amd64-lan-test (darwin/amd64)
-building host_linux_amd64-lan-test (linux/amd64)
-building host_linux_arm64-lan-test (linux/arm64)
-building agent_windows_amd64-lan-test.exe (windows/amd64)
+构建 host_windows_amd64-lan-test.exe（windows/amd64）
+构建 host_darwin_arm64-lan-test（darwin/arm64）
+构建 host_darwin_amd64-lan-test（darwin/amd64）
+构建 host_linux_amd64-lan-test（linux/amd64）
+构建 host_linux_arm64-lan-test（linux/arm64）
+构建 agent_windows_amd64-lan-test.exe（windows/amd64）
 ...
-artifacts in dist/:
+产物目录 dist/：
 SHA256SUMS
 agent_darwin_amd64-lan-test
 agent_darwin_arm64-lan-test
@@ -151,7 +151,7 @@ quickrelay: <UTC 时间> listening on :18080 external URL http://192.0.2.10:1808
 [`README`「配置」表](../README.md#配置)。
 
 直连部署没有反向代理：relay 看到的 `RemoteAddr` 就是真实客户端地址，**保持
-`--trusted-proxy-header` 为空**。此时启动日志会多出一条「单 key 限速」warning，
+`--trusted-proxy-header` 为空**。此时启动日志会多出一条「警告」（单 key 限速），
 属于预期提示（监听通配地址且未配置信任头时固定出现），直连形态可以忽略。将来若把
 服务挪到反代后面，按 [`deploy-domain.md`](deploy-domain.md) 开启该头，并确保边缘
 覆盖它；不要一边有反代、一边让 relay 按反代地址计数。

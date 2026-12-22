@@ -224,8 +224,25 @@ func TestVersionResourceCheckAcceptsMatchingStrings(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("check_version.py = %d, want 0\n%s", code, out)
 	}
-	if !strings.Contains(out, "version ok") {
+	if !strings.Contains(out, "版本校验通过") {
 		t.Fatalf("unexpected output: %s", out)
+	}
+}
+
+// TestVersionCheckWritesUTF8UnderWindowsCodePage pins that check_version.py
+// prints its Chinese summary as UTF-8 even when the environment asks for a
+// non-UTF-8 stdout encoding (Windows pipes default to the ANSI code page).
+func TestVersionCheckWritesUTF8UnderWindowsCodePage(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "sample.exe")
+	if err := os.WriteFile(path, versionPE(buildVersionInfo("1.2.3", "1.2.3"), nil), 0o644); err != nil {
+		t.Fatalf("write sample PE: %v", err)
+	}
+	out, code := runPythonScriptWithEnv(t, []string{"PYTHONIOENCODING=cp1252"}, "check_version.py", path, "1.2.3")
+	if code != 0 {
+		t.Fatalf("check_version.py = %d under PYTHONIOENCODING=cp1252, want 0\n%s", code, out)
+	}
+	if !strings.Contains(out, "版本校验通过") {
+		t.Fatalf("output = %q, want the UTF-8 Chinese summary", out)
 	}
 }
 
@@ -251,7 +268,7 @@ func TestVersionResourceCheckAcceptsMultipleCompleteStringTables(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("check_version.py rejected a bilingual resource with two complete StringTables (exit %d):\n%s", code, out)
 	}
-	if !strings.Contains(out, "version ok") {
+	if !strings.Contains(out, "版本校验通过") {
 		t.Fatalf("unexpected output: %s", out)
 	}
 }
@@ -293,7 +310,7 @@ func TestVersionResourceCheckRejectsDecoys(t *testing.T) {
 			pe: buildSyntheticMultiPE([]syntheticResource{
 				{typeID: 10, id: 1, body: decoy},
 			}, decoy),
-			want: "no RT_VERSION resource",
+			want: "没有 RT_VERSION 资源",
 		},
 	}
 	for _, tc := range cases {
@@ -348,35 +365,35 @@ func TestVersionResourceCheckRejectsMalformedStructures(t *testing.T) {
 				versionStringTable("040904B0", fv),
 				versionStringTable("040704B0", pv),
 			)),
-			want: "missing ProductVersion",
+			want: "缺少 ProductVersion",
 		},
 		{
 			name: "fields only inside a DECOY-named StringTable",
 			body: versionBody(fixedFileInfo(), versionStringFileInfo(
 				versionStringTable("DECOY", fv, pv),
 			)),
-			want: "8-digit hex",
+			want: "8 位十六进制",
 		},
 		{
 			name: "StringTable key is not hex",
 			body: versionBody(fixedFileInfo(), versionStringFileInfo(
 				versionStringTable("040904BG", fv, pv),
 			)),
-			want: "8-digit hex",
+			want: "8 位十六进制",
 		},
 		{
 			name: "StringTable key is too short",
 			body: versionBody(fixedFileInfo(), versionStringFileInfo(
 				versionStringTable("0409", fv, pv),
 			)),
-			want: "8-digit hex",
+			want: "8 位十六进制",
 		},
 		{
 			name: "StringFileInfo nested under VarFileInfo is not collected",
 			body: versionBody(fixedFileInfo(), versionNode("VarFileInfo", 1, nil,
 				versionStringFileInfo(table(fv, pv)),
 			)),
-			want: "no StringFileInfo",
+			want: "没有 StringFileInfo",
 		},
 		{
 			name: "lowercase field name carrying another version",
@@ -397,7 +414,7 @@ func TestVersionResourceCheckRejectsMalformedStructures(t *testing.T) {
 			body: versionBody(fixedFileInfo(), versionStringFileInfo(
 				table(fv, fv, pv),
 			)),
-			want: "repeats",
+			want: "重复",
 		},
 		{
 			name: "FileVersion repeated in a second StringTable",
@@ -405,7 +422,7 @@ func TestVersionResourceCheckRejectsMalformedStructures(t *testing.T) {
 				table(fv, pv),
 				versionStringTable("040704B0", fv),
 			)),
-			want: "missing ProductVersion",
+			want: "缺少 ProductVersion",
 		},
 		{
 			name: "second language StringTable carries another version",
@@ -428,7 +445,7 @@ func TestVersionResourceCheckRejectsMalformedStructures(t *testing.T) {
 				binary.LittleEndian.PutUint32(f, 0x12345678)
 				return f
 			}(), versionStringFileInfo(table(fv, pv))),
-			want: "signature",
+			want: "签名",
 		},
 		{
 			name: "VS_FIXEDFILEINFO is the wrong length",
@@ -444,7 +461,7 @@ func TestVersionResourceCheckRejectsMalformedStructures(t *testing.T) {
 				binary.LittleEndian.PutUint32(f[4:], 0x00020000)
 				return f
 			}(), versionStringFileInfo(table(fv, pv))),
-			want: "structure version",
+			want: "结构版本",
 		},
 	}
 	for _, tc := range cases {
@@ -470,7 +487,7 @@ func TestVersionResourceCheckOnRealGoversioninfoArtifact(t *testing.T) {
 	if err != nil {
 		t.Fatalf("check_version.py rejected the real artifact: %v\n%s", err, out)
 	}
-	if !strings.Contains(string(out), "version ok") {
+	if !strings.Contains(string(out), "版本校验通过") {
 		t.Fatalf("unexpected output: %s", out)
 	}
 
@@ -519,7 +536,7 @@ func TestVersionResourceCheckRejectsDeepNestingWithoutTraceback(t *testing.T) {
 	if strings.Contains(out, "Traceback (most recent call last)") {
 		t.Fatalf("deep nesting leaked a traceback:\n%s", out)
 	}
-	if !strings.Contains(out, "version check failed") || !strings.Contains(out, "nests too deep") {
+	if !strings.Contains(out, "版本校验失败") || !strings.Contains(out, "嵌套过深") {
 		t.Fatalf("output = %q, want a one-line failure naming the nesting", out)
 	}
 }

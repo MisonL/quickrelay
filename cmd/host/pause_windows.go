@@ -6,6 +6,8 @@ import (
 	"bufio"
 	"fmt"
 	"os"
+
+	"github.com/MisonL/quickrelay/internal/msg"
 )
 
 // pauseIfInteractive keeps a double-clicked console window open so the final
@@ -22,7 +24,7 @@ func pauseIfInteractive() {
 	if !isConsole(os.Stdin) || !isConsole(os.Stdout) {
 		return
 	}
-	fmt.Fprintf(os.Stdout, "\n按回车键关闭窗口…")
+	fmt.Fprint(os.Stdout, msg.HostPauseHint())
 	_, _ = bufio.NewReader(os.Stdin).ReadString('\n')
 }
 

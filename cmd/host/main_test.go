@@ -45,10 +45,13 @@ func TestHostFlagUsageIsChinese(t *testing.T) {
 	if code := run([]string{"--help"}, &out, &errOut); code != 0 {
 		t.Fatalf("--help exit = %d, want 0", code)
 	}
-	for _, want := range []string{"仅调试用", "打印解析后的服务端地址后退出", "会话寿命兜底", "审计确认的超时", "初始注册退避重试的总预算"} {
+	for _, want := range []string{"用法: host", "仅调试用", "打印解析后的服务端地址后退出", "会话寿命兜底", "审计确认的超时", "初始注册退避重试的总预算"} {
 		if !strings.Contains(errOut.String(), want) {
 			t.Fatalf("host --help missing Chinese flag description %q: %q", want, errOut.String())
 		}
+	}
+	if strings.Contains(errOut.String(), "relay") {
+		t.Fatalf("host --help says \"relay\" where the term table says 服务端: %q", errOut.String())
 	}
 }
 
