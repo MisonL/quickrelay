@@ -51,8 +51,8 @@ Windows 服务、macOS LaunchDaemon、Linux systemd unit 是三大平台唯一�
 **服务（推荐主形态）。**
 
 - 权限要求：创建/删除服务需要管理员令牌——SCM 默认只给 Administrators `SC_MANAGER_ALL_ACCESS`，「只有具有 Administrator 特权的进程才能打开可用于 CreateService 的句柄」（[官方文档，已验证](https://learn.microsoft.com/en-us/windows/win32/services/service-security-and-access-rights)）。即安装时弹一次 UAC（或静默安装在管理员上下文），运行期不再需要。
-- 无人登录可行性：服务「即使没有用户登录也能执行」（[官方文档，已验证](https://learn.microsoft.com/en-us/windows/win32/services/services)）；`SERVICE_AUTO_START` 开机由 SCM 拉起（[CreateService 启动类型表，已验证](https://learn.microsoft.com/en-us/windows/win32/api/winsvc/nf-winsvc-createservicew)）。
-- 崩溃自恢复：SCM 故障恢复动作支持按第一/第二/第三次失败依次配置 restart/run/reboot 与 `reset=` 计数期（[sc failure，已验证](https://learn.microsoft.com/en-us/previous-versions/windows/it-pro/windows-server-2012-r2-and-2012/cc742019%28v%3Dws.11%29)）。
+- 无人登录可行性：服务「即使没有用户登录也能执行」（[官方文档，已验证](https://learn.microsoft.com/en-us/windows/win32/services/services)）；`SERVICE_AUTO_START` 开机由 SCM 拉起（[CreateService 启动类型表，已验证](https://learn.microsoft.com/en-us/windows/win32/api/winsvc/nf-winsvc-createservicew)）。同类产品先例：Tailscale 的 Windows 客户端默认运行在用户登录会话里，用户注销或设备重启后即断开，需显式启用 unattended 模式（Server mode）才能无人登录在线（[Tailscale 文档，已验证](https://tailscale.com/docs/how-to/run-unattended)）。
+- 崩溃自恢复：SCM 故障恢复动作由 `SERVICE_FAILURE_ACTIONSW` 配置——按 `SC_ACTION` 列表依次执行重启服务/运行命令/重启计算机（带毫秒级延迟），并按无故障时长重置失败计数（`dwResetPeriod`）（[SERVICE_FAILURE_ACTIONSW，已验证](https://learn.microsoft.com/en-us/windows/win32/api/winsvc/ns-winsvc-service_failure_actionsw)、[SC_ACTION，已验证](https://learn.microsoft.com/en-us/windows/win32/api/winsvc/ns-winsvc-sc_action)、[ChangeServiceConfig2W（`SERVICE_CONFIG_FAILURE_ACTIONS`），已验证](https://learn.microsoft.com/en-us/windows/win32/api/winsvc/nf-winsvc-changeserviceconfig2w)）。命令行 `sc failure` 的语法只存于 [previous-versions 归档页](https://learn.microsoft.com/en-us/previous-versions/windows/it-pro/windows-server-2012-r2-and-2012/cc742019%28v%3Dws.11%29)（归档页；现行行为一致，二期原型机实测确认）。
 - 一个常驻特有的坑：host 拨号前用 `internal/serverurl` 硬校验服务端地址，不合规**启动即报错退出**（现行口径见 [`docs/config.md`](config.md)「host 参数」与 [`docs/deploy-lan.md`](deploy-lan.md)「升级顺序」节，已验证）。服务形态下这就是「烧错地址 + SCM 无限重启循环」，受管安装脚本必须先用 `--print-server` 校验烧录值、确认一次注册成功后再启用自启（建议部分属推断，二期原型机验证）。
 - 一个必须提前想清楚的约束：**服务从 Vista 起不能直接和用户交互**，所有服务都在 Session 0，「NoInteractiveServices 默认为 1」（[官方文档，已验证](https://learn.microsoft.com/en-us/windows/win32/services/interactive-services)）。这意味着受管 host **不能像一期那样在用户屏幕上显示配对码窗口**——配对码模式在常驻形态里物理不可用，这就是第 3 节身份模型必须重造的根因。
 - 卸载与残留：`sc delete` + 文件目录清理；用 MSI 封装时 Windows Installer 跟踪它写入的文件与注册表项，卸载最干净。
@@ -60,7 +60,7 @@ Windows 服务、macOS LaunchDaemon、Linux systemd unit 是三大平台唯一�
 
 **计划任务（不做）。**
 
-- 能配成「无论用户是否登录都运行」：`TASK_LOGON_PASSWORD`（注册时存密码）或 `TASK_LOGON_SERVICE_ACCOUNT`（Local System/Network Service）（[官方枚举，已验证](https://learn.microsoft.com/en-us/windows/win32/api/taskschd/ne-taskschd-task_logon_type)）；SYSTEM 上下文同样要求管理员注册任务（普通用户只能管理自己创建的任务，[官方文档，已验证](https://learn.microsoft.com/en-us/windows/win32/taskschd/security-contexts-for-running-tasks)）。
+- 能配成「无论用户是否登录都运行」：`TASK_LOGON_PASSWORD`（注册时存密码）或 `TASK_LOGON_SERVICE_ACCOUNT`（Local System/Local Service/Network Service）（[官方枚举，已验证](https://learn.microsoft.com/en-us/windows/win32/api/taskschd/ne-taskschd-task_logon_type)）；以 SYSTEM 身份排程需要管理员权限——`schtasks` 文档写明「`/ru` 只决定任务运行时的权限，不决定排程时的权限；无论 `/ru` 取何值，只有管理员能排程任务」（[已验证](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/schtasks-create)），任务安全上下文文档另写明：非管理员用户注册任务若用 S4U/交互登录类型运行在自身账户下无需密码，否则需提供密码，且不能用 Local Service 或组作安全上下文（[已验证](https://learn.microsoft.com/en-us/windows/win32/taskschd/security-contexts-for-running-tasks)）。
 - 缺点：计划任务不是为「常驻进程」设计的——崩溃后靠失败重启策略补拉，语义比服务弱；且「用计划任务伪装常驻」恰是恶意软件高频形态（MITRE [T1053.005](https://attack.mitre.org/techniques/T1053/005/) 持久化类目），在安全软件眼里比正规服务更可疑。一个「每 5 分钟被任务计划服务定时拉起的未签名 exe」与一个「带版本信息、SCM 管理的服务」，前者行为指纹更接近攻击样本。
 - 结论：不做。若某些机器组策略锁死服务创建（企业环境未覆盖，见 8.3 待办），宁可阻塞该设备受管，也不用计划任务绕——绕过去恰好踩「规避」红线。
 
@@ -71,8 +71,8 @@ Windows 服务、macOS LaunchDaemon、Linux systemd unit 是三大平台唯一�
 
 **MSI 静默安装（推荐作为交付载体，不是常驻机制本身）。**
 
-- Windows Installer 的 per-machine 安装写 Program Files 与 HKLM，「标准用户未经提权不能执行 per-machine 安装」（[官方文档，已验证](https://learn.microsoft.com/en-us/windows/win32/msi/installation-context)）；`msiexec /i app.msi /quiet /norestart` 提供零交互安装（[官方选项表，已验证](https://learn.microsoft.com/en-us/windows/win32/msi/standard-installer-command-line-options)）。
-- 价值：把「拷二进制 + CreateService + 防火墙放行」封成一次事务，卸载即回滚；配合企业分发工具（SCCM/Intune/组策略）实现批量。二期建议 Windows 交付物从「裸 exe」升级为「裸 exe（临时形态）+ MSI（受管形态）」，MSI 内部仍调用同一 host 二进制的服务安装子命令。
+- Windows Installer 的 per-machine 安装写 Program Files 与 HKLM；原文口径是「标准用户权限有限，未先获得许可时可能被阻止执行 per-machine 安装」（[官方文档，已验证](https://learn.microsoft.com/en-us/windows/win32/msi/installation-context)）；`msiexec /i app.msi /quiet /norestart` 提供零交互安装（[官方选项表，已验证](https://learn.microsoft.com/en-us/windows/win32/msi/standard-installer-command-line-options)）。
+- 价值：把「拷二进制 + CreateService + 防火墙放行」封成一次事务，卸载即回滚；配合企业分发工具（SCCM/Intune/组策略）实现批量。二期建议 Windows 交付物从「裸 exe」升级为「裸 exe（临时形态）+ MSI（受管形态）」，MSI 内部仍调用同一 host 二进制的服务安装子命令。同类先例：Tailscale 的 Windows MSI 以属性暴露静默安装开关与无人值守模式（`TS_NOLAUNCH` 仅静默安装时适用、`TS_UNATTENDEDMODE` 三态），是「MSI 静默安装 + 无人值守」组合的现成做法（[Tailscale MSI 属性，已验证](https://tailscale.com/docs/install/windows/msi)）。
 
 **组策略（GPO）软件下发（可选分发渠道）。**
 
@@ -83,13 +83,13 @@ Windows 服务、macOS LaunchDaemon、Linux systemd unit 是三大平台唯一�
 
 | 形态 | 时机 | 权限 | 结论 |
 | --- | --- | --- | --- |
-| LaunchDaemon（`/Library/LaunchDaemons`） | 开机即加载，root 运行，关机 SIGTERM | plist 必须 root 所有、600/400 权限，安装需一次性 sudo（[Apple 官方文档，已验证](https://developer.apple.com/library/archive/documentation/MacOSX/Conceptual/BPSystemStartup/Chapters/CreatingLaunchdJobs.html)） | **推荐**，`KeepAlive` 提供崩溃自恢复 |
+| LaunchDaemon（`/Library/LaunchDaemons`） | 开机即加载，root 运行，关机 SIGTERM | plist 必须 root 所有、600/400 权限（[Apple 官方文档，已验证](https://developer.apple.com/library/archive/documentation/MacOSX/Conceptual/BPSystemStartup/Chapters/CreatingLaunchdJobs.html)）；装进该目录需 root 权限即一次 sudo（推断） | **推荐**，`KeepAlive` 提供崩溃自恢复 |
 | LaunchAgent（`~/Library/LaunchAgents` 等） | 用户登录后加载，以该用户身份 | 用户目录版不需要 root | **不推荐**：与 Windows Run 键同病——无人登录不上线、拿不到 root；LaunchAgent 同样在 ATT&CK T1543.001 检测类目内，可疑度不降、能力却缺 |
 
 要点：
 
 - Apple 文档同时要求守护进程**不要自行 daemonize**、要处理 SIGTERM、用 plist 的 `UserName`/`WorkingDirectory` 而非代码内改身份（已验证）——Go 二进制直接由 launchd 托管即可。
-- macOS 常驻形态对**签名与公证是硬需求而非可选项**：macOS 10.15 起「App Store 之外分发的所有 app 都需要 Developer ID 签名并经 Apple 公证，才能在默认 Gatekeeper 设置下运行」（[Apple 安全指南，已验证](https://support.apple.com/guide/security/gatekeeper-and-runtime-protection-sec5599b66df/web)）。一期「不做代码签名」的结论在 macOS 常驻形态不成立，需要 Apple Developer Program（99 美元/年，公开定价）；不采购则 macOS 受管形态实际上无法分发。列为拍板项（8.2）。
+- macOS 常驻形态对**签名与公证是硬需求而非可选项**：Apple 安全指南的 Gatekeeper 页写「用户下载并打开 App Store 之外的 app、插件或安装包时，Gatekeeper 会验证软件来自已识别的开发者、已经 Apple 公证为不含已知恶意内容且未被篡改」（[Gatekeeper 页，已验证](https://support.apple.com/guide/security/gatekeeper-and-runtime-protection-sec5599b66df/web)）；Apple 的代码签名页另写明「在 macOS 10.15 或更高版本上，App Store 之外分发的所有 app 都需要由开发者用 Apple 签发的 Developer ID 证书（配合私钥）签名并经 Apple 公证，才能在默认 Gatekeeper 设置下运行」（[App code signing 页，已验证](https://support.apple.com/guide/security/app-code-signing-process-sec3ad8e6e53/web)）。一期「不做代码签名」的结论在 macOS 常驻形态不成立，需要 Apple Developer Program（99 美元/年，公开定价）；不采购则 macOS 受管形态实际上无法分发。列为拍板项（8.2）。
 - TCC（Full Disk Access 等）对 root 守护进程是否放行属**未覆盖**：公开文档口径是权限按「负责该访问的 app」判定，root 不自动豁免（推断级）。二期开工前需在真机验证「LaunchDaemon root 进程读受 TCC 保护路径」的行为，写进验收。
 
 ### 2.4 Linux 候选
@@ -119,7 +119,7 @@ Windows 服务、macOS LaunchDaemon、Linux systemd unit 是三大平台唯一�
 | --- | --- | --- | --- | --- |
 | 共享 enrollment 口令（同现在配对码长期化） | 装机时输入一次管理员下发的口令 | 口令泄露 = 任何人可注册伪设备 | 改口令，全体重装 | **否决**：无法定位吊销单台，横向面最大 |
 | per-device 长期 token（注册时一次性下发，存本地文件） | host 首帧提交 token 登记 | 单台设备身份被冒用 | 服务端删该 token | 可用但粗糙：token 静态、无限期、失窃后直到吊销前无自然失效 |
-| **per-device 密钥对 + relay 侧 CA 签发的设备证书（推荐）** | 首次 enrollment 用一次性 enrollment 码换证书（短期，如 30 天，自动续期），私钥留设备 | 证书有 TTL，泄露窗口有限；且会话仍需批准（3.4） | 停续 + 列入吊销列表即失效 | 对齐行业成例：AD 计算机账户就是「每机一份凭据 + 自动轮换」（[微软文档称密码自动更改，默认约 30 天周期，已验证](https://learn.microsoft.com/en-us/entra/architecture/service-accounts-computer)）；OpenSSH 生态的 CA + principals + 吊销（`TrustedUserCAKeys`/`AuthorizedPrincipalsFile`/`RevokedKeys` KRL，[sshd_config(5)，已验证](https://man.openbsd.org/sshd_config.5)）给了同类模板 |
+| **per-device 密钥对 + relay 侧 CA 签发的设备证书（推荐）** | 首次 enrollment 用一次性 enrollment 码换证书（短期，如 30 天，自动续期），私钥留设备 | 证书有 TTL，泄露窗口有限；且会话仍需批准（3.4） | 停续 + 列入吊销列表即失效 | 对齐行业成例：AD 计算机账户就是「每机一份凭据 + 自动轮换」（[微软文档称其密码自动更改，已验证](https://learn.microsoft.com/en-us/entra/architecture/service-accounts-computer)；组策略「Domain member: Maximum machine account password age」写明默认每 30 天提交一次改密，[已验证](https://learn.microsoft.com/en-us/windows/security/threat-protection/security-policy-settings/domain-member-maximum-machine-account-password-age)）；OpenSSH 生态的 CA + principals + 吊销（`TrustedUserCAKeys`/`AuthorizedPrincipalsFile`/`RevokedKeys` KRL，[sshd_config(5)，已验证](https://man.openbsd.org/sshd_config.5)）给了同类模板 |
 | 设备指纹（硬件 ID）作身份 | 采集硬件特征绑定 | 可伪造，且指纹采集本身是 EDR 敏感行为 | — | **否决**：安全性弱、合规观感差，不作主凭据（可作辅助标签） |
 
 enrollment 码的生成与管理强烈建议参考 Tailscale pre-authenticated keys 的公开经验（[官方文档，已验证](https://tailscale.com/kb/1085/auth-keys/)）：管理员在控制台生成、可选一次性/可复用、1–90 天有效期（默认上限 90 天）；官方明言「可复用密钥若被盗非常危险」，建议存密钥库；以及一条重要教训——**吊销密钥不会让已用该密钥接入的节点下线，必须逐节点删除**。映射到 QuickRelay：吊销操作必须同时作用于 enrollment 凭据**和**已注册设备本体，二者是不同的表项，UI 上不能合并成一个按钮。
@@ -161,7 +161,7 @@ enrollment 码的生成与管理强烈建议参考 Tailscale pre-authenticated k
 
 ### 4.1 这条风险单独说
 
-常驻客户端意味着：**一批没人盯着的机器，7×24 小时挂着一个能被远程唤起的管理员 shell**。这是一期从未有过的风险量级——一期最坏情况是「一次被错误批准的会话」，二期最坏情况是「设备凭据批量泄露后，攻击者获得整批收银机的持久远程接入点」。这个产品形态在 EDR 视角与「后门」几乎同构（远程接入 + 自启 + 系统权限 + 内嵌 SSH server），它的合法性只能来自三样东西：**OA 事前审批、全量事后审计、开源可审查**。任何一条打折，这个形态就不该上线。本节与第 6 节的存在理由即在此。
+常驻客户端意味着：**一批没人盯着的机器，7×24 小时挂着一个能被远程唤起的管理员 shell**。这是一期从未有过的风险量级——一期最坏情况是「一次被错误批准的会话」，二期最坏情况是「设备凭据批量泄露后，攻击者获得整批收银机的持久远程接入点」。这个产品形态在 EDR 视角与「后门」几乎同构（远程接入 + 自启 + 系统权限 + 内嵌 SSH server），它的合法性只能来自三样东西：**OA 事前审批（走 OA「办公电脑权限申请流程」）、全量事后审计、开源可审查**。任何一条打折，这个形态就不该上线。本节与第 6 节的存在理由即在此。
 
 ### 4.2 审计需要新增什么
 
@@ -187,7 +187,7 @@ enrollment 码的生成与管理强烈建议参考 Tailscale pre-authenticated k
 - **按日分文件轮转 + 定期离线归档**（对象存储/独立备份盘）。归档动作本身要进审计。Linux 侧可用 `chattr +a` 给归档目录加 append-only（文件系统特性，跨平台不通用于 Windows，Windows 靠 ACL 只写不删 + 存储端不可变；此项**推断级**，需部署验证）。
 - **保留期下限进文档**：受管会话涉及管理员 shell，建议审计与归档至少保留一年，具体年限属于合规拍板项（8.2）。
 - **备份纪律**：审计备份与生产卷分离（全局安全底线，非本项目特有；一期 deploy-lan 已有目录约定）。
-- 控制台审计页只留最近 5 分钟关闭会话的现状（README）对受管模式不够用，至少按设备维度提供历史查询入口（读 JSONL 即可，不必上数据库）。
+- 控制台审计页只留最近 5 分钟关闭会话的现状（[`docs/audit.md`](audit.md)）对受管模式不够用，至少按设备维度提供历史查询入口（读 JSONL 即可，不必上数据库）。
 
 ### 4.4 不审计口径不得放大
 
@@ -197,9 +197,9 @@ enrollment 码的生成与管理强烈建议参考 Tailscale pre-authenticated k
 
 ### 5.1 一期已有的地基
 
-- 升级顺序已定：**先升 relay，再升 host/agent**；心跳有 `capabilities:["pong"]` 能力协商，旧 host 接新 relay 向后兼容；完整口径——含「不要用新 host 接旧 server：旧 console 不认 `command-result` 的 `status`/`reason`，中断命令会被误记为成功执行」——见 [`docs/deploy-lan.md`](deploy-lan.md#升级顺序)「升级顺序」节（已验证；代码见 `internal/proto/frame.go` 的 `CapabilityPong` 与 `internal/relay/wshandler.go` 的 hello 处理）。
-- host 已在 hello 帧上报 `version`（构建期 ldflags 注入，`internal/host/client.go` 的 `Version` 变量与 `hostHello.Version`，已验证）——**relay 天然能看到每台受管设备的版本**，控制台设备列表据此可做版本汇总，这是二期灰度观测的现成通道。
-- `build.sh --deploytag` 已把「部署版冻结产物」定为流程（IP-Guard 哈希审批对象即该产物，设计文档「已确认事实」第 3 条），产物带 tag、SHA256SUMS 齐全。
+- 升级顺序已定：**先升 relay，再升 host/agent**，两个版本不要混跑；心跳有 `capabilities:["pong"]` 能力协商，旧 host 接新 relay 向后兼容。完整口径（含混合版本的已知审计误判边界）见 [`docs/deploy-lan.md`](deploy-lan.md#升级顺序)「升级顺序」节；代码见 `internal/proto/frame.go` 的 `CapabilityPong` 与 `internal/relay/wshandler.go` 的 hello 处理（已验证）。
+- host 已在 hello 帧上报 `version`（构建期 ldflags 注入；host 侧是 `internal/host/client.go` 的 `Version` 变量与 `helloPayload.Version`，relay 侧解析为 `internal/relay/wshandler.go` 的 `hostHello.Version`，已验证）——**relay 天然能看到每台受管设备的版本**，控制台设备列表据此可做版本汇总，这是二期灰度观测的现成通道。
+- `build.sh --deploytag` 已把「部署版冻结产物」定为流程（IP-Guard 哈希审批对象即该产物，设计文档「已确认的部署与环境事实」第 3 条），产物带 tag、SHA256SUMS 齐全。
 
 ### 5.2 自动更新：调研结论是不做（客户端自更新）
 
@@ -219,7 +219,7 @@ enrollment 码的生成与管理强烈建议参考 Tailscale pre-authenticated k
 
 ### 6.1 一期基线（仓库内已有依据）
 
-- Windows 发布产物内置 `requireAdministrator` manifest，双击即弹 UAC、无运行时提权兜底；`go build` 产物不带 manifest，非管理员终端启动时管理员操作直接 Access Denied（现行口径见 [`docs/config.md`](config.md)「host 参数」、`build/windows-manifest.xml`，仓库内可查）。一期真机另确认：内置 Administrator 账户不弹 UAC、普通管理员且 EnableLUA=1 才弹——此口径来自任务简报中的一期实测记录，仓库内暂无书面条目，二期应把真机结论补录进 docs（见 8.3）。
+- Windows 提权基线：发布产物内置 `requireAdministrator` manifest（本体见 `build/windows-manifest.xml`），`go build` 产物无 manifest 等现行口径见 [`docs/config.md`](config.md)「host 参数」，本文不复述。一期真机另确认：内置 Administrator 账户不弹 UAC、普通管理员且 EnableLUA=1 才弹——此口径来自任务简报中的一期实测记录，仓库内暂无书面条目，二期应把真机结论补录进 docs（见 8.3）。
 - 目标机装有溢信 IP-Guard，**按文件哈希放行**；对策是 `build.sh --deploytag` 冻结单一产物、可复现构建、发布时提交哈希审批、验收不重编译（设计文档「已确认的部署与环境事实」第 3 条、「杀毒与安全软件误报对策」节）。
 - 不做代码签名，release 工作流只预留签名槽位（README 安全边界节）。
 
@@ -240,9 +240,9 @@ enrollment 码的生成与管理强烈建议参考 Tailscale pre-authenticated k
 
 ### 6.3 代码签名的定位修正
 
-一期按「EV 证书可显著压误报」的旧共识预留了签名槽位。微软现行文档改变了这个预期：**未签名**下载产物弹「Windows 已保护你的电脑」且企业策略可直接禁止继续运行；**已签名（OV/EV）**在信誉积累前仍会弹「未知应用」警告；且「EV 证书不再默认获得 SmartScreen 信誉，为绕警告而溢价购买 EV 已不划算」（[微软 SmartScreen 信誉文档，已验证](https://learn.microsoft.com/en-us/windows/apps/package-and-deploy/smartscreen-reputation)）。据此修正：
+「EV 证书可显著压误报」曾是业界普遍共识，但一期文档的书面口径只是「不做代码签名，发布流程预留签名步骤槽位」（README 安全边界节；设计文档「关键决策与取舍」与「杀毒与安全软件误报对策」节），并未写明按 EV 预期。微软现行文档修正了这个预期：**未签名**下载产物弹「Windows 已保护你的电脑」且企业策略可直接禁止继续运行；**已签名（OV/EV）**在信誉积累前仍会弹「未知应用」警告；且「EV 证书不再绕过 SmartScreen——多年前用 EV 证书签名会默认带来正面 SmartScreen 信誉，此行为已不复存在；仅为避开 SmartScreen 警告而溢价购买 EV 已不再划算」（[微软 SmartScreen 信誉文档，已验证](https://learn.microsoft.com/en-us/windows/apps/package-and-deploy/smartscreen-reputation)）。据此修正：
 
-- 签名不是常驻形态的银弹：它消除的是「无发布者」类拦截与部分企业策略硬阻断（「禁止未签名软件」类策略下常驻服务根本装不上），**不消除信誉积累期的警告**。
+- 签名不是常驻形态的银弹：它消除的是「无发布者」类拦截与部分企业策略硬阻断（「禁止未签名软件运行」类策略下服务根本起不来），**不消除信誉积累期的警告**。
 - 决策上移给主人（8.2）：若公司终端有「仅签名软件可安装」类策略，签名从可选变必选；否则维持「槽位保留 + 厂商申诉 + OA 白名单」路线，把预算优先给 Apple Developer（macOS 硬需求）。
 - 误报申诉流程沿用一期设计文档对策第 1 条（提交冻结产物给微软与国产杀软）。
 
@@ -266,7 +266,7 @@ Tailscale（正规开源组网客户端，同样常驻、同样内嵌网络/加�
 | 服务端 | 设备注册表（持久化：设备 ID、证书序列、状态、指纹、登记时间）；CA 签发/续期/吊销；enrollment 码管理；控制台设备页（批准接入复用现有会话批准流）；新增审计事件 | **最大新增面**。Store 现为纯内存（`internal/relay/store.go`），设备注册表是第一个必须落盘的服务端状态；建议从简：单 JSONL/文件 + 启动加载，与 audit 同机制，不上数据库 |
 | 客户端 | host 增加服务化运行形态与 enrollment 子命令；三平台安装载体（Windows 服务 + MSI、macOS LaunchDaemon + pkg、Linux systemd unit + deb/rpm） | 中。核心 SSH/审计/帧协议全部复用，改动集中在启动路径与凭据存取 |
 | 安全 | 设备凭据双吊销（enrollment 码 + 设备本体）、批准记录加强（批准人/来源 IP/核对依据）、审计按日轮转与归档 | 中，机制多为一期已有件的重排 |
-| 流程与文档 | OA 申请模板（明确列出服务/自启/注册表三项偏离）、IP-Guard 哈希审批 SOP 增补「每版必报」、threat-model 增补受管角色行、新部署文档 `docs/deploy-managed.md`、README 反目标修订（见 8.2 第 6 项） | 小但不可省：这是合法性来源本身 |
+| 流程与文档 | OA「办公电脑权限申请流程」申请模板（明确列出服务/自启/注册表三项偏离）、IP-Guard 哈希审批 SOP 增补「每版必报」、threat-model 增补受管角色行、新部署文档 `docs/deploy-managed.md`、README 反目标修订（见 8.2 第 1 项） | 小但不可省：这是合法性来源本身 |
 
 ### 7.2 明确推到三期（或不做）
 
@@ -279,7 +279,7 @@ Tailscale（正规开源组网客户端，同样常驻、同样内嵌网络/加�
 
 - 受管形态的服务端要求（持久盘上的设备注册表 + 审计归档 + 固定对外地址烧录）恰好就是阿里云自部署相对免费 PaaS 的优势，一期设计文档已把 Docker + 共用 NGINX 定为正式支持形态；PaaS 临时盘形态对审计「仅存活于实例生命周期」的披露（设计文档部署表）对设备凭据更不适用。
 - 先把一期临时形态在生产跑稳一个观察期（真实会话量、断线分布、误报情况），二期设备注册表与灰度策略才有数据可依；反过来先做二期，等于在最不确定的形态上叠加最大的风险面。
-- 该先后关系属建议项，最终由主人定（阿里云部署本身即「等主人定」状态，设计文档「已确认事实」第 1 条语境）。
+- 该先后关系属建议项，最终由主人定：阿里云生产部署尚未进行、排期待定属任务简报口径（仓库内无书面条目，已列进 8.3 待办）；设计文档「已确认的部署与环境事实」第 1 条只确认了阿里云宿主机 443 被占用、由共用 NGINX 承接。
 
 ## 8. 结论
 
@@ -302,10 +302,13 @@ Tailscale（正规开源组网客户端，同样常驻、同样内嵌网络/加�
 1. **反目标修订**：受管形态进入开源主线还是作为部署侧私有构建？进主线则 README/威胁模型的反目标清单要改成「临时模式反目标 + 受管模式显式列出持久化行为」，这是产品定位级修改。
 2. **auto-approve**：是否允许按设备开启「免逐次批准」；开启即放弃人在环上的授权环节，须配套告警与保留期承诺。
 3. **Apple Developer 采购**（99 美元/年，macOS 受管形态的硬前提）与 **Windows 代码签名证书**是否购买（6.3 已修正预期，价值在过企业策略与发布者识别）。
-4. **审计保留年限与归档目的地**（对象存储还是自建备份盘）。
+4. **审计保留年限、归档目的地与归档责任归属**（对象存储还是自建备份盘；谁负责归档与恢复演练）。
 5. **阿里云生产部署排期**：受管 MVP 以它为前置（7.3）。
 6. **凭据技术形态**：mTLS 客户端证书 vs 挑战-签名（复用现有 ed25519 体系，改动更小）——评审时定，倾向后者。
 7. **门店机加域情况与 GPO 可用性**（决定批量分发渠道，见 8.3）。
+8. **安装管理员权限由谁提供、谁执行**：门店机装服务与开自启需要管理员权限（1.1、2.2、7.1 反复依赖）——是 IT 到现场执行，还是门店人员用本地管理员账号执行？
+9. **OA「办公电脑权限申请流程」的发起人与路径**：4.1 把 OA 事前审批列为合法性三支柱之一，流程由谁发起、怎么走、审批周期多长需先明确。
+10. **IP-Guard 行为策略加白的审批主体与申请路径**：服务创建/自启/注册表写入的行为策略确认（8.3 第 1 行）由谁向厂商或安全团队申请、走什么渠道。
 
 ### 8.3 阻塞项与未覆盖清单
 
@@ -317,6 +320,7 @@ Tailscale（正规开源组网客户端，同样常驻、同样内嵌网络/加�
 | 常驻产物在真实装 IP-Guard + Defender 的测试机上对服务创建的行为判定 | 未覆盖（无常驻构建，无从实测） | 二期首个原型机实测，先于任何批量 |
 | 一期 EnableLUA / 内置 Administrator 的 UAC 实测细节 | 仓库内无书面记录（仅 README 的 manifest 弹 UAC 口径） | 二期把真机结论补录进 docs，作为受管安装脚本的前提 |
 | SmartScreen 对签名后新产物的信誉积累时长 | 未覆盖（厂商不公布阈值） | 若购签名，发版后观察 |
+| 阿里云生产部署状态与排期（是否已部署、等主人定） | 仓库内无书面条目（任务简报口径：一期未做，等主人定） | 二期开始前由主人确认排期或把状态补录进 docs |
 
 ## 9. 出处
 
@@ -332,8 +336,8 @@ Tailscale（正规开源组网客户端，同样常驻、同样内嵌网络/加�
 
 外部（访问日期 2026-12-22）：
 
-- Microsoft：[CreateServiceW](https://learn.microsoft.com/en-us/windows/win32/api/winsvc/nf-winsvc-createservicew) · [Service Security and Access Rights](https://learn.microsoft.com/en-us/windows/win32/services/service-security-and-access-rights) · [Services 概览](https://learn.microsoft.com/en-us/windows/win32/services/services) · [Interactive Services（Session 0）](https://learn.microsoft.com/en-us/windows/win32/services/interactive-services) · [TASK_LOGON_TYPE](https://learn.microsoft.com/en-us/windows/win32/api/taskschd/ne-taskschd-task_logon_type) · [Security Contexts for Tasks](https://learn.microsoft.com/en-us/windows/win32/taskschd/security-contexts-for-running-tasks) · [Run and RunOnce keys](https://learn.microsoft.com/en-us/windows/win32/setupapi/run-and-runonce-registry-keys) · [MSI Installation Context](https://learn.microsoft.com/en-us/windows/win32/msi/installation-context) · [msiexec 标准选项](https://learn.microsoft.com/en-us/windows/win32/msi/standard-installer-command-line-options) · [sc failure](https://learn.microsoft.com/en-us/previous-versions/windows/it-pro/windows-server-2012-r2-and-2012/cc742019%28v%3Dws.11%29) · [GPO 软件安装](https://learn.microsoft.com/en-us/troubleshoot/windows-server/group-policy/use-group-policy-to-install-software) · [SmartScreen 信誉](https://learn.microsoft.com/en-us/windows/apps/package-and-deploy/smartscreen-reputation) · [AD 计算机账户](https://learn.microsoft.com/en-us/entra/architecture/service-accounts-computer)
-- Apple：[LaunchDaemon/Agent](https://developer.apple.com/library/archive/documentation/MacOSX/Conceptual/BPSystemStartup/Chapters/CreatingLaunchdJobs.html) · [公证](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution) · [Gatekeeper（安全指南）](https://support.apple.com/guide/security/gatekeeper-and-runtime-protection-sec5599b66df/web)
+- Microsoft：[CreateServiceW](https://learn.microsoft.com/en-us/windows/win32/api/winsvc/nf-winsvc-createservicew) · [Service Security and Access Rights](https://learn.microsoft.com/en-us/windows/win32/services/service-security-and-access-rights) · [Services 概览](https://learn.microsoft.com/en-us/windows/win32/services/services) · [Interactive Services（Session 0）](https://learn.microsoft.com/en-us/windows/win32/services/interactive-services) · [SERVICE_FAILURE_ACTIONSW](https://learn.microsoft.com/en-us/windows/win32/api/winsvc/ns-winsvc-service_failure_actionsw) · [SC_ACTION](https://learn.microsoft.com/en-us/windows/win32/api/winsvc/ns-winsvc-sc_action) · [ChangeServiceConfig2W](https://learn.microsoft.com/en-us/windows/win32/api/winsvc/nf-winsvc-changeserviceconfig2w) · [sc failure（归档页）](https://learn.microsoft.com/en-us/previous-versions/windows/it-pro/windows-server-2012-r2-and-2012/cc742019%28v%3Dws.11%29) · [TASK_LOGON_TYPE](https://learn.microsoft.com/en-us/windows/win32/api/taskschd/ne-taskschd-task_logon_type) · [Security Contexts for Tasks](https://learn.microsoft.com/en-us/windows/win32/taskschd/security-contexts-for-running-tasks) · [schtasks create](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/schtasks-create) · [Run and RunOnce keys](https://learn.microsoft.com/en-us/windows/win32/setupapi/run-and-runonce-registry-keys) · [MSI Installation Context](https://learn.microsoft.com/en-us/windows/win32/msi/installation-context) · [msiexec 标准选项](https://learn.microsoft.com/en-us/windows/win32/msi/standard-installer-command-line-options) · [GPO 软件安装](https://learn.microsoft.com/en-us/troubleshoot/windows-server/group-policy/use-group-policy-to-install-software) · [SmartScreen 信誉](https://learn.microsoft.com/en-us/windows/apps/package-and-deploy/smartscreen-reputation) · [AD 计算机账户](https://learn.microsoft.com/en-us/entra/architecture/service-accounts-computer) · [Domain member: Maximum machine account password age](https://learn.microsoft.com/en-us/windows/security/threat-protection/security-policy-settings/domain-member-maximum-machine-account-password-age)
+- Apple：[LaunchDaemon/Agent](https://developer.apple.com/library/archive/documentation/MacOSX/Conceptual/BPSystemStartup/Chapters/CreatingLaunchdJobs.html) · [公证](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution) · [Gatekeeper（安全指南）](https://support.apple.com/guide/security/gatekeeper-and-runtime-protection-sec5599b66df/web) · [App code signing process（安全指南）](https://support.apple.com/guide/security/app-code-signing-process-sec3ad8e6e53/web)
 - freedesktop：[systemd.service Restart=](https://www.freedesktop.org/software/systemd/man/latest/systemd.service.html)
 - OpenBSD：[sshd_config(5)（TrustedUserCAKeys / RevokedKeys）](https://man.openbsd.org/sshd_config.5)
 - MITRE ATT&CK：[T1543 Create or Modify System Process](https://attack.mitre.org/techniques/T1543/) · [T1547.001 Run Keys / Startup Folder](https://attack.mitre.org/techniques/T1547/001/) · [T1053.005 Scheduled Task](https://attack.mitre.org/techniques/T1053/005/)
@@ -341,4 +345,4 @@ Tailscale（正规开源组网客户端，同样常驻、同样内嵌网络/加�
 
 ## 10. 落地前置检查
 
-- 二期做常驻客户端（含三期若做自动更新）时，验收必须覆盖「旧客户端接新 relay」与「新客户端接旧 relay」两种混合版本组合——一期已有实例：旧 console 会把新 host 上报的 `status:"unknown"` 命令结果误记为 `completed` + `exit:0`；完整口径与能力协商机制引用 [`docs/deploy-lan.md`](deploy-lan.md#升级顺序)「升级顺序」节，此处不重抄。
+- 二期做常驻客户端（含三期若做自动更新）时，验收必须覆盖「旧客户端接新 relay」与「新客户端接旧 relay」两种混合版本组合；口径与能力协商机制见 [`docs/deploy-lan.md`](deploy-lan.md#升级顺序)「升级顺序」节，此处不重抄。
