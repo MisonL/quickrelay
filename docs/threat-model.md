@@ -18,6 +18,22 @@ QuickRelay 的信任域是**运营方自己掌控的边缘 + relay + 控制台**
 | 控制台跨站 | 浏览器携 cookie 发跨源 POST | cookie `HttpOnly + SameSite=Strict`，外部地址为 `https://` 时另加 `Secure`，HMAC 签名内嵌到期；所有状态变更 POST 校验 `Origin` 同源；登录在进入 Argon2id 前占用在途并发许可；页面带 CSP（`default-src 'none'`、仅内联样式）、`X-Frame-Options: DENY`、`nosniff`，HTTPS 外部地址另发 HSTS |
 | 本地日志/审计读取者 | 从日志或审计文件里找凭据 | 凭据类（配对码、令牌、远程链接）只记 SHA-256 指纹前 8 字节，明文不进任何日志；命令全文、远端路径、`target` 与文件失败原因（`reason`）按 README 明文审计，`data/` 需按敏感数据目录保护；`reason` 只取文件系统错误本身，不含配对码、令牌或远程链接；远程链接只在控制台授权响应里展示，并带 `Cache-Control: no-store` 与 `Referrer-Policy: no-referrer` |
 
+## 限速与握手预算
+
+限速与握手预算按入口与来源分开计数：`/ws/host` 与 `/ws/agent` 的在途握手预算各自独立，一个入口被半开连接打满不会让另一个入口 429；来源地址默认取连接对端，只有显式开启 `--trusted-proxy-header` 才信任反代写入的转发头（默认部署方式见 [README「配置」](../README.md#配置) 与 `docs/deploy-*.md`）。
+
+## 访问控制与分享链接
+
+配对码与远程链接均一次性；重放、过期、伪造都会被拒绝。控制台待接入列表不显示配对码，运维必须向用户索取其窗口上的码后再批准。未登录无法批准会话或查看下载清单；`/dl` 分享链接按设计公开，只提供清单内的文件名（隐藏文件不列出），并做白名单与穿越防护。
+
+## 登录态与 cookie 撤销
+
+退出登录只清当前浏览器的控制台 cookie；服务端不维护撤销列表，已泄露的签名 cookie 在 12 小时到期或 relay 重启前仍有效。共享浏览器用完后应关闭，发现泄露时重启 relay 使其全部失效。
+
+## 持久 shell 的 stdin 与哨兵行
+
+持久 shell（POSIX）使用 `$SHELL`，但只接受能跑哨兵 wrapper 的 POSIX shell（sh/bash/dash/ksh/mksh/pdksh/lksh/zsh/posh/yash）；`$SHELL` 指向 csh/tcsh、fish 等其他 shell 时回退 `/bin/sh`，并在 host 日志与窗口提示一次。持久 shell 执行命令时命令的 stdin 重定向到 `/dev/null`（exec 协议本身不带 stdin），wrapper 的哨兵行走独立 fd 9（原始 stdout 的副本），由 host 校验会话 marker 后从输出中剥离，不会出现在返回给 agent 的 stdout/stderr 里。marker 不是针对已授权运维的安全边界——运维本来就能执行任意命令；同一 shell 进程内的命令仍可能通过 shell 自己保留的原 stdin fd（如 bash/zsh/sh 的 `/dev/fd/10`）读到 marker，伪造哨兵行提前结束命令或伪造退出码。该机制只避免命令无意读走后续 wrapper 行，不防主动伪造。
+
 ## 登录失败预算的取舍
 
 控制台登录同时使用按来源与全局两级失败预算（`internal/console/auth.go`）：按来源的退避
