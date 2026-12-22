@@ -11,12 +11,16 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 	"unicode/utf16"
+	"unicode/utf8"
 
 	"github.com/MisonL/quickrelay/internal/proto"
 )
@@ -1129,21 +1133,30 @@ type wrappedSequenceCommand struct {
 	sentinel string
 }
 
-// persistentSequenceTimeout is the total wall-clock budget for one
-// runPersistentSequence call. Each call starts one fresh pwsh and runs its
-// wrapped commands through it: the four calls of the two tests that use the
-// helper measured 7.5-9.9s each under -race on the development machine, and
-// the file's other fresh-pwsh budget (TestPowerShellExitSemantics) notes
-// cold starts observed at 2.4-9.1s under load. 60s keeps about 6x headroom
-// for a loaded machine while a live pwsh that never exits fails the helper
-// with diagnostics instead of hanging the package until go test's global
-// timeout (10m by default).
+// persistentSequenceTimeout is the default wall-clock budget for one
+// runPersistentSequence call. Six tests call runPersistentSequence: seven
+// call sites in this file, three of them inside loops that run twice, so a
+// full run makes ten calls. Each call starts one fresh pwsh and runs its
+// wrapped commands through it. Measured 1.6-10.4s per call under -race on
+// the development machine (all ten calls were 1.6-2.2s in one quiet run; an
+// earlier loaded run measured 6.1-10.4s), and the file's other fresh-pwsh
+// budget (TestPowerShellExitSemantics) notes cold starts observed at
+// 2.4-9.1s under load. 60s is about 6x the slowest measured call
+// (60/10.4 = 5.8), leaving room for a loaded machine while a live pwsh that
+// never exits fails the helper with diagnostics instead of hanging the
+// package until go test's global timeout (10m by default).
 const persistentSequenceTimeout = 60 * time.Second
 
 // persistentSequenceCancelGrace bounds how long Wait keeps waiting on the
-// child's stdout/stderr pipes after the timeout kills pwsh: a surviving
-// grandchild process can hold them open after pwsh is gone.
+// child's stdout/stderr pipes after the timeout kills the process tree: a
+// grandchild that outlives the tree kill can hold them open after pwsh is
+// gone, and Wait still returns at this bound.
 const persistentSequenceCancelGrace = 3 * time.Second
+
+// persistentSequenceTreeKillGrace bounds the external tree-kill command run
+// on timeout (pkill on POSIX, taskkill on Windows) so a stuck killer cannot
+// hold Cancel, and therefore Wait, past its own budget.
+const persistentSequenceTreeKillGrace = 2 * time.Second
 
 // persistentSequenceTailLines and persistentSequenceTailBytes cap each stream
 // in a timeout failure message: a hung pwsh may have written far more than a
@@ -1153,23 +1166,73 @@ const (
 	persistentSequenceTailBytes = 2000
 )
 
+// persistentSequenceSysProcAttr returns the SysProcAttr for the sequence's
+// pwsh. On POSIX it sets Setpgid so the child leads its own process group
+// and a timeout can kill the whole tree - the same shape product
+// shellproc_posix.go uses. Setpgid exists only in the POSIX
+// syscall.SysProcAttr while this file also builds on Windows, so the field is
+// set by name; on Windows it is absent and taskkill /T does the tree kill.
+func persistentSequenceSysProcAttr() *syscall.SysProcAttr {
+	attr := &syscall.SysProcAttr{}
+	if field := reflect.ValueOf(attr).Elem().FieldByName("Setpgid"); field.IsValid() && field.Kind() == reflect.Bool {
+		field.SetBool(true)
+	}
+	return attr
+}
+
+// killPersistentSequenceTree kills the sequence process and, best effort, its
+// descendants, mirroring product killProcessTree (POSIX process group,
+// Windows taskkill /T) without reaping the child: exec.Cmd.Wait stays the
+// only waiter. On POSIX the group kill needs Setpgid from
+// persistentSequenceSysProcAttr; without it - or when pkill/taskkill is
+// missing or fails - the direct Kill still runs, a surviving grandchild can
+// hold the pipes only until WaitDelay, and the function still returns at that
+// bound without reaping the grandchild.
+func killPersistentSequenceTree(cmd *exec.Cmd) error {
+	if cmd == nil || cmd.Process == nil {
+		return nil
+	}
+	pid := strconv.Itoa(cmd.Process.Pid)
+	ctx, cancel := context.WithTimeout(context.Background(), persistentSequenceTreeKillGrace)
+	defer cancel()
+	if runtime.GOOS == "windows" {
+		_ = exec.CommandContext(ctx, "taskkill", "/F", "/T", "/PID", pid).Run()
+	} else {
+		// pkill -g matches the child's process group; Setpgid makes the child
+		// its own group leader, so grandchildren holding stdout/stderr go too.
+		// If Setpgid could not be set, no group has this id and it matches nothing.
+		_ = exec.CommandContext(ctx, "pkill", "-9", "-g", pid).Run()
+	}
+	return cmd.Process.Kill()
+}
+
 // runPersistentSequence runs every command in one persistent pwsh process and
 // returns each command's exit code by sentinel, plus the process stderr. The
 // whole sequence is bounded by persistentSequenceTimeout: a live pwsh that
-// never exits is killed at the deadline and reported with the sentinels that
-// did arrive and the tail of both streams, so a hang shows the real state
-// instead of a package-wide timeout panic.
+// never exits is killed (with its process tree, best effort) at the deadline
+// and reported with the sentinels that did arrive and the tail of both
+// streams, so a hang shows the real state instead of a package-wide timeout
+// panic.
 func runPersistentSequence(t *testing.T, exe string, commands []wrappedSequenceCommand) (map[string]int, string) {
+	t.Helper()
+	return runPersistentSequenceWithin(t, exe, commands, persistentSequenceTimeout)
+}
+
+// runPersistentSequenceWithin is runPersistentSequence with a caller-chosen
+// budget, so the timeout regression test can prove the bound in about two
+// seconds instead of waiting the default 60s.
+func runPersistentSequenceWithin(t *testing.T, exe string, commands []wrappedSequenceCommand, timeout time.Duration) (map[string]int, string) {
 	t.Helper()
 	lines := make([]string, 0, len(commands))
 	for _, c := range commands {
 		lines = append(lines, psWrapCommand(c.command, c.sentinel))
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), persistentSequenceTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, exe, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", strings.Join(lines, "\n"))
 	cmd.Env = append(os.Environ(), "TERM=dumb")
-	cmd.Cancel = func() error { return cmd.Process.Kill() }
+	cmd.SysProcAttr = persistentSequenceSysProcAttr()
+	cmd.Cancel = func() error { return killPersistentSequenceTree(cmd) }
 	cmd.WaitDelay = persistentSequenceCancelGrace
 	// lockedBuffer rather than bytes.Buffer: when the deadline fires the
 	// failure message reads the buffers while the pipe-copy goroutines may
@@ -1181,7 +1244,7 @@ func runPersistentSequence(t *testing.T, exe string, commands []wrappedSequenceC
 	out, errOut := outBuf.String(), errBuf.String()
 	if err != nil && ctx.Err() == context.DeadlineExceeded {
 		t.Fatalf("persistent pwsh sequence timed out after %s (process killed; wait error: %v)\n%s",
-			persistentSequenceTimeout, err, persistentSequenceTimeoutDetail(commands, out, errOut))
+			timeout, err, persistentSequenceTimeoutDetail(commands, out, errOut))
 	}
 	if err != nil {
 		t.Fatalf("pwsh failed: %v (stdout %q stderr %q)", err, out, errOut)
@@ -1236,7 +1299,9 @@ func persistentSequenceTimeoutDetail(commands []wrappedSequenceCommand, stdout, 
 
 // tailForLog returns the last maxLines lines of s, capped at maxBytes by
 // keeping the end, so a failure message stays readable when the child wrote
-// far more than fits in a test log. It returns "(empty)" for an empty stream.
+// far more than fits in a test log. The byte cap lands on a rune boundary, so
+// a multi-byte line is never cut in half and the message stays valid UTF-8.
+// It returns "(empty)" for an empty stream.
 func tailForLog(s string, maxLines, maxBytes int) string {
 	s = strings.TrimRight(s, "\r\n")
 	if s == "" {
@@ -1250,13 +1315,50 @@ func tailForLog(s string, maxLines, maxBytes int) string {
 	}
 	out := strings.Join(lines, "\n")
 	if len(out) > maxBytes {
-		out = out[len(out)-maxBytes:]
+		// Start at or after len(out)-maxBytes, moving forward to the next rune
+		// boundary: starting mid-rune prints replacement garbage in the log.
+		cut := len(out) - maxBytes
+		for cut < len(out) && !utf8.RuneStart(out[cut]) {
+			cut++
+		}
+		out = out[cut:]
 		truncated = true
 	}
 	if truncated {
 		return "...(truncated)\n" + out
 	}
 	return out
+}
+
+// TestTailForLogKeepsUTF8Boundary pins the failure-message tail on multi-byte
+// text: the byte budget can cut in the middle of a rune, and a tail that
+// starts mid-rune prints replacement garbage in the test log. The tail must
+// stay valid UTF-8 and come from the end of the original stream.
+func TestTailForLogKeepsUTF8Boundary(t *testing.T) {
+	input := strings.Repeat("中", 10) + "😀" // 34 bytes; rune starts every 3 bytes, emoji at 30
+	// A 17-byte budget cuts inside the fifth "中" (bytes 15-17), so a byte
+	// slice would start the tail mid-rune.
+	got := tailForLog(input, 20, 17)
+	if !utf8.ValidString(got) {
+		t.Fatalf("tail is not valid UTF-8: %q", got)
+	}
+	if strings.ContainsRune(got, utf8.RuneError) {
+		t.Fatalf("tail carries the replacement rune: %q", got)
+	}
+	const marker = "...(truncated)\n"
+	if !strings.HasPrefix(got, marker) {
+		t.Fatalf("tail lacks the truncation marker: %q", got)
+	}
+	body := strings.TrimPrefix(got, marker)
+	if !strings.HasSuffix(input, body) {
+		t.Fatalf("tail %q is not the end of the input %q", body, input)
+	}
+	if want := "中中中中😀"; body != want {
+		t.Fatalf("tail body = %q, want %q", body, want)
+	}
+	if len(body) > 17 {
+		t.Fatalf("tail body is %d bytes, want at most the 17-byte budget", len(body))
+	}
 }
 
 // TestPowerShellErrorCaptureSurvivesANulledDefaultParameterDictionary pins K2:
@@ -1362,4 +1464,114 @@ func TestPowerShellCaughtTerminatingErrorSurvivesAnErrorFlood(t *testing.T) {
 			t.Fatalf("exit = %d: the fresh flood behaviour changed, update README instead of silently keeping this test (stdout %q stderr %q)", exit, stdout, truncForLog(stderr))
 		}
 	})
+}
+
+// qrPersistentSequenceTimeoutChildEnv marks the child test process of
+// TestPowerShellPersistentSequenceTimeoutIsBounded; the child runs the helper
+// with a 2s budget so the regular suite pays seconds, not the default 60s.
+// The fake pwsh records its pid in qrPersistentSequenceFakePIDFileEnv so the
+// parent can clean up a process a failed or injected run left behind.
+const (
+	qrPersistentSequenceTimeoutChildEnv = "QR_PERSISTENT_SEQUENCE_TIMEOUT_CHILD"
+	qrPersistentSequenceFakePIDFileEnv  = "QR_PERSISTENT_SEQUENCE_FAKE_PIDFILE"
+)
+
+// TestPowerShellPersistentSequenceTimeoutIsBounded pins the timeout of
+// runPersistentSequence: a fake pwsh that stays alive without printing a
+// sentinel must make the helper fail within its budget with the received
+// sentinels, the first missing command and the tails of both streams -
+// instead of blocking until go test's package timeout. The helper reports
+// through t.Fatalf, so the check runs in a child test process and the parent
+// asserts on the child's exit code and output.
+//
+// POSIX only: the fake executable is a shell script. Windows has no shell
+// script executable to plant here; it would need an equivalent blocking
+// executable (for example a .cmd wrapper or a PowerShell sleep), and the
+// timeout path is shared code. Windows CI still runs the PowerShell semantics
+// tests.
+func TestPowerShellPersistentSequenceTimeoutIsBounded(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake pwsh is a POSIX shell script; the timeout path is covered on POSIX")
+	}
+	if os.Getenv(qrPersistentSequenceTimeoutChildEnv) == "1" {
+		fake := filepath.Join(t.TempDir(), "fake-pwsh")
+		script := fmt.Sprintf("#!/bin/sh\n"+
+			"if [ -n \"$%[1]s\" ]; then echo $$ > \"$%[1]s\"; fi\n"+
+			"echo 'fake-pwsh stdout line'\n"+
+			"echo 'fake-pwsh stderr line' >&2\n"+
+			"exec sleep 999\n", qrPersistentSequenceFakePIDFileEnv)
+		if err := os.WriteFile(fake, []byte(script), 0o755); err != nil {
+			t.Fatalf("write fake pwsh: %v", err)
+		}
+		// The fake pwsh prints both lines and then stays alive without a
+		// sentinel. The helper must fail at the 2s budget with the diagnostics
+		// the parent asserts on.
+		runPersistentSequenceWithin(t, fake, []wrappedSequenceCommand{
+			{command: "Write-Output first", sentinel: "__QR_TIMEOUT_FIRST__"},
+			{command: "Write-Output second", sentinel: "__QR_TIMEOUT_SECOND__"},
+		}, 2*time.Second)
+		t.Fatal("runPersistentSequenceWithin returned; the fake pwsh never printed a sentinel")
+	}
+
+	// Parent: run the child test process and check it failed through the
+	// helper's t.Fatalf with the diagnostics, within a bounded wall clock. A
+	// helper without a timeout hangs the child; the 30s cap turns that red
+	// instead of hanging this test too.
+	pidFile := filepath.Join(t.TempDir(), "fake-pwsh.pid")
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	child := exec.CommandContext(ctx, os.Args[0],
+		"-test.run=^TestPowerShellPersistentSequenceTimeoutIsBounded$", "-test.count=1", "-test.v")
+	child.Env = append(os.Environ(),
+		qrPersistentSequenceTimeoutChildEnv+"=1",
+		qrPersistentSequenceFakePIDFileEnv+"="+pidFile)
+	start := time.Now()
+	out, err := child.CombinedOutput()
+	elapsed := time.Since(start)
+	t.Cleanup(func() { killPersistentSequenceFakeFromPIDFile(t, pidFile) })
+	if ctx.Err() == context.DeadlineExceeded {
+		t.Fatalf("child test process did not exit within 30s; the sequence timeout did not bound the hang:\n%s", truncForLog(string(out)))
+	}
+	if err == nil {
+		t.Fatalf("child test process exited 0; runPersistentSequence was expected to fail through t.Fatalf:\n%s", truncForLog(string(out)))
+	}
+	if elapsed > 20*time.Second {
+		t.Fatalf("child test process took %s, want a failure near the 2s budget", elapsed)
+	}
+	output := string(out)
+	for _, want := range []string{
+		"--- FAIL: TestPowerShellPersistentSequenceTimeoutIsBounded",
+		"persistent pwsh sequence timed out after 2s",
+		"sentinels received: none",
+		`first missing sentinel: __QR_TIMEOUT_FIRST__ (command "Write-Output first")`,
+		"stdout tail",
+		"fake-pwsh stdout line",
+		"stderr tail",
+		"fake-pwsh stderr line",
+	} {
+		if !strings.Contains(output, want) {
+			t.Fatalf("child output lacks %q:\n%s", want, truncForLog(output))
+		}
+	}
+}
+
+// killPersistentSequenceFakeFromPIDFile kills the fake pwsh this test started
+// if it outlived the child run (for example when the helper was injected
+// without a timeout). It checks the command before signalling so a recycled
+// pid is left alone.
+func killPersistentSequenceFakeFromPIDFile(t *testing.T, pidFile string) {
+	t.Helper()
+	data, err := os.ReadFile(pidFile)
+	if err != nil {
+		return
+	}
+	pid := strings.TrimSpace(string(data))
+	if pid == "" {
+		return
+	}
+	out, _ := exec.Command("ps", "-o", "command=", "-p", pid).Output()
+	if !strings.Contains(string(out), "sleep 999") {
+		return
+	}
+	_ = exec.Command("kill", "-9", pid).Run()
 }
