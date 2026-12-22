@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1067,6 +1068,12 @@ func TestAuditSlowFlushDoesNotBlockOtherSessions(t *testing.T) {
 	// Only the first flush is held: that is session A's start record.
 	held := make(chan struct{})
 	release := make(chan struct{})
+	// Release is idempotent and deferred: every t.Fatal below can happen
+	// while the held flush is still parked on release, and the released hook
+	// must not depend on which assertion path unwinds the test.
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	defer unblock()
 	var flushes atomic.Int32
 	a.fsyncHook = func() {
 		if flushes.Add(1) != 1 {
@@ -1094,11 +1101,11 @@ func TestAuditSlowFlushDoesNotBlockOtherSessions(t *testing.T) {
 			t.Fatalf("session B record: %v", err)
 		}
 	case <-time.After(2 * time.Second):
-		close(release)
+		unblock()
 		t.Fatal("session B waited for session A's slow flush")
 	}
 
-	close(release)
+	unblock()
 	select {
 	case err := <-doneA:
 		if err != nil {

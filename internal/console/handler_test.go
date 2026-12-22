@@ -1394,6 +1394,16 @@ func TestLoginThrottleEventsShareOneName(t *testing.T) {
 	clock := newFakeClock()
 	entered := make(chan struct{}, 1)
 	release := make(chan struct{})
+	// Same hazard as TestLoginInflightVerificationBudget: the assertions
+	// below run while the held verification is still blocked on release, and
+	// a t.Fatalf there would unwind past the inline close into the rig
+	// cleanup, where httptest.Server.Close waits for the blocked login
+	// request and turns the failed assertion into a package-wide test
+	// timeout that hides it. Release idempotently and defer it before the rig
+	// is created.
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	defer unblock()
 	rig2 := newConsoleRigWith(t, clock, AuthConfig{
 		Now:         clock.Now,
 		MaxInflight: 1,
@@ -1432,7 +1442,7 @@ func TestLoginThrottleEventsShareOneName(t *testing.T) {
 	if resp2.StatusCode != http.StatusTooManyRequests {
 		t.Fatalf("login over the in-flight budget status = %d, want 429", resp2.StatusCode)
 	}
-	close(release)
+	unblock()
 	if code := <-held; code != http.StatusFound {
 		t.Fatalf("held login status = %d, want 302", code)
 	}

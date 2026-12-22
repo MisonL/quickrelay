@@ -2808,6 +2808,11 @@ func TestChannelEndDuringChecksumKeepsResultUnverified(t *testing.T) {
 	remote := realPath(local)
 
 	channelCtx, endChannel := context.WithCancel(context.Background())
+	// The checksum parks on this context: every t.Fatal below the inline
+	// endChannel that releases it must still let a late-landing checksum
+	// goroutine return, so end the channel from cleanup as well (cancel is
+	// idempotent).
+	defer endChannel()
 	auditor := &stubAuditor{}
 	h := &transferHandler{ctx: channelCtx, sessionCtx: context.Background(), audit: auditor, fs: localFileSystem{}}
 	open := func() (io.WriterAt, io.ReaderAt, error) {
