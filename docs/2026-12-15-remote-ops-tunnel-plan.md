@@ -324,7 +324,7 @@
 15. **审计帧路径截断与超限只拒本次操作**（2026-12-19，R1 全量评审修复 F11）：
     - `path`/`target` 此前没有截断兜底：一个 60 KiB 级、或约 11 KiB 全为 `<`/`&`（JSON 转义 6 倍放大）的远端路径会把 file 审计帧顶过 `proto.MaxControlFrame`，`Dispatch.SendControl` 返回 `ErrControlFrameTooLarge`（帧根本没发出），`auditGate.abort` 置 `paused` 而永远等不到可解除该状态的 ack，会话进入不可恢复的软暂停。
     - 现在 `auditFilePaths` 与命令文本同口径限长（`auditPathBudget`/`auditTargetBudget` 合计留出帧信封余量，按 UTF-8 字符边界保留前缀并加「…（路径过长，已截断）」标记，start/result 使用同一份截断值）；`beginKind` 另外把 `ErrControlFrameTooLarge` 当调用方错误：`abortRefused` 清掉本次 pending start 并返回 `errAuditRecordTooLarge`，不置 paused/hardPaused。
-    - 未加路径哈希字段（与命令文本的 `text_sha256` 不同）：审计只保留前缀与截断标记，理由与边界见 README「审计记录」。
+    - 未加路径哈希字段（与命令文本的 `text_sha256` 不同）：审计只保留前缀与截断标记，理由与边界见 `docs/audit.md`（原 README「审计记录」）。
     - 测试：真实 SFTP 会话里拉取超长路径 → 该次传输失败、审计帧在 64 KiB 内、同会话后续传输仍可用；`beginKind` 直接投喂超限帧 → 返回 `errAuditRecordTooLarge`、门控不暂停、pending start 不残留。
 
 16. **POSIX shell 选择按白名单回退**（2026-12-19，R1 全量评审修复 F14）：
@@ -525,7 +525,7 @@
 
 50. **被写闸门拒绝的写打开不记审计，写进 README 的审计记录口径（G10）**（2026-12-19，PR #33 二轮 delta 复评 G10）：
     - 并发写闸门在 `BeginFile` 之前就把冲突的写打开拒掉（返回「同一路径正在被写入，请稍后重试」），因此这次尝试既不产生 `file-start`，也不产生 `file-result`，relay 的在途记录也不占。这是有意的口径：该尝试没有改动文件系统、没有开始传输，记一条 failed 只会给审计页添噪音，还要额外保证它不消耗 relay 的在途计数。
-    - 选「写进文档」：README「审计记录」的 `file-start` 一段补一句——被并发写闸门拒绝的写打开不记审计（该尝试未改动文件系统、未开始传输，不产生 `file-start` / `file-result`，也不占 relay 的在途文件记录）。
+    - 选「写进文档」：`docs/audit.md`（原 README「审计记录」）的 `file-start` 一段补一句——被并发写闸门拒绝的写打开不记审计（该尝试未改动文件系统、未开始传输，不产生 `file-start` / `file-result`，也不占 relay 的在途文件记录）。
     - 纯文档补充，不改行为；写闸门「拒绝时不打开、不截断目标」的行为已由 `TestConcurrentPushThroughDanglingSymlinkIsRefusedBusy` 等用例钉住。
 
 51. **路径写锁改到传输自校验（stat/sha256）之后、审计结果之前归还**（2026-12-19，PR #33 三轮 delta 复评 H1）：
