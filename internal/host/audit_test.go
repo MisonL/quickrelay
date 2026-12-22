@@ -21,6 +21,11 @@ type fakeFC struct {
 	mu         sync.Mutex
 	frames     []proto.Frame
 	failWrites int
+	// snapshotHold arms a one-shot pause inside the next snapshot() call,
+	// consumed by that call. It lets a test stage the schedule where a frame
+	// written by a concurrently launched call lands while that call's caller
+	// is still sampling its frame baseline.
+	snapshotHold time.Duration
 }
 
 func (f *fakeFC) ReadFrame(ctx context.Context) (proto.Frame, error) {
@@ -42,6 +47,15 @@ func (f *fakeFC) WriteFrame(ctx context.Context, fr proto.Frame) error {
 func (f *fakeFC) Close(reason string) error { return nil }
 
 func (f *fakeFC) snapshot() []proto.Frame {
+	f.mu.Lock()
+	hold := f.snapshotHold
+	f.snapshotHold = 0
+	f.mu.Unlock()
+	if hold > 0 {
+		// Outside the lock: frames written during the pause must be visible
+		// to this call, which is the point of arming it.
+		time.Sleep(hold)
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return append([]proto.Frame(nil), f.frames...)
@@ -1381,18 +1395,30 @@ func TestFileCmdSharesOpenTransferBudget(t *testing.T) {
 // finishFileCmdAcked finishes one FileCmd and acks the result record.
 func finishFileCmdAcked(t *testing.T, gate *auditGate, fc *fakeFC, id uint64, op, path string) {
 	t.Helper()
+	// Sample the frame baseline before the goroutine starts: sampling after
+	// the launch can already include the result frame it just wrote, and the
+	// wait below would then be for one more frame that never comes (same
+	// reason beginFileCmdAcked samples first).
+	before := len(fc.snapshot())
 	done := make(chan bool, 1)
 	go func() {
 		done <- gate.FinishFileCmd(context.Background(), id, op, path, "", "completed", "")
 	}()
-	deadline := time.Now().Add(2 * time.Second)
-	before := len(fc.snapshot())
+	// The deadline is generous on purpose: CI runners share the box with the
+	// other package suites under -race, and a scheduling stall must not be
+	// reported as a missing result frame.
+	deadline := time.Now().Add(10 * time.Second)
 	for len(fc.snapshot()) <= before && time.Now().Before(deadline) {
 		time.Sleep(time.Millisecond)
 	}
 	frames := fc.snapshot()
 	if len(frames) <= before {
-		t.Fatalf("FinishFileCmd sent no result frame")
+		select {
+		case ok := <-done:
+			t.Fatalf("FinishFileCmd sent no result frame (it returned %v)", ok)
+		default:
+			t.Fatalf("FinishFileCmd sent no result frame")
+		}
 	}
 	gate.ack(auditKindFile, id, "result")
 	select {
@@ -1402,6 +1428,34 @@ func finishFileCmdAcked(t *testing.T, gate *auditGate, fc *fakeFC, id uint64, op
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("FinishFileCmd did not return after its ack")
+	}
+}
+
+// TestFinishFileCmdAckedSamplesBeforeLaunch pins the baseline ordering that
+// keeps finishFileCmdAcked race-free: FinishFileCmd writes exactly one frame,
+// so a baseline sampled after the launch can already count that frame and
+// leave the helper waiting for a second frame that never comes — the schedule
+// behind the budget-sized "FinishFileCmd sent no result frame" CI flakes.
+// The armed snapshot pause stages that schedule deterministically: the
+// helper's baseline sample stalls long enough that a launched-then-written
+// result frame would already be counted into it.
+func TestFinishFileCmdAckedSamplesBeforeLaunch(t *testing.T) {
+	conn, fc := newAuditTestConn()
+	gate := newAuditGate(conn, 10*time.Second)
+
+	id := beginFileCmdAcked(t, gate, fc, "remove", "/srv/a")
+
+	// One-shot: it pauses the helper's next snapshot call, which is the
+	// baseline sample. With the sample taken before the launch (the ordering
+	// under test) nothing can land during the pause and the result frame
+	// still arrives after it; with sampling after the launch the frame lands
+	// during the pause and the helper then waits for a second frame that
+	// never comes, exhausting the 10s budget.
+	fc.snapshotHold = 300 * time.Millisecond
+	finishFileCmdAcked(t, gate, fc, id, "remove", "/srv/a")
+
+	if got := len(fc.snapshot()); got != 2 {
+		t.Fatalf("frame count = %d, want the start and result records", got)
 	}
 }
 
