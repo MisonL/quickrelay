@@ -11,6 +11,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/MisonL/quickrelay/internal/msg"
 	"github.com/MisonL/quickrelay/internal/proto"
 )
 
@@ -461,7 +462,7 @@ func (g *auditGate) abort(kind string, id uint64) bool {
 	g.resultCleared.Broadcast()
 	g.mu.Unlock()
 	if !wasPaused {
-		g.notifyPause("审计确认失败，已暂停接受新命令与文件传输")
+		g.notifyPause(msg.HostAuditPausedStart())
 	}
 	return true
 }
@@ -491,7 +492,7 @@ func (g *auditGate) hardPause(kind string, id uint64) {
 	g.resultCleared.Broadcast()
 	g.mu.Unlock()
 	if !already {
-		g.notifyPause("审计通道不可用，已暂停所有命令与文件传输")
+		g.notifyPause(msg.HostAuditPausedAll())
 	}
 }
 

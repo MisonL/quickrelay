@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/MisonL/quickrelay/internal/host"
+	"github.com/MisonL/quickrelay/internal/msg"
 )
 
 func main() {
@@ -58,11 +59,15 @@ func run(args []string, stdout, stderr io.Writer) int {
 func runWithSession(args []string, stdout, stderr io.Writer) (int, bool) {
 	fs := flag.NewFlagSet("host", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	server := fs.String("server", os.Getenv("QUICKRELAY_SERVER"), "仅调试用：覆盖构建时烧录的服务端地址（发布构建用 -ldflags 烧录）")
-	printServer := fs.Bool("print-server", false, "打印解析后的服务端地址后退出")
-	sessionTTL := fs.Duration("session-ttl", 30*time.Minute, "relay 未提供截止时间时的会话寿命兜底")
-	auditTimeout := fs.Duration("audit-timeout", 10*time.Second, "等待 relay 审计确认的超时：新命令/传输最多等这么久让前一条结果落盘确认（超时只拒绝本次、不暂停）；start/result 确认超时则暂停命令与文件传输")
-	wakeBudget := fs.Duration("wake-budget", 0, "初始注册退避重试的总预算（0 表示使用内置默认 90s）")
+	fs.Usage = func() {
+		fmt.Fprintln(fs.Output(), msg.HostUsageHeader())
+		fs.PrintDefaults()
+	}
+	server := fs.String("server", os.Getenv("QUICKRELAY_SERVER"), msg.HostFlagServerUsage())
+	printServer := fs.Bool("print-server", false, msg.HostFlagPrintServerUsage())
+	sessionTTL := fs.Duration("session-ttl", 30*time.Minute, msg.HostFlagSessionTTLUsage())
+	auditTimeout := fs.Duration("audit-timeout", 10*time.Second, msg.HostFlagAuditTimeoutUsage())
+	wakeBudget := fs.Duration("wake-budget", 0, msg.HostFlagWakeBudgetUsage())
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0, false
@@ -75,7 +80,7 @@ func runWithSession(args []string, stdout, stderr io.Writer) (int, bool) {
 	// running with a silently different configuration; the argument itself is
 	// not echoed.
 	if fs.NArg() > 0 {
-		fmt.Fprintln(stderr, "host: 多余的参数：host 不接受位置参数（标志用法见 -h）")
+		fmt.Fprintln(stderr, msg.HostExtraArgs())
 		return 2, false
 	}
 
@@ -85,19 +90,19 @@ func runWithSession(args []string, stdout, stderr io.Writer) (int, bool) {
 	}
 	if *printServer {
 		if resolved == "" {
-			fmt.Fprintln(stderr, "host: 本构建未烧录服务端地址")
+			fmt.Fprintln(stderr, msg.HostNoBakedPrintServer())
 			return 2, false
 		}
 		fmt.Fprintln(stdout, resolved)
 		return 0, false
 	}
 	if resolved == "" {
-		fmt.Fprintln(stderr, "host: 本构建未烧录服务端地址；请使用 --server-url 重新构建，或调试时传 --server")
+		fmt.Fprintln(stderr, msg.HostNoBakedServer())
 		return 2, false
 	}
 
 	if !hostIsElevated() {
-		fmt.Fprintln(stderr, "host: 需要管理员权限，正在请求提权…")
+		fmt.Fprintln(stderr, msg.HostElevationRequested())
 		// sudo's default env_reset strips QUICKRELAY_SERVER, so the elevated
 		// child would see no address and exit 2. Pass the resolved address as
 		// an explicit --server flag instead (prepended so a user-supplied
@@ -170,7 +175,7 @@ func serveEndFor(hungUp bool, ctxErr, serveErr error, settled func(time.Duration
 
 // hangupLine is the final line when the host's window/terminal closed (SIGHUP):
 // the session ends and any running command has been terminated.
-const hangupLine = "窗口已关闭，会话已结束，当前命令已终止。"
+var hangupLine = msg.HostHangupNotice()
 
 // serveEnd is the final report after Serve returns.
 type serveEnd struct {
@@ -226,11 +231,11 @@ func diagnosticLine(err error) string {
 // complete sentence on its own; anything else keeps the generic prefix.
 func endLine(reason error) string {
 	if reason == nil {
-		return "会话已结束，本程序退出。"
+		return msg.HostSessionEnded()
 	}
 	text, known := host.CloseNotice(reason)
 	if known {
 		return text
 	}
-	return "会话已结束：" + text
+	return msg.HostSessionEndedReason(text)
 }

@@ -15,23 +15,14 @@ import (
 	"time"
 
 	"github.com/MisonL/quickrelay/internal/agent"
+	"github.com/MisonL/quickrelay/internal/msg"
 )
 
-const usage = `用法: agent connect [--fresh] <远程链接>
-
-子命令:
-  connect   使用控制台签发的一次性远程链接接入用户机
-            --fresh：所有 exec 使用一次性进程，而不是持久 shell（可写在链接前或后）
-
-会话内命令:
-  裸行 exec <命令>（单行糖） | push <本地> <远程> [--force] | pull <远程> <本地> [--force] | quit
-  --force：目标已存在时允许覆盖（默认拒绝）；JSON 请求用 "force":true
-  JSON 行 {"op":"exec","id":1,"cmd":"多行脚本..."} 可承载完整多行命令
-`
+var usage = msg.AgentUsage()
 
 var (
-	errMissingLink = errors.New("agent: 缺少远程链接")
-	errExtraArgs   = errors.New("agent: 多余的参数，connect 只接受一个远程链接")
+	errMissingLink = errors.New(msg.AgentMissingLink())
+	errExtraArgs   = errors.New(msg.AgentExtraArgs())
 )
 
 // parseConnectArgs parses the arguments after "connect". Go's flag package
@@ -121,7 +112,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		// (for example --fresh=<link> echoes the whole link, token included),
 		// so its output is discarded and only generic diagnostics are printed.
 		fs.SetOutput(io.Discard)
-		fresh := fs.Bool("fresh", false, "所有 exec 使用一次性进程，而不是持久 shell")
+		fresh := fs.Bool("fresh", false, msg.AgentFlagFreshUsage())
 		link, err := parseConnectArgs(fs, args[1:])
 		if err != nil {
 			switch {
@@ -131,7 +122,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 				fmt.Fprintln(stderr, err)
 				fmt.Fprint(stderr, usage)
 			default:
-				fmt.Fprintln(stderr, "agent: 参数解析失败，请检查 --fresh 的写法")
+				fmt.Fprintln(stderr, msg.AgentFlagParseFailed())
 				fmt.Fprint(stderr, usage)
 			}
 			return 2
@@ -177,7 +168,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		fmt.Fprint(stdout, usage)
 		return 0
 	default:
-		fmt.Fprintf(stderr, "agent: 未知子命令 %q\n", args[0])
+		fmt.Fprintln(stderr, msg.AgentUnknownSubcommand(args[0]))
 		fmt.Fprint(stderr, usage)
 		return 2
 	}

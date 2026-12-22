@@ -6,7 +6,6 @@ package console
 import (
 	"embed"
 	"errors"
-	"fmt"
 	"html/template"
 	"io"
 	"log"
@@ -18,6 +17,7 @@ import (
 	"time"
 
 	"github.com/MisonL/quickrelay/internal/clientip"
+	"github.com/MisonL/quickrelay/internal/msg"
 	"github.com/MisonL/quickrelay/internal/relay"
 )
 
@@ -85,28 +85,7 @@ type FileRecord struct {
 
 // DirLabel renders the transfer direction for the console.
 func (f FileRecord) DirLabel() string {
-	switch f.Dir {
-	case "push":
-		return "上传"
-	case "pull":
-		return "下载"
-	case "rw":
-		return "读写"
-	case "remove":
-		return "删除"
-	case "rmdir":
-		return "删除目录"
-	case "rename":
-		return "改名"
-	case "truncate":
-		return "截断"
-	case "symlink":
-		return "符号链接"
-	case "link":
-		return "硬链接"
-	default:
-		return f.Dir
-	}
+	return msg.ConsoleDirLabel(f.Dir)
 }
 
 // BytesLabel renders the transferred byte count; an interrupted transfer has
@@ -148,44 +127,14 @@ func (f FileRecord) SHA256Short() string {
 
 // StatusLabel translates the transfer outcome for the console.
 func (f FileRecord) StatusLabel() string {
-	switch f.Status {
-	case "completed":
-		return "完成"
-	case "failed":
-		return "失败"
-	case "unknown":
-		return "结果未知"
-	default:
-		return f.Status
-	}
-}
-
-// reasonLabels translates a wire reason into the console's Chinese label.
-// Session close reasons and the relay's own file settlement reasons share one
-// table; a filesystem failure reason is not a code and is shown as recorded.
-var reasonLabels = map[string]string{
-	"agent-quit":            "运维端正常结束",
-	"agent-lost":            "运维端断开",
-	"host-lost":             "用户端断开",
-	"ttl":                   "到时限",
-	"code-expired":          "配对码过期",
-	"relay-shutdown":        "服务端关闭",
-	"relay-restart":         "服务端重启结算",
-	"heartbeat-timeout":     "心跳超时",
-	"stream-backpressure":   "输出限流",
-	"control-overflow":      "控制消息积压",
-	"control-send-overflow": "控制消息积压",
-	"read-failed":           "连接断开",
+	return msg.ConsoleFileStatusLabel(f.Status)
 }
 
 // formatReasonLabel renders one reason the console way: a known code shows its
 // label with the wire value in parentheses so operators can still match logs;
-// an unknown reason stays as it came.
+// an unknown reason stays as it came. The copy lives in the msg table.
 func formatReasonLabel(reason string) string {
-	if label, ok := reasonLabels[reason]; ok {
-		return label + "（" + reason + "）"
-	}
-	return reason
+	return msg.ConsoleReasonLabel(reason)
 }
 
 // ReasonLabel renders the failure reason of a file record. A record without
@@ -200,18 +149,7 @@ func (f FileRecord) ReasonLabel() string {
 
 // StatusLabel translates the command outcome for the audit page.
 func (c CmdRecord) StatusLabel() string {
-	switch c.Status {
-	case "completed":
-		return "完成"
-	case "running":
-		return "执行中"
-	case "failed":
-		return "失败"
-	case "unknown":
-		return "结果未知"
-	default:
-		return c.Status
-	}
+	return msg.ConsoleCmdStatusLabel(c.Status)
 }
 
 // ExitLabel renders the exit code column; an unfinished command has no exit
@@ -241,13 +179,13 @@ const auditRowLimit = 200
 func stateLabel(state relay.SessionState) string {
 	switch state {
 	case relay.StatePending:
-		return "待接入"
+		return msg.ConsoleStatePending()
 	case relay.StateApproved:
-		return "已批准（等待 Agent）"
+		return msg.ConsoleStateApproved()
 	case relay.StateActive:
-		return "进行中"
+		return msg.ConsoleStateActive()
 	case relay.StateClosed:
-		return "已关闭"
+		return msg.ConsoleStateClosed()
 	default:
 		return string(state)
 	}
@@ -267,15 +205,15 @@ func utcTime(t time.Time) string {
 // reissued link near the session deadline expires even sooner.
 func tokenTTLText(d time.Duration) string {
 	if d <= 0 {
-		return "有效期以服务端配置为准"
+		return msg.ConsoleTTLServerDefault()
 	}
 	if d%time.Minute == 0 {
-		return fmt.Sprintf("有效期最长 %d 分钟", int(d/time.Minute))
+		return msg.ConsoleTTLMinutes(int(d / time.Minute))
 	}
 	if d%time.Second == 0 {
-		return fmt.Sprintf("有效期最长 %d 秒", int(d/time.Second))
+		return msg.ConsoleTTLSeconds(int(d / time.Second))
 	}
-	return "有效期最长 " + d.String()
+	return msg.ConsoleTTLDuration(d)
 }
 
 // platformLabel renders a host's GOOS/GOARCH pair in a readable platform
@@ -323,7 +261,7 @@ func auditTime(raw string) string {
 	}
 	t, err := time.Parse(time.RFC3339, raw)
 	if err != nil {
-		return raw + "（无法解析）"
+		return msg.ConsoleTimeUnparsable(raw)
 	}
 	return utcTime(t)
 }
@@ -462,10 +400,10 @@ func (m *Mux) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func writeFormError(w http.ResponseWriter, err error) {
 	var tooLarge *http.MaxBytesError
 	if errors.As(err, &tooLarge) {
-		http.Error(w, "请求体超过上限", http.StatusRequestEntityTooLarge)
+		http.Error(w, msg.ConsoleErrBodyTooLarge(), http.StatusRequestEntityTooLarge)
 		return
 	}
-	http.Error(w, "请求格式错误", http.StatusBadRequest)
+	http.Error(w, msg.ConsoleErrFormBad(), http.StatusBadRequest)
 }
 
 // ValidDownloadPath rejects dot segments and empty segments under /dl/. The
@@ -502,7 +440,7 @@ func (m *Mux) requireAuth(next http.HandlerFunc) http.HandlerFunc {
 				http.Redirect(w, r, "/login", http.StatusFound)
 				return
 			}
-			http.Error(w, "未登录", http.StatusUnauthorized)
+			http.Error(w, msg.ConsoleErrUnauthenticated(), http.StatusUnauthorized)
 			return
 		}
 		next(w, r)
@@ -513,7 +451,7 @@ func (m *Mux) requireAuth(next http.HandlerFunc) http.HandlerFunc {
 func (m *Mux) requireOrigin(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if !sameOrigin(r) {
-			http.Error(w, "跨站请求被拒绝", http.StatusForbidden)
+			http.Error(w, msg.ConsoleErrCrossSite(), http.StatusForbidden)
 			return
 		}
 		next(w, r)
@@ -563,7 +501,7 @@ func (m *Mux) handleLoginPost(w http.ResponseWriter, r *http.Request) {
 	if !m.auth.guard.allowed(ip) {
 		m.log.Printf("console: login throttled")
 		m.emit("login-throttled")
-		http.Error(w, "尝试过于频繁，请稍后再试", http.StatusTooManyRequests)
+		http.Error(w, msg.ConsoleErrThrottled(), http.StatusTooManyRequests)
 		return
 	}
 	if err := r.ParseForm(); err != nil {
@@ -573,7 +511,7 @@ func (m *Mux) handleLoginPost(w http.ResponseWriter, r *http.Request) {
 	if !m.auth.acquire() {
 		m.log.Printf("console: login verification budget exhausted")
 		m.emit("login-throttled")
-		http.Error(w, "登录尝试并发过多，请稍后再试", http.StatusTooManyRequests)
+		http.Error(w, msg.ConsoleErrLoginBusy(), http.StatusTooManyRequests)
 		return
 	}
 	ok := m.auth.verify(r.PostFormValue("password"))
@@ -582,7 +520,7 @@ func (m *Mux) handleLoginPost(w http.ResponseWriter, r *http.Request) {
 		m.auth.guard.failure(ip)
 		m.log.Printf("console: login rejected")
 		m.emit("login-failed")
-		m.writePage(w, http.StatusUnauthorized, "login.tmpl", loginPage{Error: "口令错误"})
+		m.writePage(w, http.StatusUnauthorized, "login.tmpl", loginPage{Error: msg.ConsoleErrWrongPassword()})
 		return
 	}
 	m.auth.guard.success(ip)
@@ -626,7 +564,7 @@ func (m *Mux) handleApprove(w http.ResponseWriter, r *http.Request) {
 	// separator is significant, so only whitespace is removed.
 	code := strings.ToUpper(strings.Join(strings.Fields(r.PostFormValue("code")), ""))
 	if id == "" || code == "" {
-		http.Error(w, "缺少 session_id 或配对码", http.StatusBadRequest)
+		http.Error(w, msg.ConsoleErrMissingApproveFields(), http.StatusBadRequest)
 		return
 	}
 	token, err := m.store.Approve(id, code)
@@ -635,15 +573,15 @@ func (m *Mux) handleApprove(w http.ResponseWriter, r *http.Request) {
 		m.emit("approve-failed")
 		switch {
 		case errors.Is(err, relay.ErrSessionNotFound):
-			http.Error(w, "会话不存在", http.StatusNotFound)
+			http.Error(w, msg.ConsoleErrSessionNotFound(), http.StatusNotFound)
 		case errors.Is(err, relay.ErrCodeMismatch):
-			m.writePage(w, http.StatusBadRequest, "console.tmpl", m.page("配对码错误，请与用户核对后重试"))
+			m.writePage(w, http.StatusBadRequest, "console.tmpl", m.page(msg.ConsoleErrCodeMismatch()))
 		case errors.Is(err, relay.ErrCodeExpired):
-			m.writePage(w, http.StatusBadRequest, "console.tmpl", m.page("配对码已过期，请让用户重新启动客户端获取新码"))
+			m.writePage(w, http.StatusBadRequest, "console.tmpl", m.page(msg.ConsoleErrCodeExpired()))
 		case errors.Is(err, relay.ErrInvalidState):
-			m.writePage(w, http.StatusConflict, "console.tmpl", m.page("该会话已批准或已关闭，请刷新列表后重试；如需新建会话，请让用户重新运行 host。"))
+			m.writePage(w, http.StatusConflict, "console.tmpl", m.page(msg.ConsoleErrInvalidState()))
 		default:
-			http.Error(w, "批准失败", http.StatusInternalServerError)
+			http.Error(w, msg.ConsoleErrApproveFailed(), http.StatusInternalServerError)
 		}
 		return
 	}
@@ -666,7 +604,7 @@ func (m *Mux) handleReissue(w http.ResponseWriter, r *http.Request) {
 	}
 	id := r.PostFormValue("session_id")
 	if id == "" {
-		http.Error(w, "缺少 session_id", http.StatusBadRequest)
+		http.Error(w, msg.ConsoleErrMissingSessionID(), http.StatusBadRequest)
 		return
 	}
 	if err := m.store.ReissueCheck(id); err != nil {
@@ -675,7 +613,7 @@ func (m *Mux) handleReissue(w http.ResponseWriter, r *http.Request) {
 	}
 	sess, ok := m.store.Get(id)
 	if !ok {
-		http.Error(w, "会话不存在", http.StatusNotFound)
+		http.Error(w, msg.ConsoleErrSessionNotFound(), http.StatusNotFound)
 		return
 	}
 	m.writePage(w, http.StatusOK, "reissue.tmpl", reissuePage{
@@ -694,7 +632,7 @@ func (m *Mux) handleReissueConfirm(w http.ResponseWriter, r *http.Request) {
 	}
 	id := r.PostFormValue("session_id")
 	if id == "" {
-		http.Error(w, "缺少 session_id", http.StatusBadRequest)
+		http.Error(w, msg.ConsoleErrMissingSessionID(), http.StatusBadRequest)
 		return
 	}
 	token, err := m.store.IssueNewLink(id)
@@ -716,11 +654,11 @@ func (m *Mux) reissueFailure(w http.ResponseWriter, id string, err error) {
 	m.emit("reissue-failed")
 	switch {
 	case errors.Is(err, relay.ErrSessionNotFound):
-		http.Error(w, "会话不存在", http.StatusNotFound)
+		http.Error(w, msg.ConsoleErrSessionNotFound(), http.StatusNotFound)
 	case errors.Is(err, relay.ErrInvalidState):
-		m.writePage(w, http.StatusConflict, "console.tmpl", m.page("只有待接入（已批准、尚未接入）的会话可以重签链接；进行中或已结束的会话不能重签。"))
+		m.writePage(w, http.StatusConflict, "console.tmpl", m.page(msg.ConsoleErrReissueState()))
 	default:
-		http.Error(w, "重签失败", http.StatusInternalServerError)
+		http.Error(w, msg.ConsoleErrReissueFailed(), http.StatusInternalServerError)
 	}
 }
 

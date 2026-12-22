@@ -240,7 +240,7 @@ func TestPushUNCShareRootTargetRefusedBeforeMkdir(t *testing.T) {
 	// instead of creating a directory.
 	client2, _, wire2 := newTransferTestClient(t, "//srv/share")
 	err = PushWithOptions(client2, transferTestSource(t), `\\srv\share`, TransferOptions{Force: true})
-	if err == nil || !strings.Contains(err.Error(), "create remote directory //srv") {
+	if err == nil || !strings.Contains(err.Error(), "创建远端目录 //srv") {
 		t.Fatalf("forced Push error = %v, want MkdirAll failure naming //srv", err)
 	}
 	for _, r := range wire2.snapshot() {
@@ -274,7 +274,7 @@ func TestPushNativeUNCDotDotStaysInShare(t *testing.T) {
 func TestPushMissingUNCRootFailsClearly(t *testing.T) {
 	client, fs, wire := newTransferTestClient(t, "//")
 	if err := Push(client, transferTestSource(t), `\\srv\share\file.txt`); err == nil ||
-		!strings.Contains(err.Error(), "create remote directory //srv/share") {
+		!strings.Contains(err.Error(), "创建远端目录 //srv/share") {
 		t.Fatalf("Push error = %v, want a failure naming //srv/share", err)
 	}
 	requests := wire.snapshot()
@@ -295,7 +295,7 @@ func TestPushMkdirFailureSurfaces(t *testing.T) {
 	client, fs, wire := newTransferTestClient(t, "/C:")
 	fs.failMkdir = "/C:/a/b"
 	err := Push(client, transferTestSource(t), `C:\a\b\file`)
-	if !errors.Is(err, os.ErrPermission) || !strings.Contains(err.Error(), "create remote directory /C:/a/b") {
+	if !errors.Is(err, os.ErrPermission) || !strings.Contains(err.Error(), "创建远端目录 /C:/a/b") {
 		t.Fatalf("Push error = %v, want MkdirAll permission failure", err)
 	}
 	for _, r := range wire.snapshot() {
@@ -310,7 +310,7 @@ func TestPushRejectsTrailingSeparator(t *testing.T) {
 		t.Run(remote, func(t *testing.T) {
 			client, _, wire := newTransferTestClient(t, "/C:")
 			err := Push(client, transferTestSource(t), remote)
-			if err == nil || !strings.Contains(err.Error(), "names a directory") {
+			if err == nil || !strings.Contains(err.Error(), "是目录") {
 				t.Fatalf("Push error = %v, want directory-path refusal", err)
 			}
 			if got := wire.snapshot(); len(got) != 0 {

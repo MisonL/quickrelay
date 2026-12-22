@@ -331,7 +331,7 @@ func TestConnectRequiresServerURL(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	_, err := Connect(ctx, Config{})
-	if err == nil || !strings.Contains(err.Error(), "server URL") {
+	if err == nil || !strings.Contains(err.Error(), "服务端地址") {
 		t.Fatalf("Connect without any server URL = %v, want a build-configuration error", err)
 	}
 }

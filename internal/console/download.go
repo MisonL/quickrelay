@@ -13,6 +13,8 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+
+	"github.com/MisonL/quickrelay/internal/msg"
 )
 
 // downloadEntry is one downloadable binary in the served directory.
@@ -141,7 +143,7 @@ func fileSHA256(path string) (string, error) {
 
 func platformOf(name string) string {
 	if strings.EqualFold(name, "SHA256SUMS") {
-		return "校验文件"
+		return msg.ConsoleChecksumFile()
 	}
 	lower := strings.ToLower(name)
 	switch {
@@ -152,7 +154,7 @@ func platformOf(name string) string {
 	case strings.Contains(lower, "linux"):
 		return "Linux"
 	default:
-		return "其他"
+		return msg.ConsolePlatformOther()
 	}
 }
 
@@ -177,7 +179,7 @@ func (m *Mux) handleDownload(w http.ResponseWriter, r *http.Request) {
 	})
 	page := downloadPage{Files: files, DownloadsEnabled: enabled}
 	if !enabled {
-		page.Error = "未配置客户端下载目录，本页面不提供下载。"
+		page.Error = msg.ConsoleDownloadsDisabled()
 	}
 	m.writePage(w, http.StatusOK, "download.tmpl", page)
 }

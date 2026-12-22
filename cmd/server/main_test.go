@@ -409,7 +409,7 @@ func TestPrepareDataDirRejectsSymlink(t *testing.T) {
 	if err == nil {
 		t.Fatal("prepareDataDir accepted a symlinked data directory")
 	}
-	if !strings.Contains(err.Error(), "symbolic link") {
+	if !strings.Contains(err.Error(), "符号链接") {
 		t.Fatalf("error = %q, want an explanation naming the symbolic link", err)
 	}
 	info, statErr := os.Stat(target)
@@ -872,7 +872,7 @@ func TestTrustedProxyNotice(t *testing.T) {
 	if n == "" {
 		t.Fatal("configured trusted header produced no notice")
 	}
-	for _, want := range []string{"X-Forwarded-For", "overwrite"} {
+	for _, want := range []string{"X-Forwarded-For", "覆盖"} {
 		if !strings.Contains(n, want) {
 			t.Fatalf("notice does not mention %q: %q", want, n)
 		}
@@ -926,11 +926,11 @@ func TestLimitsWiring(t *testing.T) {
 // a configured one.
 func TestStartupRateLimitNotice(t *testing.T) {
 	w := startupRateLimitNotice("")
-	if !strings.Contains(w, "warning:") || !strings.Contains(w, "trusted-proxy-header") {
+	if !strings.Contains(w, "警告：") || !strings.Contains(w, "trusted-proxy-header") {
 		t.Fatalf("empty header notice = %q, want the collapsed-key warning naming the setting", w)
 	}
 	n := startupRateLimitNotice("X-Forwarded-For")
-	if !strings.Contains(n, "info:") || !strings.Contains(n, "X-Forwarded-For") || !strings.Contains(n, "overwrite") {
+	if !strings.Contains(n, "提示：") || !strings.Contains(n, "X-Forwarded-For") || !strings.Contains(n, "覆盖") {
 		t.Fatalf("configured header notice = %q, want the info note about edge overwrite", n)
 	}
 }
@@ -944,14 +944,14 @@ func TestStartupLoggerPrintsNotice(t *testing.T) {
 	if logger == nil {
 		t.Fatal("startupLogger returned nil")
 	}
-	if !strings.Contains(buf.String(), "warning:") {
+	if !strings.Contains(buf.String(), "警告：") {
 		t.Fatalf("empty trusted header logged %q, want the warning", buf.String())
 	}
 	buf.Reset()
 	if logger := startupLogger("X-Forwarded-For", &buf); logger == nil {
 		t.Fatal("startupLogger returned nil for a configured header")
 	}
-	if !strings.Contains(buf.String(), "info:") || !strings.Contains(buf.String(), "X-Forwarded-For") {
+	if !strings.Contains(buf.String(), "提示：") || !strings.Contains(buf.String(), "X-Forwarded-For") {
 		t.Fatalf("configured trusted header logged %q, want the info note", buf.String())
 	}
 }

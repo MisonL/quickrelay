@@ -4,11 +4,12 @@ import (
 	"bufio"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/MisonL/quickrelay/internal/msg"
 )
 
 // Request is one REPL command. JSON lines carry the full form; the sugar
@@ -293,7 +294,7 @@ func (s *Session) dispatch(req Request, out io.Writer) {
 	}
 	if s.usedIDs.used(req.ID) {
 		s.mu.Unlock()
-		writeResponse(out, response{ID: req.ID, Op: req.Op, Done: true, Error: "请求 ID 已使用，拒绝重复执行"})
+		writeResponse(out, response{ID: req.ID, Op: req.Op, Done: true, Error: msg.ReplDuplicateRequestID()})
 		return
 	}
 	s.usedIDs.add(req.ID)
@@ -302,7 +303,7 @@ func (s *Session) dispatch(req Request, out io.Writer) {
 	switch req.Op {
 	case "exec":
 		if req.Cmd == "" {
-			writeResponse(out, response{ID: req.ID, Op: "exec", Done: true, Error: "缺少 cmd"})
+			writeResponse(out, response{ID: req.ID, Op: "exec", Done: true, Error: msg.ReplMissingCmd()})
 			return
 		}
 		if _, err := s.execWithID(req.ID, req.Cmd, s.Fresh || req.Fresh, out); err != nil {
@@ -314,11 +315,11 @@ func (s *Session) dispatch(req Request, out io.Writer) {
 			if errors.Is(err, ErrCommandTooLong) {
 				// A local refusal, not a transport failure: name the limit and
 				// keep the session open.
-				writeResponse(out, response{ID: req.ID, Op: "exec", Done: true, Error: commandTooLongHint})
+				writeResponse(out, response{ID: req.ID, Op: "exec", Done: true, Error: msg.AgentCommandTooLongHint()})
 				return
 			}
 			if errors.Is(err, ErrInterrupted) {
-				writeResponse(out, response{ID: req.ID, Op: "exec", Done: true, Error: "当前命令已中断"})
+				writeResponse(out, response{ID: req.ID, Op: "exec", Done: true, Error: msg.ReplInterruptedCmd()})
 				return
 			}
 			if errors.Is(err, ErrTerminated) {
@@ -326,13 +327,13 @@ func (s *Session) dispatch(req Request, out io.Writer) {
 				// without a failure line for the command.
 				return
 			}
-			writeResponse(out, response{ID: req.ID, Op: "exec", Done: true, Error: "传输错误: " + err.Error()})
+			writeResponse(out, response{ID: req.ID, Op: "exec", Done: true, Error: msg.ReplTransferError(err)})
 			s.setSessionErr(err)
 		}
 	case "push", "pull":
 		var err error
 		if req.Local == "" || req.Remote == "" {
-			writeResponse(out, response{ID: req.ID, Op: req.Op, Done: true, Error: "缺少 local/remote"})
+			writeResponse(out, response{ID: req.ID, Op: req.Op, Done: true, Error: msg.ReplMissingPaths()})
 			return
 		}
 		if req.Op == "push" {
@@ -348,14 +349,14 @@ func (s *Session) dispatch(req Request, out io.Writer) {
 		resp := response{ID: req.ID, Op: req.Op, Done: true, Local: req.Local, Remote: req.Remote}
 		if err != nil {
 			if errors.Is(err, ErrInterrupted) {
-				resp.Error = "当前传输已中断"
+				resp.Error = msg.ReplInterruptedTransfer()
 			} else {
 				resp.Error = err.Error()
 			}
 		}
 		writeResponse(out, resp)
 	default:
-		writeResponse(out, response{ID: req.ID, Done: true, Error: fmt.Sprintf("未知操作 %q", req.Op)})
+		writeResponse(out, response{ID: req.ID, Done: true, Error: msg.ReplUnknownOp(req.Op)})
 	}
 }
 
@@ -363,7 +364,7 @@ func (s *Session) dispatch(req Request, out io.Writer) {
 func parseRequest(line string) (req Request, quit bool, err error) {
 	if strings.HasPrefix(line, "{") {
 		if err := json.Unmarshal([]byte(line), &req); err != nil {
-			return Request{}, false, fmt.Errorf("JSON 请求格式错误: %v", err)
+			return Request{}, false, errors.New(msg.ReplBadJSON(err))
 		}
 		if req.Op == "quit" || req.Op == "exit" {
 			return Request{}, true, nil
@@ -384,14 +385,14 @@ func parseRequest(line string) (req Request, quit bool, err error) {
 			args = args[:len(args)-1]
 		}
 		if len(args) != 2 {
-			return Request{}, false, fmt.Errorf("用法: %s <本地> <远程> [--force]", fields[0])
+			return Request{}, false, errors.New(msg.ReplTransferUsage(fields[0]))
 		}
 		if fields[0] == "push" {
 			return Request{Op: "push", Local: args[0], Remote: args[1], Force: force}, false, nil
 		}
 		return Request{Op: "pull", Local: args[1], Remote: args[0], Force: force}, false, nil
 	default:
-		return Request{}, false, fmt.Errorf("未知命令: %s", fields[0])
+		return Request{}, false, errors.New(msg.ReplUnknownCommand(fields[0]))
 	}
 }
 

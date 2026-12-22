@@ -102,7 +102,7 @@ func TestSFTPOverwriteGuard(t *testing.T) {
 	}
 
 	err := agent.Push(client, local, remote)
-	if err == nil || !strings.Contains(err.Error(), "exists") {
+	if err == nil || !strings.Contains(err.Error(), "目标文件已存在") {
 		t.Fatalf("Push over existing file error = %v, want exists error", err)
 	}
 	if got, _ := os.ReadFile(remote); string(got) != "old-content" {
@@ -121,7 +121,7 @@ func TestSFTPOverwriteGuard(t *testing.T) {
 		t.Fatalf("write local existing: %v", err)
 	}
 	err = agent.Pull(client, remote, localExist)
-	if err == nil || !strings.Contains(err.Error(), "exists") {
+	if err == nil || !strings.Contains(err.Error(), "目标文件已存在") {
 		t.Fatalf("Pull over existing local file error = %v, want exists error", err)
 	}
 	if got, _ := os.ReadFile(localExist); string(got) != "local-old" {

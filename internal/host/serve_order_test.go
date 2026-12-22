@@ -140,7 +140,7 @@ func TestServeBuffersDataUntilApproval(t *testing.T) {
 
 	select {
 	case err := <-serveErr:
-		if !strings.HasPrefix(err.Error(), "host: ssh handshake:") || !strings.Contains(err.Error(), "version") {
+		if !strings.HasPrefix(err.Error(), "host: SSH 握手失败：") || !strings.Contains(err.Error(), "version") {
 			t.Fatalf("Serve = %v, want the version-line handshake failure from the buffered frame", err)
 		}
 	case <-time.After(5 * time.Second):

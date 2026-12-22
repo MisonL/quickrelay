@@ -105,7 +105,7 @@ func TestCloseNoticeKeepsOtherReasons(t *testing.T) {
 		{
 			name: "unknown relay reason keeps the wire text",
 			err:  &RelayCloseError{Reason: "some-unknown-reason"},
-			want: "host: relay closed the session: some-unknown-reason",
+			want: "host: 服务端结束了会话：some-unknown-reason",
 		},
 		{
 			name: "wrapped known reason is still mapped",
@@ -115,12 +115,12 @@ func TestCloseNoticeKeepsOtherReasons(t *testing.T) {
 		{
 			name: "wrapped unknown reason keeps the wire text",
 			err:  fmt.Errorf("host: serve: %w", &RelayCloseError{Reason: "some-unknown-reason"}),
-			want: "host: serve: host: relay closed the session: some-unknown-reason",
+			want: "host: serve: host: 服务端结束了会话：some-unknown-reason",
 		},
 		{
 			name: "non relay error is unchanged",
 			err:  ErrConnClosed,
-			want: "host: connection to relay closed",
+			want: "host: 与服务端的连接已断开",
 		},
 		{
 			name: "nil error yields empty text",
@@ -143,7 +143,7 @@ func TestCloseNoticeKeepsOtherReasons(t *testing.T) {
 
 func TestRelayCloseErrorErrorTextUnchanged(t *testing.T) {
 	err := error(&RelayCloseError{Reason: "code-expired"})
-	want := "host: relay closed the session: code-expired"
+	want := "host: 服务端结束了会话：code-expired"
 	if err.Error() != want {
 		t.Fatalf("Error() = %q, want %q", err.Error(), want)
 	}
@@ -455,7 +455,7 @@ func TestHandshakeProtocolErrorStaysFailure(t *testing.T) {
 	if errors.Is(err, ErrHandshakeEnded) || IsSessionEnd(err) || IsSessionExpired(err) {
 		t.Fatalf("protocol error classified as a normal end: %v", err)
 	}
-	if !strings.HasPrefix(err.Error(), "host: ssh handshake:") {
+	if !strings.HasPrefix(err.Error(), "host: SSH 握手失败") {
 		t.Fatalf("Serve = %v, want the handshake failure", err)
 	}
 }
@@ -466,7 +466,7 @@ func TestHandshakeFailureClassification(t *testing.T) {
 	deadline := time.Now().Add(time.Minute)
 	conn := &Conn{}
 	protocolErr := errors.New("ssh: handshake failed: no supported methods remain")
-	if err := handshakeFailure(conn, context.Background(), context.Background(), deadline, protocolErr); !strings.HasPrefix(err.Error(), "host: ssh handshake:") {
+	if err := handshakeFailure(conn, context.Background(), context.Background(), deadline, protocolErr); !strings.HasPrefix(err.Error(), "host: SSH 握手失败") {
 		t.Fatalf("protocol failure = %v", err)
 	}
 

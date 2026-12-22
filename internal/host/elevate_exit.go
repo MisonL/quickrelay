@@ -1,6 +1,8 @@
 package host
 
-import "fmt"
+import (
+	"github.com/MisonL/quickrelay/internal/msg"
+)
 
 // ExitCodeError reports that the elevated child ran and exited with Code. The
 // parent must exit with the same code and print nothing further: the child
@@ -9,5 +11,5 @@ import "fmt"
 type ExitCodeError struct{ Code int }
 
 func (e *ExitCodeError) Error() string {
-	return fmt.Sprintf("host: 提权子进程退出码 %d", e.Code)
+	return msg.HostElevatedExit(e.Code)
 }

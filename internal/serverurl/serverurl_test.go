@@ -91,8 +91,8 @@ func TestParseSchemeAllowList(t *testing.T) {
 	}
 	// The error message names the offending scheme, not the URL's userinfo.
 	_, err := Parse("https://user:pass@relay.example.com")
-	if err == nil || !strings.Contains(err.Error(), "credentials") {
-		t.Fatalf("userinfo error = %v, want it to mention credentials", err)
+	if err == nil || !strings.Contains(err.Error(), "凭据") {
+		t.Fatalf("userinfo error = %v, want it to mention 凭据", err)
 	}
 	if err != nil && strings.Contains(err.Error(), "user:pass") {
 		t.Fatalf("error message %q echoes credentials", err)
@@ -141,10 +141,10 @@ func TestParseErrorsDoNotEchoValueFragments(t *testing.T) {
 	}
 	// The sanitized messages still say what was wrong.
 	for raw, want := range map[string]string{
-		"https://relay.example.test:" + marker:    "invalid port",
-		marker + "://relay.example.test":          "unsupported server URL scheme",
-		"https://" + marker + ":":                 "ends in a colon",
-		"https://relay.example.test/%zz" + marker: "URL escape",
+		"https://relay.example.test:" + marker:    "无效的端口",
+		marker + "://relay.example.test":          "协议不支持",
+		"https://" + marker + ":":                 "冒号结尾",
+		"https://relay.example.test/%zz" + marker: "URL 转义",
 	} {
 		_, err := Parse(raw)
 		if err == nil || !strings.Contains(err.Error(), want) {

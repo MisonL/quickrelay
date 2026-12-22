@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/MisonL/quickrelay/internal/msg"
 	"github.com/MisonL/quickrelay/internal/relay"
 )
 
@@ -123,7 +124,7 @@ func (a *AuditLog) unlockSession(sessionID string, g *sessionGate) {
 func OpenAuditLog(path string, st *relay.Store) (*AuditLog, error) {
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 	if err != nil {
-		return nil, fmt.Errorf("console: open audit log: %w", err)
+		return nil, msg.ConsoleOpenAuditFailed(err)
 	}
 	a := &AuditLog{
 		file:         f,
@@ -278,7 +279,7 @@ func readAuditLine(r *bufio.Reader, max int) (line []byte, overlong bool, err er
 func (a *AuditLog) load(path string) error {
 	rf, err := os.Open(path)
 	if err != nil {
-		return fmt.Errorf("console: read audit log: %w", err)
+		return msg.ConsoleReadAuditFailed(err)
 	}
 	defer rf.Close()
 	reader := bufio.NewReaderSize(rf, 64*1024)

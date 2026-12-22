@@ -254,7 +254,7 @@ func TestSFTPWindowsUNCShareRootPushTarget(t *testing.T) {
 	}
 
 	err = agent.PushWithOptions(client, localSrc, shareRoot, agent.TransferOptions{Force: true})
-	if err == nil || !strings.Contains(err.Error(), "create remote directory //"+server) {
+	if err == nil || !strings.Contains(err.Error(), "创建远端目录 //"+server) {
 		t.Fatalf("forced Push to the share root = %v, want an MkdirAll failure naming //%s", err, server)
 	}
 
