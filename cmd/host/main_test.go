@@ -50,6 +50,9 @@ func TestHostFlagUsageIsChinese(t *testing.T) {
 			t.Fatalf("host --help missing Chinese flag description %q: %q", want, errOut.String())
 		}
 	}
+	if strings.Contains(errOut.String(), "relay") {
+		t.Fatalf("host --help says \"relay\" where the term table says 服务端: %q", errOut.String())
+	}
 }
 
 // TestRunWithSessionReportsWhenToPause covers P2-3: quick-exit paths (help,

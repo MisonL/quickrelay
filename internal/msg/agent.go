@@ -31,6 +31,11 @@ func HostCmdNeedsIDAndCmd() string {
 	return "请求缺少 id 或 cmd"
 }
 
+// HostCmdWriteShell reports a failed write into the persistent shell's stdin.
+func HostCmdWriteShell(err error) string {
+	return fmt.Sprintf("写入 shell 标准输入失败：%v", err)
+}
+
 // HostCmdNotExecuted appends the refusal outcome to the audit reason.
 func HostCmdNotExecuted(reason string) string {
 	return reason + "，命令未执行"

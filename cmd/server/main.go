@@ -102,6 +102,10 @@ func newServerFlagSet() (*flag.FlagSet, *serverOptions) {
 		defaultPort = 8080
 	}
 	fs := flag.NewFlagSet("quickrelay-server", flag.ExitOnError)
+	fs.Usage = func() {
+		fmt.Fprintln(fs.Output(), msg.ServerUsageHeader())
+		fs.PrintDefaults()
+	}
 	fs.IntVar(&opts.port, "port", defaultPort, msg.ServerFlagPortUsage())
 	fs.StringVar(&opts.externalURL, "external-url", os.Getenv("QUICKRELAY_EXTERNAL_URL"), msg.ServerFlagExternalURLUsage())
 	fs.StringVar(&opts.downloadsDir, "downloads-dir", os.Getenv("QUICKRELAY_DOWNLOADS_DIR"), msg.ServerFlagDownloadsDirUsage())

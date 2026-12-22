@@ -69,12 +69,12 @@ func ServerURLNoHost() error { return errors.New("服务端地址缺少主机名
 
 // ServerURLUserinfo rejects embedded credentials.
 func ServerURLUserinfo() error {
-	return fmt.Errorf("服务端地址不得携带凭据（userinfo）")
+	return errors.New("服务端地址不得携带凭据（userinfo）")
 }
 
 // ServerURLHostHasAt rejects an @ inside the host component.
 func ServerURLHostHasAt() error {
-	return fmt.Errorf("服务端地址的主机名不得包含 @")
+	return errors.New("服务端地址的主机名不得包含 @")
 }
 
 // ServerURLEmptyHostname rejects a host that parses to an empty name.
@@ -83,12 +83,12 @@ func ServerURLEmptyHostname() error { return errors.New("服务端地址的主�
 // ServerURLNonASCIIHost rejects a hostname that no resolver can dial after
 // u.String() percent-encodes it.
 func ServerURLNonASCIIHost() error {
-	return fmt.Errorf("服务端地址的主机名必须是 ASCII（国际化域名请使用 xn-- 开头的 punycode 形式）")
+	return errors.New("服务端地址的主机名必须是 ASCII（国际化域名请使用 xn-- 开头的 punycode 形式）")
 }
 
 // ServerURLDanglingColon rejects a host that ends in ":" with no port.
 func ServerURLDanglingColon() error {
-	return fmt.Errorf("服务端地址的主机名以冒号结尾且缺少端口")
+	return errors.New("服务端地址的主机名以冒号结尾且缺少端口")
 }
 
 // ServerURLBadPort rejects a port token outside the 1-65535 range.

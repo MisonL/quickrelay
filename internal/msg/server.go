@@ -99,6 +99,11 @@ func ServerTrustedProxyNotice(header string) string {
 	return "提示：信任 " + header + " 作为客户端来源地址；前置边缘必须覆盖该请求头，绝不能追加客户端提供的值。不要在多跳代理或透传客户端值的 PaaS 路由后启用。"
 }
 
+// ServerUsageHeader is the first line of server --help.
+func ServerUsageHeader() string {
+	return "用法: server [选项]"
+}
+
 // ServerFlagPortUsage documents --port.
 func ServerFlagPortUsage() string {
 	return "明文 HTTP/WS 监听端口（TLS 由边缘层终结）"

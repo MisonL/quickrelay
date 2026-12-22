@@ -1490,3 +1490,35 @@ func TestPersistentShellStdinIsDevNull(t *testing.T) {
 		t.Fatalf("wrapper line leaked through command stdin: %q", combined)
 	}
 }
+
+// failingStdin makes the persistent shell's stdin write fail so the
+// write-error refusal path can be exercised without a shell process.
+type failingStdin struct{}
+
+func (failingStdin) Write([]byte) (int, error) { return 0, io.ErrClosedPipe }
+func (failingStdin) Close() error              { return nil }
+
+// TestPersistentShellWriteFailureIsChinese pins that a failed write into the
+// persistent shell's stdin is reported to the agent in Chinese, like the
+// other host refusal lines.
+func TestPersistentShellWriteFailureIsChinese(t *testing.T) {
+	svc := &sshService{ctx: context.Background(), uuid: "testuuid"}
+	var out bytes.Buffer
+	enc := &jsonLineWriter{w: &out}
+	exit, alive, aborted := svc.runPersistent(shellRequest{ID: 7, Cmd: "echo hi"},
+		&persistentShell{stdin: failingStdin{}}, enc, make(chan struct{}))
+	if exit != 127 || alive || aborted {
+		t.Fatalf("runPersistent = exit %d alive %v aborted %v, want 127 / false / false", exit, alive, aborted)
+	}
+	var reply shellResponse
+	if err := json.Unmarshal(out.Bytes(), &reply); err != nil {
+		t.Fatalf("decode reply %q: %v", out.String(), err)
+	}
+	if reply.ID != 7 || !reply.Done || reply.Exit != 127 {
+		t.Fatalf("reply = %+v, want id=7 done exit=127", reply)
+	}
+	const wantPrefix = "写入 shell 标准输入失败："
+	if !strings.HasPrefix(reply.Error, wantPrefix) || !strings.Contains(reply.Error, io.ErrClosedPipe.Error()) {
+		t.Fatalf("reply.Error = %q, want prefix %q carrying the underlying write error", reply.Error, wantPrefix)
+	}
+}

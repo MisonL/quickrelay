@@ -31,13 +31,13 @@ class ResourceError(Exception):
 
 def u16(data, off):
     if off + 2 > len(data):
-        raise ResourceError("file truncated inside the PE headers")
+        raise ResourceError("PE 头被截断（文件不完整）")
     return struct.unpack_from("<H", data, off)[0]
 
 
 def u32(data, off):
     if off + 4 > len(data):
-        raise ResourceError("file truncated inside the PE headers")
+        raise ResourceError("PE 头被截断（文件不完整）")
     return struct.unpack_from("<I", data, off)[0]
 
 
@@ -48,16 +48,16 @@ def parse_pe(data):
     raw_pointer) for every section header.
     """
     if len(data) < 64 or data[:2] != b"MZ":
-        raise ResourceError("not a PE file (missing the MZ signature)")
+        raise ResourceError("不是 PE 文件（缺少 MZ 签名）")
     pe_off = u32(data, 0x3C)
     if pe_off + 24 > len(data) or data[pe_off:pe_off + 4] != b"PE\x00\x00":
-        raise ResourceError("not a PE file (missing the PE signature)")
+        raise ResourceError("不是 PE 文件（缺少 PE 签名）")
     num_sections = u16(data, pe_off + 6)
     size_optional = u16(data, pe_off + 20)
     opt_off = pe_off + 24
     magic = u16(data, opt_off)
     if magic not in (PE32, PE32_PLUS):
-        raise ResourceError(f"unknown optional header magic 0x{magic:04x}")
+        raise ResourceError(f"未知的可选头 magic 0x{magic:04x}")
     ddir_off = opt_off + (96 if magic == PE32 else 112)
     rva = u32(data, ddir_off + RESOURCE_DIR_ENTRY * 8)
     size = u32(data, ddir_off + RESOURCE_DIR_ENTRY * 8 + 4)
@@ -66,7 +66,7 @@ def parse_pe(data):
     for i in range(num_sections):
         base = sec_off + i * 40
         if base + 40 > len(data):
-            raise ResourceError("file truncated inside the section table")
+            raise ResourceError("节表（section table）被截断（文件不完整）")
         virtual_size = u32(data, base + 8)
         raw_size = u32(data, base + 16)
         sections.append((u32(data, base + 12), virtual_size, raw_size, u32(data, base + 20)))
@@ -80,9 +80,9 @@ def rva_to_offset(data, sections, rva, size):
         if virtual_address <= rva and rva + size <= virtual_address + span:
             offset = raw_pointer + (rva - virtual_address)
             if offset + size > len(data):
-                raise ResourceError("a resource points past the end of the file")
+                raise ResourceError("资源指向文件末尾之外")
             return offset
-    raise ResourceError(f"resource address 0x{rva:x} is not inside any section")
+    raise ResourceError(f"资源地址 0x{rva:x} 不在任何节（section）内")
 
 
 def directory_counts(data, off):
@@ -103,7 +103,7 @@ def resources_of_type(data, sections, rsrc_rva, rsrc_size, type_id):
     reading bytes that belong to something else in the image.
     """
     if rsrc_rva == 0 or rsrc_size == 0:
-        raise ResourceError("the binary declares no resource directory (.rsrc)")
+        raise ResourceError("二进制未声明资源目录（.rsrc）")
     root = rva_to_offset(data, sections, rsrc_rva, rsrc_size)
     root_end = root + rsrc_size
     found = []
@@ -112,19 +112,19 @@ def resources_of_type(data, sections, rsrc_rva, rsrc_size, type_id):
     def open_directory(off):
         if off < root or off + DIR_HEADER_SIZE > root_end:
             raise ResourceError(
-                f"resource directory at .rsrc+0x{off - root:x} lies outside the .rsrc section"
+                f"资源目录 .rsrc+0x{off - root:x} 位于 .rsrc 节之外"
             )
         if off in visited:
             raise ResourceError(
-                f"resource directory at .rsrc+0x{off - root:x} is referenced more than once "
-                "(a cycle or a shared subtree)"
+                f"资源目录 .rsrc+0x{off - root:x} 被引用多次"
+                "（环或共享子树）"
             )
         visited.add(off)
         counts = directory_counts(data, off)
         if off + DIR_HEADER_SIZE + counts * DIR_ENTRY_SIZE > root_end:
             raise ResourceError(
-                f"resource directory at .rsrc+0x{off - root:x} declares {counts} entries, "
-                "which run past the .rsrc section"
+                f"资源目录 .rsrc+0x{off - root:x} 声明了 {counts} 个条目，"
+                "超出 .rsrc 节范围"
             )
         return counts
 
@@ -141,8 +141,8 @@ def resources_of_type(data, sections, rsrc_rva, rsrc_size, type_id):
             if sub & SUBDIRECTORY_FLAG:
                 if depth + 1 >= MAX_DIR_DEPTH:
                     raise ResourceError(
-                        f"resource directory at .rsrc+0x{off - root:x} nests deeper than "
-                        "type/name/language"
+                        f"资源目录 .rsrc+0x{off - root:x} 嵌套超过 "
+                        "type/name/language 三层"
                     )
                 walk(root + (sub & ~SUBDIRECTORY_FLAG), depth + 1)
                 continue
@@ -150,13 +150,13 @@ def resources_of_type(data, sections, rsrc_rva, rsrc_size, type_id):
                 continue  # a matching type that is not a directory: malformed
             if sub == 0:
                 raise ResourceError(
-                    f"resource entry in directory at .rsrc+0x{off - root:x} points at a null data entry"
+                    f"资源目录 .rsrc+0x{off - root:x} 中的条目指向空数据项"
                 )
             # IMAGE_RESOURCE_DATA_ENTRY (16 bytes): OffsetToData RVA, Size, ...
             data_entry = root + sub
             if data_entry < root or data_entry + DATA_ENTRY_SIZE > root_end:
                 raise ResourceError(
-                    f"resource data entry at .rsrc+0x{sub:x} lies outside the .rsrc section"
+                    f"资源数据项 .rsrc+0x{sub:x} 位于 .rsrc 节之外"
                 )
             data_rva = u32(data, data_entry)
             size = u32(data, data_entry + 4)

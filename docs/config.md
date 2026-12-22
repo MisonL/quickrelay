@@ -28,7 +28,7 @@
 
 ### `--trusted-proxy-header` / `QUICKRELAY_TRUSTED_PROXY_HEADER`
 
-仅单层可信反代可开启；只取该头最右一跳（反代写入值），默认忽略。`deploy/docker-compose.yml` 默认设为 `X-Forwarded-For`，用单横线插值 `${QUICKRELAY_TRUSTED_PROXY_HEADER-X-Forwarded-For}`：变量未设置才取默认，显式设为空串即关闭信任（直连、或边缘不改写 XFF 的部署必须这样关）。随附 nginx/Caddy 模板均覆盖该头。为空时启动打单 key 限速 warning；非空时打一条 info，要求边缘覆盖该头、不可多级透传
+仅单层可信反代可开启；只取该头最右一跳（反代写入值），默认忽略。`deploy/docker-compose.yml` 默认设为 `X-Forwarded-For`，用单横线插值 `${QUICKRELAY_TRUSTED_PROXY_HEADER-X-Forwarded-For}`：变量未设置才取默认，显式设为空串即关闭信任（直连、或边缘不改写 XFF 的部署必须这样关）。随附 nginx/Caddy 模板均覆盖该头。为空时启动打一条「警告」（单 key 限速）；非空时打一条「提示」，要求边缘覆盖该头、不可多级透传
 
 ## 配置优先级
 

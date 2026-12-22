@@ -163,7 +163,7 @@ func TestManifestCheckAcceptsRequireAdministrator(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("check_manifest.py = %d, want 0\n%s", code, out)
 	}
-	if !strings.Contains(out, "manifest ok") || !strings.Contains(out, "requireAdministrator") {
+	if !strings.Contains(out, "manifest 校验通过") || !strings.Contains(out, "requireAdministrator") {
 		t.Fatalf("unexpected output: %s", out)
 	}
 }
@@ -203,17 +203,17 @@ func TestManifestCheckRejectsNonElevatedManifests(t *testing.T) {
 				validManifest(t),
 				manifestWithLevel(t, "asInvoker", "false"),
 			}, nil),
-			want: "manifest resource 2",
+			want: "manifest 资源 2",
 		},
 		{
 			name: "no requestedExecutionLevel element",
 			pe:   buildSyntheticPE([][]byte{[]byte(`<?xml version="1.0"?><assembly xmlns="urn:schemas-microsoft-com:asm.v1"></assembly>`)}, nil),
-			want: "no requestedExecutionLevel",
+			want: "缺少 requestedExecutionLevel",
 		},
 		{
 			name: "manifest is not XML",
 			pe:   buildSyntheticPE([][]byte{[]byte("requireAdministrator")}, nil),
-			want: "not parseable XML",
+			want: "不是可解析的 XML",
 		},
 	}
 	for _, tc := range cases {
@@ -304,7 +304,7 @@ func TestManifestCheckRejectsMissingResource(t *testing.T) {
 	if code == 0 {
 		t.Fatalf("check_manifest.py accepted a PE without a resource directory:\n%s", out)
 	}
-	if !strings.Contains(out, "no resource directory") {
+	if !strings.Contains(out, "未声明资源目录") {
 		t.Fatalf("output %q does not mention the missing resource directory", out)
 	}
 
@@ -313,7 +313,7 @@ func TestManifestCheckRejectsMissingResource(t *testing.T) {
 	if code == 0 {
 		t.Fatalf("check_manifest.py accepted a non-PE file:\n%s", out)
 	}
-	if !strings.Contains(out, "manifest check failed") {
+	if !strings.Contains(out, "manifest 校验失败") {
 		t.Fatalf("output %q does not report the failure", out)
 	}
 }
@@ -395,7 +395,7 @@ func TestManifestCheckOnRealGoversioninfoArtifact(t *testing.T) {
 	if err != nil {
 		t.Fatalf("check_manifest.py rejected the real requireAdministrator artifact: %v\n%s", err, out)
 	}
-	if !strings.Contains(string(out), "manifest ok") {
+	if !strings.Contains(string(out), "manifest 校验通过") {
 		t.Fatalf("unexpected output: %s", out)
 	}
 

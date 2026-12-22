@@ -107,7 +107,7 @@ func TestResourceWalkRejectsMalformedDirectories(t *testing.T) {
 	}{
 		{
 			name: "directory references itself (cycle)",
-			want: "referenced more than once",
+			want: "被引用多次",
 			build: func(t *testing.T, typeID uint32, body []byte) []byte {
 				blob := make([]byte, 128)
 				putRSDir(t, blob, 0, []rsEntry{{typeID, 0x80000000 | 32}})
@@ -117,7 +117,7 @@ func TestResourceWalkRejectsMalformedDirectories(t *testing.T) {
 		},
 		{
 			name: "two entries share one subdirectory",
-			want: "referenced more than once",
+			want: "被引用多次",
 			build: func(t *testing.T, typeID uint32, body []byte) []byte {
 				blob := make([]byte, 128+len(body))
 				putRSDir(t, blob, 0, []rsEntry{{typeID, 0x80000000 | 32}})
@@ -130,7 +130,7 @@ func TestResourceWalkRejectsMalformedDirectories(t *testing.T) {
 		},
 		{
 			name: "directory nested deeper than the language level",
-			want: "nests deeper",
+			want: "嵌套超过",
 			build: func(t *testing.T, typeID uint32, body []byte) []byte {
 				blob := make([]byte, 160+len(body))
 				putRSDir(t, blob, 0, []rsEntry{{typeID, 0x80000000 | 32}})
@@ -144,7 +144,7 @@ func TestResourceWalkRejectsMalformedDirectories(t *testing.T) {
 		},
 		{
 			name: "deep fan-out chain of shared directories",
-			want: "nests deeper",
+			want: "嵌套超过",
 			build: func(t *testing.T, typeID uint32, body []byte) []byte {
 				// 26 levels, each with two entries pointing at the same next
 				// directory: 2^25 walks for an unbounded walker, immediate for
@@ -167,7 +167,7 @@ func TestResourceWalkRejectsMalformedDirectories(t *testing.T) {
 		},
 		{
 			name: "subdirectory offset outside the .rsrc section",
-			want: "outside the .rsrc",
+			want: "位于 .rsrc 节之外",
 			build: func(t *testing.T, typeID uint32, body []byte) []byte {
 				blob := make([]byte, 64)
 				putRSDir(t, blob, 0, []rsEntry{{typeID, 0x80000000 | 0x10000}})
@@ -176,7 +176,7 @@ func TestResourceWalkRejectsMalformedDirectories(t *testing.T) {
 		},
 		{
 			name: "directory declares more entries than fit in .rsrc",
-			want: "past the .rsrc",
+			want: "超出 .rsrc 节范围",
 			build: func(t *testing.T, typeID uint32, body []byte) []byte {
 				blob := make([]byte, 64)
 				binary.LittleEndian.PutUint16(blob[14:], 500) // NumberOfIdEntries
@@ -185,7 +185,7 @@ func TestResourceWalkRejectsMalformedDirectories(t *testing.T) {
 		},
 		{
 			name: "data entry offset outside the .rsrc section",
-			want: "outside the .rsrc",
+			want: "位于 .rsrc 节之外",
 			build: func(t *testing.T, typeID uint32, body []byte) []byte {
 				blob := make([]byte, 128)
 				putRSDir(t, blob, 0, []rsEntry{{typeID, 0x80000000 | 32}})

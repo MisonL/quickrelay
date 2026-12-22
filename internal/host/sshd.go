@@ -965,7 +965,7 @@ func (s *sshService) pumpStderr(enc *jsonLineWriter, lines *linePump, currentID 
 
 func (s *sshService) runPersistent(req shellRequest, sh *persistentShell, enc *jsonLineWriter, readDone <-chan struct{}) (exit int, alive, aborted bool) {
 	if _, err := io.WriteString(sh.stdin, wrapShellCommand(req.Cmd, s.uuid, req.ID)+"\n"); err != nil {
-		_ = enc.encode(shellResponse{ID: req.ID, Done: true, Exit: 127, Error: fmt.Sprintf("write shell: %v", err)})
+		_ = enc.encode(shellResponse{ID: req.ID, Done: true, Exit: 127, Error: msg.HostCmdWriteShell(err)})
 		return 127, false, false
 	}
 	var out bytes.Buffer

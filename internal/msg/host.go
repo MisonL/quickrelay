@@ -65,12 +65,12 @@ func HostFlagPrintServerUsage() string {
 
 // HostFlagSessionTTLUsage documents --session-ttl.
 func HostFlagSessionTTLUsage() string {
-	return "relay 未提供截止时间时的会话寿命兜底"
+	return "服务端未提供截止时间时的会话寿命兜底"
 }
 
 // HostFlagAuditTimeoutUsage documents --audit-timeout.
 func HostFlagAuditTimeoutUsage() string {
-	return "等待 relay 审计确认的超时：新命令/传输最多等这么久让前一条结果落盘确认（超时只拒绝本次、不暂停）；start/result 确认超时则暂停命令与文件传输"
+	return "等待服务端审计确认的超时：新命令/传输最多等这么久让前一条结果落盘确认（超时只拒绝本次、不暂停）；start/result 确认超时则暂停命令与文件传输"
 }
 
 // HostFlagWakeBudgetUsage documents --wake-budget.

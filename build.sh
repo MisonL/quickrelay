@@ -1,21 +1,20 @@
 #!/usr/bin/env bash
-# Cross-compile every QuickRelay artifact and write SHA256SUMS.
-# Reproducible: -trimpath, fixed module graph, no cgo.
+# 交叉编译全部 QuickRelay 产物并写出 SHA256SUMS。
+# 可复现构建：-trimpath、固定模块依赖、无 cgo。
 #
-# Usage:
+# 用法:
 #   ./build.sh [--server-url https://relay.example.com] [--deploytag demo]
 #
-# --server-url is baked into the host binaries through -ldflags. Release
-# builds must pass it; without it the host refuses to start until rebuilt.
-# --deploytag is appended to every artifact name so a deployment can pin the
-# exact build it ships.
+# --server-url 通过 -ldflags 烧录进 host 二进制。发布构建必须传；
+# 不传时 host 启动会拒绝运行，直到用地址重新构建。
+# --deploytag 追加到每个产物文件名，便于部署钉住具体构建。
 #
-# OUT overrides the output directory (default dist). It is resolved and
-# validated before any deletion: an empty value, /, $HOME, the repo root, .git
-# or any path outside the tree is refused, and an existing in-repo directory is
-# only accepted when its name is a dedicated artifact directory (dist*, out*,
-# artifacts*, release*) that holds no files tracked by git. A path that does
-# not exist yet is created fresh and needs no name check.
+# OUT 覆盖输出目录（默认 dist）。删除任何东西之前先解析并校验：空值、
+# /、$HOME、仓库根、.git 或仓库外路径一律拒绝；仓库内已存在的目录只接受
+# 专用产物目录名（dist*、out*、artifacts*、release*）且其中不得含 git
+# 跟踪的文件。尚不存在的路径直接新建，不需要名称检查。
+# 示例：
+#   OUT=dist ./build.sh --server-url https://relay.example.com --deploytag demo
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -32,15 +31,15 @@ while [ $# -gt 0 ]; do
     --deploytag) DEPLOYTAG="${2:-}"; shift 2 ;;
     --version) VERSION="${2:-}"; shift 2 ;;
     -h|--help)
-      sed -n '2,18p' "$0"
+      sed -n '2,/^set -euo pipefail/p' "$0" | sed '$d'
       exit 0
       ;;
-    *) echo "unknown argument: $1" >&2; exit 2 ;;
+    *) echo "未知参数：$1" >&2; exit 2 ;;
   esac
 done
 
 if ! command -v python3 >/dev/null 2>&1; then
-  echo "build.sh: python3 is required (OUT path validation, version resource and manifest check)" >&2
+  echo "build.sh: 需要 python3（用于 OUT 路径校验、版本资源与 manifest 校验）" >&2
   exit 1
 fi
 
@@ -50,7 +49,7 @@ fi
 # first, so a link inside the repo cannot smuggle OUT out of the tree).
 REPO_ROOT="$(pwd -P)"
 refuse_out() {
-  echo "build.sh: refusing OUT=${OUT}: $1" >&2
+  echo "build.sh: 拒绝 OUT=${OUT}：$1" >&2
   exit 1
 }
 resolve_out_dir() {
@@ -63,15 +62,15 @@ print(os.path.realpath(os.path.join(repo, raw)))
 PY
 }
 HOME_ABS="$(python3 -c 'import os; print(os.path.realpath(os.path.expanduser("~")))')"
-[ -n "$OUT" ] || refuse_out "OUT must not be empty"
+[ -n "$OUT" ] || refuse_out "OUT 不能为空"
 OUT_ABS="$(resolve_out_dir "$OUT" "$REPO_ROOT")"
-[ "$OUT_ABS" != "$HOME_ABS" ] || refuse_out "resolves to the home directory (${HOME_ABS})"
+[ "$OUT_ABS" != "$HOME_ABS" ] || refuse_out "解析到主目录（${HOME_ABS}）"
 case "$OUT_ABS" in
-  /) refuse_out "resolves to the filesystem root" ;;
-  "$REPO_ROOT") refuse_out "resolves to the repository root" ;;
-  "$REPO_ROOT"/.git|"$REPO_ROOT"/.git/*) refuse_out "resolves into the repository's .git directory" ;;
+  /) refuse_out "解析到文件系统根目录" ;;
+  "$REPO_ROOT") refuse_out "解析到仓库根目录" ;;
+  "$REPO_ROOT"/.git|"$REPO_ROOT"/.git/*) refuse_out "解析到仓库的 .git 目录内" ;;
   "$REPO_ROOT"/*) ;;
-  *) refuse_out "resolves outside the repository (${OUT_ABS}); OUT must stay inside ${REPO_ROOT}" ;;
+  *) refuse_out "解析到仓库之外（${OUT_ABS}）；OUT 必须位于 ${REPO_ROOT} 内" ;;
 esac
 OUT="$OUT_ABS"
 
@@ -84,18 +83,18 @@ if [ -e "$OUT" ]; then
   case "${OUT##*/}" in
     dist | dist-* | out | out-* | artifacts | artifacts-* | release | release-*) ;;
     *)
-      refuse_out "${OUT} already exists but is not a dedicated artifact directory (dist*, out*, artifacts*, release*); OUT may not name a source tree"
+      refuse_out "${OUT} 已存在但不是专用产物目录（dist*、out*、artifacts*、release*）；OUT 不能指向源码树"
       ;;
   esac
   if command -v git >/dev/null 2>&1 && git rev-parse --git-dir >/dev/null 2>&1; then
     if [ -n "$(git ls-files -- "$OUT")" ]; then
-      refuse_out "${OUT} contains files tracked by git; refusing to delete checked-in content"
+      refuse_out "${OUT} 含有 git 跟踪的文件，拒绝删除已入库内容"
     fi
   fi
 fi
 
 if [ -z "$SERVER_URL" ]; then
-  echo "warning: no --server-url baked; the host binary will refuse to start" >&2
+  echo "警告：未烧录 --server-url，host 二进制会拒绝启动" >&2
 fi
 
 export CGO_ENABLED=0
@@ -124,7 +123,7 @@ trap 'rm -f "$SYSO" "$VERSIONINFO_TMP"' EXIT
 # tool fails here with the real cause instead of a later manifest check.
 if ! command -v goversioninfo >/dev/null 2>&1; then
   if ! go install "github.com/josephspurrier/goversioninfo/cmd/goversioninfo@${GOVERSIONINFO_VERSION}"; then
-    echo "build.sh: goversioninfo is required to generate the Windows manifest and version resource; install github.com/josephspurrier/goversioninfo/cmd/goversioninfo@${GOVERSIONINFO_VERSION} and retry" >&2
+    echo "build.sh: 需要 goversioninfo 生成 Windows manifest 与版本资源；请安装 github.com/josephspurrier/goversioninfo/cmd/goversioninfo@${GOVERSIONINFO_VERSION} 后重试" >&2
     exit 1
   fi
 fi
@@ -137,7 +136,7 @@ import json, re, sys
 raw, template, out = sys.argv[1], sys.argv[2], sys.argv[3]
 m = re.match(r"^(\d+)\.(\d+)\.(\d+)", raw)
 if not m:
-    raise SystemExit(f"version must start with MAJOR.MINOR.PATCH (no leading v): {raw!r}")
+    raise SystemExit(f"版本号必须以 MAJOR.MINOR.PATCH 开头（不带前缀 v）：{raw!r}")
 major, minor, patch = (int(part) for part in m.groups())
 fixed = {"Major": major, "Minor": minor, "Patch": patch, "Build": 0}
 with open(template, encoding="utf-8") as f:
@@ -152,7 +151,7 @@ with open(out, "w", encoding="utf-8") as f:
 print(raw)
 PY
 )"
-echo "versioninfo: ${VERSIONINFO_CHECK}"
+echo "版本信息：${VERSIONINFO_CHECK}"
 goversioninfo -64 -o "$SYSO" -manifest build/windows-manifest.xml "$VERSIONINFO_TMP"
 
 LDFLAGS="-s -w -X github.com/MisonL/quickrelay/internal/host.Version=${RAW_VERSION}"
@@ -167,7 +166,7 @@ fi
 
 build() {
   local goos="$1" goarch="$2" pkg="$3" name="$4"
-  echo "building ${name} (${goos}/${goarch})"
+  echo "构建 ${name}（${goos}/${goarch}）"
   GOOS="$goos" GOARCH="$goarch" go build -trimpath -buildvcs=false -ldflags "$LDFLAGS" -o "${OUT}/${name}" "$pkg"
 }
 
@@ -211,7 +210,7 @@ if [ -n "$SERVER_URL" ]; then
   if [ -x "$native_host" ]; then
     printed="$("$native_host" --print-server)"
     if [ "$printed" != "$SERVER_URL" ]; then
-      echo "server URL baking failed: got '$printed', want '$SERVER_URL'" >&2
+      echo "服务端地址烧录校验失败：得到 '$printed'，期望 '$SERVER_URL'" >&2
       exit 1
     fi
   fi
@@ -223,5 +222,5 @@ else
   (cd "$OUT" && shasum -a 256 ./* > SHA256SUMS)
 fi
 
-echo "artifacts in ${OUT}/:"
+echo "产物目录 ${OUT}/："
 ls -1 "$OUT"

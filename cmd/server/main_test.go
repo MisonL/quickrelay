@@ -1381,3 +1381,24 @@ func TestServeReturnsNilOnCleanShutdown(t *testing.T) {
 		t.Fatal("serve did not return after the context was canceled")
 	}
 }
+
+// TestServerHelpUsageIsChinese pins the server --help header and flag
+// descriptions to Chinese, the same as host --help.
+func TestServerHelpUsageIsChinese(t *testing.T) {
+	fs, _ := newServerFlagSet()
+	if fs.Usage == nil {
+		t.Fatal("server FlagSet has no Usage function; -h would print the flag package's English header")
+	}
+	var buf bytes.Buffer
+	fs.SetOutput(&buf)
+	fs.Usage()
+	got := buf.String()
+	if !strings.Contains(got, "用法: server") {
+		t.Fatalf("server usage = %q, want a Chinese usage header", got)
+	}
+	for _, want := range []string{"明文 HTTP/WS 监听端口", "对外基地址", "持久化审计日志的目录"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("server --help missing Chinese flag description %q: %q", want, got)
+		}
+	}
+}
