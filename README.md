@@ -116,5 +116,5 @@ gofmt -l .
 | [`docs/audit.md`](docs/audit.md)、[`docs/config.md`](docs/config.md) | 审计记录：各 `kind` 字段、路径截断与短传口径、控制台审计页与保留期；配置优先级、服务端 flag 细节、实例内存建议、Agent REPL 与协议、host 与 agent 参数说明 |
 | [`docs/deploy-lan.md`](docs/deploy-lan.md)、[`docs/deploy-paas.md`](docs/deploy-paas.md)、[`docs/deploy-domain.md`](docs/deploy-domain.md) | 局域网单机部署：systemd 直跑、明文 HTTP、端口冲突、端到端验收、升级顺序；免费 PaaS 部署（Fly.io、Railway、Render、Koyeb）；域名与证书（Cloudflare、阿里云 DNS、DNSPod） |
 | [`docs/threat-model.md`](docs/threat-model.md)、[`docs/secret-scan.md`](docs/secret-scan.md) | 威胁模型与信任边界；秘密扫描告警复核记录 |
-| [`docs/2026-12-15-remote-ops-tunnel-design.md`](docs/2026-12-15-remote-ops-tunnel-design.md)、[`docs/2026-12-15-remote-ops-tunnel-plan.md`](docs/2026-12-15-remote-ops-tunnel-plan.md) | 设计与实施记录：设计文档、实施计划（含实现偏差备案）；[`deploy/`](deploy/) 目录含 docker-compose、nginx 与 Caddy 模板 |
+| [`docs/2026-12-15-remote-ops-tunnel-design.md`](docs/2026-12-15-remote-ops-tunnel-design.md)、[`docs/2026-12-15-remote-ops-tunnel-plan.md`](docs/2026-12-15-remote-ops-tunnel-plan.md)、[`docs/phase2-longterm-client.md`](docs/phase2-longterm-client.md) | 设计与实施记录：设计文档、实施计划（含实现偏差备案）；二期长期受管客户端调研（待评审）；[`deploy/`](deploy/) 目录含 docker-compose、nginx 与 Caddy 模板 |
 License：MIT，见 [LICENSE](LICENSE)。
