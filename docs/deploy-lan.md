@@ -179,14 +179,12 @@ ufw allow from 192.0.2.0/24 to any port 18080 proto tcp     # 示例，按实际
 
 **替换 downloads 里的二进制后要处理旧文件并重启服务**：文件名不同的旧 deploytag
 产物会和新产物一起列出，先删掉旧文件，再重启服务——下载页清单在启动时扫描一次，
-之后新放入的文件不会出现在页面上。升级顺序是先替换 relay 并重启，再替换 host：
-旧 relay 与带文件审计的新 host 混跑会暂停文件传输（原因见下方「升级
-顺序」），两个版本不要混跑。心跳已做能力协商：新 host/agent 在 hello 里声明
-`capabilities:["pong"]`，新 relay 只对声明方等待 pong；未声明的旧 host/agent 保持
-「ping 写成功即存活」的旧语义，先升 relay 不会把未升级客户端在心跳后关闭；先升
-host/agent 接旧 relay 时，旧 relay 只检查 ping 写成功、忽略对端回的 pong，同样兼容。
+之后新放入的文件不会出现在页面上。升级顺序、混跑风险与地址校验口径见下文
+「升级顺序」小节，两个版本不要混跑。
 
-**升级顺序（完整口径，自 README 移入）**：
+### 升级顺序
+
+完整口径，自 README 移入：
 
 先升 relay，再升 host/agent。心跳已做能力协商：新 host/agent 在 hello 里声明 `capabilities:["pong"]`，新 relay 只对声明方等待 pong 并按超时关闭；未声明的旧 host/agent 退回旧语义（ping 写成功即存活，写失败仍关闭），所以先升 relay 不会把未升级客户端的会话在心跳后掐断。先升 host/agent 时，旧 relay 只检查 ping 写成功、不等待 pong，会忽略对端回的 pong，心跳同样兼容；但旧 relay 会把新 host 的文件审计帧当命令记录（且 ack 不带 kind，文件传输会被暂停），涉及文件审计的版本仍应先升 relay，两个版本不要混跑。升级顺序统一按「先升 relay+console（同一 server 二进制）再升 host/agent」执行，不要用新 host 接旧 server：旧 console 的 `command-result` 解析不认 `status`/`reason` 字段，新 host 在会话存活时上报的「命令被中断」结果帧（`status:"unknown"`、带 `reason`、无 `exit`）会被旧 console 落成 `completed` + `exit:0`（审计里中断命令被记成成功执行）；文件侧旧 console 能正确解析 `status:"unknown"` 的 file-result（不带 bytes/sha256），但命令侧的结果口径只有新 console 才对。relay 侧自身已拒绝无 start 的结果帧并清洗 reason，不依赖此顺序。新版 host 对服务地址的校验与发布门禁同口径（`internal/serverurl`）：带 userinfo 的地址（`https://user:pass@host` 或烧录值/`--server` 里含 `@`）、越界端口、空白/控制/格式字符、非 ASCII 主机名在启动时直接报错退出，不会去拨号——现场别误判为网络连不上；旧版 host 曾放行这类地址并表现为连接反复失败，升级后请删掉地址里的用户名密码或改用发布门禁校验过的烧录值。
 

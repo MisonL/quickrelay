@@ -15,7 +15,7 @@
 | 特性 | 说明 |
 | --- | --- |
 | 用户机免安装 | host 为单个可执行文件，内嵌 SSH server，通道内是管理员 shell |
-| 一次性配对与加密数据面 | 管理员在控制台输入用户机窗口上的配对码批准会话；待接入列表不显示配对码；短期 token 走首帧提交、不进 URI；重放、过期、伪造都会被拒绝；正常转发时 SSH 载荷端到端加密，relay 只做字节桥接，不解析命令内容；会话默认 30 分钟后自动拆除；任一端断线立即拆除，没有重连窗口；会话、控制台操作、命令与文件传输写入 `data/audit.jsonl`，写盘并 fsync 后才回 ack |
+| 一次性配对与加密数据面 | 控制台配对码批准 + 一次性远程链接接入；数据面端到端加密、会话 TTL 自动拆除、全程可审计——完整口径见「架构」「安全边界」与「审计」 |
 
 ## 快速开始
 
@@ -42,7 +42,7 @@ flowchart LR
   B[运维浏览器] -- https --> E
 ```
 
-- relay 与 Web 控制台是同一个进程，只监听明文 HTTP/WS，TLS 交给边缘终结，因此 Docker 自托管和免费 PaaS 都能部署。host 在用户机内嵌 SSH server，通道内是管理员 shell；SSH 载荷在正常转发时端到端加密，relay 只做字节桥接，不解析命令内容。host 与 agent 各生成临时 ed25519 密钥：host 公钥在注册时绑定会话，agent 通过 `ready` 帧拿到并严格执行 HostKeyCallback，不匹配就不打开命令通道。授权链路：控制台管理员口令 -> 向用户索取其窗口上的配对码并输入批准（控制台列表不显示配对码）-> 一次性远程链接（短期 token，走首帧提交）-> Agent 零密钥接入。
+- relay 与 Web 控制台是同一个进程，只监听明文 HTTP/WS，TLS 交给边缘终结，因此 Docker 自托管和免费 PaaS 都能部署。host 在用户机内嵌 SSH server，通道内是管理员 shell；SSH 载荷在正常转发时端到端加密，relay 只做字节桥接，不解析命令内容。host 与 agent 各生成临时 ed25519 密钥：host 公钥在注册时绑定会话，agent 通过 `ready` 帧拿到并严格执行 HostKeyCallback，不匹配就不打开命令通道。授权链路：控制台管理员口令 -> 向用户索取其窗口上的配对码并输入批准 -> 一次性远程链接（短期 token，走首帧提交）-> Agent 零密钥接入。
 
 ### 审计
 
@@ -85,19 +85,20 @@ flowchart LR
 - 控制面（配对码、机器名、审计文本、公钥）对边缘/服务端可见，数据面加密只在正常转发时成立，完整边界见 [`docs/threat-model.md`](docs/threat-model.md)；发布二进制不做代码签名，release 工作流预留可选签名步骤槽位，无签名前提下的误报对策见 `docs/2026-12-15-remote-ops-tunnel-design.md`，秘密扫描告警的复核记录见 [`docs/secret-scan.md`](docs/secret-scan.md)。
 
 ## 已知限制
-
 以下为摘要，每条完整正文逐字见 [`docs/known-limitations.md`](docs/known-limitations.md)。
 
 - relay 会话状态保存在单进程内存里，只支持单副本部署；免费 PaaS 的休眠/缩容会中断隧道，需要常驻实例。
 - 审计是单文件 JSONL 追加、无轮转、启动时全量加载，长期运行需外部归档，载入时超限与坏行跳过；传输的本地 I/O 卡在不会返回的内核系统调用里时 unknown 回报延后，占住每会话 64 条在途文件记录之一，会话结束由 relay 关闭清扫兜底。
 - 持久 shell 中后台方式（`&`）启动的进程 stdout 会归到之后执行的命令；后台任务建议用 `--fresh` 或把输出重定向到文件。
 - 同路径写句柄互斥（写闸门）：同一时刻只允许一个写句柄，冲突立即失败不排队，锁在传输自校验结束后归还；Windows 短文件名可归一、硬链接不能，SFTP 通道或会话结束即归还写锁，只读 `pull` 与破坏性操作不参与锁。
-- Windows 持久 PowerShell 中 `exit N` 会结束整个 PowerShell 进程；退出码判定有多条边界（原生 stderr 并流、`$Error` 滚动缓冲、`-ErrorVariable` 捕获），完整口径见 docs。PowerShell 包装细节：fresh 经 `-EncodedCommand` 传框架脚本、命令文本走 stdin，不受 32767 命令行上限，错误记录以纯文本写 stderr 避免 CLIXML；子进程输出代码页临时切 UTF-8 后恢复；持久模式执行期间 `[Console]::In` 换成空读取器，原生子进程仍可能读到后续包装行。
+- Windows 持久 PowerShell 中命令以 `exit N` 结束会结束整个 PowerShell 进程，后续命令在新进程执行；退出码判定边界（原生 stderr 并流、`$Error` 滚动缓冲、`-ErrorVariable` 捕获）见 [`docs/known-limitations.md`](docs/known-limitations.md)。
+- Windows fresh 一次性 PowerShell 经 `-EncodedCommand` 传框架脚本、命令文本走 stdin，不受 32767 命令行上限，错误记录以纯文本写 stderr 避免 CLIXML（细节见 docs）。
+- Windows PowerShell 代码页与 stdin：子进程输出代码页临时切 UTF-8 后恢复；持久模式执行期间 `[Console]::In` 换成空读取器，原生子进程仍可能读到后续包装行（细节见 docs）。
 
 ## 部署与构建
 
 - 局域网内想跳过 Docker 直接试跑，按 [`docs/deploy-lan.md`](docs/deploy-lan.md) 用 `build.sh` 构建、systemd 常驻，并把内网地址烧进 host；同一套步骤包含端口冲突处理与端到端验收清单。自托管：`deploy/docker-compose.yml`、`deploy/nginx.conf.tmpl`、`deploy/Caddyfile.tmpl`；免费 PaaS：[`docs/deploy-paas.md`](docs/deploy-paas.md)（Fly.io、Railway、Render、Koyeb）；域名与证书：[`docs/deploy-domain.md`](docs/deploy-domain.md)（Cloudflare、阿里云 DNS、DNSPod，任意可解析域名均可）。
-- 升级顺序：先升 relay+console（同一 server 二进制），再升 host/agent，两个版本不要混跑；心跳已做能力协商，先升 relay 不会把未升级客户端的会话在心跳后掐断，完整口径见 [`docs/deploy-lan.md`](docs/deploy-lan.md)「升级顺序」。**HTTP（无 TLS）形态仅建议内网使用，控制台口令与数据明文过网。**
+- 升级顺序：先升 relay+console（同一 server 二进制），再升 host/agent，两个版本不要混跑；心跳已做能力协商，先升 relay 不会把未升级客户端的会话在心跳后掐断，完整口径见 [「升级顺序」小节](docs/deploy-lan.md#升级顺序)。**HTTP（无 TLS）形态仅建议内网使用，控制台口令与数据明文过网。**
 
 ```sh
 go build ./...
@@ -105,7 +106,7 @@ go test ./... -race
 gofmt -l .
 ```
 
-`gofmt -l .` 必须为空输出；CI 明细、`build.sh` 平台矩阵与产物校验、发布工作流与 Docker 下载目录挂载，逐字见 [`docs/build.md`](docs/build.md)。
+`gofmt -l .` 必须为空输出。平台矩阵：host 与 agent 出 Windows amd64、macOS arm64/amd64、Linux amd64/arm64，server 出 Linux amd64；CI 明细、`build.sh` 产物校验、发布工作流与 Docker 下载目录挂载，逐字见 [`docs/build.md`](docs/build.md)。
 
 ## 文档索引
 
@@ -113,8 +114,7 @@ gofmt -l .
 | --- | --- |
 | [`docs/known-limitations.md`](docs/known-limitations.md)、[`docs/build.md`](docs/build.md) | 「已知限制」每条的完整正文；CI 明细、build.sh 产物与校验、发布工作流、Docker 下载目录 |
 | [`docs/audit.md`](docs/audit.md)、[`docs/config.md`](docs/config.md) | 审计记录：各 `kind` 字段、路径截断与短传口径、控制台审计页与保留期；配置优先级、服务端 flag 细节、实例内存建议、Agent REPL 与协议、host 与 agent 参数说明 |
-| [`docs/deploy-lan.md`](docs/deploy-lan.md) | 局域网单机部署：systemd 直跑、明文 HTTP、端口冲突、端到端验收、升级顺序 |
-| [`docs/deploy-paas.md`](docs/deploy-paas.md)、[`docs/deploy-domain.md`](docs/deploy-domain.md) | 免费 PaaS 部署（Fly.io、Railway、Render、Koyeb）；域名与证书（Cloudflare、阿里云 DNS、DNSPod） |
+| [`docs/deploy-lan.md`](docs/deploy-lan.md)、[`docs/deploy-paas.md`](docs/deploy-paas.md)、[`docs/deploy-domain.md`](docs/deploy-domain.md) | 局域网单机部署：systemd 直跑、明文 HTTP、端口冲突、端到端验收、升级顺序；免费 PaaS 部署（Fly.io、Railway、Render、Koyeb）；域名与证书（Cloudflare、阿里云 DNS、DNSPod） |
 | [`docs/threat-model.md`](docs/threat-model.md)、[`docs/secret-scan.md`](docs/secret-scan.md) | 威胁模型与信任边界；秘密扫描告警复核记录 |
 | [`docs/2026-12-15-remote-ops-tunnel-design.md`](docs/2026-12-15-remote-ops-tunnel-design.md)、[`docs/2026-12-15-remote-ops-tunnel-plan.md`](docs/2026-12-15-remote-ops-tunnel-plan.md) | 设计与实施记录：设计文档、实施计划（含实现偏差备案）；[`deploy/`](deploy/) 目录含 docker-compose、nginx 与 Caddy 模板 |
 License：MIT，见 [LICENSE](LICENSE)。
