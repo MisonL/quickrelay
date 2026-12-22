@@ -2000,6 +2000,12 @@ func TestSFTPConflictWriteOpenIsBusyNotDeadlock(t *testing.T) {
 
 	// Nothing here releases the slot before the CLOSE below, so a gate that
 	// waits in the handler never returns from this OPEN.
+	// Sample the frame baseline before the launch: sampling after the launch
+	// can already count a start frame a regressed guard writes before the
+	// refusal, which would move that frame into the baseline and quietly void
+	// the "refused before the start record" assertion below (same reason
+	// beginFileCmdAcked samples first).
+	framesBefore := len(fc.snapshot())
 	refused := make(chan error, 1)
 	go func() {
 		f, err := client.Create(remote)
@@ -2008,7 +2014,6 @@ func TestSFTPConflictWriteOpenIsBusyNotDeadlock(t *testing.T) {
 		}
 		refused <- err
 	}()
-	framesBefore := len(fc.snapshot())
 	select {
 	case err := <-refused:
 		if err == nil || !strings.Contains(err.Error(), "同一路径正在被写入") {
@@ -2808,6 +2813,11 @@ func TestChannelEndDuringChecksumKeepsResultUnverified(t *testing.T) {
 	remote := realPath(local)
 
 	channelCtx, endChannel := context.WithCancel(context.Background())
+	// The checksum parks on this context: every t.Fatal below the inline
+	// endChannel that releases it must still let a late-landing checksum
+	// goroutine return, so end the channel from cleanup as well (cancel is
+	// idempotent).
+	defer endChannel()
 	auditor := &stubAuditor{}
 	h := &transferHandler{ctx: channelCtx, sessionCtx: context.Background(), audit: auditor, fs: localFileSystem{}}
 	open := func() (io.WriterAt, io.ReaderAt, error) {

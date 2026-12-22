@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -21,6 +22,50 @@ type fakeFC struct {
 	mu         sync.Mutex
 	frames     []proto.Frame
 	failWrites int
+	// gate, when armed by armSnapshotGate, turns the next snapshot() call
+	// made from the arming goroutine into a one-shot barrier: that call
+	// returns only after a frame written since the arming has landed, or
+	// after the fallback window elapsed. It stages the schedule where a
+	// concurrently launched write lands while the caller is still sampling
+	// its frame baseline, without a fixed sleep.
+	gate *frameGate
+}
+
+// frameGate is the one-shot snapshot barrier created by armSnapshotGate.
+type frameGate struct {
+	armedOn     int64         // goroutine allowed to consume the barrier
+	landed      chan struct{} // closed by the first append after arming
+	fallback    time.Duration // upper bound the consuming snapshot may block
+	landedClose bool          // guards close(landed) against a second append
+	consumed    bool          // the arming goroutine's snapshot took the barrier
+}
+
+// armSnapshotGate arms the one-shot write barrier with the given fallback.
+// Only the arming goroutine's next snapshot() consumes it, so a background
+// auto-ack pump polling from another goroutine can never drain it. Arming
+// twice without a consuming call panics instead of silently orphaning the
+// first barrier.
+func (f *fakeFC) armSnapshotGate(fallback time.Duration) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.gate != nil {
+		panic("fakeFC snapshot gate already armed")
+	}
+	f.gate = &frameGate{armedOn: currentGoroutineID(), landed: make(chan struct{}), fallback: fallback}
+}
+
+// currentGoroutineID identifies the calling goroutine; the barrier uses it so
+// only the arming goroutine's snapshot() can consume the armed gate.
+func currentGoroutineID() int64 {
+	var buf [64]byte
+	n := runtime.Stack(buf[:], false)
+	// "goroutine 12345 [running]:"
+	rest := strings.TrimPrefix(string(buf[:n]), "goroutine ")
+	id, err := strconv.ParseInt(strings.Fields(rest)[0], 10, 64)
+	if err != nil {
+		panic("fakeFC: cannot parse goroutine id: " + err.Error())
+	}
+	return id
 }
 
 func (f *fakeFC) ReadFrame(ctx context.Context) (proto.Frame, error) {
@@ -36,6 +81,10 @@ func (f *fakeFC) WriteFrame(ctx context.Context, fr proto.Frame) error {
 		return errors.New("fake relay write failure")
 	}
 	f.frames = append(f.frames, fr)
+	if g := f.gate; g != nil && !g.landedClose {
+		g.landedClose = true
+		close(g.landed)
+	}
 	return nil
 }
 
@@ -43,7 +92,30 @@ func (f *fakeFC) Close(reason string) error { return nil }
 
 func (f *fakeFC) snapshot() []proto.Frame {
 	f.mu.Lock()
+	var g *frameGate
+	if gate := f.gate; gate != nil && !gate.consumed && gate.armedOn == currentGoroutineID() {
+		// Consume without detaching: WriteFrame keeps signalling landed while
+		// this call waits, so a frame appended during the wait releases it
+		// immediately instead of running out the fallback.
+		gate.consumed = true
+		g = gate
+	}
+	f.mu.Unlock()
+	if g != nil {
+		// Outside the lock: frames appended during the wait must be visible
+		// to the count below, which is the point of the barrier. A write that
+		// lands while this call waits releases it at once; with no writer
+		// pending the fallback is the only release.
+		select {
+		case <-g.landed:
+		case <-time.After(g.fallback):
+		}
+	}
+	f.mu.Lock()
 	defer f.mu.Unlock()
+	if g != nil && f.gate == g {
+		f.gate = nil
+	}
 	return append([]proto.Frame(nil), f.frames...)
 }
 
@@ -1381,18 +1453,30 @@ func TestFileCmdSharesOpenTransferBudget(t *testing.T) {
 // finishFileCmdAcked finishes one FileCmd and acks the result record.
 func finishFileCmdAcked(t *testing.T, gate *auditGate, fc *fakeFC, id uint64, op, path string) {
 	t.Helper()
+	// Sample the frame baseline before the goroutine starts: sampling after
+	// the launch can already include the result frame it just wrote, and the
+	// wait below would then be for one more frame that never comes (same
+	// reason beginFileCmdAcked samples first).
+	before := len(fc.snapshot())
 	done := make(chan bool, 1)
 	go func() {
 		done <- gate.FinishFileCmd(context.Background(), id, op, path, "", "completed", "")
 	}()
-	deadline := time.Now().Add(2 * time.Second)
-	before := len(fc.snapshot())
+	// The deadline is generous on purpose: CI runners share the box with the
+	// other package suites under -race, and a scheduling stall must not be
+	// reported as a missing result frame.
+	deadline := time.Now().Add(10 * time.Second)
 	for len(fc.snapshot()) <= before && time.Now().Before(deadline) {
 		time.Sleep(time.Millisecond)
 	}
 	frames := fc.snapshot()
 	if len(frames) <= before {
-		t.Fatalf("FinishFileCmd sent no result frame")
+		select {
+		case ok := <-done:
+			t.Fatalf("FinishFileCmd sent no result frame (it returned %v)", ok)
+		default:
+			t.Fatalf("FinishFileCmd sent no result frame")
+		}
 	}
 	gate.ack(auditKindFile, id, "result")
 	select {
@@ -1402,6 +1486,50 @@ func finishFileCmdAcked(t *testing.T, gate *auditGate, fc *fakeFC, id uint64, op
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("FinishFileCmd did not return after its ack")
+	}
+}
+
+// TestFinishFileCmdAckedSamplesBeforeLaunch pins the baseline ordering that
+// keeps finishFileCmdAcked race-free: FinishFileCmd writes exactly one frame,
+// so a baseline sampled after the launch can already count that frame and
+// leave the helper waiting for a second frame that never comes — the schedule
+// behind the budget-sized "FinishFileCmd sent no result frame" CI flakes.
+// The armed write barrier turns the helper's baseline sample into a
+// write-then-count point, so the polluted schedule is produced by events, not
+// by a sleep racing the scheduler.
+func TestFinishFileCmdAckedSamplesBeforeLaunch(t *testing.T) {
+	conn, fc := newAuditTestConn()
+	gate := newAuditGate(conn, 10*time.Second)
+
+	id := beginFileCmdAcked(t, gate, fc, "remove", "/srv/a")
+
+	// The barrier is consumed by the helper's next snapshot from this
+	// goroutine, its baseline sample. Bug shape (sampling after the launch):
+	// the launched FinishFileCmd lands its frame into the window, the append
+	// closes landed, the sample releases on that event and counts it - red
+	// after the helper's own 10s budget, not after any clock wait here.
+	// Fixed shape (order under test): no writer exists at the sample, the
+	// barrier releases on its fallback and the count is clean. The fallback
+	// is the one residual wall-clock input; it only bounds the green side's
+	// duration (green holds for any positive value) and a false red is
+	// structurally impossible, because the correct order cannot count a
+	// frame that does not exist before the sample. Missed red would need
+	// the launched goroutine to reach WriteFrame only after the whole
+	// fallback window - then the pin passes while the bug stays, a silent
+	// missed pin, never a flake in the failing direction.
+	fc.armSnapshotGate(time.Second)
+	t.Cleanup(func() {
+		fc.mu.Lock()
+		unconsumed := fc.gate != nil && !fc.gate.consumed
+		fc.mu.Unlock()
+		if unconsumed {
+			t.Error("the snapshot barrier stayed armed: the helper never sampled from this goroutine, so this pin is inert")
+		}
+	})
+	finishFileCmdAcked(t, gate, fc, id, "remove", "/srv/a")
+
+	if got := len(fc.snapshot()); got != 2 {
+		t.Fatalf("frame count = %d, want the start and result records", got)
 	}
 }
 
