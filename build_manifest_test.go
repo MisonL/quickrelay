@@ -168,6 +168,49 @@ func TestManifestCheckAcceptsRequireAdministrator(t *testing.T) {
 	}
 }
 
+// runPythonScriptWithEnv runs build/<script> with extra environment entries so
+// a test can emulate a non-UTF-8 console (Windows pipes default to the ANSI
+// code page).
+func runPythonScriptWithEnv(t *testing.T, extraEnv []string, script string, args ...string) (string, int) {
+	t.Helper()
+	python, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 not installed")
+	}
+	cmdArgs := append([]string{filepath.Join("build", script)}, args...)
+	cmd := exec.Command(python, cmdArgs...)
+	cmd.Env = append(os.Environ(), extraEnv...)
+	out, err := cmd.CombinedOutput()
+	code := 0
+	if err != nil {
+		var exitErr *exec.ExitError
+		if asExitError(err, &exitErr) {
+			code = exitErr.ExitCode()
+		} else {
+			t.Fatalf("run %s: %v\n%s", script, err, out)
+		}
+	}
+	return string(out), code
+}
+
+// TestManifestCheckWritesUTF8UnderWindowsCodePage pins that the checker's
+// Chinese output survives a non-UTF-8 stdout encoding: build.sh and go test
+// read it as UTF-8, so a Windows pipe (ANSI code page) must not crash the
+// print or escape the copy.
+func TestManifestCheckWritesUTF8UnderWindowsCodePage(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "sample.exe")
+	if err := os.WriteFile(path, buildSyntheticPE([][]byte{validManifest(t)}, nil), 0o644); err != nil {
+		t.Fatalf("write sample PE: %v", err)
+	}
+	out, code := runPythonScriptWithEnv(t, []string{"PYTHONIOENCODING=cp1252"}, "check_manifest.py", path)
+	if code != 0 {
+		t.Fatalf("check_manifest.py = %d under PYTHONIOENCODING=cp1252, want 0\n%s", code, out)
+	}
+	if !strings.Contains(out, "manifest 校验通过") {
+		t.Fatalf("output = %q, want the UTF-8 Chinese summary", out)
+	}
+}
+
 func TestManifestCheckRejectsNonElevatedManifests(t *testing.T) {
 	cases := []struct {
 		name string

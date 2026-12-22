@@ -132,6 +132,10 @@ def check_file(path):
 
 
 def main(argv):
+    # Windows pipes default to the ANSI code page; force UTF-8 so build.sh and
+    # go test read the Chinese messages under any console encoding.
+    sys.stdout.reconfigure(encoding="utf-8")
+    sys.stderr.reconfigure(encoding="utf-8")
     if len(argv) < 2:
         print("用法：check_manifest.py <file.exe> [...]", file=sys.stderr)
         return 2

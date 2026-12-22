@@ -99,6 +99,8 @@ fi
 
 export CGO_ENABLED=0
 export GOFLAGS=-mod=readonly
+# 内嵌的 python 会打印中文；Windows 管道默认 ANSI 代码页，统一按 UTF-8 输出。
+export PYTHONIOENCODING=utf-8
 export PATH="$(go env GOPATH)/bin:$PATH"
 
 GOVERSIONINFO_VERSION=v1.4.0

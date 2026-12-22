@@ -229,6 +229,23 @@ func TestVersionResourceCheckAcceptsMatchingStrings(t *testing.T) {
 	}
 }
 
+// TestVersionCheckWritesUTF8UnderWindowsCodePage pins that check_version.py
+// prints its Chinese summary as UTF-8 even when the environment asks for a
+// non-UTF-8 stdout encoding (Windows pipes default to the ANSI code page).
+func TestVersionCheckWritesUTF8UnderWindowsCodePage(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "sample.exe")
+	if err := os.WriteFile(path, versionPE(buildVersionInfo("1.2.3", "1.2.3"), nil), 0o644); err != nil {
+		t.Fatalf("write sample PE: %v", err)
+	}
+	out, code := runPythonScriptWithEnv(t, []string{"PYTHONIOENCODING=cp1252"}, "check_version.py", path, "1.2.3")
+	if code != 0 {
+		t.Fatalf("check_version.py = %d under PYTHONIOENCODING=cp1252, want 0\n%s", code, out)
+	}
+	if !strings.Contains(out, "版本校验通过") {
+		t.Fatalf("output = %q, want the UTF-8 Chinese summary", out)
+	}
+}
+
 // TestVersionResourceCheckAcceptsMultipleCompleteStringTables pins the shape
 // of a bilingual resource: 040904B0 (en-US) and 080404B0 (zh-CN) each carry a
 // complete FileVersion/ProductVersion pair. Field names are per-language, so
