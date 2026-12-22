@@ -730,23 +730,12 @@ func TestPowerShellNativeStderrIsNotAFailure(t *testing.T) {
 
 	t.Run("persistent", func(t *testing.T) {
 		const sentinel = "__QR_NATIVE_STDERR__"
-		cmd := exec.Command(pwsh, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", psWrapCommand(command, sentinel))
-		cmd.Env = append(os.Environ(), "TERM=dumb")
-		var outBuf, errBuf bytes.Buffer
-		cmd.Stdout = &outBuf
-		cmd.Stderr = &errBuf
-		if err := cmd.Run(); err != nil {
-			t.Fatalf("pwsh failed: %v (stdout %q stderr %q)", err, outBuf.String(), errBuf.String())
+		exits, stderr := runPersistentSequence(t, pwsh, []wrappedSequenceCommand{{command: command, sentinel: sentinel}})
+		if exit := exits[sentinel]; exit != 0 {
+			t.Fatalf("exit = %d, want 0 (stderr %q)", exit, truncForLog(stderr))
 		}
-		exit, ok := sentinelExit(outBuf.String(), sentinel)
-		if !ok {
-			t.Fatalf("no sentinel in output:\n%s", outBuf.String())
-		}
-		if exit != 0 {
-			t.Fatalf("exit = %d, want 0 (stdout %q stderr %q)", exit, outBuf.String(), errBuf.String())
-		}
-		if !strings.Contains(errBuf.String(), diagnostic) {
-			t.Fatalf("stderr lacks the native diagnostic %q:\n%s", diagnostic, errBuf.String())
+		if !strings.Contains(stderr, diagnostic) {
+			t.Fatalf("stderr lacks the native diagnostic %q:\n%s", diagnostic, truncForLog(stderr))
 		}
 	})
 }
@@ -815,23 +804,12 @@ func TestPowerShellRealErrorSurvivesNativeStderrFlood(t *testing.T) {
 		// persistent shell is the default mode for an agent command.
 		t.Run("persistent/"+tc.name, func(t *testing.T) {
 			const sentinel = "__QR_REAL_ERROR_FLOOD__"
-			cmd := exec.Command(pwsh, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", psWrapCommand(tc.command, sentinel))
-			cmd.Env = append(os.Environ(), "TERM=dumb")
-			var outBuf, errBuf bytes.Buffer
-			cmd.Stdout = &outBuf
-			cmd.Stderr = &errBuf
-			if err := cmd.Run(); err != nil {
-				t.Fatalf("pwsh failed: %v (stdout %q stderr %q)", err, outBuf.String(), errBuf.String())
+			exits, stderr := runPersistentSequence(t, pwsh, []wrappedSequenceCommand{{command: tc.command, sentinel: sentinel}})
+			if exit := exits[sentinel]; exit != 1 {
+				t.Fatalf("exit = %d, want 1 (stderr %q)", exit, truncForLog(stderr))
 			}
-			exit, ok := sentinelExit(outBuf.String(), sentinel)
-			if !ok {
-				t.Fatalf("no sentinel in output:\n%s", outBuf.String())
-			}
-			if exit != 1 {
-				t.Fatalf("exit = %d, want 1 (stdout %q stderr %q)", exit, outBuf.String(), errBuf.String())
-			}
-			if !strings.Contains(errBuf.String(), "real-boom") {
-				t.Fatalf("stderr lacks the real error text:\n%s", errBuf.String())
+			if !strings.Contains(stderr, "real-boom") {
+				t.Fatalf("stderr lacks the real error text:\n%s", truncForLog(stderr))
 			}
 		})
 	}
@@ -871,23 +849,12 @@ func TestPowerShellSilentlyIgnoredFailureAfterNativeSuccess(t *testing.T) {
 	// through -ErrorVariable, and an error that -ErrorAction Ignore
 	// swallowed is never reported - so the boundary holds there too.
 	const sentinel = "__QR_IGNORED_FAILURE__"
-	cmd := exec.Command(pwsh, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", psWrapCommand(command, sentinel))
-	cmd.Env = append(os.Environ(), "TERM=dumb")
-	var outBuf, errBuf bytes.Buffer
-	cmd.Stdout = &outBuf
-	cmd.Stderr = &errBuf
-	if err := cmd.Run(); err != nil {
-		t.Fatalf("pwsh failed: %v (stdout %q stderr %q)", err, outBuf.String(), errBuf.String())
+	exits, stderr := runPersistentSequence(t, pwsh, []wrappedSequenceCommand{{command: command, sentinel: sentinel}})
+	if exit := exits[sentinel]; exit != 0 {
+		t.Fatalf("persistent exit = %d, want 0 (stderr %q)", exit, truncForLog(stderr))
 	}
-	exit, ok := sentinelExit(outBuf.String(), sentinel)
-	if !ok {
-		t.Fatalf("no sentinel in output:\n%s", outBuf.String())
-	}
-	if exit != 0 {
-		t.Fatalf("persistent exit = %d, want 0 (stdout %q stderr %q)", exit, outBuf.String(), errBuf.String())
-	}
-	if strings.Contains(errBuf.String(), "quickrelay-missing-h3") {
-		t.Fatalf("persistent stderr carries the ignored error text:\n%s", errBuf.String())
+	if strings.Contains(stderr, "quickrelay-missing-h3") {
+		t.Fatalf("persistent stderr carries the ignored error text:\n%s", truncForLog(stderr))
 	}
 }
 
@@ -1061,29 +1028,15 @@ func TestPowerShellErrorCountSurvivesAUserAssignment(t *testing.T) {
 		t.Run("persistent/"+assign, func(t *testing.T) {
 			// Both commands run in one session: the assignment must not
 			// reach the command after it.
-			script := psWrapCommand(assign, "__QR_ASSIGN__") + "\n" +
-				psWrapCommand("Write-Output clean", "__QR_CLEAN__")
-			cmd := exec.Command(pwsh, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script)
-			cmd.Env = append(os.Environ(), "TERM=dumb")
-			var outBuf, errBuf bytes.Buffer
-			cmd.Stdout = &outBuf
-			cmd.Stderr = &errBuf
-			if err := cmd.Run(); err != nil {
-				t.Fatalf("pwsh failed: %v (stdout %q stderr %q)", err, outBuf.String(), errBuf.String())
+			exits, stderr := runPersistentSequence(t, pwsh, []wrappedSequenceCommand{
+				{command: assign, sentinel: "__QR_ASSIGN__"},
+				{command: "Write-Output clean", sentinel: "__QR_CLEAN__"},
+			})
+			if assignExit := exits["__QR_ASSIGN__"]; assignExit != 0 {
+				t.Fatalf("the assigning command exited %d, want 0 (stderr %q)", assignExit, truncForLog(stderr))
 			}
-			assignExit, ok := sentinelExit(outBuf.String(), "__QR_ASSIGN__")
-			if !ok {
-				t.Fatalf("no sentinel for the assigning command:\n%s", outBuf.String())
-			}
-			if assignExit != 0 {
-				t.Fatalf("the assigning command exited %d, want 0 (stdout %q stderr %q)", assignExit, outBuf.String(), errBuf.String())
-			}
-			cleanExit, ok := sentinelExit(outBuf.String(), "__QR_CLEAN__")
-			if !ok {
-				t.Fatalf("no sentinel for the clean command:\n%s", outBuf.String())
-			}
-			if cleanExit != 0 {
-				t.Fatalf("the command after the assignment exited %d, want 0 (stdout %q stderr %q)", cleanExit, outBuf.String(), errBuf.String())
+			if cleanExit := exits["__QR_CLEAN__"]; cleanExit != 0 {
+				t.Fatalf("the command after the assignment exited %d, want 0 (stderr %q)", cleanExit, truncForLog(stderr))
 			}
 		})
 		t.Run("fresh/"+assign, func(t *testing.T) {
@@ -1176,31 +1129,134 @@ type wrappedSequenceCommand struct {
 	sentinel string
 }
 
+// persistentSequenceTimeout is the total wall-clock budget for one
+// runPersistentSequence call. Each call starts one fresh pwsh and runs its
+// wrapped commands through it: the four calls of the two tests that use the
+// helper measured 7.5-9.9s each under -race on the development machine, and
+// the file's other fresh-pwsh budget (TestPowerShellExitSemantics) notes
+// cold starts observed at 2.4-9.1s under load. 60s keeps about 6x headroom
+// for a loaded machine while a live pwsh that never exits fails the helper
+// with diagnostics instead of hanging the package until go test's global
+// timeout (10m by default).
+const persistentSequenceTimeout = 60 * time.Second
+
+// persistentSequenceCancelGrace bounds how long Wait keeps waiting on the
+// child's stdout/stderr pipes after the timeout kills pwsh: a surviving
+// grandchild process can hold them open after pwsh is gone.
+const persistentSequenceCancelGrace = 3 * time.Second
+
+// persistentSequenceTailLines and persistentSequenceTailBytes cap each stream
+// in a timeout failure message: a hung pwsh may have written far more than a
+// test log can carry.
+const (
+	persistentSequenceTailLines = 20
+	persistentSequenceTailBytes = 2000
+)
+
 // runPersistentSequence runs every command in one persistent pwsh process and
-// returns each command's exit code by sentinel, plus the process stderr.
+// returns each command's exit code by sentinel, plus the process stderr. The
+// whole sequence is bounded by persistentSequenceTimeout: a live pwsh that
+// never exits is killed at the deadline and reported with the sentinels that
+// did arrive and the tail of both streams, so a hang shows the real state
+// instead of a package-wide timeout panic.
 func runPersistentSequence(t *testing.T, exe string, commands []wrappedSequenceCommand) (map[string]int, string) {
 	t.Helper()
 	lines := make([]string, 0, len(commands))
 	for _, c := range commands {
 		lines = append(lines, psWrapCommand(c.command, c.sentinel))
 	}
-	cmd := exec.Command(exe, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", strings.Join(lines, "\n"))
+	ctx, cancel := context.WithTimeout(context.Background(), persistentSequenceTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, exe, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", strings.Join(lines, "\n"))
 	cmd.Env = append(os.Environ(), "TERM=dumb")
-	var outBuf, errBuf bytes.Buffer
+	cmd.Cancel = func() error { return cmd.Process.Kill() }
+	cmd.WaitDelay = persistentSequenceCancelGrace
+	// lockedBuffer rather than bytes.Buffer: when the deadline fires the
+	// failure message reads the buffers while the pipe-copy goroutines may
+	// still be draining them, which the race detector flags on bytes.Buffer.
+	var outBuf, errBuf lockedBuffer
 	cmd.Stdout = &outBuf
 	cmd.Stderr = &errBuf
-	if err := cmd.Run(); err != nil {
-		t.Fatalf("pwsh failed: %v (stdout %q stderr %q)", err, outBuf.String(), errBuf.String())
+	err := cmd.Run()
+	out, errOut := outBuf.String(), errBuf.String()
+	if err != nil && ctx.Err() == context.DeadlineExceeded {
+		t.Fatalf("persistent pwsh sequence timed out after %s (process killed; wait error: %v)\n%s",
+			persistentSequenceTimeout, err, persistentSequenceTimeoutDetail(commands, out, errOut))
+	}
+	if err != nil {
+		t.Fatalf("pwsh failed: %v (stdout %q stderr %q)", err, out, errOut)
 	}
 	exits := make(map[string]int, len(commands))
 	for _, c := range commands {
-		exit, ok := sentinelExit(outBuf.String(), c.sentinel)
+		exit, ok := sentinelExit(out, c.sentinel)
 		if !ok {
-			t.Fatalf("no sentinel %q in output:\n%s", c.sentinel, outBuf.String())
+			t.Fatalf("no sentinel %q in output:\n%s", c.sentinel, out)
 		}
 		exits[c.sentinel] = exit
 	}
-	return exits, errBuf.String()
+	return exits, errOut
+}
+
+// persistentSequenceTimeoutDetail describes a timed-out sequence: which
+// sentinels arrived with which exit codes, the first command whose sentinel
+// never arrived (the one that hung, or the first one a dead shell never
+// reached), and the tail of stdout and stderr.
+func persistentSequenceTimeoutDetail(commands []wrappedSequenceCommand, stdout, stderr string) string {
+	var b strings.Builder
+	received := make([]string, 0, len(commands))
+	stuck := -1
+	for i, c := range commands {
+		exit, ok := sentinelExit(stdout, c.sentinel)
+		if !ok {
+			if stuck == -1 {
+				stuck = i
+			}
+			continue
+		}
+		received = append(received, fmt.Sprintf("%s=%d", c.sentinel, exit))
+	}
+	if len(received) == 0 {
+		b.WriteString("sentinels received: none\n")
+	} else {
+		fmt.Fprintf(&b, "sentinels received: %s\n", strings.Join(received, ", "))
+	}
+	if stuck == -1 {
+		b.WriteString("all sentinels arrived but pwsh did not exit\n")
+	} else {
+		fmt.Fprintf(&b, "first missing sentinel: %s (command %q)\n", commands[stuck].sentinel, truncForLog(commands[stuck].command))
+	}
+	fmt.Fprintf(&b, "stdout tail (last %d lines, at most %d bytes):\n%s\n",
+		persistentSequenceTailLines, persistentSequenceTailBytes,
+		tailForLog(stdout, persistentSequenceTailLines, persistentSequenceTailBytes))
+	fmt.Fprintf(&b, "stderr tail (last %d lines, at most %d bytes):\n%s",
+		persistentSequenceTailLines, persistentSequenceTailBytes,
+		tailForLog(stderr, persistentSequenceTailLines, persistentSequenceTailBytes))
+	return b.String()
+}
+
+// tailForLog returns the last maxLines lines of s, capped at maxBytes by
+// keeping the end, so a failure message stays readable when the child wrote
+// far more than fits in a test log. It returns "(empty)" for an empty stream.
+func tailForLog(s string, maxLines, maxBytes int) string {
+	s = strings.TrimRight(s, "\r\n")
+	if s == "" {
+		return "(empty)"
+	}
+	lines := strings.Split(s, "\n")
+	truncated := false
+	if len(lines) > maxLines {
+		lines = lines[len(lines)-maxLines:]
+		truncated = true
+	}
+	out := strings.Join(lines, "\n")
+	if len(out) > maxBytes {
+		out = out[len(out)-maxBytes:]
+		truncated = true
+	}
+	if truncated {
+		return "...(truncated)\n" + out
+	}
+	return out
 }
 
 // TestPowerShellErrorCaptureSurvivesANulledDefaultParameterDictionary pins K2:
