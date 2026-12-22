@@ -1,38 +1,36 @@
 # QuickRelay
 
-开源远程运维临时隧道：用户机免安装 host 客户端、Web 控制台一次性配对、会话 TTL 自动拆除，运维 Agent 拿一个远程链接即可零密钥接入管理员 shell。
+开源远程运维临时隧道：用户机免安装 host 客户端、Web 控制台一次性配对、会话 TTL 自动拆除，运维 Agent 拿一个远程链接即可零密钥接入管理员 shell。用户机启动后，窗口上显示一次性配对码：
 
-[![release](https://github.com/MisonL/quickrelay/actions/workflows/release.yml/badge.svg)](https://github.com/MisonL/quickrelay/actions/workflows/release.yml)
-[![ci](https://github.com/MisonL/quickrelay/actions/workflows/ci.yml/badge.svg)](https://github.com/MisonL/quickrelay/actions/workflows/ci.yml)
-[![Go](https://img.shields.io/badge/Go-1.26-00ADD8)](https://go.dev)
-[![License](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
-[![Platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20macOS%20%7C%20Linux-555)](https://github.com/MisonL/quickrelay/releases)
+[![release](https://github.com/MisonL/quickrelay/actions/workflows/release.yml/badge.svg)](https://github.com/MisonL/quickrelay/actions/workflows/release.yml) [![ci](https://github.com/MisonL/quickrelay/actions/workflows/ci.yml/badge.svg)](https://github.com/MisonL/quickrelay/actions/workflows/ci.yml)
+[![Go](https://img.shields.io/badge/Go-1.26-00ADD8)](https://go.dev) [![License](https://img.shields.io/badge/license-MIT-blue)](LICENSE) [![Platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20macOS%20%7C%20Linux-555)](https://github.com/MisonL/quickrelay/releases)
 
 ```
 配对码 A4F2-9K · 等待运维接入
 请把配对码告诉运维人员；接入期间请不要关闭本窗口。
 ```
 
+## 特性一览
+
+| 特性 | 说明 |
+| --- | --- |
+| 用户机免安装 | host 为单个可执行文件，内嵌 SSH server，通道内是管理员 shell |
+| 一次性配对与加密数据面 | 控制台配对码批准 + 一次性远程链接接入；数据面端到端加密、会话 TTL 自动拆除、会话命令与文件传输留审计——完整口径见「架构」「安全边界」「配置」与「审计」 |
+
 ## 快速开始
+
+前置依赖：Docker（步骤 1）或 Go 1.26（`go.mod` 要求 Go 1.26.0，步骤 2、3 本地构建）、现代浏览器（控制台）、用户机管理员权限（host 需要管理员 shell，各平台提权与启动口径见 [`docs/config.md`](docs/config.md)「host 参数」）。
 
 ```sh
 # 1. 启动服务端（本机演示；生产请按 docs 部署到容器或 PaaS）
-docker build -t quickrelay-server . && docker run --rm -p 127.0.0.1:8080:8080 \
-  -e QUICKRELAY_EXTERNAL_URL=http://localhost:8080 -e ADMIN_PASSWORD=demo-pass quickrelay-server
-
-# 2. 另开终端运行用户机客户端（需要管理员权限，会请求提权）
+docker build -t quickrelay-server . && docker run --rm -p 127.0.0.1:8080:8080 -e QUICKRELAY_EXTERNAL_URL=http://localhost:8080 -e ADMIN_PASSWORD=demo-pass quickrelay-server
+# 2. 另开终端运行用户机客户端（需要管理员权限：发布产物带 UAC manifest 启动即弹提权；go build 产物没有 manifest 也不做运行时提权，请以管理员身份启动，见上方前置依赖）
 go build -o host ./cmd/host && ./host --server http://localhost:8080
-
-# 3. 浏览器打开 http://localhost:8080/login 登录，向用户索取其窗口上的配对码并输入批准会话，
-#    把页面展示的远程链接（http://localhost:8080/#token=<令牌>）交给 Agent
+# 3. 浏览器打开 http://localhost:8080/login 登录，向用户索取其窗口上的配对码并输入批准会话，把页面展示的远程链接（http://localhost:8080/#token=<令牌>）交给 Agent
 go build -o agent ./cmd/agent && ./agent connect 'http://localhost:8080/#token=<令牌>'
 ```
 
-批准后 Agent 进入 REPL：`exec <命令>`、`push <本地> <远程>`、`pull <远程> <本地>`、`quit`。一次性进程用连接级 `agent connect ... --fresh`，或在 JSON 请求里写 `{"op":"exec","fresh":true,"cmd":"..."}`；裸行糖不支持 `--fresh`。远程链接一次性有效，会话默认 30 分钟后自动拆除；任一端断线立即拆除，没有重连窗口。
-
-Docker 自托管要提供下载页时，把 `build.sh` 生成的 `dist/` 挂到容器的 `/srv/downloads`：容器内 `QUICKRELAY_DOWNLOADS_DIR` 固定为 `/srv/downloads`，宿主机目录由 `QUICKRELAY_HOST_DOWNLOADS_DIR` 指定，`deploy/docker-compose.yml` 默认取仓库根目录的 `../dist`。
-
-局域网内想跳过 Docker 直接试跑，按 [`docs/deploy-lan.md`](docs/deploy-lan.md) 用 `build.sh` 构建、systemd 常驻，并把内网地址烧进 host；同一套步骤包含端口冲突处理与端到端验收清单。
+批准后 Agent 进入 REPL：`exec <命令>`、`push <本地> <远程>`、`pull <远程> <本地>`、`quit`；一次性进程用连接级 `agent connect ... --fresh`，或在 JSON 请求里写 `{"op":"exec","fresh":true,"cmd":"..."}`，裸行糖不支持 `--fresh`；远程链接一次性有效，会话默认 30 分钟后自动拆除。输出分块、响应上限与请求 `id` 去重口径见 [`docs/config.md`](docs/config.md)「Agent REPL 与协议」。
 
 ## 架构
 
@@ -44,35 +42,24 @@ flowchart LR
   B[运维浏览器] -- https --> E
 ```
 
-- relay 与 Web 控制台是同一个进程，只监听明文 HTTP/WS，TLS 交给边缘终结，因此 Docker 自托管和免费 PaaS 都能部署。
-- host 在用户机内嵌 SSH server，通道内是管理员 shell；SSH 载荷在正常转发时端到端加密，relay 只做字节桥接，不解析命令内容。host 与 agent 各生成临时 ed25519 密钥：host 公钥在注册时绑定会话，agent 通过 `ready` 帧拿到并严格执行 HostKeyCallback，不匹配就不打开命令通道。
-- 授权链路：控制台管理员口令 -> 向用户索取其窗口上的配对码并输入批准（控制台列表不显示配对码）-> 一次性远程链接（短期 token，走首帧提交）-> Agent 零密钥接入。
-- 审计落在服务端 `data/audit.jsonl`（会话事件、控制台操作、命令 start/result、文件传输与破坏性文件操作的 start/result），写盘并 fsync 后才回 ack；未确认时 host 暂停执行命令与文件传输，断线中断的记录记为「结果未知」。relay 正常停机时按 `relay-shutdown` 关闭全部会话，重启时把上一进程遗留的 running 记录结算为 unknown、未关闭会话记 `relay-restart`。各类记录的字段、文件操作口径与已知边界见下文「审计记录」；用户机本地零残留。
+- relay 与 Web 控制台是同一个进程，只监听明文 HTTP/WS，TLS 交给边缘终结，因此 Docker 自托管和免费 PaaS 都能部署。host 在用户机内嵌 SSH server，通道内是管理员 shell；SSH 载荷在正常转发时端到端加密，relay 只做字节桥接，不解析命令内容。host 与 agent 各生成临时 ed25519 密钥：host 公钥在注册时绑定会话，agent 通过 `ready` 帧拿到并严格执行 HostKeyCallback，不匹配就不打开命令通道。授权链路：控制台管理员口令 -> 向用户索取其窗口上的配对码并输入批准 -> 一次性远程链接（短期 token，走首帧提交）-> Agent 零密钥接入。
 
-## 审计记录
+### 审计
 
-审计文件是 `<data-dir>/audit.jsonl`（默认 `data/audit.jsonl`），每行一个 JSON 对象，按 `kind` 区分：
+审计文件是 `<data-dir>/audit.jsonl`（默认 `data/audit.jsonl`），每行一个 JSON 对象，按 `kind` 区分：`session`、`command-start`、`command-result`、`file-start`、`file-result`、`console`；`command-start` / `file-start` 写盘并 fsync 成功后才回 ack，未确认前 host 不执行命令、不传输文件、不改文件系统。逐字段口径（`reason` 清洗与固定文案、sha256 未计算原因与 256 MiB 上限、路径截断标记、短传判定、写闸门不记审计、旧日志兼容、不审计的请求、审计页各列）见 [`docs/audit.md`](docs/audit.md)。
 
-- `session`：会话生命周期事件 `registered` / `approved` / `closed`，带会话 ID、机器名和状态；关闭事件带 `reason`：`code-expired`、`ttl`、`agent-quit`（运维端正常退出）、`agent-lost`（运维端异常断开）、`host-lost`（host 断开）、`stream-backpressure`（输出洪峰超过 relay 流缓冲预算）、`control-overflow` / `control-send-overflow`（控制通道过载），以及 relay 停机与重启时的 `relay-shutdown` / `relay-restart`。
-- `command-start`：命令开始，带会话 ID、命令 ID、命令文本 `text` 与全文 `text_sha256`。`text` 在 JSON 转义后超过控制帧预算时截断（约 62 KiB 纯文本以内全文记录，引号/反斜杠等转义字符会提前触顶；截断保留约 8 KiB 前缀和截断标记），`text_sha256` 始终是全文哈希。写盘并 fsync 成功后才回 ack，未确认前 host 不执行。
-- `command-result`：命令结果，带命令 ID 和退出码 `exit`；成功命令也显式写 `"exit":0`，结果回报前会话断开时记 `status` 为 `unknown`，这条记录没有 `exit`。旧日志里 `completed` 结果缺 `exit` 时按 0 读取。
-- `file-start`：文件传输或破坏性文件操作开始。`dir` 是方向或操作：`push`（上传）/ `pull`（下载），以及 `remove`、`rmdir`、`rename`、`truncate`（带 Size 的 `Setstat`）、`symlink`、`link`；`path` 是远端路径，改名与链接另记 `target`。随机读写的句柄记 `rw`，其中带 create/truncate 标志的（pkg/sftp 客户端的 `Create()`）按 `push` 记。写盘并 fsync 成功后才返回文件句柄或执行操作，未确认前不传输、不改文件系统。
-- `file-result`：传输或操作的结果，状态为 `completed` / `failed`；`failed` 另带 `reason`（失败原因，见下）。传输类（`push` / `pull` / `rw`）带 `bytes` 和 `sha256`；`rw` 的 `bytes` 是双向读写的 I/O 量，不做文件大小核对。句柄打开失败（open 失败、没有数据流动）的传输只记 `status: failed`、`bytes: 0`，不带 `sha256` / `sha256_skipped`，页面 sha256 列显示「-」。打开成功的传输里，文件超过 256 MiB 记 `sha256_skipped: 超过 256 MiB`、状态仍为 `completed`；传输中途失败记 `sha256_skipped: 传输未完成`、状态为 `failed`，`reason` 取第一个 I/O 错误原文（经清洗），没有错误文本可引用时（短传）才记固定文案「传输未完成」。`无法读取文件` 分两种：文件信息（`os.Stat`）读不到时状态为 `failed`；传输已完成、只是计算 sha256 时内容读不出来时状态仍为 `completed`，页面显示「完成」+「未计算（无法读取文件）」。以上记录控制台 sha256 列都显示「未计算（原因）」。破坏性操作（`remove`、`rmdir`、`rename`、`truncate`、`symlink`、`link`）只记 `status`，不带 `bytes` / `sha256`，页面这两列显示「-」。结果回报前会话断开时记 `status` 为 `unknown`，只保留方向/操作、路径和 `target`；relay 重启结算出的 `unknown` 记 `reason: relay-restart`。`reason` 是一行失败原因，取自文件系统错误本身：换行、制表符等控制字符与 bidi 覆盖符等格式字符（`Cf`）折叠成单个空格，超过 200 字节按 UTF-8 字符边界截断并加「…（已截断）」标记；错误文本里的路径改写回审计记录的远端路径写法，不含操作员命令原文，也不写 host 侧的原生路径拼法。除文件系统错误本身外，`reason` 的固定值：relay 重启结算记 `relay-restart`；传输中途失败没有错误文本可引用时（短传）记固定文案「传输未完成」。旧版 host 不发 `reason`，缺字段不影响记录有效性，控制台只显示「失败」。只记远端路径，不记文件内容和 Agent 本地路径；目录枚举与元数据请求（`List`、`stat`，以及 `lstat`、`readlink`、`realpath` 等）、`mkdir` 与非 Size 的 `Setstat`（chmod/chown/时间等）不审计——带 Size 的 `Setstat` 即使同时带 chmod 也只记一条 `truncate`。审计不能证明没有枚举目录。
-- `console`：控制台操作，`login-accepted`、`login-failed`、`login-throttled`、`logout`、`approve-failed`、`approve session <指纹>`、`reissue-failed`、`reissue session <指纹>`，以及重放/冲突标记 `command-start-replay`、`command-result-replay`、`command-result-conflict`、`file-start-replay`、`file-result-replay`、`file-result-conflict`。指纹是 SHA-256 前 8 字节（16 位十六进制）。
-
-控制台 `/console/audit` 展示会话、命令与文件传输历史，但只保留最近 5 分钟关闭的会话（与 relay 的关闭会话保留期一致），完整历史以 `audit.jsonl` 为准。`audit.jsonl` 的时间戳一律为 UTC RFC3339；控制台与审计页的时间列同样按 UTC 显示并标注 `UTC`。每个会话的命令/文件表最多显示最近 200 条，更早记录查 `audit.jsonl`。文件表列为时间、操作/方向、远端路径、字节、sha256 前 16 位、状态、失败原因（无原因显示「-」）；失败原因按 HTML 转义渲染，错误文本不会被当成标记。命令全文、远端路径、改名/链接的 `target` 与文件失败原因按设计明文写入 `<data-dir>/audit.jsonl`，`data/` 需按敏感数据目录保护和备份；配对码不写入审计，token 与远程链接不写入审计，服务端日志只记 SHA-256 前 8 字节指纹。
+> [!WARNING]
+> 命令全文、远端路径、改名/链接的 `target` 与文件失败原因按设计明文写入 `<data-dir>/audit.jsonl`，`data/` 需按敏感数据目录保护和备份。配对码不写入审计，token 与远程链接不写入审计，服务端日志只记 SHA-256 前 8 字节指纹。
 
 ## 配置
 
-服务端（`cmd/server`，配置走 flag 与环境变量；管理员口令只从环境变量读取）：
-
 | flag | 环境变量 | 默认 | 说明 |
 | --- | --- | --- | --- |
-| `--port` | `PORT` | 8080 | 明文 HTTP/WS 监听端口 |
+| `--port` | `PORT` | 8080 | 明文 HTTP/WS 监听端口；非法值启动失败，显式 `--port` 优先于 `PORT` |
 | `--external-url` | `QUICKRELAY_EXTERNAL_URL` | 必填 | 对外基地址，用于生成远程链接；`https://` 时控制台 cookie 带 Secure，`http://` 仅建议内网使用 |
-| — | `ADMIN_PASSWORD` | 必填 | 控制台管理员口令（argon2id 校验）。只从环境变量读取，没有同名 flag，避免口令出现在 `ps` 的命令行里 |
+| — | `ADMIN_PASSWORD` | 必填 | 控制台管理员口令（argon2id 校验），只从环境变量读取 |
 | `--downloads-dir` | `QUICKRELAY_DOWNLOADS_DIR` | 空 | 客户端二进制目录，提供下载页与 SHA-256 |
-| `--data-dir` | `QUICKRELAY_DATA_DIR` | `data` | 审计 JSON Lines 落盘目录。不存在时以 0700 创建；已存在时启动收紧到 0700，只改目录本身，不递归改里面的文件 |
+| `--data-dir` | `QUICKRELAY_DATA_DIR` | `data` | 审计 JSON Lines 落盘目录，不存在时以 0700 创建 |
 | `--session-ttl` | | 30m | 会话寿命，从批准时刻起算，到期自动拆除 |
 | `--token-ttl` | | 5m | 一次性令牌有效期，且不超过会话剩余期限 |
 | `--code-ttl` | | 10m | 配对码有效期；过期后 pending 会话被回收 |
@@ -84,63 +71,50 @@ flowchart LR
 | `--max-pending` | `QUICKRELAY_MAX_PENDING` | 100 | 待批准会话全局上限 |
 | `--max-auth-failures` | `QUICKRELAY_MAX_AUTH_FAILURES` | 10 | 每来源每分钟允许的 agent 认证失败次数，超过后该来源的升级请求直接 429 |
 | `--heartbeat-interval` | `QUICKRELAY_HEARTBEAT_INTERVAL` | 30s | 对已建立会话的 host/agent 发送心跳 ping 的间隔 |
-| `--heartbeat-timeout` | `QUICKRELAY_HEARTBEAT_TIMEOUT` | 10s | 单次心跳的 ping 写与等待 pong 各自的上限；写失败或等不到 pong 时以 `heartbeat-timeout` 关闭该对端，写入会话关闭原因并通知另一侧。只对 hello 里声明 `capabilities:["pong"]` 的新对端等待 pong；未声明的旧 host/agent 保持「ping 写成功即存活」的旧语义。ping/pong 与 32 KiB 流帧共用单写队列，极慢链路（约 <3–5 KB/s 或严重拥塞）可能 10s 内发不出或回不来而误关活跃会话，需按链路调大这两个值 |
-| `--trusted-proxy-header` | `QUICKRELAY_TRUSTED_PROXY_HEADER` | 空 | 仅单层可信反代可开启；只取该头最右一跳（反代写入值），默认忽略。`deploy/docker-compose.yml` 默认设为 `X-Forwarded-For`，用单横线插值 `${QUICKRELAY_TRUSTED_PROXY_HEADER-X-Forwarded-For}`：变量未设置才取默认，显式设为空串即关闭信任（直连、或边缘不改写 XFF 的部署必须这样关）。随附 nginx/Caddy 模板均覆盖该头。为空时启动打单 key 限速 warning；非空时打一条 info，要求边缘覆盖该头、不可多级透传 |
+| `--heartbeat-timeout` | `QUICKRELAY_HEARTBEAT_TIMEOUT` | 10s | 单次心跳的 ping 写与等待 pong 各自的上限；极慢链路需按链路调大 |
+| `--trusted-proxy-header` | `QUICKRELAY_TRUSTED_PROXY_HEADER` | 空 | 可信反代转发头开关，默认忽略；开启条件与覆盖要求见下指向 |
 
-配置优先级：显式给出的 flag 优先，且不再解析对应环境变量（环境变量写错也不影响显式 flag）；未给 flag 时读同名 `QUICKRELAY_*` 环境变量；都没给用默认值。实际生效的值非法（如 `--max-pending 0`、时长缺单位、环境变量不是整数）会直接启动失败，不会静默退回默认值。
-
-实例内存最低建议 256 MiB：控制台登录的 argon2id 单次工作区 32 MiB、在途上限 2（哈希状态上限 64 MiB，不是进程峰值）；20 个并发错误口令下进程峰值实测约 150–190 MiB（linux/amd64 容器，192 MiB 限制下七次采样 151.7–186.1 MiB）。192 MiB 实例可用但余量很小，需自行压测确认；128 MiB 实例必须设 `GOMEMLIMIT=64MiB`（实测峰值约 85 MiB）并复测。控制台请求由服务端限时 30 秒、请求体读超时 25 秒、表单体上限 64 KiB；`/dl/` 下载流豁免请求限时；前置反代仍应配置自己的并发连接数与超时。
-
-用户机（`cmd/host`）：正式产物用构建期 `-ldflags` 烧录服务端地址；`--print-server` 打印烧录值，`--server` 或 `QUICKRELAY_SERVER` 只用于调试覆盖，两者都没有时退出码 2。`--session-ttl`（默认 30m）是 relay 未给 deadline 时的兜底。`--audit-timeout` 默认 10s：新命令/传输最多等这么久让前一条审计结果落盘确认（连续下发时 ack 可能仍在途中），等待超时只拒绝本次操作、不暂停会话；准入等待与 start ack 两段各约 `--audit-timeout`，控制帧写入本身另有 10s 上限，理论最坏约 2×`--audit-timeout` + 10s（默认约 30s）；只有 ack 超时或审计通道失败才暂停命令与文件传输。`--wake-budget` 控制初始注册退避重试的总预算（默认 0 表示使用内置 90s），PaaS 冷启动较慢时可显式调大，调小则更快失败退出。macOS/Linux 非 root 时通过 `sudo` 重启自身，需要本机已安装并可用 `sudo`（不提供 doas/pkexec 兜底；没有 sudo 的环境会报「无法启动提权程序 sudo」，请直接用 root 运行 host）；Windows 发布产物内置 `requireAdministrator` manifest，双击即弹 UAC，没有运行时提权兜底。
-
-Agent（`cmd/agent`）：`agent connect [--fresh] <远程链接>`（`--fresh` 可写在链接前或后；多余的位置参数报错并以退出码 2 结束），链接只在本地解析，令牌不进 URI；解析失败、token 被拒或 host key 不匹配时在执行任何命令前终止，前两类以退出码 2 结束。
+服务端配置走 flag 与环境变量；配置优先级（显式 flag 优先于 `QUICKRELAY_*` 环境变量，非法值直接启动失败，三个 TTL 只有 flag 且必须为正时长）、实例内存建议，以及 host 与 agent 的参数说明，见 [`docs/config.md`](docs/config.md)；上表各 flag 被省略的完整说明在「服务端 flag 细节」。
 
 ## 安全边界
 
 - 反目标（本项目不做）：加壳、混淆、隐藏进程、注入、写注册表持久化、装系统服务、静默自启动。
-- 限速与握手预算按入口与来源分开计数：`/ws/host` 与 `/ws/agent` 的在途握手预算各自独立，一个入口被半开连接打满不会让另一个入口 429；来源地址默认取连接对端，只有显式开启 `--trusted-proxy-header` 才信任反代写入的转发头（默认部署方式见「配置」与 `docs/deploy-*.md`）。
-- 日志不得出现配对码、token 或远程链接明文，只记 SHA-256 指纹前 8 字节。
-- 配对码与远程链接均一次性；重放、过期、伪造都会被拒绝。控制台待接入列表不显示配对码，运维必须向用户索取其窗口上的码后再批准。未登录无法批准会话或查看下载清单；`/dl` 分享链接按设计公开，只提供清单内的文件名（隐藏文件不列出），并做白名单与穿越防护。
-- 退出登录只清当前浏览器的控制台 cookie；服务端不维护撤销列表，已泄露的签名 cookie 在 12 小时到期或 relay 重启前仍有效。共享浏览器用完后应关闭，发现泄露时重启 relay 使其全部失效。
+- 限速与握手预算按入口与来源分开计数，来源地址默认取连接对端，只有显式开启 `--trusted-proxy-header` 才信任反代写入的转发头；日志不得出现配对码、token 或远程链接明文，只记 SHA-256 指纹前 8 字节。配对码与远程链接均一次性，重放、过期、伪造都会被拒绝；控制台待接入列表不显示配对码；未登录无法批准会话或查看下载清单，`/dl` 分享链接、cookie 撤销与共享浏览器口径等细节见 [`docs/threat-model.md`](docs/threat-model.md)。
 - host 只接受控制台批准的 Agent 公钥，SSH host key 是启动时生成的临时密钥；agent 只认 relay 在 `ready` 帧转发的 host 公钥。
-- 持久 shell（POSIX）执行命令时命令的 stdin 重定向到 `/dev/null`（exec 协议本身不带 stdin），wrapper 的哨兵行走独立 fd 9（原始 stdout 的副本），由 host 校验会话 marker 后从输出中剥离，不会出现在返回给 agent 的 stdout/stderr 里。marker 不是针对已授权运维的安全边界——运维本来就能执行任意命令；同一 shell 进程内的命令仍可能通过 shell 自己保留的原 stdin fd（如 bash/zsh/sh 的 `/dev/fd/10`）读到 marker，伪造哨兵行提前结束命令或伪造退出码。该机制只避免命令无意读走后续 wrapper 行，不防主动伪造。
-- 控制面（配对码、机器名、审计文本、公钥）对边缘/服务端可见，数据面加密只在正常转发时成立；完整边界见 [`docs/threat-model.md`](docs/threat-model.md)。
-- 发布二进制不做代码签名，release 工作流预留可选签名步骤槽位；无签名前提下的误报对策见 `docs/2026-12-15-remote-ops-tunnel-design.md`。
-- 秘密扫描告警的复核记录见 [`docs/secret-scan.md`](docs/secret-scan.md)。
+- 持久 shell（POSIX）只接受能跑哨兵 wrapper 的 POSIX shell，其他 shell 回退 `/bin/sh`；哨兵 marker 机制只避免命令误读包装行，不防已授权运维伪造，完整口径见 [`docs/threat-model.md`](docs/threat-model.md)。
+- 控制面（配对码、机器名、审计文本、公钥）对边缘/服务端可见，数据面加密只在正常转发时成立，完整边界见 [`docs/threat-model.md`](docs/threat-model.md)；发布二进制不做代码签名，release 工作流预留可选签名步骤槽位，无签名前提下的误报对策见 `docs/2026-12-15-remote-ops-tunnel-design.md`，秘密扫描告警的复核记录见 [`docs/secret-scan.md`](docs/secret-scan.md)。
 
-已知限制：relay 的会话状态保存在单进程内存里，只支持单副本部署；免费 PaaS 的休眠/缩容会中断隧道，需要常驻实例。审计是单文件 JSONL 追加、无轮转，启动时全量加载，适合单实例与有限历史，长期运行需要外部归档。持久 shell 中以后台方式（`&`）启动的进程，其 stdout 会归到之后执行的命令；stderr 只在命令执行期间归当前命令，空闲期到达会被丢弃。后台任务建议用 `--fresh`（连接级 `agent connect --fresh` 或 JSON 请求 `"fresh":true`）或把输出重定向到文件。Windows 持久 PowerShell 中命令以 `exit N` 结束会结束整个 PowerShell 进程（host 以进程退出码作为该命令的退出码，后续命令在新的 PowerShell 进程里执行，变量、函数与当前目录不保留）；包装行出错（语法错误、`throw`）时 PS 5.1 报错信息里的「所在位置」指向含 base64 的 host 包装行（可能回显在错误文本里），错误仍返回给发起该命令的运维端，不写 host 日志。
+## 已知限制
+以下为摘要，每条完整正文逐字见 [`docs/known-limitations.md`](docs/known-limitations.md)。
 
-## 部署
+- relay 会话状态保存在单进程内存里，只支持单副本部署；免费 PaaS 的休眠/缩容会中断隧道，需要常驻实例。
+- 审计是单文件 JSONL 追加、无轮转、启动时全量加载，长期运行需外部归档，载入时超限与坏行跳过；传输的本地 I/O 卡在不会返回的内核系统调用里时 unknown 回报延后，占住每会话 64 条在途文件记录之一，会话结束由 relay 关闭清扫兜底。
+- 持久 shell 中后台方式（`&`）启动的进程 stdout 会归到之后执行的命令；后台任务建议用 `--fresh` 或把输出重定向到文件。
+- 同路径写句柄互斥（写闸门）：同一时刻只允许一个写句柄，冲突立即失败不排队，锁在传输自校验结束后归还；Windows 短文件名可归一、硬链接不能，SFTP 通道或会话结束即归还写锁，只读 `pull` 与破坏性操作不参与锁。
+- Windows 持久 PowerShell 中命令以 `exit N` 结束会结束整个 PowerShell 进程，后续命令在新进程执行；退出码判定边界（原生 stderr 并流、`$Error` 滚动缓冲、`-ErrorVariable` 捕获）见 [`docs/known-limitations.md`](docs/known-limitations.md)。
+- Windows fresh 一次性 PowerShell 经 `-EncodedCommand` 传框架脚本、命令文本走 stdin，不受 32767 命令行上限，错误记录以纯文本写 stderr 避免 CLIXML（细节见 docs）。
+- Windows PowerShell 代码页与 stdin：子进程输出代码页临时切 UTF-8 后恢复；持久模式执行期间 `[Console]::In` 换成空读取器，原生子进程仍可能读到后续包装行（细节见 docs）。
 
-- 自托管：`deploy/docker-compose.yml`、`deploy/nginx.conf.tmpl`、`deploy/Caddyfile.tmpl`
-- 局域网单机（systemd 直跑、明文 HTTP）：`docs/deploy-lan.md`
-- 免费 PaaS：`docs/deploy-paas.md`（Fly.io、Railway、Render、Koyeb）
-- 域名与证书：`docs/deploy-domain.md`（Cloudflare、阿里云 DNS、DNSPod，任意可解析域名均可）
-- 威胁模型：`docs/threat-model.md`
-- 设计与实施记录：`docs/2026-12-15-remote-ops-tunnel-design.md`、`docs/2026-12-15-remote-ops-tunnel-plan.md`
-- 二期调研（长期受管客户端安装机制，结论待评审、非已实现）：`docs/phase2-longterm-client.md`
-- 升级顺序：先升 relay，再升 host/agent。心跳已做能力协商：新 host/agent 在 hello 里声明 `capabilities:["pong"]`，新 relay 只对声明方等待 pong 并按超时关闭；未声明的旧 host/agent 退回旧语义（ping 写成功即存活，写失败仍关闭），所以先升 relay 不会把未升级客户端的会话在心跳后掐断。先升 host/agent 时，旧 relay 只检查 ping 写成功、不等待 pong，会忽略对端回的 pong，心跳同样兼容；但旧 relay 会把新 host 的文件审计帧当命令记录（且 ack 不带 kind，文件传输会被暂停），涉及文件审计的版本仍应先升 relay，两个版本不要混跑。
+## 部署与构建
 
-局域网部署可以省略 TLS 边缘，直接用 `--external-url http://<内网地址>:8080` 对接明文 HTTP；此时控制台 cookie 不设 Secure（仅 `https://` 外部地址才设），登录后能正常进入控制台。**HTTP（无 TLS）形态仅建议内网使用，控制台口令与数据明文过网。**
-
-## 构建与测试
+- 局域网内想跳过 Docker 直接试跑，按 [`docs/deploy-lan.md`](docs/deploy-lan.md) 用 `build.sh` 构建、systemd 常驻，并把内网地址烧进 host；同一套步骤包含端口冲突处理与端到端验收清单。自托管：`deploy/docker-compose.yml`、`deploy/nginx.conf.tmpl`、`deploy/Caddyfile.tmpl`；免费 PaaS：[`docs/deploy-paas.md`](docs/deploy-paas.md)（Fly.io、Railway、Render、Koyeb）；域名与证书：[`docs/deploy-domain.md`](docs/deploy-domain.md)（Cloudflare、阿里云 DNS、DNSPod，任意可解析域名均可）。
+- 升级顺序：先升 relay+console（同一 server 二进制），再升 host/agent，两个版本不要混跑；心跳已做能力协商，先升 relay 不会把未升级客户端的会话在心跳后掐断，完整口径见 [「升级顺序」小节](docs/deploy-lan.md#升级顺序)。**HTTP（无 TLS）形态仅建议内网使用，控制台口令与数据明文过网。**
 
 ```sh
 go build ./...
-go test ./...
+go test ./... -race
 gofmt -l .
 ```
 
-`gofmt -l .` 必须为空输出。`go test ./... -race` 覆盖并发会话、令牌重放、审计两阶段与整链回归。CI（`.github/workflows/ci.yml`）在 push 与 pull_request 上跑 `go build ./...`、`go vet ./...`、`gofmt -l .`、`go test ./... -race -count=1` 与 `govulncheck ./...`，发布工作流的测试步骤同样带 `-race`；两个工作流都用 `check-latest` 取 Go 1.26 的最新补丁版本，标准库漏洞同样由 govulncheck 把关。直接依赖保持在无已知可达漏洞的版本上；升级后以 `govulncheck ./...` 无代码可达项为准。
+`gofmt -l .` 必须为空输出。平台矩阵：host 与 agent 出 Windows amd64、macOS arm64/amd64、Linux amd64/arm64，server 出 Linux amd64；CI 明细、`build.sh` 产物校验、发布工作流与 Docker 下载目录挂载，逐字见 [`docs/build.md`](docs/build.md)。
 
-```sh
-# 发布构建：把部署 URL 烧进 host，文件带部署标记，并校验 UAC manifest
-./build.sh --server-url https://relay.example.com --deploytag v0.1.0
-./dist/host_darwin_amd64-v0.1.0 --print-server   # 回显烧录的 URL
-```
+## 文档索引
 
-`build.sh` 交叉编译五个平台（Windows amd64、macOS arm64/amd64、Linux amd64/arm64）的 host 与 agent、Linux amd64 的 server，写入 `dist/` 并生成 `SHA256SUMS`；构建使用 `-trimpath`、固定依赖与无 cgo，可复现。manifest 校验按 UTF-16LE 感知的方式扫描 PE 资源，普通字符串搜索不可靠。
-
-## License
-
-MIT，见 [LICENSE](LICENSE)。
+| 文档 | 内容 |
+| --- | --- |
+| [`docs/known-limitations.md`](docs/known-limitations.md)、[`docs/build.md`](docs/build.md) | 「已知限制」每条的完整正文；CI 明细、build.sh 产物与校验、发布工作流、Docker 下载目录 |
+| [`docs/audit.md`](docs/audit.md)、[`docs/config.md`](docs/config.md) | 审计记录：各 `kind` 字段、路径截断与短传口径、控制台审计页与保留期；配置优先级、服务端 flag 细节、实例内存建议、Agent REPL 与协议、host 与 agent 参数说明 |
+| [`docs/deploy-lan.md`](docs/deploy-lan.md)、[`docs/deploy-paas.md`](docs/deploy-paas.md)、[`docs/deploy-domain.md`](docs/deploy-domain.md) | 局域网单机部署：systemd 直跑、明文 HTTP、端口冲突、端到端验收、升级顺序；免费 PaaS 部署（Fly.io、Railway、Render、Koyeb）；域名与证书（Cloudflare、阿里云 DNS、DNSPod） |
+| [`docs/threat-model.md`](docs/threat-model.md)、[`docs/secret-scan.md`](docs/secret-scan.md) | 威胁模型与信任边界；秘密扫描告警复核记录 |
+| [`docs/2026-12-15-remote-ops-tunnel-design.md`](docs/2026-12-15-remote-ops-tunnel-design.md)、[`docs/2026-12-15-remote-ops-tunnel-plan.md`](docs/2026-12-15-remote-ops-tunnel-plan.md)、[`docs/phase2-longterm-client.md`](docs/phase2-longterm-client.md) | 设计与实施记录：设计文档、实施计划（含实现偏差备案）；二期长期受管客户端调研（待评审）；[`deploy/`](deploy/) 目录含 docker-compose、nginx 与 Caddy 模板 |
+License：MIT，见 [LICENSE](LICENSE)。

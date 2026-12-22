@@ -1,0 +1,410 @@
+package quickrelay_test
+
+import (
+	"encoding/binary"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+)
+
+// buildSyntheticPE assembles a minimal PE32+ image whose .rsrc section holds
+// one RT_MANIFEST resource per entry (manifest id i+1, language 0x409). fileTail
+// is appended as section-less bytes, the way Go string literals live in an
+// image, so a test can plant decoy text that a substring check would match.
+func buildSyntheticPE(manifests [][]byte, fileTail []byte) []byte {
+	const (
+		rawOff     = 0x400
+		rsrcRVA    = 0x1000
+		dirLen     = 16
+		entryLen   = 8
+		dataEntry  = 16
+		langID     = 0x409
+		rtManifest = 24
+	)
+	// Lay out the resource tree relative to the root directory: level 0 (type)
+	// at 0, level 1 (id) right after it, then one language directory per
+	// manifest, then the data entries, then the manifest bodies.
+	level0 := 0
+	level1 := level0 + dirLen + len(manifests)*0 // one type entry
+	level1 = level0 + dirLen + entryLen
+	level2Base := level1 + dirLen + len(manifests)*entryLen
+	langDir := func(i int) int { return level2Base + i*(dirLen+entryLen) }
+	dataBase := level2Base + len(manifests)*(dirLen+entryLen)
+	dataEntryOff := func(i int) int { return dataBase + i*dataEntry }
+	bodyBase := dataBase + len(manifests)*dataEntry
+	bodyOff := make([]int, len(manifests))
+	total := bodyBase
+	for i, m := range manifests {
+		bodyOff[i] = total
+		total += len(m)
+	}
+
+	rsrc := make([]byte, total)
+	put16 := func(off, v int) { binary.LittleEndian.PutUint16(rsrc[off:], uint16(v)) }
+	put32 := func(off int, v uint32) { binary.LittleEndian.PutUint32(rsrc[off:], v) }
+
+	// level 0: one id entry (RT_MANIFEST) pointing at level 1.
+	put16(level0+14, 1) // NumberOfIdEntries
+	put32(level0+16, rtManifest)
+	put32(level0+20, 0x80000000|uint32(level1))
+	// level 1: one entry per manifest id -> its language directory.
+	put16(level1+14, len(manifests))
+	for i := range manifests {
+		e := level1 + dirLen + i*entryLen
+		put32(e, uint32(i+1))
+		put32(e+4, 0x80000000|uint32(langDir(i)))
+	}
+	for i := range manifests {
+		// level 2: a single language entry pointing at the data entry.
+		d := langDir(i)
+		put16(d+14, 1)
+		put32(d+dirLen, uint32(langID))
+		put32(d+dirLen+4, uint32(dataEntryOff(i)))
+		put32(dataEntryOff(i), uint32(rsrcRVA+bodyOff[i]))
+		put32(dataEntryOff(i)+4, uint32(len(manifests[i])))
+		put32(dataEntryOff(i)+8, 65001)
+		copy(rsrc[bodyOff[i]:], manifests[i])
+	}
+
+	return finishSyntheticPE(rsrc, fileTail)
+}
+
+// finishSyntheticPE wraps a prebuilt .rsrc section blob in a minimal PE32+
+// image loaded at RVA 0x1000 and appends fileTail, the way Go string literals
+// live in an image after the sections.
+func finishSyntheticPE(rsrc []byte, fileTail []byte) []byte {
+	const (
+		peOff    = 0x40
+		optSize  = 240
+		secTable = peOff + 4 + 20 + optSize
+		rawOff   = 0x400
+		rsrcRVA  = 0x1000
+	)
+	img := make([]byte, rawOff+len(rsrc))
+	copy(img, "MZ")
+	binary.LittleEndian.PutUint32(img[0x3C:], peOff)
+	copy(img[peOff:], "PE\x00\x00")
+	// COFF file header.
+	putImg16 := func(off, v int) { binary.LittleEndian.PutUint16(img[off:], uint16(v)) }
+	putImg32 := func(off int, v uint32) { binary.LittleEndian.PutUint32(img[off:], v) }
+	putImg16(peOff+4, 0x8664)   // AMD64
+	putImg16(peOff+6, 1)        // one section
+	putImg16(peOff+20, optSize) // SizeOfOptionalHeader
+	// Optional header (PE32+).
+	opt := peOff + 24
+	putImg16(opt, 0x20B)
+	putImg32(opt+108, 16) // NumberOfRvaAndSizes
+	// DataDirectory[2] = resource table.
+	putImg32(opt+112+2*8, rsrcRVA)
+	putImg32(opt+112+2*8+4, uint32(len(rsrc)))
+	// Section header: .rsrc.
+	sec := secTable
+	copy(img[sec:], ".rsrc")
+	putImg32(sec+8, uint32(len(rsrc)))  // VirtualSize
+	putImg32(sec+12, rsrcRVA)           // VirtualAddress
+	putImg32(sec+16, uint32(len(rsrc))) // SizeOfRawData
+	putImg32(sec+20, rawOff)            // PointerToRawData
+	copy(img[rawOff:], rsrc)
+	return append(img, fileTail...)
+}
+
+// validManifest is the checked-in manifest; build.sh embeds this file.
+func validManifest(t *testing.T) []byte {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join("build", "windows-manifest.xml"))
+	if err != nil {
+		t.Fatalf("read build/windows-manifest.xml: %v", err)
+	}
+	return data
+}
+
+// manifestWithLevel swaps the requestedExecutionLevel attributes in the real
+// manifest for a different level/uiAccess pair.
+func manifestWithLevel(t *testing.T, level, uiAccess string) []byte {
+	t.Helper()
+	src := string(validManifest(t))
+	want := `<requestedExecutionLevel level="requireAdministrator" uiAccess="false"/>`
+	if !strings.Contains(src, want) {
+		t.Fatalf("build/windows-manifest.xml no longer contains %s", want)
+	}
+	return []byte(strings.Replace(src, want, `<requestedExecutionLevel level="`+level+`" uiAccess="`+uiAccess+`"/>`, 1))
+}
+
+// runManifestCheck runs build/check_manifest.py on the given PE file.
+func runManifestCheck(t *testing.T, pe []byte) (string, int) {
+	t.Helper()
+	python, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 not installed")
+	}
+	path := filepath.Join(t.TempDir(), "sample.exe")
+	if err := os.WriteFile(path, pe, 0o644); err != nil {
+		t.Fatalf("write sample PE: %v", err)
+	}
+	cmd := exec.Command(python, filepath.Join("build", "check_manifest.py"), path)
+	out, err := cmd.CombinedOutput()
+	code := 0
+	if err != nil {
+		var exitErr *exec.ExitError
+		if asExitError(err, &exitErr) {
+			code = exitErr.ExitCode()
+		} else {
+			t.Fatalf("run check_manifest.py: %v\n%s", err, out)
+		}
+	}
+	return string(out), code
+}
+
+func TestManifestCheckAcceptsRequireAdministrator(t *testing.T) {
+	out, code := runManifestCheck(t, buildSyntheticPE([][]byte{validManifest(t)}, nil))
+	if code != 0 {
+		t.Fatalf("check_manifest.py = %d, want 0\n%s", code, out)
+	}
+	if !strings.Contains(out, "manifest ok") || !strings.Contains(out, "requireAdministrator") {
+		t.Fatalf("unexpected output: %s", out)
+	}
+}
+
+func TestManifestCheckRejectsNonElevatedManifests(t *testing.T) {
+	cases := []struct {
+		name string
+		pe   []byte
+		want string
+	}{
+		{
+			name: "asInvoker manifest with a decoy string",
+			// The decoy is what the old substring check accepted: the binary
+			// text says requireAdministrator but the manifest says asInvoker.
+			pe:   buildSyntheticPE([][]byte{manifestWithLevel(t, "asInvoker", "false")}, []byte("requireAdministrator\x00requireAdministrator")),
+			want: `level="asInvoker"`,
+		},
+		{
+			name: "asInvoker as UTF-16LE text",
+			pe: buildSyntheticPE([][]byte{manifestWithLevel(t, "asInvoker", "false")},
+				[]byte("\x00r\x00e\x00q\x00u\x00i\x00r\x00e\x00A\x00d\x00m\x00i\x00n\x00i\x00s\x00t\x00r\x00a\x00t\x00o\x00r")),
+			want: `level="asInvoker"`,
+		},
+		{
+			name: "uiAccess true",
+			pe:   buildSyntheticPE([][]byte{manifestWithLevel(t, "requireAdministrator", "true")}, nil),
+			want: `uiAccess="true"`,
+		},
+		{
+			name: "highestAvailable",
+			pe:   buildSyntheticPE([][]byte{manifestWithLevel(t, "highestAvailable", "false")}, nil),
+			want: `level="highestAvailable"`,
+		},
+		{
+			name: "second manifest is asInvoker",
+			pe: buildSyntheticPE([][]byte{
+				validManifest(t),
+				manifestWithLevel(t, "asInvoker", "false"),
+			}, nil),
+			want: "manifest resource 2",
+		},
+		{
+			name: "no requestedExecutionLevel element",
+			pe:   buildSyntheticPE([][]byte{[]byte(`<?xml version="1.0"?><assembly xmlns="urn:schemas-microsoft-com:asm.v1"></assembly>`)}, nil),
+			want: "no requestedExecutionLevel",
+		},
+		{
+			name: "manifest is not XML",
+			pe:   buildSyntheticPE([][]byte{[]byte("requireAdministrator")}, nil),
+			want: "not parseable XML",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			out, code := runManifestCheck(t, tc.pe)
+			if code == 0 {
+				t.Fatalf("check_manifest.py accepted a bad manifest:\n%s", out)
+			}
+			if !strings.Contains(out, tc.want) {
+				t.Fatalf("output %q does not contain %q", out, tc.want)
+			}
+		})
+	}
+}
+
+// manifestWithReplacement edits the checked-in manifest by replacing one exact
+// substring, so a namespace or hierarchy mutation test breaks when the file is
+// reworded instead of silently testing nothing.
+func manifestWithReplacement(t *testing.T, old, replacement string) []byte {
+	t.Helper()
+	src := string(validManifest(t))
+	if !strings.Contains(src, old) {
+		t.Fatalf("build/windows-manifest.xml no longer contains %s", old)
+	}
+	return []byte(strings.Replace(src, old, replacement, 1))
+}
+
+// TestManifestCheckRejectsWrongNamespaceOrPath pins the structural check: the
+// elevation level only counts when it sits at
+// assembly(asm.v1)/trustInfo/security/requestedPrivileges/requestedExecutionLevel
+// (asm.v3). A requireAdministrator element anywhere else, or under another
+// namespace, is a decoy a substring-or-local-name match would accept.
+func TestManifestCheckRejectsWrongNamespaceOrPath(t *testing.T) {
+	const trustInfoOpen = `<trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">`
+	cases := []struct {
+		name string
+		xml  string
+	}{
+		{
+			name: "trustInfo in the asm.v2 namespace",
+			xml:  string(manifestWithReplacement(t, trustInfoOpen, `<trustInfo xmlns="urn:schemas-microsoft-com:asm.v2">`)),
+		},
+		{
+			name: "trustInfo without a namespace (inherits asm.v1)",
+			xml:  string(manifestWithReplacement(t, trustInfoOpen, "<trustInfo>")),
+		},
+		{
+			name: "requestedExecutionLevel carries a foreign namespace",
+			xml: string(manifestWithReplacement(t,
+				`<requestedExecutionLevel level="requireAdministrator" uiAccess="false"/>`,
+				`<requestedExecutionLevel xmlns="urn:schemas-microsoft-com:asm.v2" level="requireAdministrator" uiAccess="false"/>`)),
+		},
+		{
+			name: "element sits directly under assembly",
+			xml: `<?xml version="1.0"?><assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">` +
+				`<requestedExecutionLevel level="requireAdministrator" uiAccess="false"/></assembly>`,
+		},
+		{
+			name: "broken ancestor name",
+			xml: `<?xml version="1.0"?><assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">` +
+				`<trustInfo xmlns="urn:schemas-microsoft-com:asm.v3"><security>` +
+				`<privileges><requestedExecutionLevel level="requireAdministrator" uiAccess="false"/>` +
+				`</privileges></security></trustInfo></assembly>`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			out, code := runManifestCheck(t, buildSyntheticPE([][]byte{[]byte(tc.xml)}, nil))
+			if code == 0 {
+				t.Fatalf("check_manifest.py accepted a manifest with %s:\n%s", tc.name, out)
+			}
+			if !strings.Contains(out, "requestedPrivileges") {
+				t.Fatalf("output %q does not report the required element path", out)
+			}
+		})
+	}
+}
+
+func TestManifestCheckRejectsMissingResource(t *testing.T) {
+	// A PE with no resource directory at all.
+	pe := buildSyntheticPE(nil, []byte("requireAdministrator"))
+	// buildSyntheticPE always lays out .rsrc; blank the data directory entry
+	// and section so the image has none.
+	peNoRsrc := append([]byte(nil), pe...)
+	binary.LittleEndian.PutUint32(peNoRsrc[0x40+24+112+2*8:], 0)
+	binary.LittleEndian.PutUint32(peNoRsrc[0x40+24+112+2*8+4:], 0)
+	out, code := runManifestCheck(t, peNoRsrc)
+	if code == 0 {
+		t.Fatalf("check_manifest.py accepted a PE without a resource directory:\n%s", out)
+	}
+	if !strings.Contains(out, "no resource directory") {
+		t.Fatalf("output %q does not mention the missing resource directory", out)
+	}
+
+	// Not a PE at all.
+	out, code = runManifestCheck(t, []byte("MZ this is not a PE"))
+	if code == 0 {
+		t.Fatalf("check_manifest.py accepted a non-PE file:\n%s", out)
+	}
+	if !strings.Contains(out, "manifest check failed") {
+		t.Fatalf("output %q does not report the failure", out)
+	}
+}
+
+// realWindowsArtifactTools resolves the tools the real-artifact tests need,
+// skipping the test when any is unavailable (the CI check job does not install
+// goversioninfo).
+func realWindowsArtifactTools(t *testing.T) (python, gvi, gobin string) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("uses the path-based PE fixture; covered by the synthetic tests")
+	}
+	var err error
+	if python, err = exec.LookPath("python3"); err != nil {
+		t.Skip("python3 not installed")
+	}
+	if gvi, err = exec.LookPath("goversioninfo"); err != nil {
+		t.Skip("goversioninfo not installed")
+	}
+	if gobin, err = exec.LookPath("go"); err != nil {
+		t.Skip("go not on PATH")
+	}
+	return python, gvi, gobin
+}
+
+// buildRealWindowsArtifact builds a minimal Go program for Windows with a real
+// goversioninfo .syso (checked-in versioninfo.json, optional manifest
+// override) and returns the executable path.
+func buildRealWindowsArtifact(t *testing.T, manifest []byte) string {
+	t.Helper()
+	_, gvi, gobin := realWindowsArtifactTools(t)
+	manifestAbs, err := filepath.Abs(filepath.Join("build", "windows-manifest.xml"))
+	if err != nil {
+		t.Fatalf("resolve manifest path: %v", err)
+	}
+	versioninfoAbs, err := filepath.Abs(filepath.Join("build", "versioninfo.json"))
+	if err != nil {
+		t.Fatalf("resolve versioninfo path: %v", err)
+	}
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module manifesttest\n\ngo 1.26.0\n"), 0o644); err != nil {
+		t.Fatalf("write go.mod: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte("package main\n\nfunc main() {}\n"), 0o644); err != nil {
+		t.Fatalf("write main.go: %v", err)
+	}
+	manifestPath := manifestAbs
+	if manifest != nil {
+		manifestPath = filepath.Join(dir, "manifest.xml")
+		if err := os.WriteFile(manifestPath, manifest, 0o644); err != nil {
+			t.Fatalf("write manifest: %v", err)
+		}
+	}
+	syso := filepath.Join(dir, "manifest_windows_amd64.syso")
+	gen := exec.Command(gvi, "-64", "-o", syso, "-manifest", manifestPath, versioninfoAbs)
+	if out, err := gen.CombinedOutput(); err != nil {
+		t.Fatalf("goversioninfo: %v\n%s", err, out)
+	}
+	exe := filepath.Join(dir, "sample.exe")
+	build := exec.Command(gobin, "build", "-trimpath", "-buildvcs=false", "-o", exe, ".")
+	build.Dir = dir
+	build.Env = append(os.Environ(), "GOOS=windows", "GOARCH=amd64", "CGO_ENABLED=0")
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("go build: %v\n%s", err, out)
+	}
+	return exe
+}
+
+// TestManifestCheckOnRealGoversioninfoArtifact runs the checked-in manifest and
+// an asInvoker copy through the real goversioninfo + Go toolchain and then the
+// checker, so the PE walker is exercised against resources an actual build
+// produces rather than only the synthetic layout above. Skipped when the tools
+// are unavailable (the CI check job does not install goversioninfo).
+func TestManifestCheckOnRealGoversioninfoArtifact(t *testing.T) {
+	python, _, _ := realWindowsArtifactTools(t)
+
+	exe := buildRealWindowsArtifact(t, nil)
+	out, err := exec.Command(python, filepath.Join("build", "check_manifest.py"), exe).CombinedOutput()
+	if err != nil {
+		t.Fatalf("check_manifest.py rejected the real requireAdministrator artifact: %v\n%s", err, out)
+	}
+	if !strings.Contains(string(out), "manifest ok") {
+		t.Fatalf("unexpected output: %s", out)
+	}
+
+	badExe := buildRealWindowsArtifact(t, manifestWithLevel(t, "asInvoker", "false"))
+	out, err = exec.Command(python, filepath.Join("build", "check_manifest.py"), badExe).CombinedOutput()
+	if err == nil {
+		t.Fatalf("check_manifest.py accepted a real asInvoker artifact:\n%s", out)
+	}
+	if !strings.Contains(string(out), `level="asInvoker"`) {
+		t.Fatalf("output %q does not name the offending level", out)
+	}
+}

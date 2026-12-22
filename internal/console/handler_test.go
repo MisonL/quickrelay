@@ -833,8 +833,8 @@ func TestAuditPageRunningCommandShowsDashExit(t *testing.T) {
 		t.Fatalf("GET audit: %v", err)
 	}
 	page := body(t, resp)
-	if !strings.Contains(page, "</pre></td><td>执行中</td><td>-</td></tr>") {
-		t.Fatal("running command row does not show a dash exit code")
+	if !strings.Contains(page, "</pre></td><td>执行中</td><td>-</td><td>-</td></tr>") {
+		t.Fatal("running command row does not show a dash exit code and a dash note")
 	}
 }
 
@@ -928,6 +928,14 @@ func TestLoginInflightVerificationBudget(t *testing.T) {
 	clock := newFakeClock()
 	entered := make(chan struct{}, 16)
 	release := make(chan struct{})
+	// Every failure below happens while the admitted verifications are still
+	// blocked on release; t.Fatalf unwinds through this defer before the rig's
+	// cleanup closes the server, so the blocked handlers cannot hold
+	// httptest.Server.Close open and turn a failed assertion into a test
+	// timeout that hides it.
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	defer unblock()
 	rig := newConsoleRigWith(t, clock, AuthConfig{
 		Now:         clock.Now,
 		MaxInflight: 2,
@@ -958,27 +966,40 @@ func TestLoginInflightVerificationBudget(t *testing.T) {
 			t.Fatal("verifications never entered")
 		}
 	}
-	time.Sleep(100 * time.Millisecond) // let the excess attempts be rejected
-	close(release)
-
-	redirects, throttled := 0, 0
-	for i := 0; i < attempts; i++ {
+	// The two slots are held open here, so every other attempt has to be
+	// rejected while they are: wait for those rejections instead of giving
+	// them a wall-clock window to arrive in. A request still waiting for a
+	// slot cannot produce a response, so whatever comes back now is the
+	// budget's verdict (under load the old 100ms sleep let a late request
+	// find a freed slot after the release and turn into a redirect).
+	throttled := 0
+	for i := 0; i < attempts-2; i++ {
 		select {
 		case code := <-codes:
-			switch code {
-			case http.StatusFound, http.StatusSeeOther:
-				redirects++
-			case http.StatusTooManyRequests:
-				throttled++
-			default:
-				t.Fatalf("unexpected login status %d", code)
+			if code != http.StatusTooManyRequests {
+				t.Fatalf("a request beyond the budget got status %d, want %d", code, http.StatusTooManyRequests)
 			}
-		case <-time.After(3 * time.Second):
-			t.Fatal("login request never completed")
+			throttled++
+		case <-time.After(5 * time.Second):
+			t.Fatalf("only %d of %d excess attempts were rejected while the budget was full", throttled, attempts-2)
 		}
 	}
-	if redirects != 2 || throttled != attempts-2 {
-		t.Fatalf("redirects=%d throttled=%d, want 2/%d", redirects, throttled, attempts-2)
+	unblock()
+
+	redirects := 0
+	for i := 0; i < 2; i++ {
+		select {
+		case code := <-codes:
+			if code != http.StatusFound && code != http.StatusSeeOther {
+				t.Fatalf("an admitted request got status %d, want a redirect", code)
+			}
+			redirects++
+		case <-time.After(3 * time.Second):
+			t.Fatal("an admitted login request never completed")
+		}
+	}
+	if redirects != 2 {
+		t.Fatalf("redirects=%d, want 2", redirects)
 	}
 	if len(entered) != 0 {
 		t.Fatalf("%d extra verifications entered Argon2id", len(entered))
@@ -1373,6 +1394,16 @@ func TestLoginThrottleEventsShareOneName(t *testing.T) {
 	clock := newFakeClock()
 	entered := make(chan struct{}, 1)
 	release := make(chan struct{})
+	// Same hazard as TestLoginInflightVerificationBudget: the assertions
+	// below run while the held verification is still blocked on release, and
+	// a t.Fatalf there would unwind past the inline close into the rig
+	// cleanup, where httptest.Server.Close waits for the blocked login
+	// request and turns the failed assertion into a package-wide test
+	// timeout that hides it. Release idempotently and defer it before the rig
+	// is created.
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	defer unblock()
 	rig2 := newConsoleRigWith(t, clock, AuthConfig{
 		Now:         clock.Now,
 		MaxInflight: 1,
@@ -1411,7 +1442,7 @@ func TestLoginThrottleEventsShareOneName(t *testing.T) {
 	if resp2.StatusCode != http.StatusTooManyRequests {
 		t.Fatalf("login over the in-flight budget status = %d, want 429", resp2.StatusCode)
 	}
-	close(release)
+	unblock()
 	if code := <-held; code != http.StatusFound {
 		t.Fatalf("held login status = %d, want 302", code)
 	}
@@ -1706,5 +1737,138 @@ func TestFileRecordReasonLabelBackwardCompatible(t *testing.T) {
 	}
 	if got := (FileRecord{Status: "failed", Reason: "权限不足"}).ReasonLabel(); got != "权限不足" {
 		t.Fatalf("reason label = %q, want the recorded text", got)
+	}
+}
+
+// TestConsolePlatformLabelSanitisesUntrustedFields covers the 系统 column
+// rendering host-supplied os/arch: a bidi override or control character must
+// not survive into the pending approval list, whether it arrived through the
+// relay ingress or was written to the store by an older server.
+func TestConsolePlatformLabelSanitisesUntrustedFields(t *testing.T) {
+	cases := []struct {
+		name       string
+		goos       string
+		goarch     string
+		wantAbsent string
+		wantShown  string
+	}{
+		{"known pair with bidi override", "windows‮", "amd64", "‮", "Windows x64"},
+		{"unknown pair with control chars", "win\rdows​", "amd\x07", "​", "windows/amd"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := platformLabel(tc.goos, tc.goarch)
+			if strings.Contains(got, tc.wantAbsent) {
+				t.Fatalf("platformLabel(%q, %q) = %q, still carries %q", tc.goos, tc.goarch, got, tc.wantAbsent)
+			}
+			if got != tc.wantShown {
+				t.Fatalf("platformLabel(%q, %q) = %q, want %q", tc.goos, tc.goarch, got, tc.wantShown)
+			}
+		})
+	}
+
+	rig := newConsoleRig(t)
+	if _, err := rig.store.Register(relay.HostInfo{
+		Hostname: "PC-BIDI", OS: "windows‮", Arch: "amd64", HostPubkey: "ssh-ed25519 AAAA bidi", RemoteIP: "127.0.0.1",
+	}); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	client := rig.client(t)
+	login(t, rig, client)
+	resp, err := client.Get(rig.srv.URL + "/console")
+	if err != nil {
+		t.Fatalf("GET console: %v", err)
+	}
+	page := body(t, resp)
+	if strings.Contains(page, "‮") {
+		t.Fatalf("pending list renders bidi override from os field: %s", redactedPage(page))
+	}
+	if !strings.Contains(page, "Windows x64") {
+		t.Fatalf("pending list lost the platform label: %s", redactedPage(page))
+	}
+}
+
+// TestAuditPageSanitizesLegacyDirtyHostname pins the render/load fallback for
+// the dirty-value window: an audit.jsonl written before the ingress cleanup
+// carried a hostname with a bidi override must not put that character on the
+// audit page.
+func TestAuditPageSanitizesLegacyDirtyHostname(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.jsonl")
+	legacy := `{"kind":"session","session_id":"s1","hostname":"PC‮evil","state":"closed","event":"registered","ts":"2026-12-15T12:00:00Z"}` + "\n"
+	if err := os.WriteFile(path, []byte(legacy), 0o600); err != nil {
+		t.Fatalf("write audit: %v", err)
+	}
+	clock := newFakeClock()
+	st := relay.NewStore(relay.Config{
+		SessionTTL:      time.Hour,
+		TokenTTL:        time.Hour,
+		ExternalURL:     consoleExternalURL,
+		RegisterBurst:   100,
+		JanitorInterval: time.Hour,
+		Now:             clock.Now,
+	})
+	defer st.Stop()
+	audit, err := OpenAuditLog(path, st)
+	if err != nil {
+		t.Fatalf("OpenAuditLog: %v", err)
+	}
+	defer audit.Close()
+	if records := audit.Sessions(); len(records) != 1 || strings.Contains(records[0].Hostname, "‮") {
+		t.Fatalf("loaded sessions = %+v, want the dirty hostname cleaned", records)
+	}
+	m := NewMux(st, audit, AuthConfig{Password: testConsolePassword, Now: clock.Now})
+	srv := httptest.NewTLSServer(m)
+	t.Cleanup(srv.Close)
+	rig := &consoleRig{srv: srv, store: st, clock: clock}
+	client := rig.client(t)
+	login(t, rig, client)
+	resp, err := client.Get(rig.srv.URL + "/console/audit")
+	if err != nil {
+		t.Fatalf("GET audit: %v", err)
+	}
+	page := body(t, resp)
+	if strings.Contains(page, "‮") {
+		t.Fatal("audit page carries U+202E from the legacy audit.jsonl")
+	}
+	if !strings.Contains(page, "PCevil") {
+		t.Fatal("audit page does not render the cleaned hostname")
+	}
+}
+
+// TestLinkForKeepsBasePathAndOverridesFragment pins the remote-link contract
+// (F2): the token fragment must replace whatever fragment the configured base
+// URL carries, because the agent requires the fragment to start with
+// "token=". Concatenating "#token=" after a base that already has a fragment
+// produced a link whose fragment was the base's, so the agent refused it.
+func TestLinkForKeepsBasePathAndOverridesFragment(t *testing.T) {
+	const token = "T0ken-Value_1"
+	cases := []struct {
+		external string
+		want     string
+	}{
+		{"https://relay.example.test", "https://relay.example.test/#token=" + token},
+		{"https://relay.example.test/#section", "https://relay.example.test/#token=" + token},
+		{"https://relay.example.test/relay#x", "https://relay.example.test/relay/#token=" + token},
+		{"https://relay.example.test/relay/", "https://relay.example.test/relay/#token=" + token},
+		{"https://relay.example.test:8443/base?x=1", "https://relay.example.test:8443/base/?x=1#token=" + token},
+		{"https://[::1]:8443/path", "https://[::1]:8443/path/#token=" + token},
+		{"https://relay.example.test/#a%20b", "https://relay.example.test/#token=" + token},
+		{"http://192.0.2.10:8080", "http://192.0.2.10:8080/#token=" + token},
+	}
+	for _, tc := range cases {
+		got := LinkFor(tc.external, token)
+		if got != tc.want {
+			t.Errorf("LinkFor(%q) = %q, want %q", tc.external, got, tc.want)
+		}
+		u, err := url.Parse(got)
+		if err != nil {
+			t.Fatalf("link for %q does not parse: %v", tc.external, err)
+		}
+		if u.Fragment != "token="+token {
+			t.Errorf("LinkFor(%q) fragment = %q, want %q", tc.external, u.Fragment, "token="+token)
+		}
+		if strings.Contains(got, "section") || strings.Contains(got, "%20") {
+			t.Errorf("LinkFor(%q) = %q still carries the base fragment", tc.external, got)
+		}
 	}
 }

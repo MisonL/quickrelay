@@ -13,7 +13,6 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"net/url"
 	"os"
 	"runtime"
 	"strings"
@@ -24,6 +23,7 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"github.com/MisonL/quickrelay/internal/proto"
+	"github.com/MisonL/quickrelay/internal/serverurl"
 )
 
 // DefaultServerURL is baked at build time through -ldflags. Release builds
@@ -42,6 +42,10 @@ type Config struct {
 	// WakeBudget bounds the initial registration retries, covering PaaS cold
 	// starts. Zero selects 90s.
 	WakeBudget time.Duration
+	// retryBackoff overrides the delay before the next registration attempt.
+	// Zero selects the production backoff; the field exists so the retry
+	// classification can be tested without waiting for the real delay.
+	retryBackoff time.Duration
 }
 
 // ErrConnClosed reports that the relay connection ended before approval.
@@ -201,6 +205,23 @@ type Conn struct {
 	approval  Approval
 	err       error
 	auditFail bool
+
+	// refusedStarts and refusedResults hold one refusal channel for each
+	// begin waiting on a start record and each result waiting on its ack,
+	// keyed by (kind, id): a refusal that names the record closes exactly
+	// that waiter's channel. Guarded by refusedMu. The two maps are separate
+	// because the same (kind, id) is carried by a start and by its result.
+	refusedMu      sync.Mutex
+	refusedStarts  map[auditRefusalKey]chan struct{}
+	refusedResults map[auditRefusalKey]chan struct{}
+}
+
+// auditRefusalKey identifies one audit record the relay refused: a start
+// because the session already has the maximum number of pending audit
+// records, or a result whose start is no longer pending.
+type auditRefusalKey struct {
+	kind string
+	id   uint64
 }
 
 // Ack is one relay acknowledgement: Kind is "command" or "file", ID
@@ -315,7 +336,10 @@ func Connect(ctx context.Context, cfg Config) (*Conn, error) {
 		budget = 90 * time.Second
 	}
 	deadline := time.Now().Add(budget)
-	backoff := 500 * time.Millisecond
+	backoff := cfg.retryBackoff
+	if backoff <= 0 {
+		backoff = 500 * time.Millisecond
+	}
 	attempt := 0
 	var lastErr error
 	for {
@@ -349,19 +373,27 @@ func Connect(ctx context.Context, cfg Config) (*Conn, error) {
 	}
 }
 
+// permanentRegistrationReason reports whether a relay registration refusal is
+// a host-side configuration or version problem. A rejected hello is always
+// rejected again, so the wake budget would only delay the same error; the
+// server-side capacity refusals (rate-limited, too-many-pending,
+// registration-failed) clear on their own and stay retryable.
+func permanentRegistrationReason(reason string) bool {
+	return reason == "protocol-error" || strings.HasPrefix(reason, "protocol-error:")
+}
+
 func wsEndpoint(serverURL, path string) (string, error) {
-	u, err := url.Parse(serverURL)
+	// Same validation the release gate runs (cmd/checkurl), so a value that
+	// gets baked is a value this host will actually dial.
+	u, err := serverurl.Parse(serverURL, "http", "https", "ws", "wss")
 	if err != nil {
-		return "", fmt.Errorf("host: parse server URL: %w", err)
+		return "", fmt.Errorf("host: server URL: %w", err)
 	}
 	switch u.Scheme {
 	case "http":
 		u.Scheme = "ws"
 	case "https":
 		u.Scheme = "wss"
-	case "ws", "wss":
-	default:
-		return "", fmt.Errorf("host: unsupported server URL scheme %q", u.Scheme)
 	}
 	u.Path = strings.TrimRight(u.Path, "/") + path
 	return u.String(), nil
@@ -403,6 +435,12 @@ func connectOnce(parent context.Context, endpoint string, ui UI, signer ssh.Sign
 	if f.Type == proto.FrameClose {
 		var cp closePayload
 		_ = json.Unmarshal(f.JSON, &cp)
+		if permanentRegistrationReason(cp.Reason) {
+			return nil, &permanentConnectError{
+				hint: "服务端拒绝了注册（协议不匹配，检查 host 与服务端版本），不再重试",
+				err:  fmt.Errorf("relay refused registration: %s", cp.Reason),
+			}
+		}
 		return nil, fmt.Errorf("host: relay refused registration: %s", cp.Reason)
 	}
 	if f.Type != proto.FrameRegistered {
@@ -511,19 +549,36 @@ func (c *Conn) readLoop() {
 				c.queueAck(Ack{Kind: ack.Kind, ID: ack.ID, Phase: ack.Phase})
 			}
 		case proto.FrameCmdError:
-			var cp closePayload
+			var cp struct {
+				Reason string `json:"reason"`
+				Kind   string `json:"kind"`
+				ID     uint64 `json:"id"`
+			}
 			_ = json.Unmarshal(f.JSON, &cp)
+			// A refusal that names one record is not an audit outage: the
+			// channel is fine and the session must stay usable, so it is
+			// routed to the waiting operation instead of the hard-pause
+			// channel. A per-session pending-cap refusal names the refused
+			// start; a result-without-start refusal names the result whose
+			// start is no longer pending (the close sweep already settled it
+			// as unknown during teardown).
+			if cp.Kind != "" {
+				switch cp.Reason {
+				case "too-many-pending":
+					c.noteStartRefusal(cp.Kind, cp.ID)
+					continue
+				case "result-without-start":
+					c.noteResultRefusal(cp.Kind, cp.ID)
+					continue
+				}
+			}
 			c.mu.Lock()
 			c.auditFail = true
 			c.mu.Unlock()
 			if c.ui != nil {
 				c.ui.ShowStatus("审计通道不可用，已暂停执行新命令：" + cp.Reason)
 			}
-			select {
-			case c.auditSeen <- cp.Reason:
-			case <-c.ctx.Done():
-				return
-			}
+			c.noteAuditFailure(cp.Reason)
 		case proto.FrameClose:
 			var cp closePayload
 			_ = json.Unmarshal(f.JSON, &cp)
@@ -631,6 +686,111 @@ func (c *Conn) Err() error {
 // uses it to pause command execution after the relay fails to persist a
 // start record.
 func (c *Conn) AuditSeen() <-chan string { return c.auditSeen }
+
+// noteAuditFailure publishes an audit-outage reason to the audit gate without
+// ever blocking the read loop. The channel holds one unread reason; a newer
+// reason replaces it. A blocking hand-off here would stall the whole read
+// loop behind it (acks, the relay's close frame, the Dispatch control queue),
+// turning a dead audit channel into a dead connection.
+func (c *Conn) noteAuditFailure(reason string) {
+	select {
+	case c.auditSeen <- reason:
+		return
+	default:
+	}
+	// The slot still holds an unread reason: replace it with the newest one.
+	select {
+	case <-c.auditSeen:
+	default:
+	}
+	select {
+	case c.auditSeen <- reason:
+	default:
+	}
+}
+
+// watchStartRefusal registers the calling begin's interest in the refusal of
+// exactly one start (kind, id) and returns a channel closed when the relay
+// refuses it. The begin must call this before sending its start frame: the
+// refusal is routed by (kind, id), so the wake-up can never be consumed by a
+// different waiting begin (a shared token would let that happen, leaving this
+// begin to sit out the audit timeout and soft-pause the whole session). The
+// caller removes the registration with unwatchStartRefusal when it returns.
+func (c *Conn) watchStartRefusal(kind string, id uint64) <-chan struct{} {
+	return c.watchRefusal(&c.refusedStarts, kind, id)
+}
+
+// watchResultRefusal is watchStartRefusal for a result: it registers the
+// calling result's interest in the relay's refusal of exactly one result
+// (kind, id). The relay refuses a result whose start is no longer pending
+// (the session's close sweep already settled the record as unknown); naming
+// the record lets that one wait finish without pausing the whole session.
+func (c *Conn) watchResultRefusal(kind string, id uint64) <-chan struct{} {
+	return c.watchRefusal(&c.refusedResults, kind, id)
+}
+
+// watchRefusal registers one refusal watcher in the given map.
+func (c *Conn) watchRefusal(target *map[auditRefusalKey]chan struct{}, kind string, id uint64) <-chan struct{} {
+	key := auditRefusalKey{kind: kind, id: id}
+	c.refusedMu.Lock()
+	defer c.refusedMu.Unlock()
+	if *target == nil {
+		*target = make(map[auditRefusalKey]chan struct{})
+	}
+	ch, ok := (*target)[key]
+	if !ok {
+		ch = make(chan struct{})
+		(*target)[key] = ch
+	}
+	return ch
+}
+
+// unwatchStartRefusal drops a begin's refusal registration once it has
+// returned (acknowledged, refused, timed out or cancelled).
+func (c *Conn) unwatchStartRefusal(kind string, id uint64) {
+	c.unwatchRefusal(&c.refusedStarts, kind, id)
+}
+
+// unwatchResultRefusal drops a result's refusal registration once it has
+// returned (acknowledged, refused, timed out or cancelled).
+func (c *Conn) unwatchResultRefusal(kind string, id uint64) {
+	c.unwatchRefusal(&c.refusedResults, kind, id)
+}
+
+// unwatchRefusal drops one refusal registration.
+func (c *Conn) unwatchRefusal(target *map[auditRefusalKey]chan struct{}, kind string, id uint64) {
+	c.refusedMu.Lock()
+	delete(*target, auditRefusalKey{kind: kind, id: id})
+	c.refusedMu.Unlock()
+}
+
+// noteStartRefusal records one refused start by closing the channel its
+// waiting begin registered. A refusal for a start nobody waits on (the begin
+// already returned) is dropped: nothing could consume it and the entry would
+// linger in the map.
+func (c *Conn) noteStartRefusal(kind string, id uint64) {
+	c.noteRefusal(&c.refusedStarts, kind, id)
+}
+
+// noteResultRefusal records one refused result by closing the channel its
+// waiting result registered. A refusal for a result nobody waits on (the wait
+// already returned) is dropped.
+func (c *Conn) noteResultRefusal(kind string, id uint64) {
+	c.noteRefusal(&c.refusedResults, kind, id)
+}
+
+// noteRefusal closes the refusal channel registered for one record.
+func (c *Conn) noteRefusal(target *map[auditRefusalKey]chan struct{}, kind string, id uint64) {
+	key := auditRefusalKey{kind: kind, id: id}
+	c.refusedMu.Lock()
+	defer c.refusedMu.Unlock()
+	ch, ok := (*target)[key]
+	if !ok {
+		return
+	}
+	delete(*target, key)
+	close(ch)
+}
 
 // AuditFailed reports whether the relay has refused a start record.
 func (c *Conn) AuditFailed() bool {

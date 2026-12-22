@@ -53,6 +53,7 @@ Windows 服务、macOS LaunchDaemon、Linux systemd unit 是三大平台唯一�
 - 权限要求：创建/删除服务需要管理员令牌——SCM 默认只给 Administrators `SC_MANAGER_ALL_ACCESS`，「只有具有 Administrator 特权的进程才能打开可用于 CreateService 的句柄」（[官方文档，已验证](https://learn.microsoft.com/en-us/windows/win32/services/service-security-and-access-rights)）。即安装时弹一次 UAC（或静默安装在管理员上下文），运行期不再需要。
 - 无人登录可行性：服务「即使没有用户登录也能执行」（[官方文档，已验证](https://learn.microsoft.com/en-us/windows/win32/services/services)）；`SERVICE_AUTO_START` 开机由 SCM 拉起（[CreateService 启动类型表，已验证](https://learn.microsoft.com/en-us/windows/win32/api/winsvc/nf-winsvc-createservicew)）。
 - 崩溃自恢复：SCM 故障恢复动作支持按第一/第二/第三次失败依次配置 restart/run/reboot 与 `reset=` 计数期（[sc failure，已验证](https://learn.microsoft.com/en-us/previous-versions/windows/it-pro/windows-server-2012-r2-and-2012/cc742019%28v%3Dws.11%29)）。
+- 一个常驻特有的坑：host 拨号前用 `internal/serverurl` 硬校验服务端地址，不合规**启动即报错退出**（现行口径见 [`docs/config.md`](config.md)「host 参数」与 [`docs/deploy-lan.md`](deploy-lan.md)「升级顺序」节，已验证）。服务形态下这就是「烧错地址 + SCM 无限重启循环」，受管安装脚本必须先用 `--print-server` 校验烧录值、确认一次注册成功后再启用自启（建议部分属推断，二期原型机验证）。
 - 一个必须提前想清楚的约束：**服务从 Vista 起不能直接和用户交互**，所有服务都在 Session 0，「NoInteractiveServices 默认为 1」（[官方文档，已验证](https://learn.microsoft.com/en-us/windows/win32/services/interactive-services)）。这意味着受管 host **不能像一期那样在用户屏幕上显示配对码窗口**——配对码模式在常驻形态里物理不可用，这就是第 3 节身份模型必须重造的根因。
 - 卸载与残留：`sc delete` + 文件目录清理；用 MSI 封装时 Windows Installer 跟踪它写入的文件与注册表项，卸载最干净。
 - 杀软判定概率：服务创建与修改是 MITRE ATT&CK [T1543.003（Windows Service）](https://attack.mitre.org/techniques/T1543/) 的正规检测类目，分析源包含 `sc.exe`/`services.exe`/注册表服务项写入/异常父进程树（AN1575，已验证）。任何企业级常驻客户端都绕不开这一类，概率「中」——但这是正当企业软件形态（Tailscale、各家 EDR 自身都是 SYSTEM 服务），关键在 OA 白名单与可见安装，见第 6 节。
@@ -164,7 +165,7 @@ enrollment 码的生成与管理强烈建议参考 Tailscale pre-authenticated k
 
 ### 4.2 审计需要新增什么
 
-一期已有四类记录（session / command / file / console，README「审计记录」节）。受管模式新增事件类型，全部走同一 JSONL 落盘与 fsync-ack 机制：
+一期已有四类记录（session / command / file / console，README「审计」节，逐字段口径在 [`docs/audit.md`](audit.md)）。受管模式新增事件类型，全部走同一 JSONL 落盘与 fsync-ack 机制：
 
 | 新事件 | 必记字段 | 为什么 |
 | --- | --- | --- |
@@ -181,7 +182,7 @@ enrollment 码的生成与管理强烈建议参考 Tailscale pre-authenticated k
 
 ### 4.3 保留期与防篡改
 
-一期口径：审计单文件追加、无轮转、启动全量加载、`data/` 0700（README 已知限制 + `docs/deploy-lan.md` 第 2 节）。设备数上到几十台后命令量倍增，二期必须做的：
+一期口径：审计单文件追加、无轮转、启动全量加载、`data/` 0700（README「已知限制」节 + [`deploy-lan.md`](deploy-lan.md) 第 2 节）。设备数上到几十台后命令量倍增，二期必须做的：
 
 - **按日分文件轮转 + 定期离线归档**（对象存储/独立备份盘）。归档动作本身要进审计。Linux 侧可用 `chattr +a` 给归档目录加 append-only（文件系统特性，跨平台不通用于 Windows，Windows 靠 ACL 只写不删 + 存储端不可变；此项**推断级**，需部署验证）。
 - **保留期下限进文档**：受管会话涉及管理员 shell，建议审计与归档至少保留一年，具体年限属于合规拍板项（8.2）。
@@ -190,13 +191,13 @@ enrollment 码的生成与管理强烈建议参考 Tailscale pre-authenticated k
 
 ### 4.4 不审计口径不得放大
 
-一期明示：目录枚举与元数据请求不审计、「审计不能证明没有枚举目录」（README 审计记录节）。这是既定边界，二期**不扩大豁免**，且要针对受管场景加一句：受管设备的会话默认全量记录命令与文件操作（含 `--fresh` 一次性连接），不存在「受管机器上的静默通道」。若三期想做命令白名单/受限模式，那是收紧权限而非放松审计，不在本文范围。
+一期明示：目录枚举与元数据请求不审计、「审计不能证明没有枚举目录」（[`docs/audit.md`](audit.md)）。这是既定边界，二期**不扩大豁免**，且要针对受管场景加一句：受管设备的会话默认全量记录命令与文件操作（含 `--fresh` 一次性连接），不存在「受管机器上的静默通道」。若三期想做命令白名单/受限模式，那是收紧权限而非放松审计，不在本文范围。
 
 ## 5. 更新机制
 
 ### 5.1 一期已有的地基
 
-- 升级顺序已定：**先升 relay，再升 host/agent**；心跳有 `capabilities:["pong"]` 能力协商，旧 host 接新 relay 向后兼容（README「部署」节升级顺序条；代码见 `internal/proto/frame.go` 的 `CapabilityPong` 与 `internal/relay/wshandler.go` 的 hello 处理，已验证）。
+- 升级顺序已定：**先升 relay，再升 host/agent**；心跳有 `capabilities:["pong"]` 能力协商，旧 host 接新 relay 向后兼容；完整口径——含「不要用新 host 接旧 server：旧 console 不认 `command-result` 的 `status`/`reason`，中断命令会被误记为成功执行」——见 [`docs/deploy-lan.md`](deploy-lan.md#升级顺序)「升级顺序」节（已验证；代码见 `internal/proto/frame.go` 的 `CapabilityPong` 与 `internal/relay/wshandler.go` 的 hello 处理）。
 - host 已在 hello 帧上报 `version`（构建期 ldflags 注入，`internal/host/client.go` 的 `Version` 变量与 `hostHello.Version`，已验证）——**relay 天然能看到每台受管设备的版本**，控制台设备列表据此可做版本汇总，这是二期灰度观测的现成通道。
 - `build.sh --deploytag` 已把「部署版冻结产物」定为流程（IP-Guard 哈希审批对象即该产物，设计文档「已确认事实」第 3 条），产物带 tag、SHA256SUMS 齐全。
 
@@ -218,7 +219,7 @@ enrollment 码的生成与管理强烈建议参考 Tailscale pre-authenticated k
 
 ### 6.1 一期基线（仓库内已有依据）
 
-- Windows 发布产物内置 `requireAdministrator` manifest，双击即弹 UAC、无运行时提权兜底（README「配置」节 host 段、`build/windows-manifest.xml`，仓库内可查）。一期真机另确认：内置 Administrator 账户不弹 UAC、普通管理员且 EnableLUA=1 才弹——此口径来自任务简报中的一期实测记录，仓库内暂无书面条目，二期应把真机结论补录进 docs（见 8.3）。
+- Windows 发布产物内置 `requireAdministrator` manifest，双击即弹 UAC、无运行时提权兜底；`go build` 产物不带 manifest，非管理员终端启动时管理员操作直接 Access Denied（现行口径见 [`docs/config.md`](config.md)「host 参数」、`build/windows-manifest.xml`，仓库内可查）。一期真机另确认：内置 Administrator 账户不弹 UAC、普通管理员且 EnableLUA=1 才弹——此口径来自任务简报中的一期实测记录，仓库内暂无书面条目，二期应把真机结论补录进 docs（见 8.3）。
 - 目标机装有溢信 IP-Guard，**按文件哈希放行**；对策是 `build.sh --deploytag` 冻结单一产物、可复现构建、发布时提交哈希审批、验收不重编译（设计文档「已确认的部署与环境事实」第 3 条、「杀毒与安全软件误报对策」节）。
 - 不做代码签名，release 工作流只预留签名槽位（README 安全边界节）。
 
@@ -321,11 +322,13 @@ Tailscale（正规开源组网客户端，同样常驻、同样内嵌网络/加�
 
 仓库内（一期实测与既定口径）：
 
-- [`../README.md`](../README.md)：安全边界（反目标清单）、审计记录、配置（UAC/sudo 提权行为、心跳协商、trusted-proxy 约定）、部署（升级顺序）、已知限制（审计单文件、Store 单副本内存态）。
+- [`../README.md`](../README.md)：安全边界（反目标清单、不做代码签名）、架构（授权链、管理员 shell）、审计概览与「已知限制」摘要（单副本内存态、审计单文件）。
+- [`audit.md`](audit.md)、[`config.md`](config.md)：审计各 `kind` 的完整字段与「不审计」边界（目录枚举不审计的出处）；服务端与 host 参数口径（UAC manifest、sudo 提权重启、`internal/serverurl` 地址校验、trusted-proxy 约定）。
+- [`known-limitations.md`](known-limitations.md)、[`build.md`](build.md)：已知限制逐字正文；CI 明细、build.sh 产物与校验、发布工作流。
 - [`2026-12-15-remote-ops-tunnel-design.md`](2026-12-15-remote-ops-tunnel-design.md)：目标/非目标/反目标、威胁模型、杀毒误报对策、已确认的部署与环境事实、验收标准、二期展望（item 139）。
-- [`threat-model.md`](threat-model.md)：信任域与「明确不做的防护」。
-- [`deploy-lan.md`](deploy-lan.md)：systemd 服务单元先例、`data/` 权限与口令文件纪律、deploytag 产物清单。
-- 代码：`internal/relay/store.go`（会话/令牌纯内存）、`internal/host/client.go`（`Version` 上报与 hello 帧）、`internal/proto/frame.go`（`CapabilityPong`）、`build/windows-manifest.xml`（requireAdministrator）、`build.sh`（deploytag 与哈希）。
+- [`threat-model.md`](threat-model.md)：信任域与「明确不做的防护」；威胁模型表「host 冒充机器名」行。
+- [`deploy-lan.md`](deploy-lan.md)：systemd 服务单元先例、`data/` 权限与口令文件纪律、deploytag 产物清单；「升级顺序」小节（混合版本完整口径）。
+- 代码：`internal/relay/store.go`（会话/令牌纯内存）、`internal/host/client.go`（`Version` 上报与 hello 帧）、`internal/proto/frame.go`（`CapabilityPong`）、`internal/serverurl`（地址校验）、`build/windows-manifest.xml`（requireAdministrator）、`build.sh`（deploytag 与哈希）。
 
 外部（访问日期 2026-12-22）：
 
@@ -335,3 +338,7 @@ Tailscale（正规开源组网客户端，同样常驻、同样内嵌网络/加�
 - OpenBSD：[sshd_config(5)（TrustedUserCAKeys / RevokedKeys）](https://man.openbsd.org/sshd_config.5)
 - MITRE ATT&CK：[T1543 Create or Modify System Process](https://attack.mitre.org/techniques/T1543/) · [T1547.001 Run Keys / Startup Folder](https://attack.mitre.org/techniques/T1547/001/) · [T1053.005 Scheduled Task](https://attack.mitre.org/techniques/T1053/005/)
 - Tailscale（同类产品公开经验）：[Auth keys](https://tailscale.com/kb/1085/auth-keys/) · [AV flagging](https://tailscale.com/docs/concepts/av-flagging) · [Windows MSI 属性](https://tailscale.com/docs/install/windows/msi) · [无人值守模式](https://tailscale.com/docs/how-to/run-unattended)
+
+## 10. 落地前置检查
+
+- 二期做常驻客户端（含三期若做自动更新）时，验收必须覆盖「旧客户端接新 relay」与「新客户端接旧 relay」两种混合版本组合——一期已有实例：旧 console 会把新 host 上报的 `status:"unknown"` 命令结果误记为 `completed` + `exit:0`；完整口径与能力协商机制引用 [`docs/deploy-lan.md`](deploy-lan.md#升级顺序)「升级顺序」节，此处不重抄。

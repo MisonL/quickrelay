@@ -24,7 +24,8 @@ const usage = `用法: agent connect [--fresh] <远程链接>
             --fresh：所有 exec 使用一次性进程，而不是持久 shell（可写在链接前或后）
 
 会话内命令:
-  裸行 exec <命令>（单行糖） | push <本地> <远程> | pull <远程> <本地> | quit
+  裸行 exec <命令>（单行糖） | push <本地> <远程> [--force] | pull <远程> <本地> [--force] | quit
+  --force：目标已存在时允许覆盖（默认拒绝）；JSON 请求用 "force":true
   JSON 行 {"op":"exec","id":1,"cmd":"多行脚本..."} 可承载完整多行命令
 `
 
@@ -89,8 +90,11 @@ var (
 		return sess.Run(in, out)
 	}
 	// signalGrace bounds how long the SIGTERM path waits for the session loop to
-	// stop before forcing the process out.
+	// return before forcing the process out.
 	signalGrace = 3 * time.Second
+	// exitProcess is that force-exit. It is a seam so tests can watch the
+	// fallback fire without ending the test binary.
+	exitProcess = os.Exit
 )
 
 // agentError prefixes an error with "agent: " unless it already carries that
@@ -179,11 +183,11 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	}
 }
 
-// handleSessionSignals routes Ctrl-C to an interrupt of the current command and
-// SIGTERM to a normal session end. A SIGTERM that the loop does not honour
-// within signalGrace force-exits, so a wedged shell never traps the process.
-// The returned channel closes once the handlers are installed, so tests can
-// wait before sending a signal.
+// handleSessionSignals routes Ctrl-C to an interrupt of the current command or
+// transfer and SIGTERM to a normal session end. A SIGTERM whose session loop has
+// not returned within signalGrace force-exits, so a wedged transfer never traps
+// the process. The returned channel closes once the handlers are installed, so
+// tests can wait before sending a signal.
 func handleSessionSignals(sess *agent.Session) (ready <-chan struct{}) {
 	ch := make(chan os.Signal, 4)
 	signal.Notify(ch, os.Interrupt, syscall.SIGTERM)
@@ -197,14 +201,7 @@ func handleSessionSignals(sess *agent.Session) (ready <-chan struct{}) {
 				return
 			case sig := <-ch:
 				if sig == syscall.SIGTERM {
-					go func() {
-						sess.Terminate()
-						select {
-						case <-sess.Done():
-						case <-time.After(signalGrace):
-							os.Exit(1)
-						}
-					}()
+					go stopWedgedSession(sess)
 					continue
 				}
 				sess.Interrupt()
@@ -212,4 +209,19 @@ func handleSessionSignals(sess *agent.Session) (ready <-chan struct{}) {
 		}
 	}()
 	return r
+}
+
+// stopWedgedSession ends the session on SIGTERM and guarantees the process goes
+// down even if the REPL loop never returns. The fallback timer is armed before
+// Terminate, which can itself block (best-effort bye, channel closes), and it
+// waits on RunDone rather than Done: Terminate closes Done itself, so Done says
+// nothing about whether the loop stopped.
+func stopWedgedSession(sess *agent.Session) {
+	deadline := time.After(signalGrace)
+	go sess.Terminate()
+	select {
+	case <-sess.RunDone():
+	case <-deadline:
+		exitProcess(1)
+	}
 }

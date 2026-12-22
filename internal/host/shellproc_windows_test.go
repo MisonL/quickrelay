@@ -3,6 +3,8 @@
 package host
 
 import (
+	"encoding/base64"
+	"io"
 	"strings"
 	"testing"
 )
@@ -28,14 +30,34 @@ func TestPowerShellExitCodeDualSemantics(t *testing.T) {
 			t.Fatalf("persistent-shell wrapper is not pure ASCII at byte %d: %q", i, script)
 		}
 	}
+	// Fresh mode delivers its framing script through -EncodedCommand and reads
+	// the user command from stdin as one base64 line: neither the framing nor
+	// the command can ride the command line (CreateProcess caps it at 32767
+	// characters), and a command that reads stdin cannot consume the wrapper
+	// because the wrapper drained stdin first.
 	fresh := freshExecCmd("Get-ChildItem")
 	joined := strings.Join(fresh.Args, " ")
-	if !strings.Contains(joined, "$global:LASTEXITCODE = $null") || !strings.Contains(joined, "exit $__qr_exit") {
-		t.Fatalf("fresh exec does not apply dual exit semantics: %v", fresh.Args)
+	if !strings.Contains(joined, "-NonInteractive") || !strings.Contains(joined, "-EncodedCommand") {
+		t.Fatalf("fresh exec is not the -EncodedCommand invocation: %v", fresh.Args)
 	}
-	for _, want := range []string{"-NonInteractive", psUTF8OutputStatement} {
-		if !strings.Contains(joined, want) {
-			t.Fatalf("fresh exec lacks %q: %v", want, fresh.Args)
+	if strings.Contains(joined, "Get-ChildItem") {
+		t.Fatalf("fresh exec still carries the command on the command line: %v", fresh.Args)
+	}
+	freshScript := decodePowerShellEncoded(t, fresh.Args[len(fresh.Args)-1])
+	for _, want := range []string{"$global:LASTEXITCODE = $null", "exit $__qr_exit", psUTF8OutputStatement, "FromBase64String"} {
+		if !strings.Contains(freshScript, want) {
+			t.Fatalf("fresh wrapper lacks %q: %s", want, freshScript)
 		}
+	}
+	stdin, ok := fresh.Stdin.(*strings.Reader)
+	if !ok {
+		t.Fatalf("fresh exec stdin is %T, want the base64 command line", fresh.Stdin)
+	}
+	data, err := io.ReadAll(stdin)
+	if err != nil {
+		t.Fatalf("read fresh exec stdin: %v", err)
+	}
+	if got, want := string(data), base64.StdEncoding.EncodeToString([]byte("Get-ChildItem"))+"\n"; got != want {
+		t.Fatalf("fresh exec stdin = %q, want the base64 command line %q", got, want)
 	}
 }

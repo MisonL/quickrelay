@@ -8,21 +8,53 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
 )
 
-func shellPath() string {
-	if shell := os.Getenv("SHELL"); shell != "" {
-		return shell
+// posixShells are the shells whose redirection syntax the sentinel wrapper
+// relies on: `exec 9>&1` duplicates stdout onto fd 9 and `printf … >&9` writes
+// the end-of-command sentinel there. csh/tcsh read `>&` as "stdout and stderr
+// to the file" rather than as an fd number, and other shells (fish, xonsh, …)
+// have their own syntax, so for them the sentinel never arrives and the first
+// exec hangs until the shell channel dies. Anything not on this list falls back
+// to /bin/sh.
+var posixShells = map[string]bool{
+	"sh": true, "bash": true, "dash": true, "ksh": true, "mksh": true,
+	"pdksh": true, "lksh": true, "zsh": true, "posh": true, "yash": true,
+}
+
+// shellPath picks the shell for exec requests: $SHELL when its program name is
+// a POSIX shell the wrapper can drive, otherwise /bin/sh. rejected is the
+// $SHELL value that was ignored, so the caller can tell the user rather than
+// silently dropping their chosen shell.
+func shellPath() (path, rejected string) {
+	shell := os.Getenv("SHELL")
+	if shell == "" {
+		return "/bin/sh", ""
 	}
-	return "/bin/sh"
+	if posixShells[strings.ToLower(filepath.Base(shell))] {
+		return shell, ""
+	}
+	return "/bin/sh", shell
+}
+
+// shellFallbackNotice reports an ignored $SHELL for the session log and the
+// host window. Non-POSIX shells cannot run the sentinel wrapper, so the
+// fallback is announced once instead of surfacing later as a hung command.
+func shellFallbackNotice() string {
+	if _, rejected := shellPath(); rejected != "" {
+		return fmt.Sprintf("忽略不支持的 SHELL=%s（会话哨兵依赖 POSIX shell 的 fd 9 重定向，csh/tcsh 等不适用），改用 /bin/sh", rejected)
+	}
+	return ""
 }
 
 // startPersistentShell runs one long-lived shell process per session.
 func startPersistentShell() (*persistentShell, error) {
-	cmd := exec.Command(shellPath())
+	shell, _ := shellPath()
+	cmd := exec.Command(shell)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -36,7 +68,9 @@ func startPersistentShell() (*persistentShell, error) {
 	if err != nil {
 		return nil, fmt.Errorf("host: shell stderr: %w", err)
 	}
+	releaseCP := consoleCodePages.acquire()
 	if err := cmd.Start(); err != nil {
+		releaseCP()
 		return nil, fmt.Errorf("host: start shell: %w", err)
 	}
 	// Duplicate the shell's stdout onto fd 9 before any command runs: the
@@ -46,19 +80,23 @@ func startPersistentShell() (*persistentShell, error) {
 	// stdout reader (hanging the command and every command after it).
 	if _, err := io.WriteString(stdin, "exec 9>&1\n"); err != nil {
 		killProcessTree(cmd)
+		reapCommand(cmd, shellReapTimeout)
+		releaseCP()
 		return nil, fmt.Errorf("host: shell sentinel fd preamble: %w", err)
 	}
 	return &persistentShell{
-		cmd:    cmd,
-		stdin:  stdin,
-		stdout: bufio.NewReader(stdout),
-		stderr: bufio.NewReader(stderr),
+		cmd:              cmd,
+		stdin:            stdin,
+		stdout:           bufio.NewReader(stdout),
+		stderr:           bufio.NewReader(stderr),
+		releaseConsoleCP: releaseCP,
 	}, nil
 }
 
 // freshExecCmd builds a one-shot shell command for the exec request.
 func freshExecCmd(command string) *exec.Cmd {
-	cmd := exec.Command(shellPath(), "-c", command)
+	shell, _ := shellPath()
+	cmd := exec.Command(shell, "-c", command)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	return cmd
 }

@@ -12,7 +12,6 @@ import (
 	"log"
 	"net"
 	"net/http"
-	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -23,10 +22,24 @@ import (
 
 	"github.com/MisonL/quickrelay/internal/console"
 	"github.com/MisonL/quickrelay/internal/relay"
+	"github.com/MisonL/quickrelay/internal/serverurl"
+)
+
+// Documented defaults for the three TTLs. They are flags only (no QUICKRELAY_*
+// environment variable), but live here so defaultLimits and newServerFlagSet
+// cannot drift apart.
+const (
+	defaultSessionTTL = 30 * time.Minute
+	defaultTokenTTL   = 5 * time.Minute
+	defaultCodeTTL    = 10 * time.Minute
 )
 
 type serverOptions struct {
-	port                   int
+	port int
+	// portEnvErr is the malformed-PORT error captured when the flag set was
+	// built. It only fails startup when --port was not given explicitly (an
+	// explicit flag wins outright, like every other limit).
+	portEnvErr             error
 	externalURL            string
 	adminPassword          string
 	downloadsDir           string
@@ -46,26 +59,55 @@ type serverOptions struct {
 	heartbeatTimeout       time.Duration
 }
 
+// portFromEnv resolves the PORT environment default. An empty value keeps
+// fallback; a non-numeric or out-of-range value is an error instead of being
+// silently replaced by 8080, so a typo cannot start the server on another
+// port than configured.
+func portFromEnv(getenv func(string) string, fallback int) (int, error) {
+	raw := getenv("PORT")
+	if raw == "" {
+		return fallback, nil
+	}
+	p, err := strconv.Atoi(raw)
+	if err != nil {
+		return 0, fmt.Errorf("PORT must be an integer: %w", err)
+	}
+	if err := validatePort(p, "PORT"); err != nil {
+		return 0, err
+	}
+	return p, nil
+}
+
+// validatePort rejects a listen port outside the TCP range.
+func validatePort(port int, source string) error {
+	if port < 1 || port > 65535 {
+		return fmt.Errorf("%s must be within 1-65535, got %d", source, port)
+	}
+	return nil
+}
+
 // newServerFlagSet registers the server flags in a fresh set so tests can
 // assert the administrator password has no flag at all. The password itself
 // is env-only: a flag would put it in the process command line, where every
 // local user can read it with ps.
 func newServerFlagSet() (*flag.FlagSet, *serverOptions) {
 	opts := &serverOptions{adminPassword: os.Getenv("ADMIN_PASSWORD")}
-	defaultPort := 8080
-	if raw := os.Getenv("PORT"); raw != "" {
-		if p, err := strconv.Atoi(raw); err == nil {
-			defaultPort = p
-		}
+	defaultPort, portErr := portFromEnv(os.Getenv, 8080)
+	// The flag default falls back to the documented value on a malformed PORT
+	// so flag parsing can still run and an explicit --port wins outright; main
+	// turns a malformed PORT into a startup failure when no flag was given.
+	opts.portEnvErr = portErr
+	if portErr != nil {
+		defaultPort = 8080
 	}
 	fs := flag.NewFlagSet("quickrelay-server", flag.ExitOnError)
 	fs.IntVar(&opts.port, "port", defaultPort, "plain HTTP/WS listen port (TLS is terminated by the edge)")
 	fs.StringVar(&opts.externalURL, "external-url", os.Getenv("QUICKRELAY_EXTERNAL_URL"), "public base URL used in remote links, e.g. https://relay.example.com")
 	fs.StringVar(&opts.downloadsDir, "downloads-dir", os.Getenv("QUICKRELAY_DOWNLOADS_DIR"), "directory with host/agent binaries served by the download page")
 	fs.StringVar(&opts.dataDir, "data-dir", envOr("QUICKRELAY_DATA_DIR", "data"), "directory for the persisted audit log")
-	fs.DurationVar(&opts.sessionTTL, "session-ttl", 30*time.Minute, "session lifetime before automatic teardown")
-	fs.DurationVar(&opts.tokenTTL, "token-ttl", 5*time.Minute, "one-time remote link token lifetime")
-	fs.DurationVar(&opts.codeTTL, "code-ttl", 10*time.Minute, "pairing-code validity before a pending session expires")
+	fs.DurationVar(&opts.sessionTTL, "session-ttl", defaultSessionTTL, "session lifetime before automatic teardown")
+	fs.DurationVar(&opts.tokenTTL, "token-ttl", defaultTokenTTL, "one-time remote link token lifetime")
+	fs.DurationVar(&opts.codeTTL, "code-ttl", defaultCodeTTL, "pairing-code validity before a pending session expires")
 	// The trusted header keeps its plain environment default: an empty value
 	// there means "do not trust any forwarded header", which must stay
 	// distinguishable from "unset".
@@ -92,21 +134,20 @@ func main() {
 	// value).
 	explicit := make(map[string]bool)
 	fs.Visit(func(f *flag.Flag) { explicit[f.Name] = true })
-	limits, err := resolveLimits(serverLimits{
-		handshakeTimeout:       opts.handshakeTimeout,
-		maxInflightHandshakes:  opts.maxInflightHandshakes,
-		maxHandshakesPerSource: opts.maxHandshakesPerSource,
-		registerBurst:          opts.registerBurst,
-		registerRefill:         opts.registerRefill,
-		maxPending:             opts.maxPending,
-		maxAuthFailures:        opts.maxAuthFailures,
-		heartbeatInterval:      opts.heartbeatInterval,
-		heartbeatTimeout:       opts.heartbeatTimeout,
-	}, explicit, os.Getenv)
+	limits, err := resolveLimits(serverLimitsFromOptions(opts), explicit, os.Getenv)
 	if err != nil {
 		fatal("server: " + err.Error())
 	}
 	if err := limits.validate(); err != nil {
+		fatal("server: " + err.Error())
+	}
+	// A malformed PORT fails startup unless --port was given explicitly (an
+	// explicit flag wins outright, like every other limit), and the effective
+	// port must be a usable TCP port either way.
+	if !explicit["port"] && opts.portEnvErr != nil {
+		fatal("server: " + opts.portEnvErr.Error())
+	}
+	if err := validatePort(opts.port, "--port"); err != nil {
 		fatal("server: " + err.Error())
 	}
 
@@ -128,7 +169,7 @@ func main() {
 	if err != nil {
 		fatal("server: " + err.Error())
 	}
-	st := relay.NewStore(newRelayConfig(opts.sessionTTL, opts.tokenTTL, opts.codeTTL,
+	st := relay.NewStore(newRelayConfig(limits.sessionTTL, limits.tokenTTL, limits.codeTTL,
 		strings.TrimRight(opts.externalURL, "/"), limits, audit.OnSessionEvent))
 	audit.SetStore(st)
 	// The store's janitor also drives the audit retention sweep, so per-session
@@ -156,16 +197,41 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	go func() {
-		logger.Printf("listening on :%d external URL %s", opts.port, opts.externalURL)
-		if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			logger.Printf("http server error: %v", err)
-			stop()
-		}
-	}()
-
-	<-ctx.Done()
+	logger.Printf("listening on :%d external URL %s", opts.port, opts.externalURL)
+	serveErr := serve(ctx, server, logger)
 	shutdown(context.Background(), server, st, wsHandler, logger, "relay-shutdown")
+	if serveErr != nil {
+		// A listener that never came up (port taken, no permission on a
+		// privileged port) must exit non-zero so systemd and other supervisors
+		// see a failed start instead of a clean stop. The settle path above
+		// already ran; the audit file is closed explicitly here because
+		// os.Exit skips the deferred closes.
+		_ = audit.Close()
+		os.Exit(1)
+	}
+}
+
+// serve runs the HTTP server until the context ends (signal or a failed start
+// observed elsewhere) or ListenAndServe returns. A listener error is logged and
+// returned so the caller can end the process with a non-zero code; a clean
+// shutdown (http.ErrServerClosed from server.Shutdown) returns nil.
+func serve(ctx context.Context, server *http.Server, logger *log.Logger) error {
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- server.ListenAndServe()
+	}()
+	select {
+	case err := <-errCh:
+		if err == nil || errors.Is(err, http.ErrServerClosed) {
+			return nil
+		}
+		if logger != nil {
+			logger.Printf("http server error: %v", err)
+		}
+		return err
+	case <-ctx.Done():
+		return nil
+	}
 }
 
 // handlerDrainTimeout bounds how long shutdown waits for WebSocket handler
@@ -244,6 +310,9 @@ func envOr(key, fallback string) string {
 // Each one has a flag and an environment variable; the flag default is read
 // from the environment so an explicit flag still wins.
 type serverLimits struct {
+	sessionTTL             time.Duration
+	tokenTTL               time.Duration
+	codeTTL                time.Duration
 	handshakeTimeout       time.Duration
 	maxInflightHandshakes  int
 	maxHandshakesPerSource int
@@ -260,6 +329,9 @@ type serverLimits struct {
 // helper keeps the env/default half of the precedence in one testable place.
 func defaultLimits(getenv func(string) string) (serverLimits, error) {
 	return resolveLimits(serverLimits{
+		sessionTTL:             defaultSessionTTL,
+		tokenTTL:               defaultTokenTTL,
+		codeTTL:                defaultCodeTTL,
 		handshakeTimeout:       relay.DefaultHandshakeTimeout,
 		maxInflightHandshakes:  relay.DefaultMaxInflightHandshakes,
 		maxHandshakesPerSource: relay.DefaultMaxHandshakesPerSource,
@@ -270,6 +342,25 @@ func defaultLimits(getenv func(string) string) (serverLimits, error) {
 		heartbeatInterval:      relay.DefaultHeartbeatInterval,
 		heartbeatTimeout:       relay.DefaultHeartbeatTimeout,
 	}, nil, getenv)
+}
+
+// serverLimitsFromOptions lifts the parsed flags into the limits struct the
+// resolver and validate() operate on, so main and the tests share one mapping.
+func serverLimitsFromOptions(opts *serverOptions) serverLimits {
+	return serverLimits{
+		sessionTTL:             opts.sessionTTL,
+		tokenTTL:               opts.tokenTTL,
+		codeTTL:                opts.codeTTL,
+		handshakeTimeout:       opts.handshakeTimeout,
+		maxInflightHandshakes:  opts.maxInflightHandshakes,
+		maxHandshakesPerSource: opts.maxHandshakesPerSource,
+		registerBurst:          opts.registerBurst,
+		registerRefill:         opts.registerRefill,
+		maxPending:             opts.maxPending,
+		maxAuthFailures:        opts.maxAuthFailures,
+		heartbeatInterval:      opts.heartbeatInterval,
+		heartbeatTimeout:       opts.heartbeatTimeout,
+	}
 }
 
 // resolveLimits applies the configuration precedence: an explicitly given flag
@@ -364,6 +455,9 @@ func (l serverLimits) validate() error {
 		ok  bool
 		msg string
 	}{
+		{l.sessionTTL > 0, "--session-ttl must be positive"},
+		{l.tokenTTL > 0, "--token-ttl must be positive"},
+		{l.codeTTL > 0, "--code-ttl must be positive"},
 		{l.handshakeTimeout > 0, "--handshake-timeout must be positive"},
 		{l.maxInflightHandshakes > 0, "--max-inflight-handshakes must be positive"},
 		{l.maxHandshakesPerSource > 0, "--max-handshakes-per-source must be positive"},
@@ -464,22 +558,19 @@ func startupLogger(trustedHeader string, out io.Writer) *log.Logger {
 // validateExternalURL rejects a base URL the server cannot use: the scheme
 // must be http or https because it decides the console cookie's Secure
 // attribute, and a host is required because every remote link is built from
-// this base. Failing at startup beats silently weakening cookies or handing
-// out links that cannot work.
+// this base. It runs the same parser as the host and the release gate
+// (internal/serverurl), so an external base URL that passes startup is also a
+// value a host could dial: no userinfo, no out-of-range port, no whitespace
+// or control/format characters, no bad percent escapes, ASCII host. Failing
+// at startup beats silently weakening cookies or handing out links that
+// cannot work. The shared parser allows a fragment; a base URL with one is
+// odd but cannot weaken the cookie or the link builder (console.LinkFor
+// overrides the base's own fragment with "token=…" - the fragment is never
+// appended to it, a concatenated "#section/#token=…" is one fragment that does
+// not start with "token=", which the agent rejects).
 func validateExternalURL(raw string) error {
-	u, err := url.Parse(raw)
-	if err != nil {
-		return fmt.Errorf("malformed URL: %w", err)
-	}
-	switch strings.ToLower(u.Scheme) {
-	case "http", "https":
-	default:
-		return fmt.Errorf("scheme %q must be http or https", u.Scheme)
-	}
-	if u.Host == "" {
-		return fmt.Errorf("missing host")
-	}
-	return nil
+	_, err := serverurl.Parse(raw, "http", "https")
+	return err
 }
 
 func fatal(msg string) {

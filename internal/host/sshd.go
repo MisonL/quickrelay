@@ -50,6 +50,14 @@ type persistentShell struct {
 	stderr      *bufio.Reader
 	stdoutLines *linePump
 	stderrLines *linePump
+	// releaseConsoleCP gives back the console output code page lease taken
+	// before the shell started: the PowerShell wrapper switches the shared
+	// console to UTF-8, so the host puts the original value back once the
+	// child is gone. It is a no-op on POSIX.
+	releaseConsoleCP func()
+	// reaped records that the shell's process has been waited for, so the
+	// teardown does not wait for it twice.
+	reaped atomic.Bool
 }
 
 // Output batching keeps the frame rate of a command that prints one short
@@ -59,12 +67,20 @@ type persistentShell struct {
 const (
 	hostOutputBatchBytes    = 32 << 10
 	hostOutputFlushInterval = 5 * time.Millisecond
+	// hostOutputChunkBytes bounds the pump independent of newlines: a line
+	// longer than this is emitted in chunks, so a command that prints megabytes
+	// without a newline cannot grow host memory with the size of its output.
+	hostOutputChunkBytes = 16 << 10
 )
 
 // outputLine is one read from an output pipe, or the terminal read error.
+// line marks data as one whole '\n'-terminated line that starts at a line
+// boundary; only such an item can be the host sentinel. Chunks of an
+// over-long line arrive with line false.
 type outputLine struct {
 	data []byte
 	err  error
+	line bool
 }
 
 // linePump reads one pipe into a channel so the consumer can select on a
@@ -72,13 +88,19 @@ type outputLine struct {
 // is torn down; the channel is always closed so an err-only stream ends the
 // consumer's range as well.
 //
-// The handoff is unbuffered on purpose. A buffered queue of whole lines
-// multiplies the memory a stalled consumer can pin: with a depth of N, one
-// huge line costs N times its size (64 MiB of buffered text for a 1 MiB line,
-// gigabytes for a pathologically long one). Handing over one line at a time
-// bounds the pump to the single line it is trying to deliver — the minimum
-// that preserves line semantics — and the stalled reader backpressures the
-// shell process instead of growing host memory.
+// The handoff is unbuffered on purpose. A buffered queue multiplies the memory
+// a stalled consumer can pin: with a depth of N, every item costs N times its
+// size. Handing over one item at a time, and capping every item at
+// hostOutputChunkBytes regardless of where newlines fall, bounds the pump to a
+// couple of chunks (the one it is trying to deliver and the one it is
+// assembling) and lets the stalled reader backpressure the shell process
+// instead of growing host memory.
+//
+// Line semantics are kept for short lines: a complete line up to the chunk
+// size is delivered as one item with line set, which is what the sentinel
+// check needs. A longer line is cut into line=false chunks; the newline that
+// ends it closes the last chunk at a line boundary and the next line is whole
+// again.
 type linePump struct {
 	ch   chan outputLine
 	stop chan struct{}
@@ -89,16 +111,90 @@ func startLinePump(r *bufio.Reader) *linePump {
 	p := &linePump{ch: make(chan outputLine), stop: make(chan struct{})}
 	go func() {
 		defer close(p.ch)
+		tmp := make([]byte, hostOutputChunkBytes)
+		var pending []byte
+		atLineStart := true
+		emit := func(data []byte, line bool) bool {
+			select {
+			case p.ch <- outputLine{data: data, line: line}:
+				return true
+			case <-p.stop:
+				return false
+			}
+		}
+		// drain emits every complete item pending holds; the remainder (a
+		// partial line shorter than a chunk) waits for the next read. A cut is
+		// only ever made where no newline falls inside it, so a line that fits
+		// in one item is never split across two.
+		drain := func() bool {
+			for len(pending) > 0 {
+				i := bytes.IndexByte(pending, '\n')
+				if atLineStart {
+					switch {
+					case i >= 0 && i+1 <= hostOutputChunkBytes:
+						// a whole line that fits: the only shape the sentinel
+						// check sees
+						chunk := pending[:i+1]
+						rest := append([]byte(nil), pending[i+1:]...)
+						if !emit(chunk, true) {
+							return false
+						}
+						pending = rest
+					case i >= 0 || len(pending) >= hostOutputChunkBytes:
+						// the line is longer than a chunk: cut a piece that is
+						// known to hold no newline (the first one, if any, lies
+						// beyond the cut), so the rest starts mid-line
+						chunk := pending[:hostOutputChunkBytes]
+						rest := append([]byte(nil), pending[hostOutputChunkBytes:]...)
+						if !emit(chunk, false) {
+							return false
+						}
+						pending = rest
+						atLineStart = false
+					default:
+						return true // short partial line: wait for its newline
+					}
+					continue
+				}
+				// Mid a line longer than a chunk: pieces end where a newline
+				// closes the line, otherwise at the chunk boundary.
+				switch {
+				case i >= 0 && i+1 <= hostOutputChunkBytes:
+					chunk := pending[:i+1]
+					rest := append([]byte(nil), pending[i+1:]...)
+					if !emit(chunk, false) {
+						return false
+					}
+					pending = rest
+					atLineStart = true
+				case len(pending) >= hostOutputChunkBytes:
+					chunk := pending[:hostOutputChunkBytes]
+					rest := append([]byte(nil), pending[hostOutputChunkBytes:]...)
+					if !emit(chunk, false) {
+						return false
+					}
+					pending = rest
+				default:
+					return true // short tail of a long line: wait for more
+				}
+			}
+			return true
+		}
 		for {
-			line, err := r.ReadBytes('\n')
-			if len(line) > 0 {
-				select {
-				case p.ch <- outputLine{data: line}:
-				case <-p.stop:
+			n, err := r.Read(tmp)
+			if n > 0 {
+				pending = append(pending, tmp[:n]...)
+				if !drain() {
 					return
 				}
 			}
 			if err != nil {
+				if len(pending) > 0 {
+					if !emit(pending, atLineStart) {
+						return
+					}
+					pending = nil
+				}
 				select {
 				case p.ch <- outputLine{err: err}:
 				case <-p.stop:
@@ -207,6 +303,12 @@ func Serve(ctx context.Context, conn *Conn, opts Options) error {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithDeadline(ctx, deadline)
 		defer cancel()
+	}
+	if notice := shellFallbackNotice(); notice != "" {
+		logger.Printf("host: %s", notice)
+		if conn.ui != nil {
+			conn.ui.ShowStatus(notice)
+		}
 	}
 	if conn.ui != nil {
 		if deadline.IsZero() {
@@ -489,11 +591,7 @@ func (s *sshService) runShell(ch ssh.Channel) {
 	}
 	defer func() {
 		if sh != nil {
-			sh.stdoutLines.close()
-			sh.stderrLines.close()
-			killProcessTree(sh.cmd)
-			s.clearActive(sh.cmd)
-			sh.stdin.Close()
+			s.stopPersistentShell(sh)
 		}
 	}()
 
@@ -517,6 +615,99 @@ func (s *sshService) runShell(ch ssh.Channel) {
 				}
 			}
 		}
+	}
+}
+
+// shellReapTimeout bounds how long the host waits for a killed shell's pipes
+// to be released. A child stuck in a syscall the kernel cannot interrupt never
+// exits, and the teardown must not wedge on it.
+const shellReapTimeout = 2 * time.Second
+
+// reap releases the parent's ends of the shell's pipes. exec.Cmd.Wait is the
+// only thing that closes them; without it the descriptors stay open until the
+// garbage collector finalises the os.File values, so every killed session
+// leaks file descriptors until a GC happens to run. The wait runs in its own
+// goroutine because a child stuck in an uninterruptible syscall never exits.
+func (sh *persistentShell) reap() {
+	if sh.cmd == nil {
+		return
+	}
+	if !sh.reaped.CompareAndSwap(false, true) {
+		return
+	}
+	reapCommand(sh.cmd, shellReapTimeout)
+}
+
+// waitExit waits for a shell that ended on its own and reports its exit
+// status. It reuses the reap flag: a successful wait has already released the
+// pipes, so the teardown must not wait a second time.
+func (sh *persistentShell) waitExit() error {
+	if sh.cmd == nil {
+		return nil
+	}
+	if !sh.reaped.CompareAndSwap(false, true) {
+		return nil
+	}
+	return sh.cmd.Wait()
+}
+
+// reapCommand waits for a killed command so the parent's ends of its pipes
+// are closed. The wait is bounded: a process stuck in a syscall the kernel
+// cannot interrupt never exits, and the caller must not hang on it.
+func reapCommand(cmd *exec.Cmd, timeout time.Duration) {
+	if cmd == nil || cmd.Process == nil {
+		return
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = cmd.Wait()
+	}()
+	select {
+	case <-done:
+	case <-time.After(timeout):
+	}
+}
+
+// stopPersistentShell tears down a live persistent shell when its channel
+// ends: the pumps stop, the process tree is killed, and the console output
+// code page the PowerShell wrapper switched to UTF-8 is put back (a no-op for
+// POSIX shells, where there is no such code page).
+func (s *sshService) stopPersistentShell(sh *persistentShell) {
+	// The pumps are attached by the session loop, not by startPersistentShell,
+	// so a shell that never reached the loop has none to close.
+	if sh.stdoutLines != nil {
+		sh.stdoutLines.close()
+	}
+	if sh.stderrLines != nil {
+		sh.stderrLines.close()
+	}
+	killProcessTree(sh.cmd)
+	// The kill reaps the process, but only exec.Cmd.Wait closes the parent's
+	// ends of the shell's pipes.
+	sh.reap()
+	s.clearActive(sh.cmd)
+	if sh.releaseConsoleCP != nil {
+		sh.releaseConsoleCP()
+	}
+	_ = sh.stdin.Close()
+}
+
+// retirePersistentShell cleans up a persistent shell that ended on its own (a
+// command ran `exit N`). The process is already reaped, so nothing is killed;
+// the pumps, the active-process entry and the console output code page the
+// PowerShell wrapper switched are released.
+func (s *sshService) retirePersistentShell(sh *persistentShell) {
+	if sh.stdoutLines != nil {
+		sh.stdoutLines.close()
+	}
+	if sh.stderrLines != nil {
+		sh.stderrLines.close()
+	}
+	sh.reap()
+	s.clearActive(sh.cmd)
+	if sh.releaseConsoleCP != nil {
+		sh.releaseConsoleCP()
 	}
 }
 
@@ -677,21 +868,33 @@ func (s *sshService) handleShellRequest(enc *jsonLineWriter, req shellRequest, s
 			exit, alive, aborted = s.runPersistent(req, *sh, enc, readDone)
 			currentID.Store(0)
 			if !alive {
-				(*sh).stdoutLines.close()
-				(*sh).stderrLines.close()
-				s.clearActive((*sh).cmd)
+				s.retirePersistentShell(*sh)
 				*sh = nil
 			}
 		}
 	}
 	// A command aborted because the shell channel closed (agent interrupt or
-	// disconnect) has no trustworthy outcome: leave the audit result to the
-	// relay, which records it as unknown when the session ends, instead of
-	// reporting a completed exit code for a command that was killed mid-run.
-	// Otherwise register the pending result before releasing the in-flight
-	// slot: a new command admitted by the freed slot must wait for this
-	// result's ack instead of sending its start ahead of it.
-	if !aborted && s.ctx.Err() == nil && !s.isDead() {
+	// disconnect) has no trustworthy exit code, so no completed exit code is
+	// reported. While the session is still alive the command must still be
+	// settled: report an unknown result with a reason so the relay clears the
+	// pending start record. Leaving it to the relay's close sweep makes every
+	// interrupt leak one pending record, and after 64 of them the relay
+	// refuses every later start, which hard-pauses the whole session. When
+	// the session itself is ending the close sweep owns the unknown result.
+	if aborted {
+		if s.ctx.Err() == nil && !s.isDead() {
+			s.audit.resultAbortedAfterRelease(s.ctx, req.ID, "命令被中断", func() {
+				s.completeRequest(rec, exit, errText)
+			})
+		} else {
+			s.completeRequest(rec, exit, errText)
+		}
+		return
+	}
+	// Register the pending result before releasing the in-flight slot: a new
+	// command admitted by the freed slot must wait for this result's ack
+	// instead of sending its start ahead of it.
+	if s.ctx.Err() == nil && !s.isDead() {
 		s.audit.resultAfterRelease(s.ctx, req.ID, exit, func() {
 			s.completeRequest(rec, exit, errText)
 		})
@@ -735,10 +938,13 @@ func (s *sshService) pumpStderr(enc *jsonLineWriter, lines *linePump, currentID 
 				// The host-owned sentinel must never reach the agent. It
 				// normally travels on fd 9 (a duplicate of the original
 				// stdout), so this only catches a shell that routed it to
-				// stderr anyway.
-				if _, _, sentinel := parseSentinelLine(string(res.data), s.uuid); sentinel {
-					// Drop the marker line instead of forwarding it.
-				} else {
+				// stderr anyway. Chunks of an over-long line are not a line, so
+				// they are forwarded as they are.
+				sentinel := res.line
+				if sentinel {
+					_, _, sentinel = parseSentinelLine(string(res.data), s.uuid)
+				}
+				if !sentinel {
 					buf.Write(res.data)
 					if buf.Len() >= hostOutputBatchBytes {
 						flush()
@@ -796,18 +1002,20 @@ func (s *sshService) runPersistent(req shellRequest, sh *persistentShell, enc *j
 				flush()
 				// A command such as "exit 3" terminates the shell itself. Report
 				// the shell's own exit status; the next request starts a new one.
-				code := exitCode(sh.cmd.Wait())
+				code := exitCode(sh.waitExit())
 				_ = enc.encode(shellResponse{ID: req.ID, Done: true, Exit: code})
 				return code, false, false
 			}
 			if len(res.data) > 0 {
-				if seq, code, sentinel := parseSentinelLine(string(res.data), s.uuid); sentinel && seq == req.ID {
-					// Drop the wrapper's framing newline (heldNewline) and flush
-					// the command output as-is.
-					heldNewline = false
-					flush()
-					_ = enc.encode(shellResponse{ID: req.ID, Done: true, Exit: code})
-					return code, true, false
+				if res.line {
+					if seq, code, sentinel := parseSentinelLine(string(res.data), s.uuid); sentinel && seq == req.ID {
+						// Drop the wrapper's framing newline (heldNewline) and flush
+						// the command output as-is.
+						heldNewline = false
+						flush()
+						_ = enc.encode(shellResponse{ID: req.ID, Done: true, Exit: code})
+						return code, true, false
+					}
 				}
 				writeData(res.data)
 				if out.Len() >= hostOutputBatchBytes {
@@ -817,7 +1025,7 @@ func (s *sshService) runPersistent(req shellRequest, sh *persistentShell, enc *j
 			if res.err != nil {
 				flushHeld()
 				flush()
-				code := exitCode(sh.cmd.Wait())
+				code := exitCode(sh.waitExit())
 				_ = enc.encode(shellResponse{ID: req.ID, Done: true, Exit: code})
 				return code, false, false
 			}
@@ -827,6 +1035,10 @@ func (s *sshService) runPersistent(req shellRequest, sh *persistentShell, enc *j
 			// rather than waiting for the shell to reach the sentinel; the
 			// channel is gone, so there is nobody left to answer.
 			killProcessTree(sh.cmd)
+			// The tree is killed, but the parent's ends of the shell's pipes
+			// are only closed by exec.Cmd.Wait; without it they leak until the
+			// garbage collector finalises them.
+			sh.reap()
 			return -1, false, true
 		case <-ticker.C:
 			flush()
@@ -843,13 +1055,24 @@ func (s *sshService) runFresh(req shellRequest, enc *jsonLineWriter, readDone <-
 	}
 	stderr, err := cmd.StderrPipe()
 	if err != nil {
+		// stdout's pipe was already created; without a process, nothing else
+		// closes it.
+		_ = stdout.Close()
 		_ = enc.encode(shellResponse{ID: req.ID, Done: true, Exit: 127, Error: err.Error()})
 		return 127, false
 	}
+	// The PowerShell wrapper switches the shared console output code page to
+	// UTF-8; take the lease before the child exists so the original value can
+	// be put back once it is gone. Every path below waits for the child before
+	// returning, so the deferred release always runs after the process is
+	// reaped.
+	releaseCP := consoleCodePages.acquire()
 	if err := cmd.Start(); err != nil {
+		releaseCP()
 		_ = enc.encode(shellResponse{ID: req.ID, Done: true, Exit: 127, Error: err.Error()})
 		return 127, false
 	}
+	defer releaseCP()
 	s.trackActive(cmd)
 	defer s.clearActive(cmd)
 	var wg sync.WaitGroup
