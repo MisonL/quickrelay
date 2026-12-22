@@ -186,6 +186,12 @@ ufw allow from 192.0.2.0/24 to any port 18080 proto tcp     # 示例，按实际
 「ping 写成功即存活」的旧语义，先升 relay 不会把未升级客户端在心跳后关闭；先升
 host/agent 接旧 relay 时，旧 relay 只检查 ping 写成功、忽略对端回的 pong，同样兼容。
 
+新版 host 对服务地址的校验收紧为与发布门禁同一解析器（`internal/serverurl`）：
+带 userinfo 的地址（如 `--server https://user:pass@relay.example.com` 或烧录值里
+含 `@`）、越界端口、空白/控制/格式字符、非 ASCII 主机名都会**启动即报错退出**
+（不会带着坏地址去拨号）。旧版 host 会放行这类地址、表现为连接反复失败；升级后
+若看到启动报错，先检查 `--server` / 烧录值里的地址写法，不要误判成网络故障。
+
 ## 5. 首次验证
 
 ```sh
@@ -261,7 +267,10 @@ sudo ss -ltnp | grep ':18080'         # 换成实际 --port；示例用 18080
    `sha256_skipped: "超过 256 MiB"`，页面 sha256 列显示「未计算（超过 256 MiB）」；
    中途失败状态为 failed，`sha256_skipped` 记「传输未完成」，`reason` 取第一个 I/O
    错误原文（经清洗，磁盘写满时形如 `no space left on device`）；没有错误文本可引用时
-   （短传）才把固定文案「传输未完成」用作 `reason`。
+   （短传）才把固定文案「传输未完成」用作 `reason`。短传指文件最终大小与本次句柄移动
+   数据的最高偏移不一致，例如 pull 提前停止读取、或写入少于文件已有范围的覆盖写；
+   SFTP 打开不带期望大小，客户端只写了一部分就正常关闭的推送无法由 host 核对，仍按
+   实际到达内容记 completed。
    `pull` 一个不存在的远端文件时状态为 failed，`reason` 记一行打开错误
    （形如 `open <远端路径>: <系统错误描述>`；POSIX 为 `no such file or directory`，
    Windows 为本地化的系统消息），路径按远端写法记录。`无法读取文件` 要分两步看：文件信息
@@ -313,6 +322,13 @@ sudo ss -ltnp | grep ':18080'         # 换成实际 --port；示例用 18080
   stderr 只在命令执行期间归当前命令，空闲期到达会被丢弃。
   后台任务建议用 `--fresh`（连接级 `agent connect --fresh` 或 JSON 请求
   `"fresh":true`）或把输出重定向到文件。
+- 持久 shell 与 `--fresh` 用的 shell：`$SHELL` 的程序名属于
+  sh/bash/dash/ksh/mksh/pdksh/lksh/zsh/posh/yash 时照用，否则（csh/tcsh、fish
+  等）回退 `/bin/sh` 并在 host 日志与窗口提示一次；哨兵协议依赖 POSIX shell 的
+  fd 9 重定向，非 POSIX shell 不支持。
+- 命令输出按批次回传，单行超过 16 KiB 的 stdout/stderr 按固定大小分块（不按换行
+  累积），单个响应携带的 stdout 不超过约 32 KiB 批次加一个分块；agent 侧单条响应
+  行超过 1 MiB 按协议违例报错并丢弃该行（正确 host 不会发出）。
 - Windows 持久 PowerShell 中命令以 `exit N` 结束时，会结束整个 PowerShell 进程；
   host 以该进程的退出码（即 N）作为这条命令的退出码，后续命令在新的 PowerShell
   进程里执行（之前进程中的变量、函数与当前目录不保留），与改前的 `-Command -`
@@ -338,9 +354,25 @@ sudo ss -ltnp | grep ':18080'         # 换成实际 --port；示例用 18080
   断开）打印到标准错误、退出码 1，并给中文下一步提示；握手协议/密钥错误与提权失败同样
   是标准错误 + 退出码 1。relay 关闭会话时先发 `FrameClose` 再断流，连接类原因通常经
   `ErrAfter` 的 settled 路径落地，分类规则与直接错误路径一致。
-- 被 Ctrl-C 中断的命令在会话仍存活期间，审计页与 `audit.jsonl` 里保持「执行中」（不发
-  result 记录）；会话关闭时由 relay 按既有口径补记 `status: unknown`，不单独发中断结果
-  帧（不改协议）。
+- 被 Ctrl-C 中断的命令在会话仍存活期间由 host 当场回报一条 `status: unknown`、
+  `reason: 命令被中断` 的 result 记录（不带 `exit`），relay 落盘后清除该命令的在途审计
+  记录；审计页显示「结果未知」并在说明列给出原因。这样反复中断不会耗尽 relay 每会话
+  64 条在途审计记录的上限，会话保持可用。结果回报前会话整体断开时才由 relay 在会话关闭
+  时补记 `status: unknown`。
+- 运维端 Ctrl-C 对在途传输（push/pull）同样生效：agent 关闭 SFTP 子系统所在的 SSH
+  通道，被阻塞的传输请求随即报错并输出「当前传输已中断」响应，会话保持可用；下一次
+  传输重新打开 SFTP 子系统。SIGTERM 时先发 `bye` 并打断在途命令与传输，若 REPL 循环
+  在 3 秒内没有返回（例如阻塞在写输出上），agent 进程强制退出（退出码 1）。被中断的
+  传输在会话仍存活期间由 host 在句柄清理时回报一条 `status: unknown`、`reason: 传输被中断`
+  的 file result 记录（不带 `bytes`/`sha256`），relay 落盘后清除该传输的在途审计记录；
+  否则每次中断留一条在途记录，累计 64 次后 relay 会拒绝后续所有文件传输。会话整体
+  断开时仍由 relay 在会话关闭时补记 `status: unknown`。
+- 上面这句「句柄清理时回报」有例外：pkg/sftp 的 `Serve` 先等在途请求的工作协程退出
+  （`wg.Wait`）再遍历未关闭的句柄调 `TransferError`/`Close`，所以传输的本地 I/O 卡在
+  不会返回的内核系统调用里时（打开无写端的 FIFO、挂死的 NFS/SMB 等），句柄清理与这条
+  unknown 回报都会延后到系统调用返回；这段时间该传输占住 relay 每会话 64 条在途文件
+  记录之一，累计满后该会话的文件操作被拒，直到系统调用返回或会话结束（会话结束时由
+  relay 的关闭清扫补记 unknown）。这是已知边界，不是静默丢记录。
 - 重签链接是两步确认：点「重签链接」先进入确认页（不撤销旧链接），确认后才撤销并签发新
   链接；页面不依赖内联脚本（控制台 CSP 为 `default-src 'none'`，没有 `script-src`）。
 - 心跳默认每 30s 发 ping、每次 ping 写与等 pong 各 10s 上限（`--heartbeat-interval` /

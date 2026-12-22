@@ -2,18 +2,44 @@ package host
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/binary"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf16"
+
+	"github.com/MisonL/quickrelay/internal/proto"
 )
+
+// lockedBuffer is a bytes.Buffer that a background reader can write while the
+// test reads it. bytes.Buffer itself is not safe for concurrent use: the race
+// detector flags a String call against a concurrent ReadFrom.
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
 
 // TestPowerShellExitSemantics runs the generated wrappers against a real
 // PowerShell when one is installed (pwsh 7 on macOS/Linux). It is skipped
@@ -41,12 +67,12 @@ func TestPowerShellExitSemantics(t *testing.T) {
 		},
 		{
 			name:    "cmdlet failure followed by success is non-zero",
-			command: fmt.Sprintf("Get-Item '%s'; Write-Output ok", missing),
+			command: fmt.Sprintf("Get-Item %s; Write-Output ok", psSingleQuote(missing)),
 			want:    1,
 		},
 		{
 			name:    "old errors do not leak into a clean command",
-			prefix:  fmt.Sprintf("Get-Item '%s' -ErrorAction SilentlyContinue\n", missing),
+			prefix:  fmt.Sprintf("Get-Item %s -ErrorAction SilentlyContinue\n", psSingleQuote(missing)),
 			command: "Write-Output clean",
 			want:    0,
 		},
@@ -55,12 +81,12 @@ func TestPowerShellExitSemantics(t *testing.T) {
 		cases = append(cases,
 			psCase{
 				name:    "cmdlet failure before native success stays non-zero",
-				command: fmt.Sprintf("Get-Item '%s'; bash -c 'exit 0'", missing),
+				command: fmt.Sprintf("Get-Item %s; bash -c 'exit 0'", psSingleQuote(missing)),
 				want:    1,
 			},
 			psCase{
 				name:    "native success before cmdlet failure stays non-zero",
-				command: fmt.Sprintf("bash -c 'exit 0'; Get-Item '%s'", missing),
+				command: fmt.Sprintf("bash -c 'exit 0'; Get-Item %s", psSingleQuote(missing)),
 				want:    1,
 			},
 			psCase{
@@ -93,6 +119,14 @@ func TestPowerShellExitSemantics(t *testing.T) {
 			}
 		})
 	}
+}
+
+// psSingleQuote renders a value as a PowerShell single-quoted string literal.
+// A single quote inside the value is escaped by doubling it; without this a
+// temp path containing an apostrophe (TMPDIR) would terminate the literal and
+// turn the whole statement into a parse error.
+func psSingleQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", "''") + "'"
 }
 
 func sentinelExit(out, sentinel string) (int, bool) {
@@ -136,40 +170,94 @@ func TestPowerShellCommandArgs(t *testing.T) {
 	if got := cmd.Args[len(cmd.Args)-1]; got != "-" {
 		t.Fatalf("persistent psCommand script = %q, want -", got)
 	}
-	fresh := psCommand(psFreshScript("echo hi"))
-	if got := fresh.Args[len(fresh.Args)-1]; !strings.HasPrefix(got, psUTF8OutputStatement) {
-		t.Fatalf("fresh psCommand script does not switch output encoding: %q", got)
+	// The fresh invocation carries its framing in -EncodedCommand and the
+	// command over stdin (one base64 line); the decoded wrapper must switch
+	// the output encoding first.
+	fresh := psFreshCommand("powershell.exe", "echo hi")
+	if len(fresh.Args) < 4 || fresh.Args[len(fresh.Args)-2] != "-EncodedCommand" {
+		t.Fatalf("fresh psCommand args = %v, want a trailing -EncodedCommand pair", fresh.Args)
 	}
+	if got := fresh.Args[len(fresh.Args)-4 : len(fresh.Args)-2]; len(got) != 2 || got[0] != "-OutputFormat" || got[1] != "Text" {
+		t.Fatalf("fresh psCommand args = %v, want -OutputFormat Text before -EncodedCommand", fresh.Args)
+	}
+	if got := decodePowerShellEncoded(t, fresh.Args[len(fresh.Args)-1]); got != psFreshWrapper {
+		t.Fatalf("fresh -EncodedCommand script = %q, want the fresh wrapper", got)
+	}
+	if fresh.Stdin == nil {
+		t.Fatal("fresh psCommand has no stdin")
+	}
+	scriptBytes, err := io.ReadAll(fresh.Stdin)
+	if err != nil {
+		t.Fatalf("read fresh stdin: %v", err)
+	}
+	if got, want := string(scriptBytes), base64.StdEncoding.EncodeToString([]byte("echo hi"))+"\n"; got != want {
+		t.Fatalf("fresh stdin = %q, want the base64 command line %q", got, want)
+	}
+	const wantUTF8 = "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8;"
+	if !strings.HasPrefix(psFreshWrapper, wantUTF8+"\n") {
+		t.Fatalf("fresh wrapper does not switch output encoding first:\n%s", psFreshWrapper)
+	}
+}
+
+// decodePowerShellEncoded decodes the base64 UTF-16LE payload of an
+// -EncodedCommand argument.
+func decodePowerShellEncoded(t *testing.T, encoded string) string {
+	t.Helper()
+	raw, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil {
+		t.Fatalf("decode -EncodedCommand: %v", err)
+	}
+	if len(raw)%2 != 0 {
+		t.Fatalf("-EncodedCommand payload has odd length %d, want UTF-16LE", len(raw))
+	}
+	units := make([]uint16, len(raw)/2)
+	for i := range units {
+		units[i] = binary.LittleEndian.Uint16(raw[i*2:])
+	}
+	return string(utf16.Decode(units))
 }
 
 // TestPowerShellScriptsSwitchConsoleToUTF8 checks the generated scripts carry
 // the encoding switches on every platform, including CI where no PowerShell
-// is installed to run them.
+// is installed to run them. The expected statement is spelled out as a literal
+// here rather than compared against the production constant: comparing two
+// production values proves nothing, and mutating the constant (UTF8 to ASCII,
+// say) left the old check green.
 func TestPowerShellScriptsSwitchConsoleToUTF8(t *testing.T) {
-	if !strings.Contains(psUTF8ConsolePreamble, psUTF8OutputStatement) {
-		t.Fatalf("persistent preamble lacks %q: %q", psUTF8OutputStatement, psUTF8ConsolePreamble)
+	const wantUTF8 = "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8;"
+	if psUTF8ConsolePreamble != wantUTF8+"\n" {
+		t.Fatalf("persistent preamble = %q, want %q", psUTF8ConsolePreamble, wantUTF8+"\n")
 	}
-	if !strings.HasSuffix(psUTF8ConsolePreamble, "\n") {
+	if strings.Count(psUTF8ConsolePreamble, "\n") != 1 {
 		t.Fatalf("persistent preamble is not a single stdin line: %q", psUTF8ConsolePreamble)
 	}
 	// Windows PowerShell 5.1 creates its `-Command -` stdin reader with the
 	// console code page at process start; switching [Console]::InputEncoding
 	// afterwards does not change that reader and mutates the shared console
 	// code page, so the preamble must not touch the input encoding.
-	if strings.Contains(psUTF8ConsolePreamble, "InputEncoding") {
+	if strings.Contains(strings.ToLower(psUTF8ConsolePreamble), "inputencoding") {
 		t.Fatalf("persistent preamble must not switch the console input encoding: %q", psUTF8ConsolePreamble)
 	}
-	fresh := psFreshScript(`Write-Output "你好"`)
-	if !strings.HasPrefix(fresh, psUTF8OutputStatement) {
-		t.Fatalf("fresh script does not switch output encoding first:\n%s", fresh)
+	fresh := psFreshWrapper
+	if !strings.HasPrefix(fresh, wantUTF8+"\n") {
+		t.Fatalf("fresh wrapper does not switch output encoding first:\n%s", fresh)
 	}
-	// The switch must run before the error baseline is captured, so a failure
-	// to switch encoding can never count as a command error.
-	if strings.Index(fresh, psUTF8OutputStatement) > strings.Index(fresh, "$__qr_error_base = $Error.Count") {
-		t.Fatalf("fresh script switches encoding after the error baseline:\n%s", fresh)
+	if strings.Count(fresh, wantUTF8) != 1 {
+		t.Fatalf("fresh wrapper carries the encoding switch %d times, want exactly 1:\n%s", strings.Count(fresh, wantUTF8), fresh)
+	}
+	// The switch must run before the error set is reset, so a failure to
+	// switch encoding can never count as a command error.
+	if strings.Index(fresh, wantUTF8) > strings.Index(fresh, "$Error.Clear()") {
+		t.Fatalf("fresh wrapper switches encoding after the error-set reset:\n%s", fresh)
 	}
 	if !strings.Contains(fresh, "$global:LASTEXITCODE = $null") || !strings.HasSuffix(fresh, "exit $__qr_exit\n") {
-		t.Fatalf("fresh script lost its exit semantics:\n%s", fresh)
+		t.Fatalf("fresh wrapper lost its exit semantics:\n%s", fresh)
+	}
+	// The wrapper must drain stdin before the command runs: that is what
+	// keeps a stdin-reading command from consuming the framing.
+	readAt := strings.Index(fresh, "[Console]::In.ReadToEnd()")
+	if readAt < 0 || readAt > strings.Index(fresh, "$Error.Clear()") {
+		t.Fatalf("fresh wrapper does not read stdin to EOF before running the command:\n%s", fresh)
 	}
 }
 
@@ -193,15 +281,40 @@ func TestPowerShellWrapCommandIsASCII(t *testing.T) {
 		t.Fatalf("wrapped command carries the raw command text:\n%s", script)
 	}
 	lines := strings.Split(strings.TrimSuffix(script, "\n"), "\n")
-	if len(lines) != 8 {
-		t.Fatalf("wrapped command has %d lines, want 8 single-line statements:\n%s", len(lines), script)
+	if len(lines) != 17 {
+		t.Fatalf("wrapped command has %d lines, want 17 single-line statements:\n%s", len(lines), script)
+	}
+	// The failure test must not go back to a rolling-buffer count delta: past
+	// 256 recorded errors $Error.Count stops growing, so a delta is always 0.
+	if strings.Contains(script, "$__qr_error_base") {
+		t.Fatalf("wrapped command measures errors with a count delta:\n%s", script)
 	}
 	for _, want := range []string{
 		"$global:LASTEXITCODE = $null",
-		"$__qr_error_base = $Error.Count",
-		"try { $__qr_sb = [scriptblock]::Create([System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('" + encoded + "'))); . $__qr_sb } catch { Write-Error -ErrorRecord $_ }",
+		"$Error.Clear()",
+		"try { $__qr_in = [Console]::In; [Console]::SetIn([System.IO.TextReader]::Null); try { $__qr_sb = [scriptblock]::Create([System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('" + encoded + "'))); . $__qr_sb } finally { [Console]::SetIn($__qr_in) } } catch { Write-Error -ErrorRecord $_ }",
 		"$__qr_ok = $?",
+		// The persistent wrapper counts the real errors where the cmdlet
+		// reports them too: -ErrorVariable collects them for the whole
+		// command, independent of the rolling $Error buffer (H9 复评 I2).
+		"$global:__qr_caught = @()",
+		// $PSDefaultParameterValues is user-owned, so the capture only sets
+		// the default while it is a dictionary and restores it the same way
+		// (K2).
+		"$global:__qr_errvar_set = $PSDefaultParameterValues -is [System.Collections.IDictionary]",
+		"if ($global:__qr_errvar_set) { $PSDefaultParameterValues['*:ErrorVariable'] = '+global:__qr_caught' }",
+		// The count walks the collected records without copying them and
+		// drops the list at command end (K1).
+		"$global:__qr_real_errors = 0",
+		"foreach ($__qr_e in $global:__qr_caught) { if (($__qr_e -is [System.Management.Automation.ErrorRecord] -and $__qr_e.FullyQualifiedErrorId -notlike 'NativeCommandError*') -or ($__qr_e -is [System.Management.Automation.ActionPreferenceStopException])) { $global:__qr_real_errors++ } }",
+		"$global:__qr_caught = $null",
 		"$__qr_native = $LASTEXITCODE",
+		// The native command's own stderr diagnostics must not count as
+		// PowerShell errors: they are not failures (G6).
+		"$__qr_errs = @($Error | Where-Object { $_.FullyQualifiedErrorId -notlike 'NativeCommandError*' }).Count",
+		// The real errors are also counted where they happen, so the
+		// rolling $Error buffer cannot hide them (H6).
+		"if ($null -ne $global:__qr_real_errors -and $global:__qr_real_errors -gt $__qr_errs) { $__qr_errs = $global:__qr_real_errors }",
 		"Write-Output (\"`n\" + \"" + sentinel + "\" + $__qr_exit)",
 	} {
 		if !strings.Contains(script, want) {
@@ -215,16 +328,37 @@ func TestPowerShellWrapCommandIsASCII(t *testing.T) {
 // does not disturb output or exit codes; the Windows PowerShell 5.1 code page
 // failure itself is covered on a Windows machine.
 func TestPowerShellFreshScriptUTF8(t *testing.T) {
+	// A multi-line command must reach PowerShell as one encoded statement:
+	// the wrapper script is fixed and the command travels as base64 on stdin,
+	// so neither the -EncodedCommand argument nor stdin carries raw text that
+	// a line-oriented reader could split.
+	fresh := psFreshCommand("powershell.exe", "if ($true) {\nWrite-Output ml\n}")
+	wrapper := decodePowerShellEncoded(t, fresh.Args[len(fresh.Args)-1])
+	if strings.Contains(wrapper, "if ($true) {") {
+		t.Fatalf("fresh wrapper embeds the raw command text:\n%s", wrapper)
+	}
+	stdinBytes, err := io.ReadAll(fresh.Stdin)
+	if err != nil {
+		t.Fatalf("read fresh stdin: %v", err)
+	}
+	if strings.Contains(string(stdinBytes), "if ($true) {") || strings.Count(string(stdinBytes), "\n") != 1 {
+		t.Fatalf("fresh stdin is not one base64 line: %q", stdinBytes)
+	}
+	for i, line := range strings.Split(strings.TrimSuffix(wrapper, "\n"), "\n") {
+		if strings.TrimSpace(line) == "" {
+			t.Fatalf("fresh wrapper line %d is empty:\n%s", i+1, wrapper)
+		}
+	}
+
 	pwsh, err := exec.LookPath("pwsh")
 	if err != nil {
 		t.Skip("pwsh not installed; fresh PowerShell encoding is covered on Windows")
 	}
-	out, err := exec.Command(pwsh, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
-		psFreshScript(`Write-Output "你好"`)).CombinedOutput()
-	if exit := exitCode(err); exit != 0 {
+	out, exit := freshCommandOutput(t, pwsh, `Write-Output "你好"`)
+	if exit != 0 {
 		t.Fatalf("exit = %d, want 0\n%s", exit, out)
 	}
-	if !strings.Contains(string(out), "你好") {
+	if !strings.Contains(out, "你好") {
 		t.Fatalf("output lost Chinese text:\n%s", out)
 	}
 }
@@ -297,6 +431,14 @@ func TestPowerShellPersistentProtocolUTF8(t *testing.T) {
 		{name: "shell survives syntax error", command: "echo recovered", wantOut: "recovered", wantExit: 0},
 		{name: "throw exits one", command: `throw "boom"`, wantExit: 1},
 		{name: "shell survives throw", command: "echo alive", wantOut: "alive", wantExit: 0},
+		// A command that reads stdin must not consume the wrapper's own
+		// following lines (epilogue plus sentinel): the command block runs with
+		// [Console]::In swapped to the null reader, like the POSIX wrapper's
+		// `</dev/null`.
+		{name: "clean command reading stdin still reports sentinel", command: "[Console]::In.ReadToEnd() | Out-Null; Write-Output hi", wantOut: "hi", wantExit: 0},
+		{name: "command reading stdin sees EOF", command: `$x = [Console]::In.ReadToEnd(); Write-Output ("len=" + $x.Length)`, wantOut: "len=0", wantExit: 0},
+		{name: "failing command reading stdin exits one", command: "Write-Error boom; [Console]::In.ReadToEnd() | Out-Null", wantExit: 1},
+		{name: "shell still usable after a stdin read", command: "echo after-stdin", wantOut: "after-stdin", wantExit: 0},
 	}
 	if _, bashErr := exec.LookPath("bash"); bashErr == nil {
 		cases = append(cases,
@@ -403,4 +545,765 @@ func (s *pwshSession) run(t *testing.T, uuid string, seq uint64, command string,
 		t.Fatalf("timed out after %s during %s waiting for sentinel of command %q (partial output %q); shell marked unusable for later subtests", timeout, stage, command, out)
 	}
 	return shellResult{}
+}
+
+// TestPowerShellErrorBufferFullStillFails runs the persistent wrapper against
+// a real PowerShell after $Error's 256-entry rolling buffer is full. The old
+// rule compared $Error.Count with a baseline captured before the command; once
+// the buffer is saturated both are 256, the delta is 0, and a failing cmdlet
+// was reported as exit 0.
+func TestPowerShellErrorBufferFullStillFails(t *testing.T) {
+	pwsh, err := exec.LookPath("pwsh")
+	if err != nil {
+		t.Skip("pwsh not installed; the rolling $Error buffer is covered on Windows too")
+	}
+	cmd := exec.Command(pwsh, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "-")
+	cmd.Env = append(os.Environ(), "TERM=dumb")
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatalf("pwsh stdin: %v", err)
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatalf("pwsh stdout: %v", err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start pwsh: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = stdin.Close()
+		_ = cmd.Process.Kill()
+		_, _ = cmd.Process.Wait()
+	})
+	if _, err := io.WriteString(stdin, psUTF8ConsolePreamble); err != nil {
+		t.Fatalf("write preamble: %v", err)
+	}
+	sess := &pwshSession{sh: &persistentShell{cmd: cmd, stdin: stdin, stdout: bufio.NewReader(stdout)}}
+
+	// Saturate the 256-entry rolling buffer; the fill command itself is
+	// expected to report failures (exit 1), only the state it leaves matters.
+	sess.run(t, "ps-full", 1, `1..300 | ForEach-Object { Get-Item ("/definitely-missing-" + $_) -ErrorAction SilentlyContinue }`, 60*time.Second, "fill")
+
+	failing := sess.run(t, "ps-full", 2, `Get-Item "/definitely-missing-full" -ErrorAction SilentlyContinue`, 10*time.Second, "failing cmdlet after full buffer")
+	if failing.exit != 1 {
+		t.Fatalf("failing cmdlet after the $Error buffer filled: exit = %d, want 1 (output %q)", failing.exit, failing.output)
+	}
+	// An error followed by a successful statement must also stay non-zero: the
+	// final statement's $? alone is true and only the error record proves it
+	// failed.
+	errorThenOK := sess.run(t, "ps-full", 3, `Get-Item "/definitely-missing-full2" -ErrorAction SilentlyContinue; Write-Output ok`, 10*time.Second, "error then success after full buffer")
+	if errorThenOK.exit != 1 {
+		t.Fatalf("error followed by success after the $Error buffer filled: exit = %d, want 1 (output %q)", errorThenOK.exit, errorThenOK.output)
+	}
+	clean := sess.run(t, "ps-full", 4, `Write-Output clean`, 10*time.Second, "clean command after full buffer")
+	if clean.exit != 0 {
+		t.Fatalf("clean command after the $Error buffer filled: exit = %d, want 0 (output %q)", clean.exit, clean.output)
+	}
+}
+
+// runFreshCapture runs one fresh-mode command with stdout and stderr kept
+// apart, the way the host's exec path relays them.
+func runFreshCapture(t *testing.T, exe, command string) (stdout, stderr string, exit int) {
+	t.Helper()
+	cmd := psFreshCommand(exe, command)
+	cmd.Env = append(os.Environ(), "TERM=dumb")
+	var outBuf, errBuf bytes.Buffer
+	cmd.Stdout = &outBuf
+	cmd.Stderr = &errBuf
+	err := cmd.Run()
+	return outBuf.String(), errBuf.String(), exitCode(err)
+}
+
+// TestPowerShellFreshFailureStderrIsReadableText pins F4: after the fresh
+// invocation moved to -EncodedCommand, PowerShell serialized the error stream
+// written to a redirected stderr as CLIXML ("#< CLIXML" / "<Objs ..."), which
+// is unreadable for the operator. The fresh invocation must ask for text
+// output, and a failing command's stderr must carry the error message as plain
+// text. pwsh 7 is exercised here; Windows PowerShell 5.1 (powershell.exe) is
+// exercised by TestWindowsFreshPowerShellFailureStderrIsReadableText on the
+// Windows CI job.
+func TestPowerShellFreshFailureStderrIsReadableText(t *testing.T) {
+	cmd := psFreshCommand("powershell.exe", `Write-Error "boom"`)
+	found := false
+	for i := 0; i+1 < len(cmd.Args); i++ {
+		if cmd.Args[i] == "-OutputFormat" && cmd.Args[i+1] == "Text" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("fresh psCommand args %v lack -OutputFormat Text; stderr would come back as CLIXML", cmd.Args)
+	}
+	// -OutputFormat Text is not enough on Windows PowerShell 5.1, where it
+	// covers the success stream only: the wrapper has to route the error
+	// records to stderr as text itself, and must not push them back through
+	// the error stream (that is the stream 5.1 serializes).
+	wrapper := psFreshWrapper
+	if !strings.Contains(wrapper, "2>&1") {
+		t.Fatalf("fresh wrapper does not merge the command's error stream:\n%s", wrapper)
+	}
+	if !strings.Contains(wrapper, "[Console]::Error.WriteLine($_.ToString())") {
+		t.Fatalf("fresh wrapper does not write error records as text to stderr:\n%s", wrapper)
+	}
+	if strings.Contains(wrapper, "Write-Error -ErrorRecord") {
+		t.Fatalf("fresh wrapper still re-emits the caught error through the error stream:\n%s", wrapper)
+	}
+	if !strings.Contains(wrapper, "$ProgressPreference = 'SilentlyContinue'") {
+		t.Fatalf("fresh wrapper does not silence progress records (5.1 serializes them into the same CLIXML envelope):\n%s", wrapper)
+	}
+	if !strings.Contains(wrapper, "} else { $_ }") {
+		t.Fatalf("fresh wrapper does not pass non-error output through to stdout:\n%s", wrapper)
+	}
+
+	pwsh, err := exec.LookPath("pwsh")
+	if err != nil {
+		t.Skip("pwsh not installed; fresh PowerShell stderr is covered on Windows")
+	}
+	cases := []struct {
+		name       string
+		command    string
+		wantText   string
+		wantStdout string
+	}{
+		{name: "write-error", command: `Write-Error "boom-f4"`, wantText: "boom-f4"},
+		{name: "throw", command: `throw "thrown-f4"`, wantText: "thrown-f4"},
+		{name: "parse error", command: "if (", wantText: "if ("},
+		{name: "cmdlet failure", command: "Get-Item /quickrelay-missing-f4", wantText: "quickrelay-missing-f4"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			stdout, stderr, exit := runFreshCapture(t, pwsh, tc.command)
+			if exit != 1 {
+				t.Fatalf("exit = %d, want 1 (stdout %q stderr %q)", exit, stdout, stderr)
+			}
+			if strings.HasPrefix(stderr, "#< CLIXML") || strings.Contains(stderr, "<Objs") {
+				t.Fatalf("stderr is CLIXML-serialized:\n%s", stderr)
+			}
+			if !strings.Contains(stderr, tc.wantText) {
+				t.Fatalf("stderr lacks readable error text %q:\n%s", tc.wantText, stderr)
+			}
+		})
+	}
+
+	// A successful command must not produce a CLIXML envelope either: on
+	// Windows PowerShell 5.1 the progress records of the first module load
+	// reach the redirected stderr inside the same envelope.
+	t.Run("clean command keeps stderr plain", func(t *testing.T) {
+		stdout, stderr, exit := runFreshCapture(t, pwsh, "Write-Output ok-f4")
+		if exit != 0 {
+			t.Fatalf("exit = %d, want 0 (stdout %q stderr %q)", exit, stdout, stderr)
+		}
+		if strings.HasPrefix(stderr, "#< CLIXML") || strings.Contains(stderr, "<Objs") {
+			t.Fatalf("stderr of a clean command is CLIXML-serialized:\n%s", stderr)
+		}
+		if !strings.Contains(stdout, "ok-f4") {
+			t.Fatalf("stdout lacks the command output: %q", stdout)
+		}
+	})
+}
+
+// TestPowerShellNativeStderrIsNotAFailure pins G6: a native command that
+// writes to stderr but exits 0 is a successful command. Its stderr is a
+// diagnostic, not a PowerShell error: Windows PowerShell 5.1 turns it into a
+// NativeCommandError record and flips $?, so a command that only printed a
+// diagnostic must not be reported as failed. The native exit code decides.
+func TestPowerShellNativeStderrIsNotAFailure(t *testing.T) {
+	pwsh, err := exec.LookPath("pwsh")
+	if err != nil {
+		t.Skip("pwsh not installed; PowerShell semantics are covered on Windows")
+	}
+	if _, err := exec.LookPath("bash"); err != nil {
+		t.Skip("bash not installed; the native command under test needs it")
+	}
+	const diagnostic = "qr-native-diagnostic"
+	command := fmt.Sprintf("bash -c 'echo %s 1>&2; exit 0'", diagnostic)
+
+	t.Run("fresh", func(t *testing.T) {
+		stdout, stderr, exit := runFreshCapture(t, pwsh, command)
+		if exit != 0 {
+			t.Fatalf("exit = %d, want 0 (stdout %q stderr %q)", exit, stdout, stderr)
+		}
+		if !strings.Contains(stderr, diagnostic) {
+			t.Fatalf("stderr lacks the native diagnostic %q:\n%s", diagnostic, stderr)
+		}
+	})
+
+	t.Run("persistent", func(t *testing.T) {
+		const sentinel = "__QR_NATIVE_STDERR__"
+		cmd := exec.Command(pwsh, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", psWrapCommand(command, sentinel))
+		cmd.Env = append(os.Environ(), "TERM=dumb")
+		var outBuf, errBuf bytes.Buffer
+		cmd.Stdout = &outBuf
+		cmd.Stderr = &errBuf
+		if err := cmd.Run(); err != nil {
+			t.Fatalf("pwsh failed: %v (stdout %q stderr %q)", err, outBuf.String(), errBuf.String())
+		}
+		exit, ok := sentinelExit(outBuf.String(), sentinel)
+		if !ok {
+			t.Fatalf("no sentinel in output:\n%s", outBuf.String())
+		}
+		if exit != 0 {
+			t.Fatalf("exit = %d, want 0 (stdout %q stderr %q)", exit, outBuf.String(), errBuf.String())
+		}
+		if !strings.Contains(errBuf.String(), diagnostic) {
+			t.Fatalf("stderr lacks the native diagnostic %q:\n%s", diagnostic, errBuf.String())
+		}
+	})
+}
+
+// TestPowerShellRealErrorSurvivesNativeStderrFlood pins H6: a real
+// PowerShell error must stay visible even when the native command's stderr
+// floods the rolling $Error buffer.
+//
+// On Windows PowerShell 5.1 a native stderr that is merged into the error
+// stream becomes NativeCommandError records in $Error, and $Error keeps only
+// the last 256 of them: 256 lines of native diagnostics push the real error
+// out of the buffer, and a rule that only counts $Error finds nothing left
+// and calls the command a success. The fresh wrapper therefore counts the
+// real errors where they happen - in the merged pipeline - and the larger of
+// the two counts decides.
+//
+// The first case is the plain command: on pwsh 7 the merged native stderr
+// yields the same NativeCommandError records but they do not enter $Error,
+// so it passes there either way, and the Windows job runs it on 5.1. The
+// second case reproduces the outcome on any host: $Error is cleared (the
+// real error is already gone, as when 5.1's diagnostics pushed it out) and
+// then filled with NativeCommandError records. $Error.Add does not evict, so
+// the case simulates the saturated buffer rather than the eviction itself;
+// what it pins is that the real error stays visible through the wrapper's
+// own capture.
+func TestPowerShellRealErrorSurvivesNativeStderrFlood(t *testing.T) {
+	pwsh, err := exec.LookPath("pwsh")
+	if err != nil {
+		t.Skip("pwsh not installed; PowerShell semantics are covered on Windows")
+	}
+	if _, err := exec.LookPath("bash"); err != nil {
+		t.Skip("bash not installed; the native command under test needs it")
+	}
+	flood := "1..300 | ForEach-Object { $Error.Add([System.Management.Automation.ErrorRecord]::new([System.Exception]::new('noise'), 'NativeCommandError', 'NotSpecified', $null)) | Out-Null }"
+
+	cases := []struct {
+		name    string
+		command string
+	}{
+		{
+			name:    "native stderr after a real error",
+			command: "Write-Error 'real-boom'; bash -c 'for i in $(seq 1 300); do echo noise 1>&2; done; exit 0'",
+		},
+		{
+			// The saturated shape, reproducible anywhere: the real error
+			// is cleared from $Error (the state after 256 native
+			// diagnostics pushed it out) and the buffer is then filled
+			// with NativeCommandError records; Add does not evict, so this
+			// pins the outcome, not the eviction.
+			name:    "error buffer flooded with native diagnostics",
+			command: "Write-Error 'real-boom'; $Error.Clear(); " + flood + "; bash -c 'exit 0'",
+		},
+	}
+	for _, tc := range cases {
+		t.Run("fresh/"+tc.name, func(t *testing.T) {
+			stdout, stderr, exit := runFreshCapture(t, pwsh, tc.command)
+			if exit != 1 {
+				t.Fatalf("exit = %d, want 1 (stdout %q stderr %q)", exit, stdout, stderr)
+			}
+			if !strings.Contains(stderr, "real-boom") {
+				t.Fatalf("stderr lacks the real error text:\n%s", stderr)
+			}
+		})
+		// The persistent wrapper counts the real errors where the cmdlet
+		// reports them, so the same shape has to fail there too: the
+		// persistent shell is the default mode for an agent command.
+		t.Run("persistent/"+tc.name, func(t *testing.T) {
+			const sentinel = "__QR_REAL_ERROR_FLOOD__"
+			cmd := exec.Command(pwsh, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", psWrapCommand(tc.command, sentinel))
+			cmd.Env = append(os.Environ(), "TERM=dumb")
+			var outBuf, errBuf bytes.Buffer
+			cmd.Stdout = &outBuf
+			cmd.Stderr = &errBuf
+			if err := cmd.Run(); err != nil {
+				t.Fatalf("pwsh failed: %v (stdout %q stderr %q)", err, outBuf.String(), errBuf.String())
+			}
+			exit, ok := sentinelExit(outBuf.String(), sentinel)
+			if !ok {
+				t.Fatalf("no sentinel in output:\n%s", outBuf.String())
+			}
+			if exit != 1 {
+				t.Fatalf("exit = %d, want 1 (stdout %q stderr %q)", exit, outBuf.String(), errBuf.String())
+			}
+			if !strings.Contains(errBuf.String(), "real-boom") {
+				t.Fatalf("stderr lacks the real error text:\n%s", errBuf.String())
+			}
+		})
+	}
+}
+
+// TestPowerShellSilentlyIgnoredFailureAfterNativeSuccess pins the boundary of
+// the exit-code rules (H3): a native command that succeeded, followed by a
+// statement that failed without writing anything into $Error, is still
+// reported as a success. -ErrorAction Ignore suppresses the error record
+// entirely, so neither rule two (an error in $Error) nor rule three (the
+// last statement's success status) can see it - the native exit code is 0
+// and stays authoritative.
+//
+// The boundary is documented in the README rather than closed: the only
+// signal left is $?, and Windows PowerShell 5.1 flips $? for a native
+// command's stderr, so counting $? as a failure would report a successful
+// native command that merely printed a diagnostic as a failure.
+func TestPowerShellSilentlyIgnoredFailureAfterNativeSuccess(t *testing.T) {
+	pwsh, err := exec.LookPath("pwsh")
+	if err != nil {
+		t.Skip("pwsh not installed; PowerShell semantics are covered on Windows")
+	}
+	if _, err := exec.LookPath("bash"); err != nil {
+		t.Skip("bash not installed; the native command under test needs it")
+	}
+	command := fmt.Sprintf("bash -c 'exit 0'; Get-Item %s -ErrorAction Ignore", psSingleQuote("/quickrelay-missing-h3"))
+
+	stdout, stderr, exit := runFreshCapture(t, pwsh, command)
+	if exit != 0 {
+		t.Fatalf("exit = %d, want 0 (stdout %q stderr %q)", exit, stdout, stderr)
+	}
+	if strings.Contains(stderr, "quickrelay-missing-h3") {
+		t.Fatalf("stderr carries the ignored error text:\n%s", stderr)
+	}
+
+	// The persistent wrapper collects the real errors of the command
+	// through -ErrorVariable, and an error that -ErrorAction Ignore
+	// swallowed is never reported - so the boundary holds there too.
+	const sentinel = "__QR_IGNORED_FAILURE__"
+	cmd := exec.Command(pwsh, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", psWrapCommand(command, sentinel))
+	cmd.Env = append(os.Environ(), "TERM=dumb")
+	var outBuf, errBuf bytes.Buffer
+	cmd.Stdout = &outBuf
+	cmd.Stderr = &errBuf
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("pwsh failed: %v (stdout %q stderr %q)", err, outBuf.String(), errBuf.String())
+	}
+	exit, ok := sentinelExit(outBuf.String(), sentinel)
+	if !ok {
+		t.Fatalf("no sentinel in output:\n%s", outBuf.String())
+	}
+	if exit != 0 {
+		t.Fatalf("persistent exit = %d, want 0 (stdout %q stderr %q)", exit, outBuf.String(), errBuf.String())
+	}
+	if strings.Contains(errBuf.String(), "quickrelay-missing-h3") {
+		t.Fatalf("persistent stderr carries the ignored error text:\n%s", errBuf.String())
+	}
+}
+
+// freshCommandOutput runs a one-shot PowerShell command through psFreshCommand,
+// the same helper the Windows fresh path uses, against a real PowerShell where
+// one is installed.
+func freshCommandOutput(t *testing.T, exe, command string) (string, int) {
+	t.Helper()
+	cmd := psFreshCommand(exe, command)
+	cmd.Env = append(os.Environ(), "TERM=dumb")
+	out, err := cmd.CombinedOutput()
+	return string(out), exitCode(err)
+}
+
+// TestPowerShellFreshCommandRunsOverStdin pins the fresh-mode invocation shape:
+// a command may be up to proto.MaxCommandBytes (60 KiB), which cannot travel as
+// a CreateProcess command-line argument (32767 characters), so the command goes
+// to stdin as one ASCII base64 line while the fixed framing script rides
+// -EncodedCommand. Multi-line and non-ASCII commands must still run, and a
+// command that reads stdin must not disturb the exit code (the wrapper already
+// drained stdin to EOF).
+func TestPowerShellFreshCommandRunsOverStdin(t *testing.T) {
+	cmd := psFreshCommand("powershell.exe", "echo hi")
+	if len(cmd.Args) < 4 || cmd.Args[len(cmd.Args)-2] != "-EncodedCommand" {
+		t.Fatalf("fresh psCommand args = %v, want a trailing -EncodedCommand pair", cmd.Args)
+	}
+	if got := cmd.Args[len(cmd.Args)-4 : len(cmd.Args)-2]; len(got) != 2 || got[0] != "-OutputFormat" || got[1] != "Text" {
+		t.Fatalf("fresh psCommand args = %v, want -OutputFormat Text before -EncodedCommand", cmd.Args)
+	}
+	if len(cmd.Args[len(cmd.Args)-1]) > 32767 {
+		t.Fatalf("fresh -EncodedCommand argument is %d characters, want under the CreateProcess cap", len(cmd.Args[len(cmd.Args)-1]))
+	}
+	if cmd.Stdin == nil {
+		t.Fatal("fresh psCommand has no stdin; the command would have to ride the command line")
+	}
+	scriptBytes, err := io.ReadAll(cmd.Stdin)
+	if err != nil {
+		t.Fatalf("read fresh script stdin: %v", err)
+	}
+	encoded := base64.StdEncoding.EncodeToString([]byte("echo hi"))
+	if strings.TrimSpace(string(scriptBytes)) != encoded {
+		t.Fatalf("fresh stdin = %q, want the base64 command %q", scriptBytes, encoded)
+	}
+
+	pwsh, err := exec.LookPath("pwsh")
+	if err != nil {
+		t.Skip("pwsh not installed; fresh PowerShell stdin is covered on Windows")
+	}
+	type freshCase struct {
+		name     string
+		command  string
+		wantOut  string
+		wantExit int
+	}
+	cases := []freshCase{
+		{name: "clean command", command: "echo hello", wantOut: "hello", wantExit: 0},
+		{name: "chinese cmdlet output", command: `Write-Output "你好"`, wantOut: "你好", wantExit: 0},
+		{name: "multiline block", command: "if ($true) {\nWrite-Output ml\n}", wantOut: "ml", wantExit: 0},
+		{name: "here-string", command: "$s = @'\nline one\n中文行\n'@\nWrite-Output $s", wantOut: "中文行", wantExit: 0},
+		{name: "write-error exits one", command: `Write-Error "boom"`, wantExit: 1},
+		{name: "cmdlet failure then success exits one", command: "Get-Item /definitely-missing-xyz; Write-Output ok", wantOut: "ok", wantExit: 1},
+		{name: "exit N ends the process with N", command: "exit 7", wantExit: 7},
+		// A command reading stdin must not be able to consume the framing: the
+		// wrapper drained stdin before executing it, so the read sees EOF and
+		// the exit code is still computed from the command alone.
+		{name: "clean command reading stdin exits zero", command: "[Console]::In.ReadToEnd() | Out-Null; Write-Output read-ok", wantOut: "read-ok", wantExit: 0},
+		{name: "failing command reading stdin still exits one", command: "Write-Error boom; [Console]::In.ReadToEnd() | Out-Null", wantExit: 1},
+		{name: "command reading stdin sees EOF", command: `$x = [Console]::In.ReadToEnd(); Write-Output ("len=" + $x.Length)`, wantOut: "len=0", wantExit: 0},
+	}
+	if _, bashErr := exec.LookPath("bash"); bashErr == nil {
+		cases = append(cases,
+			freshCase{name: "native non-zero exit passes through", command: "bash -c 'exit 7'", wantExit: 7},
+			freshCase{name: "native zero exit", command: "bash -c 'exit 0'", wantExit: 0},
+		)
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			out, code := freshCommandOutput(t, pwsh, tc.command)
+			if code != tc.wantExit {
+				t.Fatalf("exit = %d, want %d\n%s", code, tc.wantExit, out)
+			}
+			if tc.wantOut != "" && !strings.Contains(out, tc.wantOut) {
+				t.Fatalf("output %q lacks %q", out, tc.wantOut)
+			}
+		})
+	}
+
+	// A command near the protocol cap must run: as a -Command argument this
+	// alone would exceed the 32767-character CreateProcess limit.
+	payload := strings.Repeat("x", proto.MaxCommandBytes-40)
+	long := "Write-Output '" + payload + "'"
+	out, code := freshCommandOutput(t, pwsh, long)
+	if code != 0 {
+		t.Fatalf("near-cap command exit = %d, want 0\n%s", code, out)
+	}
+	if n := strings.Count(out, "x"); n < len(payload) {
+		t.Fatalf("near-cap command output carried %d bytes, want at least %d", n, len(payload))
+	}
+}
+
+// TestPowerShellQuotedTempPath pins PowerShell single-quoted string literals
+// built from temp paths: a TMPDIR containing an apostrophe must not break the
+// wrapper syntax (an unterminated string turns the whole statement into a
+// parse error, so a clean command would report exit 1).
+func TestPowerShellQuotedTempPath(t *testing.T) {
+	pwsh, err := exec.LookPath("pwsh")
+	if err != nil {
+		t.Skip("pwsh not installed; PowerShell semantics are covered on Windows")
+	}
+	quotedDir := filepath.Join(t.TempDir(), "it's a temp dir")
+	if err := os.MkdirAll(quotedDir, 0o755); err != nil {
+		t.Fatalf("mkdir quoted dir: %v", err)
+	}
+	missing := quotedDir + "/definitely-missing"
+
+	cases := []struct {
+		name    string
+		prefix  string
+		command string
+		want    int
+	}{
+		{
+			name:    "quoted path in a failing command still yields 1",
+			command: fmt.Sprintf("Get-Item %s; Write-Output ok", psSingleQuote(missing)),
+			want:    1,
+		},
+		{
+			name:    "quoted path error does not leak into a clean command",
+			prefix:  fmt.Sprintf("Get-Item %s -ErrorAction SilentlyContinue\n", psSingleQuote(missing)),
+			command: "Write-Output clean",
+			want:    0,
+		},
+	}
+	for i, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			sentinel := fmt.Sprintf("__QRQ_%d__", i)
+			script := tc.prefix + psWrapCommand(tc.command, sentinel)
+			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+			defer cancel()
+			out, err := exec.CommandContext(ctx, pwsh, "-NoLogo", "-NoProfile", "-Command", script).CombinedOutput()
+			if err != nil {
+				t.Fatalf("pwsh failed: %v\n%s", err, out)
+			}
+			exit, ok := sentinelExit(string(out), sentinel)
+			if !ok {
+				t.Fatalf("no sentinel in output:\n%s", out)
+			}
+			if exit != tc.want {
+				t.Fatalf("exit = %d, want %d\n%s", exit, tc.want, out)
+			}
+		})
+	}
+}
+
+// TestPowerShellErrorCountSurvivesAUserAssignment pins J1: the exit-code
+// rules read a global counter, and a command can assign to it. Both
+// wrappers recompute that counter from the error records they collected
+// after the command ran, so an assignment cannot reach the next command of
+// the session - and it cannot fail the command that made it either.
+func TestPowerShellErrorCountSurvivesAUserAssignment(t *testing.T) {
+	pwsh, err := exec.LookPath("pwsh")
+	if err != nil {
+		t.Skip("pwsh not installed; PowerShell semantics are covered on Windows")
+	}
+	assignments := []string{
+		"$global:__qr_real_errors = 5",
+		"$global:__qr_caught = 5",
+	}
+	for _, assign := range assignments {
+		t.Run("persistent/"+assign, func(t *testing.T) {
+			// Both commands run in one session: the assignment must not
+			// reach the command after it.
+			script := psWrapCommand(assign, "__QR_ASSIGN__") + "\n" +
+				psWrapCommand("Write-Output clean", "__QR_CLEAN__")
+			cmd := exec.Command(pwsh, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script)
+			cmd.Env = append(os.Environ(), "TERM=dumb")
+			var outBuf, errBuf bytes.Buffer
+			cmd.Stdout = &outBuf
+			cmd.Stderr = &errBuf
+			if err := cmd.Run(); err != nil {
+				t.Fatalf("pwsh failed: %v (stdout %q stderr %q)", err, outBuf.String(), errBuf.String())
+			}
+			assignExit, ok := sentinelExit(outBuf.String(), "__QR_ASSIGN__")
+			if !ok {
+				t.Fatalf("no sentinel for the assigning command:\n%s", outBuf.String())
+			}
+			if assignExit != 0 {
+				t.Fatalf("the assigning command exited %d, want 0 (stdout %q stderr %q)", assignExit, outBuf.String(), errBuf.String())
+			}
+			cleanExit, ok := sentinelExit(outBuf.String(), "__QR_CLEAN__")
+			if !ok {
+				t.Fatalf("no sentinel for the clean command:\n%s", outBuf.String())
+			}
+			if cleanExit != 0 {
+				t.Fatalf("the command after the assignment exited %d, want 0 (stdout %q stderr %q)", cleanExit, outBuf.String(), errBuf.String())
+			}
+		})
+		t.Run("fresh/"+assign, func(t *testing.T) {
+			stdout, stderr, exit := runFreshCapture(t, pwsh, assign)
+			if exit != 0 {
+				t.Fatalf("exit = %d, want 0 (stdout %q stderr %q)", exit, stdout, stderr)
+			}
+		})
+	}
+}
+
+// truncForLog shortens an error text for a failure message.
+func truncForLog(s string) string {
+	if len(s) > 2000 {
+		return s[:2000] + "...(truncated)"
+	}
+	return s
+}
+
+// TestPowerShellFreshErrorCollectionIsBounded pins K1: the fresh wrapper
+// collects the real errors in a list that it adds to one by one, capped at a
+// few dozen entries - the verdict only asks whether there was at least one
+// error - and it leaves a command's own assignment to the collection variable
+// alone.
+func TestPowerShellFreshErrorCollectionIsBounded(t *testing.T) {
+	pwsh, err := exec.LookPath("pwsh")
+	if err != nil {
+		t.Skip("pwsh not installed; PowerShell semantics are covered on Windows")
+	}
+
+	// Many errors must finish and fail. This subtest is a liveness bound, not
+	// a red/green timing check: most of the wall clock is PowerShell's own
+	// per-error cost, so the old quadratic collection also stayed inside it in
+	// a 20000-error run (82-134s against 16-36s with the list; pwsh 7.5.4 on
+	// the development machine). The deterministic guard against the quadratic
+	// shape is the cap below: with the collection capped the per-error work is
+	// O(1) whatever the container. 5000 errors keep the subtest's own load
+	// modest for the rest of the suite.
+	t.Run("many errors finish and fail", func(t *testing.T) {
+		const count = 5000
+		command := fmt.Sprintf(`1..%d | ForEach-Object { Write-Error ("e" + $_) }`, count)
+		start := time.Now()
+		stdout, stderr, exit := runFreshCapture(t, pwsh, command)
+		elapsed := time.Since(start)
+		if exit != 1 {
+			t.Fatalf("exit = %d, want 1 (stdout %q, %d bytes of stderr)", exit, stdout, len(stderr))
+		}
+		if !strings.Contains(stderr, fmt.Sprintf("e%d", count)) {
+			t.Fatalf("stderr lacks the last error's text e%d (%d bytes of stderr)", count, len(stderr))
+		}
+		if elapsed > 120*time.Second {
+			t.Fatalf("%d errors took %v through the fresh wrapper; the collection is expected to be linear", count, elapsed)
+		}
+	})
+
+	// The collection stops at the cap: a command that reads the collection
+	// during its own run sees the capped count, not one entry per error.
+	t.Run("collection is capped", func(t *testing.T) {
+		command := `1..200 | ForEach-Object { Write-Error ("e" + $_) }; Write-Output ("count=" + @($global:__qr_caught).Count)`
+		stdout, stderr, exit := runFreshCapture(t, pwsh, command)
+		if exit != 1 {
+			t.Fatalf("exit = %d, want 1 (stdout %q stderr %q)", exit, stdout, truncForLog(stderr))
+		}
+		if !strings.Contains(stdout, "count=64") {
+			t.Fatalf("the fresh collection is not capped at 64 entries: stdout %q", stdout)
+		}
+	})
+
+	// A command that assigns to the collection variable must not turn the
+	// add into an op_Addition error: the verdict comes from the $Error path
+	// and the command's own error text still reaches stderr.
+	t.Run("user assignment keeps the real error text", func(t *testing.T) {
+		stdout, stderr, exit := runFreshCapture(t, pwsh, `$global:__qr_caught = 5; Write-Error "boom-k1"`)
+		if exit != 1 {
+			t.Fatalf("exit = %d, want 1 (stdout %q stderr %q)", exit, stdout, truncForLog(stderr))
+		}
+		if !strings.Contains(stderr, "boom-k1") {
+			t.Fatalf("stderr lacks the command's own error text:\n%s", truncForLog(stderr))
+		}
+		if strings.Contains(stderr, "op_Addition") {
+			t.Fatalf("stderr carries the wrapper's collection error:\n%s", truncForLog(stderr))
+		}
+	})
+}
+
+// wrappedSequenceCommand is one wrapped command of a persistent sequence, with
+// the sentinel that carries its exit code.
+type wrappedSequenceCommand struct {
+	command  string
+	sentinel string
+}
+
+// runPersistentSequence runs every command in one persistent pwsh process and
+// returns each command's exit code by sentinel, plus the process stderr.
+func runPersistentSequence(t *testing.T, exe string, commands []wrappedSequenceCommand) (map[string]int, string) {
+	t.Helper()
+	lines := make([]string, 0, len(commands))
+	for _, c := range commands {
+		lines = append(lines, psWrapCommand(c.command, c.sentinel))
+	}
+	cmd := exec.Command(exe, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", strings.Join(lines, "\n"))
+	cmd.Env = append(os.Environ(), "TERM=dumb")
+	var outBuf, errBuf bytes.Buffer
+	cmd.Stdout = &outBuf
+	cmd.Stderr = &errBuf
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("pwsh failed: %v (stdout %q stderr %q)", err, outBuf.String(), errBuf.String())
+	}
+	exits := make(map[string]int, len(commands))
+	for _, c := range commands {
+		exit, ok := sentinelExit(outBuf.String(), c.sentinel)
+		if !ok {
+			t.Fatalf("no sentinel %q in output:\n%s", c.sentinel, outBuf.String())
+		}
+		exits[c.sentinel] = exit
+	}
+	return exits, errBuf.String()
+}
+
+// TestPowerShellErrorCaptureSurvivesANulledDefaultParameterDictionary pins K2:
+// $PSDefaultParameterValues is user-owned, and a command may set it to $null
+// or remove it. The capture used to index the null value and raise a wrapper
+// error that failed that command and every later command of the session. With
+// the value gone the capture is skipped, the verdict falls back to the $Error
+// count, and the session keeps working - including after the dictionary is
+// restored.
+func TestPowerShellErrorCaptureSurvivesANulledDefaultParameterDictionary(t *testing.T) {
+	pwsh, err := exec.LookPath("pwsh")
+	if err != nil {
+		t.Skip("pwsh not installed; PowerShell semantics are covered on Windows")
+	}
+	shapes := []struct {
+		name  string
+		setup string
+	}{
+		{name: "nulled", setup: `$PSDefaultParameterValues = $null`},
+		{name: "removed", setup: `Remove-Variable PSDefaultParameterValues`},
+	}
+	for _, shape := range shapes {
+		t.Run(shape.name, func(t *testing.T) {
+			commands := []wrappedSequenceCommand{
+				{command: shape.setup, sentinel: "__K2_SETUP__"},
+				{command: `Write-Output clean`, sentinel: "__K2_CLEAN__"},
+				{command: `Write-Error "boom-k2"`, sentinel: "__K2_ERR__"},
+				{command: `$PSDefaultParameterValues = @{}`, sentinel: "__K2_RESET__"},
+				{command: `Write-Error "boom-k2b"`, sentinel: "__K2_ERR2__"},
+				{command: `Write-Output clean2`, sentinel: "__K2_CLEAN2__"},
+			}
+			exits, stderr := runPersistentSequence(t, pwsh, commands)
+			want := []struct {
+				sentinel string
+				exit     int
+				what     string
+			}{
+				{"__K2_SETUP__", 0, "setting $PSDefaultParameterValues itself"},
+				{"__K2_CLEAN__", 0, "the clean command after the value was removed"},
+				{"__K2_ERR__", 1, "an error while the capture is disabled"},
+				{"__K2_RESET__", 0, "restoring the dictionary"},
+				{"__K2_ERR2__", 1, "an error after the dictionary was restored"},
+				{"__K2_CLEAN2__", 0, "the clean command after the restore"},
+			}
+			for _, w := range want {
+				if got := exits[w.sentinel]; got != w.exit {
+					t.Fatalf("%s: exit = %d, want %d (stderr %q)", w.what, got, w.exit, truncForLog(stderr))
+				}
+			}
+			if strings.Contains(stderr, "NullArray") {
+				t.Fatalf("stderr carries the wrapper's null-array error:\n%s", truncForLog(stderr))
+			}
+		})
+	}
+}
+
+// nativeCommandErrorFlood fills $Error with NativeCommandError records the way
+// Windows PowerShell 5.1 does for a merged native stderr, on any host.
+const nativeCommandErrorFlood = "1..300 | ForEach-Object { $Error.Add([System.Management.Automation.ErrorRecord]::new([System.Exception]::new('noise'), 'NativeCommandError', 'NotSpecified', $null)) | Out-Null }"
+
+// TestPowerShellCaughtTerminatingErrorSurvivesAnErrorFlood pins K3: an
+// -ErrorAction Stop failure that the command catches itself is reported to
+// -ErrorVariable as an ActionPreferenceStopException rather than an
+// ErrorRecord. The persistent wrapper counts that type too, so a later flood
+// that pushes the record out of $Error cannot drop the verdict to 0.
+//
+// The fresh path has no -ErrorVariable capture (the merged pipeline never sees
+// an error the command caught), so there the flood still hides it - README
+// lists that as a known limit, and the last subtest pins the boundary.
+func TestPowerShellCaughtTerminatingErrorSurvivesAnErrorFlood(t *testing.T) {
+	pwsh, err := exec.LookPath("pwsh")
+	if err != nil {
+		t.Skip("pwsh not installed; PowerShell semantics are covered on Windows")
+	}
+	const caught = `try { Get-Item '/quickrelay-missing-k3' -ErrorAction Stop } catch {}`
+	flooded := caught + "; $Error.Clear(); " + nativeCommandErrorFlood + "; Write-Output after-flood"
+
+	t.Run("persistent/no flood", func(t *testing.T) {
+		exits, stderr := runPersistentSequence(t, pwsh, []wrappedSequenceCommand{{command: caught, sentinel: "__K3_CLEAN__"}})
+		if got := exits["__K3_CLEAN__"]; got != 1 {
+			t.Fatalf("exit = %d, want 1 (stderr %q)", got, truncForLog(stderr))
+		}
+	})
+	t.Run("persistent/flood", func(t *testing.T) {
+		exits, stderr := runPersistentSequence(t, pwsh, []wrappedSequenceCommand{{command: flooded, sentinel: "__K3_FLOOD__"}})
+		if got := exits["__K3_FLOOD__"]; got != 1 {
+			t.Fatalf("the caught terminating error was lost under the flood: exit = %d, want 1 (stderr %q)", got, truncForLog(stderr))
+		}
+	})
+	t.Run("fresh/no flood", func(t *testing.T) {
+		stdout, stderr, exit := runFreshCapture(t, pwsh, caught)
+		if exit != 1 {
+			t.Fatalf("exit = %d, want 1 (stdout %q stderr %q)", exit, stdout, truncForLog(stderr))
+		}
+	})
+	t.Run("fresh/flood is a known limit", func(t *testing.T) {
+		// The merged pipeline never sees an error the command caught, and the
+		// fresh wrapper has no -ErrorVariable capture, so the flood pushes the
+		// only record out of $Error. README lists this boundary; if the fresh
+		// path ever closes it, update this test and the README together.
+		stdout, stderr, exit := runFreshCapture(t, pwsh, flooded)
+		if exit != 0 {
+			t.Fatalf("exit = %d: the fresh flood behaviour changed, update README instead of silently keeping this test (stdout %q stderr %q)", exit, stdout, truncForLog(stderr))
+		}
+	})
 }

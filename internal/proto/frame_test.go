@@ -62,7 +62,7 @@ func TestControlFrameRoundTrip(t *testing.T) {
 			mc := &fakeMessageConn{}
 			c := newFrameConnForTest(mc)
 			payload := json.RawMessage(`{"code":"A4F2-9K","n":1}`)
-			want := Frame{Type: typ, Seq: 7, JSON: payload}
+			want := Frame{Type: typ, JSON: payload}
 			if err := c.WriteFrame(ctx, want); err != nil {
 				t.Fatalf("WriteFrame: %v", err)
 			}
@@ -73,7 +73,7 @@ func TestControlFrameRoundTrip(t *testing.T) {
 			if err != nil {
 				t.Fatalf("ReadFrame: %v", err)
 			}
-			if got.Type != want.Type || got.Seq != want.Seq || !bytes.Equal(got.JSON, want.JSON) {
+			if got.Type != want.Type || !bytes.Equal(got.JSON, want.JSON) {
 				t.Fatalf("round trip mismatch: got %+v want %+v", got, want)
 			}
 		})

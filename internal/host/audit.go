@@ -58,10 +58,13 @@ type FileAuditor interface {
 	// FinishFileCmd records the FileCmd outcome (completed/failed). reason
 	// carries the one-line failure text and is empty for a completed command.
 	FinishFileCmd(ctx context.Context, id uint64, op, path, target, status, reason string) bool
-	// AbandonFile releases the local per-session slot of a transfer that ended
-	// without a result. The relay marks it unknown when the session closes;
-	// this writes nothing.
-	AbandonFile(id uint64)
+	// AbandonFile settles a transfer that ended without an outcome. While the
+	// session is still alive it writes an unknown result carrying the reason, so
+	// the relay clears that pending record; leaving it open costs one of the 64
+	// per-session pending file records per interrupt, until every later file
+	// start is refused. When the session is ending it only releases the local
+	// slot and the relay's close sweep writes the unknown record instead.
+	AbandonFile(ctx context.Context, id uint64, dir, path, reason string)
 }
 
 // Sentinel errors for a refused audit gate.
@@ -74,6 +77,15 @@ var (
 	// backpressureError that names the wait bound; callers keep matching the
 	// sentinel with errors.Is.
 	errAuditBackpressure = errors.New("上一条审计结果在等待期内未落盘确认")
+	// errAuditRefused marks a start the relay refused because the session
+	// already has the maximum number of pending audit records. Only this
+	// operation is refused; the session and its audit channel stay usable.
+	errAuditRefused = errors.New("会话在途审计记录已满，本次操作被拒")
+	// errAuditRecordTooLarge marks a start whose frame Dispatch refused before
+	// sending (the payload was over the control-frame limit). No record exists
+	// on the relay and no ack can ever arrive, so only this operation fails
+	// and the gate is not paused.
+	errAuditRecordTooLarge = errors.New("审计记录超过控制帧上限，本次操作被拒")
 )
 
 // backpressureError is the refusal for a start whose previous result did not
@@ -173,6 +185,10 @@ const maxAuditCommandText = 8 << 10
 // maxAuditCommandText, so an audit reader knows the text is incomplete.
 const truncatedCommandMarker = "\n…（命令过长，已截断；完整内容见 text_sha256）"
 
+// truncatedPathMarker ends a recorded path/target cut short to keep a file
+// audit frame inside the control-frame budget.
+const truncatedPathMarker = "…（路径过长，已截断）"
+
 // auditCommandText returns the text and SHA-256 to record for one command. The
 // hash always covers the complete command. The text is shortened for a command
 // whose JSON encoding would push the start frame past the control-frame limit:
@@ -200,6 +216,47 @@ func encodedJSONLen(s string) int {
 	return len(raw) - 2
 }
 
+// auditPathBudget and auditTargetBudget bound the JSON-encoded size of a file
+// audit frame's path and target. Together they leave room for the rest of the
+// frame (kind, dir, id, sha256, reason, ...) inside proto.MaxControlFrame. A
+// value over its budget is cut at a rune boundary and ends with
+// truncatedPathMarker: Dispatch refuses an oversized frame before it is sent,
+// and because no ack can ever arrive for a frame that was never sent, the
+// abort that follows would leave the session softly paused for good.
+const (
+	auditPathBudget   = (proto.MaxControlFrame - 4096) * 2 / 3
+	auditTargetBudget = (proto.MaxControlFrame - 4096) / 3
+)
+
+// auditFilePaths keeps a file audit frame's path and target inside the
+// control-frame budget, truncating over-long values the same way
+// auditCommandText cuts an over-long command.
+func auditFilePaths(path, target string) (string, string) {
+	if encodedJSONLen(path) <= auditPathBudget && encodedJSONLen(target) <= auditTargetBudget {
+		return path, target
+	}
+	return truncateToJSONLen(path, truncatedPathMarker, auditPathBudget),
+		truncateToJSONLen(target, truncatedPathMarker, auditTargetBudget)
+}
+
+// truncateToJSONLen returns the longest prefix of s, cut at a rune boundary,
+// whose JSON-encoded length plus marker is at most max bytes.
+func truncateToJSONLen(s, marker string, max int) string {
+	if encodedJSONLen(s)+encodedJSONLen(marker) <= max {
+		return s
+	}
+	lo, hi := 0, len(s)
+	for lo < hi {
+		mid := (lo + hi + 1) / 2
+		if encodedJSONLen(truncateRunes(s, mid))+encodedJSONLen(marker) <= max {
+			lo = mid
+		} else {
+			hi = mid - 1
+		}
+	}
+	return truncateRunes(s, lo) + marker
+}
+
 // truncateRunes cuts s to at most max bytes without splitting a UTF-8 rune.
 func truncateRunes(s string, max int) string {
 	if len(s) <= max {
@@ -223,40 +280,69 @@ func (g *auditGate) beginKind(ctx context.Context, kind string, id uint64, paylo
 	if err != nil {
 		return err
 	}
+	// Register for this start's refusal before the frame leaves, so the relay's
+	// refusal cannot arrive before there is a waiter to close. The channel is
+	// per (kind, id): no other begin can take this wake-up.
+	refused := g.conn.watchStartRefusal(kind, id)
+	defer g.conn.unwatchStartRefusal(kind, id)
 
 	sendCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	err = g.conn.SendControl(sendCtx, proto.Frame{Type: proto.FrameCmd, JSON: payload})
 	cancel()
 	if err != nil {
+		if errors.Is(err, proto.ErrControlFrameTooLarge) {
+			// Dispatch refused the frame locally before it reached the relay:
+			// there is no pending record on the relay side and no ack can ever
+			// arrive, so fail this operation alone and leave the gate usable.
+			g.abortRefused(kind, id)
+			return errAuditRecordTooLarge
+		}
 		g.abort(kind, id)
 		return errAuditUnavailable
 	}
 
 	timer := time.NewTimer(g.timeout)
 	defer timer.Stop()
-	select {
-	case <-ch:
-		return nil
-	case <-g.conn.AuditSeen():
-		g.mu.Lock()
-		delete(g.pendingStarts, key)
-		g.paused = true
-		g.hardPaused = true
-		// Same wake as hardPause: waiting starts report the outage at once.
-		g.resultCleared.Broadcast()
-		g.mu.Unlock()
-		return errAuditUnavailable
-	case <-ctx.Done():
-		if g.abort(kind, id) {
+	for {
+		select {
+		case <-ch:
+			return nil
+		case <-g.conn.AuditSeen():
+			g.mu.Lock()
+			delete(g.pendingStarts, key)
+			g.paused = true
+			g.hardPaused = true
+			// Same wake as hardPause: waiting starts report the outage at once.
+			g.resultCleared.Broadcast()
+			g.mu.Unlock()
 			return errAuditUnavailable
+		case <-refused:
+			// A per-session pending-cap refusal wakes only the begin whose
+			// (kind, id) it names: that start fails and the gate is not paused.
+			g.abortRefused(kind, id)
+			return errAuditRefused
+		case <-ctx.Done():
+			if g.abort(kind, id) {
+				return errAuditUnavailable
+			}
+			return nil
+		case <-timer.C:
+			if g.abort(kind, id) {
+				return errAuditUnavailable
+			}
+			return nil
 		}
-		return nil
-	case <-timer.C:
-		if g.abort(kind, id) {
-			return errAuditUnavailable
-		}
-		return nil
 	}
+}
+
+// abortRefused drops the pending start of an operation the relay refused
+// because the session's pending-record cap was reached. Unlike abort it does
+// not pause the gate: the audit channel is healthy and later operations may
+// proceed once records settle.
+func (g *auditGate) abortRefused(kind string, id uint64) {
+	g.mu.Lock()
+	delete(g.pendingStarts, ackKey{kind, id})
+	g.mu.Unlock()
 }
 
 // admitStart registers the pending start for key, first waiting for any
@@ -473,6 +559,24 @@ func (g *auditGate) resultAfterRelease(ctx context.Context, id uint64, exit int,
 	return g.resultKindAfterRelease(ctx, auditKindCommand, id, payload, release)
 }
 
+// resultAbortedAfterRelease reports an interrupted command's outcome as
+// unknown with a reason, freeing the caller's admission slot only after the
+// pending result is registered (the same ordering resultAfterRelease uses).
+// The relay settles the pending start record as an unknown result and clears
+// it; leaving the record for the relay's close sweep would let repeated
+// interrupts fill the per-session pending cap (64) and make every later start
+// in the session fail with a refusal that hard-pauses it.
+func (g *auditGate) resultAbortedAfterRelease(ctx context.Context, id uint64, reason string, release func()) bool {
+	payload, _ := json.Marshal(auditFrame{
+		Kind:   auditKindCommand,
+		Phase:  "result",
+		ID:     id,
+		Status: "unknown",
+		Reason: reason,
+	})
+	return g.resultKindAfterRelease(ctx, auditKindCommand, id, payload, release)
+}
+
 func (g *auditGate) resultKind(ctx context.Context, kind string, id uint64, payload []byte) bool {
 	return g.resultKindAfterRelease(ctx, kind, id, payload, nil)
 }
@@ -492,6 +596,11 @@ func (g *auditGate) resultKindAfterRelease(ctx context.Context, kind string, id 
 	if release != nil {
 		release()
 	}
+	// Register for this result's refusal before the frame leaves, so the
+	// relay's refusal cannot arrive before there is a waiter to close. The
+	// channel is per (kind, id): no other result can take this wake-up.
+	refused := g.conn.watchResultRefusal(kind, id)
+	defer g.conn.unwatchResultRefusal(kind, id)
 
 	written := false
 	for attempt := 0; attempt < 2; attempt++ {
@@ -513,6 +622,14 @@ func (g *auditGate) resultKindAfterRelease(ctx context.Context, kind string, id 
 	select {
 	case <-ch:
 		return true
+	case <-refused:
+		// The relay refused this result by name: its start is no longer
+		// pending (the session's close sweep already settled the record as
+		// unknown), so no ack will come. The refusal names this record, so
+		// it is not an audit outage: end the wait without pausing the
+		// session.
+		g.settleRefusedResult(kind, id)
+		return false
 	case <-ctx.Done():
 		g.abortResult(kind, id)
 		return false
@@ -525,9 +642,25 @@ func (g *auditGate) resultKindAfterRelease(ctx context.Context, kind string, id 
 	}
 }
 
+// settleRefusedResult drops a result wait the relay refused by name without
+// pausing the gate: the channel is healthy, only this record is gone.
+func (g *auditGate) settleRefusedResult(kind string, id uint64) {
+	g.mu.Lock()
+	delete(g.pendingResults, ackKey{kind, id})
+	g.signalResultsClearedLocked()
+	g.mu.Unlock()
+}
+
 // BeginFileCmd audits one destructive FileCmd start. The id shares the file
 // sequence, so a session never reuses an id across transfers and commands.
+// Like BeginFile it holds one open-transfer slot until FinishFileCmd (the
+// relay counts transfers and FileCmds against the same per-session pending
+// cap of 64, so the host's own admission bound has to cover both).
 func (g *auditGate) BeginFileCmd(ctx context.Context, op, path, target string) (uint64, error) {
+	if !g.acquireTransferSlot() {
+		return 0, errTooManyTransfers
+	}
+	path, target = auditFilePaths(path, target)
 	id := g.fileSeq.Add(1)
 	payload, _ := json.Marshal(auditFrame{
 		Kind:   auditKindFile,
@@ -538,14 +671,17 @@ func (g *auditGate) BeginFileCmd(ctx context.Context, op, path, target string) (
 		Target: target,
 	})
 	if err := g.beginKind(ctx, auditKindFile, id, payload); err != nil {
+		g.releaseTransferSlot()
 		return 0, err
 	}
 	return id, nil
 }
 
-// FinishFileCmd audits one destructive FileCmd outcome. It carries no byte
+// FinishFileCmd audits one destructive FileCmd outcome and releases the
+// open-transfer slot once the pending result is registered. It carries no byte
 // count or checksum because these operations do not move file content.
 func (g *auditGate) FinishFileCmd(ctx context.Context, id uint64, op, path, target, status, reason string) bool {
+	path, target = auditFilePaths(path, target)
 	payload, _ := json.Marshal(auditFrame{
 		Kind:   auditKindFile,
 		Phase:  "result",
@@ -556,13 +692,31 @@ func (g *auditGate) FinishFileCmd(ctx context.Context, id uint64, op, path, targ
 		Status: status,
 		Reason: reason,
 	})
-	return g.resultKind(ctx, auditKindFile, id, payload)
+	return g.resultKindAfterRelease(ctx, auditKindFile, id, payload, g.releaseTransferSlot)
 }
 
-// AbandonFile releases the open-transfer slot for a dropped transfer without
-// writing a result; the relay's close sweep owns the unknown record.
-func (g *auditGate) AbandonFile(uint64) {
-	g.releaseTransferSlot()
+// AbandonFile settles a dropped transfer: an unknown result with the reason
+// while the session is alive (same contract as the interrupted command in
+// resultAbortedAfterRelease), or only the slot release when the session is
+// ending, where the relay's close sweep owns the unknown record. The return
+// value of the result write is deliberately ignored: the transfer is already
+// over, and an unconfirmed result takes the gate's existing pause path.
+func (g *auditGate) AbandonFile(ctx context.Context, id uint64, dir, path, reason string) {
+	if ctx.Err() != nil {
+		g.releaseTransferSlot()
+		return
+	}
+	path, _ = auditFilePaths(path, "")
+	payload, _ := json.Marshal(auditFrame{
+		Kind:   auditKindFile,
+		Phase:  "result",
+		ID:     id,
+		Dir:    dir,
+		Path:   path,
+		Status: "unknown",
+		Reason: reason,
+	})
+	g.resultKindAfterRelease(ctx, auditKindFile, id, payload, g.releaseTransferSlot)
 }
 
 // MaxOpenFileTransfers bounds how many audited file handles one session may
@@ -582,6 +736,7 @@ func (g *auditGate) BeginFile(ctx context.Context, dir, path string) (uint64, er
 	if !g.acquireTransferSlot() {
 		return 0, errTooManyTransfers
 	}
+	path, _ = auditFilePaths(path, "")
 	id := g.fileSeq.Add(1)
 	payload, _ := json.Marshal(auditFrame{
 		Kind:  auditKindFile,
@@ -615,6 +770,7 @@ func (g *auditGate) releaseTransferSlot() {
 // false return means the result is not durable: the transfer must report an
 // error and the gate stays paused.
 func (g *auditGate) FinishFile(ctx context.Context, id uint64, dir, path string, bytes int64, sha256sum, shaSkipped, status, reason string) bool {
+	path, _ = auditFilePaths(path, "")
 	payload, _ := json.Marshal(auditFrame{
 		Kind:          auditKindFile,
 		Phase:         "result",

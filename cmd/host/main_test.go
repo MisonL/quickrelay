@@ -127,6 +127,67 @@ func TestRunPrintsBakedServer(t *testing.T) {
 	}
 }
 
+// TestRunPrintServerPrintsResolvedValue pins the documented contract: the
+// printed value is the effective one (an explicit --server or
+// QUICKRELAY_SERVER override wins over the baked address), not the baked
+// value itself — README described it as printing the baked value.
+func TestRunPrintServerPrintsResolvedValue(t *testing.T) {
+	t.Setenv("QUICKRELAY_SERVER", "")
+	saved := hostDefaultServerURL()
+	defer setHostDefaultServerURL(saved)
+	setHostDefaultServerURL("https://relay.example.test")
+
+	var out, errOut bytes.Buffer
+	if got := run([]string{"--print-server", "--server", "http://127.0.0.1:9000"}, &out, &errOut); got != 0 {
+		t.Fatalf("print-server with --server exit = %d, want 0 (stderr=%q)", got, errOut.String())
+	}
+	if out.String() != "http://127.0.0.1:9000\n" {
+		t.Fatalf("print-server with --server output = %q, want the override", out.String())
+	}
+
+	t.Setenv("QUICKRELAY_SERVER", "http://127.0.0.1:9001")
+	out.Reset()
+	if got := run([]string{"--print-server"}, &out, &errOut); got != 0 {
+		t.Fatalf("print-server with env exit = %d, want 0", got)
+	}
+	if out.String() != "http://127.0.0.1:9001\n" {
+		t.Fatalf("print-server with env output = %q, want the env override", out.String())
+	}
+}
+
+// TestRunRejectsPositionalArgs covers B9: host takes no positional arguments.
+// The flag package stops at the first positional, so `host extra
+// --print-server` used to silently ignore the stray argument and the flag
+// after it. Any positional argument must be a usage error (exit 2) that
+// names the problem instead of running a different configuration.
+func TestRunRejectsPositionalArgs(t *testing.T) {
+	t.Setenv("QUICKRELAY_SERVER", "")
+	saved := hostDefaultServerURL()
+	defer setHostDefaultServerURL(saved)
+	setHostDefaultServerURL("https://relay.example.test")
+	stubElevation(t)
+	prevConnect := hostConnect
+	hostConnect = func(context.Context, host.Config) (*host.Conn, error) {
+		return nil, errors.New("host: injected connect failure")
+	}
+	t.Cleanup(func() { hostConnect = prevConnect })
+
+	for _, args := range [][]string{
+		{"extra"},
+		{"--print-server", "extra"},
+		{"extra", "--print-server"},
+		{"--", "--print-server"},
+	} {
+		var out, errOut bytes.Buffer
+		if got := run(args, &out, &errOut); got != 2 {
+			t.Fatalf("run(%v) = %d, want 2 (stdout=%q stderr=%q)", args, got, out.String(), errOut.String())
+		}
+		if !strings.Contains(errOut.String(), "位置参数") {
+			t.Fatalf("run(%v) stderr = %q, want a positional-argument error", args, errOut.String())
+		}
+	}
+}
+
 func stubElevation(t *testing.T) {
 	t.Helper()
 	prevElevated, prevEnsure := hostIsElevated, hostEnsureElevated
@@ -235,4 +296,61 @@ func TestHangupLine(t *testing.T) {
 	if !strings.Contains(hangupLine, "窗口已关闭") || !strings.Contains(hangupLine, "终止") {
 		t.Fatalf("hangupLine = %q", hangupLine)
 	}
+}
+
+// TestElevationArgsCarryResolvedServer pins the sudo relaunch: sudo's default
+// env_reset strips QUICKRELAY_SERVER, so a host started with that variable (or
+// a baked default) must hand the resolved address to the elevated child as an
+// explicit --server argument; otherwise the child resolves no address at all
+// and exits 2 right after prompting for the password.
+func TestElevationArgsCarryResolvedServer(t *testing.T) {
+	prevElevated, prevEnsure := hostIsElevated, hostEnsureElevated
+	t.Cleanup(func() {
+		hostIsElevated = prevElevated
+		hostEnsureElevated = prevEnsure
+	})
+	hostIsElevated = func() bool { return false }
+	var gotArgs []string
+	hostEnsureElevated = func(args []string) (bool, error) {
+		gotArgs = append([]string(nil), args...)
+		return true, nil
+	}
+	serverFlag := func(args []string) string {
+		server := ""
+		for i := 0; i+1 < len(args); i++ {
+			if args[i] == "--server" {
+				server = args[i+1]
+			}
+		}
+		return server
+	}
+
+	saved := hostDefaultServerURL()
+	defer setHostDefaultServerURL(saved)
+
+	t.Run("env QUICKRELAY_SERVER", func(t *testing.T) {
+		t.Setenv("QUICKRELAY_SERVER", "https://relay.env.example")
+		setHostDefaultServerURL("")
+		gotArgs = nil
+		var stdout, stderr bytes.Buffer
+		if code := run(nil, &stdout, &stderr); code != 0 {
+			t.Fatalf("exit = %d, want 0 from the elevation launcher (stderr=%q)", code, stderr.String())
+		}
+		if got := serverFlag(gotArgs); got != "https://relay.env.example" {
+			t.Fatalf("elevated args = %v, want --server https://relay.env.example", gotArgs)
+		}
+	})
+
+	t.Run("baked default", func(t *testing.T) {
+		t.Setenv("QUICKRELAY_SERVER", "")
+		setHostDefaultServerURL("https://relay.baked.example")
+		gotArgs = nil
+		var stdout, stderr bytes.Buffer
+		if code := run(nil, &stdout, &stderr); code != 0 {
+			t.Fatalf("exit = %d, want 0 from the elevation launcher (stderr=%q)", code, stderr.String())
+		}
+		if got := serverFlag(gotArgs); got != "https://relay.baked.example" {
+			t.Fatalf("elevated args = %v, want --server https://relay.baked.example", gotArgs)
+		}
+	})
 }

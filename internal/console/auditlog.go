@@ -3,7 +3,9 @@ package console
 import (
 	"bufio"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"sort"
@@ -43,17 +45,31 @@ type auditLine struct {
 // relay.AuditSink, the store's session event callback and the console event
 // sink.
 type AuditLog struct {
-	mu        sync.Mutex
-	file      *os.File
-	store     *relay.Store
-	now       func() time.Time
-	commands  map[string]map[uint64]*CmdRecord
-	order     map[string][]uint64
-	starts    map[string]map[uint64]struct{}
-	results   map[string]map[uint64]int
-	transfers map[string]map[uint64]*FileRecord
-	fileOrder map[string][]uint64
-	sessions  map[string]AuditRecord
+	// mu guards the in-memory tables and the unavailable flag. It is never
+	// held across a file write or an fsync, so a slow disk stalls neither the
+	// console pages nor another session's records.
+	mu sync.Mutex
+	// writeMu is the single writer: it serializes appends so records of two
+	// sessions never interleave bytes in the file. The fsync that follows a
+	// write runs after writeMu is released.
+	writeMu sync.Mutex
+	// sessionLocks holds one ordering lock per session with a record in flight,
+	// guarded by mu and reference counted by its waiters. A whole record path
+	// for one session (duplicate check, append, fsync, apply) runs under its
+	// session lock: that keeps the replay and conflict checks from racing and
+	// each session's lines in call order, while different sessions are not
+	// serialized against each other's fsync.
+	sessionLocks map[string]*sessionGate
+	file         *os.File
+	store        *relay.Store
+	now          func() time.Time
+	commands     map[string]map[uint64]*CmdRecord
+	order        map[string][]uint64
+	starts       map[string]map[uint64]struct{}
+	results      map[string]map[uint64]commandOutcome
+	transfers    map[string]map[uint64]*FileRecord
+	fileOrder    map[string][]uint64
+	sessions     map[string]AuditRecord
 	// closedAt feeds the retention sweep; the store's janitor calls Reclaim.
 	closedAt  map[string]time.Time
 	retention time.Duration
@@ -61,6 +77,45 @@ type AuditLog struct {
 	// unavailable is set when the last append failed and cleared by the next
 	// successful one, so the console and logs can show a broken trail.
 	unavailable bool
+	// fsyncHook replaces the file fsync when set. Only tests set it, to hold a
+	// record's flush in flight and simulate a slow disk.
+	fsyncHook func()
+}
+
+// sessionGate is one session's audit ordering lock. waiters counts the
+// goroutines holding or queueing on mu, guarded by AuditLog.mu, so the map
+// entry can be dropped once the session has no record in flight.
+type sessionGate struct {
+	mu      sync.Mutex
+	waiters int
+}
+
+// lockSession takes the ordering lock of one session. AuditLog.mu is released
+// before blocking on the gate, and is never held while waiting.
+func (a *AuditLog) lockSession(sessionID string) *sessionGate {
+	a.mu.Lock()
+	g := a.sessionLocks[sessionID]
+	if g == nil {
+		g = &sessionGate{}
+		a.sessionLocks[sessionID] = g
+	}
+	g.waiters++
+	a.mu.Unlock()
+	g.mu.Lock()
+	return g
+}
+
+// unlockSession releases a gate taken by lockSession and drops the map entry
+// once no goroutine holds or waits for it. Deleting only at zero waiters keeps
+// the gate identity stable while any record of that session is in flight.
+func (a *AuditLog) unlockSession(sessionID string, g *sessionGate) {
+	g.mu.Unlock()
+	a.mu.Lock()
+	g.waiters--
+	if g.waiters == 0 && a.sessionLocks[sessionID] == g {
+		delete(a.sessionLocks, sessionID)
+	}
+	a.mu.Unlock()
 }
 
 // OpenAuditLog opens (or creates) path, loads existing records and returns a
@@ -71,19 +126,20 @@ func OpenAuditLog(path string, st *relay.Store) (*AuditLog, error) {
 		return nil, fmt.Errorf("console: open audit log: %w", err)
 	}
 	a := &AuditLog{
-		file:      f,
-		store:     st,
-		now:       time.Now,
-		commands:  make(map[string]map[uint64]*CmdRecord),
-		order:     make(map[string][]uint64),
-		starts:    make(map[string]map[uint64]struct{}),
-		results:   make(map[string]map[uint64]int),
-		transfers: make(map[string]map[uint64]*FileRecord),
-		fileOrder: make(map[string][]uint64),
-		sessions:  make(map[string]AuditRecord),
-		closedAt:  make(map[string]time.Time),
-		retention: relay.DefaultClosedRetention,
-		logger:    log.Default(),
+		file:         f,
+		store:        st,
+		now:          time.Now,
+		sessionLocks: make(map[string]*sessionGate),
+		commands:     make(map[string]map[uint64]*CmdRecord),
+		order:        make(map[string][]uint64),
+		starts:       make(map[string]map[uint64]struct{}),
+		results:      make(map[string]map[uint64]commandOutcome),
+		transfers:    make(map[string]map[uint64]*FileRecord),
+		fileOrder:    make(map[string][]uint64),
+		sessions:     make(map[string]AuditRecord),
+		closedAt:     make(map[string]time.Time),
+		retention:    relay.DefaultClosedRetention,
+		logger:       log.Default(),
 	}
 	if st != nil {
 		a.retention = st.ClosedRetention()
@@ -109,9 +165,11 @@ const restartReason = "relay-restart"
 // process is covered too: the line is in the file, load reads it, and the
 // settlement appends its unknown result.
 func (a *AuditLog) settleRunning(reason string) {
+	// The records to settle are collected first, then written one by one: the
+	// append path takes the per-session lock and the file lock, so it must not
+	// run under the table lock.
 	a.mu.Lock()
-	defer a.mu.Unlock()
-	var failures int
+	var lines []auditLine
 	for sessionID, ids := range a.order {
 		for _, id := range ids {
 			rec := a.commands[sessionID][id]
@@ -121,15 +179,13 @@ func (a *AuditLog) settleRunning(reason string) {
 			if _, done := a.results[sessionID][id]; done {
 				continue
 			}
-			if err := a.appendLine(auditLine{
+			lines = append(lines, auditLine{
 				Kind:      "command-result",
 				SessionID: sessionID,
 				ID:        id,
 				Status:    "unknown",
 				Reason:    reason,
-			}, true); err != nil {
-				failures++
-			}
+			})
 		}
 	}
 	for sessionID, ids := range a.fileOrder {
@@ -146,23 +202,30 @@ func (a *AuditLog) settleRunning(reason string) {
 				Reason:    reason,
 			}
 			line.Dir, line.Path, line.Target = rec.Dir, rec.Path, rec.Target
-			if err := a.appendLine(line, true); err != nil {
-				failures++
-			}
+			lines = append(lines, line)
 		}
 	}
 	for sessionID, rec := range a.sessions {
 		if rec.State == relay.StateClosed {
 			continue
 		}
-		if err := a.appendLine(auditLine{
+		lines = append(lines, auditLine{
 			Kind:      "session",
 			SessionID: sessionID,
 			Hostname:  rec.Hostname,
 			State:     string(relay.StateClosed),
 			Event:     "closed",
 			Reason:    reason,
-		}, true); err != nil {
+		})
+	}
+	a.mu.Unlock()
+
+	var failures int
+	for _, line := range lines {
+		g := a.lockSession(line.SessionID)
+		err := a.appendLine(line, true)
+		a.unlockSession(line.SessionID, g)
+		if err != nil {
 			failures++
 		}
 	}
@@ -184,22 +247,58 @@ func (a *AuditLog) SetStore(st *relay.Store) {
 	a.mu.Unlock()
 }
 
+// maxAuditLineBytes bounds one audit record read at load time. A line longer
+// than this is skipped (and logged) instead of failing the whole load: one
+// oversized or damaged line in the append-only file must not keep the rest of
+// the trail from opening. The writer never emits such a line (command text and
+// reasons are capped well below this).
+const maxAuditLineBytes = 4 << 20
+
+// readAuditLine reads one newline-terminated line from r, keeping at most max
+// bytes. An over-long line is drained to its newline (so the next record
+// starts at the right boundary) and reported as overlong with a nil line.
+func readAuditLine(r *bufio.Reader, max int) (line []byte, overlong bool, err error) {
+	var buf []byte
+	for {
+		frag, fragErr := r.ReadSlice('\n')
+		if len(buf)+len(frag) > max {
+			for fragErr == bufio.ErrBufferFull {
+				_, fragErr = r.ReadSlice('\n')
+			}
+			return nil, true, fragErr
+		}
+		buf = append(buf, frag...)
+		if fragErr == bufio.ErrBufferFull {
+			continue
+		}
+		return buf, false, fragErr
+	}
+}
+
 func (a *AuditLog) load(path string) error {
 	rf, err := os.Open(path)
 	if err != nil {
 		return fmt.Errorf("console: read audit log: %w", err)
 	}
 	defer rf.Close()
-	scanner := bufio.NewScanner(rf)
-	scanner.Buffer(make([]byte, 0, 64*1024), 4<<20)
-	for scanner.Scan() {
-		var line auditLine
-		if err := json.Unmarshal(scanner.Bytes(), &line); err != nil {
-			continue
+	reader := bufio.NewReaderSize(rf, 64*1024)
+	for {
+		line, overlong, err := readAuditLine(reader, maxAuditLineBytes)
+		if overlong {
+			a.logger.Printf("console: audit log line over %d bytes skipped", maxAuditLineBytes)
+		} else if len(line) > 0 {
+			var parsed auditLine
+			if jsonErr := json.Unmarshal(line, &parsed); jsonErr == nil {
+				a.apply(parsed)
+			}
 		}
-		a.apply(line)
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return nil
+			}
+			return err
+		}
 	}
-	return scanner.Err()
 }
 
 func (a *AuditLog) apply(line auditLine) {
@@ -219,18 +318,21 @@ func (a *AuditLog) apply(line auditLine) {
 		a.order[line.SessionID] = append(a.order[line.SessionID], line.ID)
 	case "command-result":
 		if a.results[line.SessionID] == nil {
-			a.results[line.SessionID] = make(map[uint64]int)
+			a.results[line.SessionID] = make(map[uint64]commandOutcome)
 		}
 		if _, seen := a.results[line.SessionID][line.ID]; seen {
 			return
 		}
 		// Older logs omitted exit when it was 0; a completed result without
 		// the field still means exit 0. Unknown results carry no exit.
-		exit := 0
-		if line.Exit != nil {
-			exit = *line.Exit
+		outcome := commandOutcome{status: line.Status, reason: line.Reason}
+		if outcome.status == "" {
+			outcome.status = "completed"
 		}
-		a.results[line.SessionID][line.ID] = exit
+		if line.Exit != nil {
+			outcome.exit = *line.Exit
+		}
+		a.results[line.SessionID][line.ID] = outcome
 		rec := a.commands[line.SessionID][line.ID]
 		if rec == nil {
 			rec = &CmdRecord{SessionID: line.SessionID, ID: line.ID, At: line.TS}
@@ -243,10 +345,8 @@ func (a *AuditLog) apply(line auditLine) {
 		if line.Exit != nil {
 			rec.Exit = *line.Exit
 		}
-		rec.Status = line.Status
-		if rec.Status == "" {
-			rec.Status = "completed"
-		}
+		rec.Status = outcome.status
+		rec.Reason = line.Reason
 	case "file-start":
 		if a.transfers[line.SessionID] == nil {
 			a.transfers[line.SessionID] = make(map[uint64]*FileRecord)
@@ -296,7 +396,11 @@ func (a *AuditLog) apply(line auditLine) {
 	case "session":
 		rec := a.sessions[line.SessionID]
 		rec.SessionID = line.SessionID
-		rec.Hostname = line.Hostname
+		// The hostname load path repeats the relay's ingress cleanup: a record
+		// written by an older relay (before the cleanup existed, or by any
+		// other writer of the file) must not put format characters such as a
+		// bidi override on the audit page.
+		rec.Hostname = relay.SanitizeDisplayText(line.Hostname)
 		rec.State = relay.SessionState(line.State)
 		if rec.CreatedAt == "" {
 			rec.CreatedAt = line.TS
@@ -315,26 +419,51 @@ func (a *AuditLog) apply(line auditLine) {
 }
 
 // appendLine writes and (optionally) fsyncs one record before updating the
-// in-memory view.
+// in-memory view. The caller holds the record's session lock (or runs at open
+// time, before the log is published), so lines of one session reach the file
+// in call order. The single-writer lock covers the write only: the fsync runs
+// after it is released, so a slow disk holds up only the session whose record
+// is being flushed.
 func (a *AuditLog) appendLine(line auditLine, sync bool) error {
 	line.TS = a.now().UTC().Format(time.RFC3339)
 	raw, err := json.Marshal(line)
 	if err != nil {
 		return err
 	}
-	if _, err := a.file.Write(append(raw, '\n')); err != nil {
-		a.unavailable = true
+	if err := a.appendToFile(append(raw, '\n'), sync); err != nil {
+		a.setUnavailable(true)
 		return err
 	}
-	if sync {
-		if err := a.file.Sync(); err != nil {
-			a.unavailable = true
-			return err
-		}
-	}
-	a.unavailable = false
+	a.setUnavailable(false)
+	a.mu.Lock()
 	a.apply(line)
+	a.mu.Unlock()
 	return nil
+}
+
+// appendToFile is the single writer: Write runs under writeMu so no two lines
+// can interleave, and the fsync runs after writeMu is released.
+func (a *AuditLog) appendToFile(raw []byte, sync bool) error {
+	a.writeMu.Lock()
+	_, err := a.file.Write(raw)
+	a.writeMu.Unlock()
+	if err != nil {
+		return err
+	}
+	if !sync {
+		return nil
+	}
+	if a.fsyncHook != nil {
+		a.fsyncHook()
+		return nil
+	}
+	return a.file.Sync()
+}
+
+func (a *AuditLog) setUnavailable(v bool) {
+	a.mu.Lock()
+	a.unavailable = v
+	a.mu.Unlock()
 }
 
 // RecordCommandStart durably appends the start record. A nil return is the
@@ -348,9 +477,12 @@ func (a *AuditLog) RecordCommandStart(sessionID string, payload json.RawMessage)
 	if err := json.Unmarshal(payload, &cmd); err != nil {
 		return fmt.Errorf("console: malformed command-start payload: %w", err)
 	}
+	g := a.lockSession(sessionID)
+	defer a.unlockSession(sessionID, g)
 	a.mu.Lock()
-	defer a.mu.Unlock()
-	if _, ok := a.starts[sessionID][cmd.ID]; ok {
+	_, replayed := a.starts[sessionID][cmd.ID]
+	a.mu.Unlock()
+	if replayed {
 		// The host refuses id reuse before execution; a second start for the
 		// same id is a protocol violation, not an idempotent retry.
 		if err := a.appendLine(auditLine{Kind: "console", SessionID: sessionID, Event: "command-start-replay"}, false); err != nil {
@@ -367,43 +499,75 @@ func (a *AuditLog) RecordCommandStart(sessionID string, payload json.RawMessage)
 	}, true)
 }
 
+// commandOutcome is the recorded result of one command: an exit code for a
+// completed command, or status "unknown" with a reason when the host reported
+// that the command was interrupted.
+type commandOutcome struct {
+	exit   int
+	status string
+	reason string
+}
+
 // RecordCommandResult appends the deduplicated result record. A nil return
 // is the precondition for the relay's result ack; a persistence failure is
-// reported so the host pauses before running the next command.
+// reported so the host pauses before running the next command. A host may
+// report an interrupted command as status "unknown" with a reason and no exit
+// code; older hosts only send exit codes.
 func (a *AuditLog) RecordCommandResult(sessionID string, payload json.RawMessage) error {
 	var cmd struct {
-		ID   uint64 `json:"id"`
-		Exit int    `json:"exit"`
+		ID     uint64 `json:"id"`
+		Exit   int    `json:"exit"`
+		Status string `json:"status"`
+		Reason string `json:"reason"`
 	}
 	if err := json.Unmarshal(payload, &cmd); err != nil {
 		return fmt.Errorf("console: malformed command-result payload: %w", err)
 	}
+	unknown := cmd.Status == "unknown"
+	// The reason is host-reported text. The relay bounds it at the frame
+	// boundary, but the sink is the last place before the file, so it applies
+	// the same rule again (idempotent for an already-clean reason).
+	reason := relay.SanitizeAuditReason(cmd.Reason)
+	outcome := commandOutcome{exit: cmd.Exit, status: "completed"}
+	if unknown {
+		outcome = commandOutcome{status: "unknown", reason: reason}
+	}
+	g := a.lockSession(sessionID)
+	defer a.unlockSession(sessionID, g)
 	a.mu.Lock()
-	defer a.mu.Unlock()
-	if exit, ok := a.results[sessionID][cmd.ID]; ok {
-		if exit == cmd.Exit {
+	existing, seen := a.results[sessionID][cmd.ID]
+	a.mu.Unlock()
+	if seen {
+		if existing == outcome {
 			return a.appendLine(auditLine{Kind: "console", SessionID: sessionID, Event: "command-result-replay"}, false)
 		}
 		if err := a.appendLine(auditLine{Kind: "console", SessionID: sessionID, Event: "command-result-conflict"}, false); err != nil {
 			return err
 		}
-		return fmt.Errorf("console: command-result id %d conflicts with the recorded exit code", cmd.ID)
+		return fmt.Errorf("console: command-result id %d conflicts with the recorded outcome", cmd.ID)
 	}
-	exit := cmd.Exit
-	return a.appendLine(auditLine{
+	line := auditLine{
 		Kind:      "command-result",
 		SessionID: sessionID,
 		ID:        cmd.ID,
-		Exit:      &exit,
-		Status:    "completed",
-	}, true)
+		Status:    outcome.status,
+		Reason:    outcome.reason,
+	}
+	if !unknown {
+		exit := cmd.Exit
+		line.Exit = &exit
+	}
+	return a.appendLine(line, true)
 }
 
 // RecordCommandUnknown marks an interrupted command's result as unknown.
 func (a *AuditLog) RecordCommandUnknown(sessionID string, commandID uint64) error {
+	g := a.lockSession(sessionID)
+	defer a.unlockSession(sessionID, g)
 	a.mu.Lock()
-	defer a.mu.Unlock()
-	if _, ok := a.results[sessionID][commandID]; ok {
+	_, settled := a.results[sessionID][commandID]
+	a.mu.Unlock()
+	if settled {
 		return nil
 	}
 	return a.appendLine(auditLine{
@@ -426,9 +590,12 @@ func (a *AuditLog) RecordFileStart(sessionID string, payload json.RawMessage) er
 	if err := json.Unmarshal(payload, &rec); err != nil {
 		return fmt.Errorf("console: malformed file-start payload: %w", err)
 	}
+	g := a.lockSession(sessionID)
+	defer a.unlockSession(sessionID, g)
 	a.mu.Lock()
-	defer a.mu.Unlock()
-	if _, ok := a.transfers[sessionID][rec.ID]; ok {
+	_, replayed := a.transfers[sessionID][rec.ID]
+	a.mu.Unlock()
+	if replayed {
 		if err := a.appendLine(auditLine{Kind: "console", SessionID: sessionID, Event: "file-start-replay"}, false); err != nil {
 			return err
 		}
@@ -465,10 +632,19 @@ func (a *AuditLog) RecordFileResult(sessionID string, payload json.RawMessage) e
 	if err := json.Unmarshal(payload, &rec); err != nil {
 		return fmt.Errorf("console: malformed file-result payload: %w", err)
 	}
+	// Same sink-side bound as RecordCommandResult: the reason is host text.
+	rec.Reason = relay.SanitizeAuditReason(rec.Reason)
+	g := a.lockSession(sessionID)
+	defer a.unlockSession(sessionID, g)
 	a.mu.Lock()
-	defer a.mu.Unlock()
-	if existing := a.transfers[sessionID][rec.ID]; existing != nil && existing.Status != "running" {
-		if existing.Bytes == rec.Bytes && existing.SHA256 == rec.SHA256 && existing.SHA256Skipped == rec.SHA256Skipped && existing.Status == rec.Status && existing.Target == rec.Target && existing.Reason == rec.Reason {
+	settled := false
+	var recorded FileRecord
+	if cur := a.transfers[sessionID][rec.ID]; cur != nil && cur.Status != "running" {
+		recorded, settled = *cur, true
+	}
+	a.mu.Unlock()
+	if settled {
+		if recorded.Bytes == rec.Bytes && recorded.SHA256 == rec.SHA256 && recorded.SHA256Skipped == rec.SHA256Skipped && recorded.Status == rec.Status && recorded.Target == rec.Target && recorded.Reason == rec.Reason {
 			return a.appendLine(auditLine{Kind: "console", SessionID: sessionID, Event: "file-result-replay"}, false)
 		}
 		if err := a.appendLine(auditLine{Kind: "console", SessionID: sessionID, Event: "file-result-conflict"}, false); err != nil {
@@ -489,7 +665,10 @@ func (a *AuditLog) RecordFileResult(sessionID string, payload json.RawMessage) e
 		Reason:        rec.Reason,
 	}
 	// Only content moves carry a byte count; destructive commands do not.
-	if transferDir(rec.Dir) {
+	// An unknown result (interrupted transfer) never carries one either: the
+	// transfer did not finish, so a byte count would be a made-up zero. The
+	// same symmetry as RecordCommandResult, which drops exit for unknown.
+	if transferDir(rec.Dir) && rec.Status != "unknown" {
 		line.Bytes = &rec.Bytes
 	}
 	return a.appendLine(line, true)
@@ -499,10 +678,16 @@ func (a *AuditLog) RecordFileResult(sessionID string, payload json.RawMessage) e
 // The direction and remote path are copied from the start record so the
 // result line can be reconciled on its own.
 func (a *AuditLog) RecordFileUnknown(sessionID string, fileID uint64) error {
+	g := a.lockSession(sessionID)
+	defer a.unlockSession(sessionID, g)
 	a.mu.Lock()
-	defer a.mu.Unlock()
-	existing := a.transfers[sessionID][fileID]
-	if existing != nil && existing.Status != "running" {
+	var existing FileRecord
+	haveExisting := false
+	if cur := a.transfers[sessionID][fileID]; cur != nil {
+		existing, haveExisting = *cur, true
+	}
+	a.mu.Unlock()
+	if haveExisting && existing.Status != "running" {
 		return nil
 	}
 	line := auditLine{
@@ -511,7 +696,7 @@ func (a *AuditLog) RecordFileUnknown(sessionID string, fileID uint64) error {
 		ID:        fileID,
 		Status:    "unknown",
 	}
-	if existing != nil {
+	if haveExisting {
 		line.Dir = existing.Dir
 		line.Path = existing.Path
 		line.Target = existing.Target
@@ -520,18 +705,17 @@ func (a *AuditLog) RecordFileUnknown(sessionID string, fileID uint64) error {
 }
 
 // RecordConsoleEvent implements the console event sink (login, approve,
-// reissue and throttling).
+// reissue and throttling). The line belongs to no session, so it only passes
+// through the single-writer lock.
 func (a *AuditLog) RecordConsoleEvent(event string) error {
-	a.mu.Lock()
-	defer a.mu.Unlock()
 	return a.appendLine(auditLine{Kind: "console", Event: event}, true)
 }
 
 // OnSessionEvent persists session lifecycle records; it is wired as the
 // store's OnSessionEvent callback.
 func (a *AuditLog) OnSessionEvent(sess relay.Session, event string) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
+	g := a.lockSession(sess.ID)
+	defer a.unlockSession(sess.ID, g)
 	line := auditLine{
 		Kind:      "session",
 		SessionID: sess.ID,
@@ -585,10 +769,14 @@ func (a *AuditLog) Reclaim(now time.Time) {
 }
 
 // Sessions returns persisted session records merged with live store state.
+// The hostname is run through the relay's display cleanup on the way out as
+// well (idempotent), so the audit page cannot receive a format character from
+// any record that predates the load-path cleanup.
 func (a *AuditLog) Sessions() []AuditRecord {
 	a.mu.Lock()
 	records := make([]AuditRecord, 0, len(a.sessions))
 	for _, rec := range a.sessions {
+		rec.Hostname = relay.SanitizeDisplayText(rec.Hostname)
 		records = append(records, rec)
 	}
 	live := a.store
@@ -608,7 +796,7 @@ func (a *AuditLog) Sessions() []AuditRecord {
 			}
 			rec := AuditRecord{
 				SessionID: sess.ID,
-				Hostname:  sess.Hostname,
+				Hostname:  relay.SanitizeDisplayText(sess.Hostname),
 				State:     sess.State,
 				CreatedAt: sess.CreatedAt.UTC().Format(time.RFC3339),
 			}
@@ -649,8 +837,11 @@ func (a *AuditLog) Files(sessionID string) []FileRecord {
 	return out
 }
 
-// Close flushes and closes the audit file.
+// Close flushes and closes the audit file. The server drains in-flight
+// handlers before calling it, so no record writer is running.
 func (a *AuditLog) Close() error {
+	a.writeMu.Lock()
+	defer a.writeMu.Unlock()
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	_ = a.file.Sync()

@@ -11,6 +11,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -48,13 +49,16 @@ type AuditRecord struct {
 }
 
 // CmdRecord is one executed command as exposed to the audit view. Status is
-// "unknown" when the session ended before the result was reported.
+// "unknown" when no exit code could be reported: the session ended before the
+// result arrived, or the host reported the command as interrupted, in which
+// case Reason carries the host's note.
 type CmdRecord struct {
 	SessionID string
 	ID        uint64
 	Text      string
 	Exit      int
 	Status    string
+	Reason    string
 	At        string
 }
 
@@ -219,6 +223,15 @@ func (c CmdRecord) ExitLabel() string {
 	return strconv.Itoa(c.Exit)
 }
 
+// ReasonLabel renders the optional outcome note (the interruption reason the
+// host reported), or a dash when there is none.
+func (c CmdRecord) ReasonLabel() string {
+	if c.Reason == "" {
+		return "-"
+	}
+	return c.Reason
+}
+
 // auditRowLimit bounds one command or file table on the audit page. The JSONL
 // remains the complete record; the page keeps the newest rows of a long
 // session instead of growing without bound.
@@ -267,8 +280,13 @@ func tokenTTLText(d time.Duration) string {
 
 // platformLabel renders a host's GOOS/GOARCH pair in a readable platform
 // label (Windows x64 / Linux x86_64 / macOS arm64) instead of the raw Go
-// values. Unknown pairs keep the raw "os/arch" form.
+// values. os and arch come from the host hello, so both are run through the
+// same control/Cf cleanup as the relay ingress before matching or display:
+// the unknown-pair fallback must not pass bidi overrides or control characters
+// into the pending approval list.
 func platformLabel(goos, goarch string) string {
+	goos = relay.SanitizeDisplayText(goos)
+	goarch = relay.SanitizeDisplayText(goarch)
 	var osLabel string
 	switch goos {
 	case "windows":
@@ -632,7 +650,7 @@ func (m *Mux) handleApprove(w http.ResponseWriter, r *http.Request) {
 	m.log.Printf("console: approved session %s token-fp %s", relay.Fingerprint(id), relay.Fingerprint(token))
 	m.emit("approve session " + relay.Fingerprint(id))
 	page := m.page("")
-	page.RemoteURL = linkFor(m.store.ExternalURL(), token)
+	page.RemoteURL = LinkFor(m.store.ExternalURL(), token)
 	m.writePage(w, http.StatusOK, "console.tmpl", page)
 }
 
@@ -687,7 +705,7 @@ func (m *Mux) handleReissueConfirm(w http.ResponseWriter, r *http.Request) {
 	m.log.Printf("console: reissued session %s token-fp %s", relay.Fingerprint(id), relay.Fingerprint(token))
 	m.emit("reissue session " + relay.Fingerprint(id))
 	page := m.page("")
-	page.RemoteURL = linkFor(m.store.ExternalURL(), token)
+	page.RemoteURL = LinkFor(m.store.ExternalURL(), token)
 	m.writePage(w, http.StatusOK, "console.tmpl", page)
 }
 
@@ -717,10 +735,31 @@ func (m *Mux) page(errMsg string) consolePage {
 	}
 }
 
-// linkFor builds the display-only remote link. Agents parse the token from
+// LinkFor builds the display-only remote link. Agents parse the token from
 // the fragment locally; the server never serves a token-bearing route.
-func linkFor(external, token string) string {
-	return strings.TrimRight(external, "/") + "/#token=" + token
+//
+// The link is built with net/url so that the token *replaces* any fragment the
+// base URL carries: an operator who copies --external-url out of a
+// documentation page gets one ending in "#section", and a concatenated
+// "#section/#token=…" is one fragment that does not start with "token=", which
+// the agent rejects. The base path (kept in its escaped form) and query
+// survive, normalised to exactly one trailing separator.
+func LinkFor(external, token string) string {
+	u, err := url.Parse(external)
+	if err != nil {
+		// Unreachable for a validated base URL; fall back to the plain
+		// concatenation rather than dropping the link.
+		return strings.TrimRight(external, "/") + "/#token=" + token
+	}
+	escaped := strings.TrimRight(u.EscapedPath(), "/") + "/"
+	if decoded, decErr := url.PathUnescape(escaped); decErr == nil {
+		u.Path, u.RawPath = decoded, escaped
+	} else {
+		u.Path, u.RawPath = escaped, ""
+	}
+	u.Fragment = "token=" + token
+	u.RawFragment = ""
+	return u.String()
 }
 
 // writePage sends a console page with the admin headers in place before the

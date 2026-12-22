@@ -234,3 +234,214 @@ func BenchmarkPasswordVerify(b *testing.B) {
 		}
 	}
 }
+
+// TestSourceLockoutEscalatesAcrossRounds pins the per-source backoff: after a
+// lockout elapses the source gets a fresh attempt window, but the failure
+// history is kept, so a source that keeps failing is locked longer each round
+// (doubling up to BackoffMax) instead of dropping back to the base delay.
+func TestSourceLockoutEscalatesAcrossRounds(t *testing.T) {
+	now := time.Unix(1700000000, 0)
+	g := newLoginGuard(AuthConfig{
+		MaxSourceFailures: 3,
+		MaxGlobalFailures: 100000,
+		BackoffBase:       time.Second,
+		BackoffMax:        8 * time.Second,
+		Now:               func() time.Time { return now },
+	})
+	const key = "192.0.2.10"
+
+	sourceUntil := func() time.Time {
+		g.mu.Lock()
+		defer g.mu.Unlock()
+		return g.source[key].until
+	}
+
+	rounds := []time.Duration{time.Second, 2 * time.Second, 4 * time.Second, 8 * time.Second, 8 * time.Second}
+	for round, wantLock := range rounds {
+		// Every round starts with the full attempt budget again.
+		for attempt := 0; attempt < 3; attempt++ {
+			if !g.allowed(key) {
+				t.Fatalf("round %d attempt %d: source locked before the budget ran out", round+1, attempt+1)
+			}
+			g.failure(key)
+		}
+		if g.allowed(key) {
+			t.Fatalf("round %d: source accepted a login after a full failure budget", round+1)
+		}
+		until := sourceUntil()
+		if got := until.Sub(now); got != wantLock {
+			t.Fatalf("round %d lockout = %s, want %s", round+1, got, wantLock)
+		}
+		// Still locked one tick before the lockout ends.
+		now = until.Add(-time.Millisecond)
+		if g.allowed(key) {
+			t.Fatalf("round %d: source unlocked before its lockout ended", round+1)
+		}
+		now = until
+	}
+}
+
+// TestSourceBudgetDoesNotLeakIntoNextRound checks the other half of the window
+// reset: a single failure after a lockout expires must not lock the source
+// again on its own.
+func TestSourceBudgetDoesNotLeakIntoNextRound(t *testing.T) {
+	now := time.Unix(1700000000, 0)
+	g := newLoginGuard(AuthConfig{
+		MaxSourceFailures: 2,
+		MaxGlobalFailures: 100000,
+		BackoffBase:       time.Second,
+		BackoffMax:        8 * time.Second,
+		Now:               func() time.Time { return now },
+	})
+	const key = "192.0.2.20"
+	g.failure(key)
+	g.failure(key)
+	g.mu.Lock()
+	until := g.source[key].until
+	g.mu.Unlock()
+	now = until
+	if !g.allowed(key) {
+		t.Fatal("source still locked at the end of its lockout")
+	}
+	g.failure(key)
+	if !g.allowed(key) {
+		t.Fatal("one failure after the window reset locked the source again")
+	}
+}
+
+// TestLoginGuardSourceTableIsBounded pins the memory bound on the per-source
+// failure table: a stream of one-off source addresses cannot grow it past
+// maxGuardSources, and the least recently seen source is the one evicted.
+func TestLoginGuardSourceTableIsBounded(t *testing.T) {
+	now := time.Unix(1700000000, 0)
+	g := newLoginGuard(AuthConfig{
+		MaxSourceFailures: 1000,
+		MaxGlobalFailures: 1000000,
+		Now:               func() time.Time { return now },
+	})
+	keys := make([]string, 0, maxGuardSources+64)
+	for i := 0; i < maxGuardSources+64; i++ {
+		key := fmt.Sprintf("10.%d.%d.%d", (i>>16)&0xff, (i>>8)&0xff, i&0xff)
+		now = now.Add(time.Millisecond)
+		keys = append(keys, key)
+		g.failure(key)
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if len(g.source) > maxGuardSources {
+		t.Fatalf("source table = %d entries, want at most %d", len(g.source), maxGuardSources)
+	}
+	if _, ok := g.source[keys[0]]; ok {
+		t.Fatal("the least recently seen source survived the eviction")
+	}
+	if _, ok := g.source[keys[len(keys)-1]]; !ok {
+		t.Fatal("the newest source was not tracked")
+	}
+}
+
+// TestLoginGuardReapsIdleSources pins the time half of the bound: a source
+// whose lockout is over and that has not failed again is forgotten after the
+// idle window, while a source still serving a lockout is kept past it.
+func TestLoginGuardReapsIdleSources(t *testing.T) {
+	now := time.Unix(1700000000, 0)
+	g := newLoginGuard(AuthConfig{
+		MaxSourceFailures: 1,
+		MaxGlobalFailures: 1000000,
+		BackoffBase:       time.Minute,
+		BackoffMax:        time.Hour,
+		Now:               func() time.Time { return now },
+	})
+	g.failure("192.0.2.1") // one failure: over the budget, locked for a minute
+	g.failure("192.0.2.2") // single failure below the source budget: no lockout
+	g.mu.Lock()
+	lockedUntil := g.source["192.0.2.1"].until
+	g.mu.Unlock()
+
+	// Inside the idle window both stay.
+	now = now.Add(guardIdle - time.Minute)
+	if !g.allowed("192.0.2.3") {
+		t.Fatal("a fresh source was refused inside the idle window")
+	}
+	g.mu.Lock()
+	if len(g.source) != 2 {
+		g.mu.Unlock()
+		t.Fatalf("source table = %d entries inside the idle window, want both", len(g.source))
+	}
+	g.mu.Unlock()
+
+	// Past the idle window the unlocked source is reaped; the source that is
+	// still locked while idle... its lockout has long expired by now, so both
+	// are gone once a new attempt prunes them.
+	now = lockedUntil.Add(guardIdle)
+	g.failure("192.0.2.4")
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if _, ok := g.source["192.0.2.2"]; ok {
+		t.Fatal("an idle unlocked source was kept past the idle window")
+	}
+	if _, ok := g.source["192.0.2.1"]; ok {
+		t.Fatal("an idle source with an expired lockout was kept past the idle window")
+	}
+	if _, ok := g.source["192.0.2.4"]; !ok {
+		t.Fatal("the new source was not tracked")
+	}
+}
+
+// TestLoginGuardKeepsActiveLockoutPastIdle pins the exception: a source that
+// is still serving a lockout is never forgotten early, even if the idle
+// window elapses while it is locked.
+func TestLoginGuardKeepsActiveLockoutPastIdle(t *testing.T) {
+	now := time.Unix(1700000000, 0)
+	g := newLoginGuard(AuthConfig{
+		MaxSourceFailures: 1,
+		MaxGlobalFailures: 1000000,
+		BackoffBase:       2 * time.Hour,
+		BackoffMax:        4 * time.Hour,
+		Now:               func() time.Time { return now },
+	})
+	g.failure("192.0.2.5")
+	now = now.Add(guardIdle + time.Minute)
+	if g.allowed("192.0.2.5") {
+		t.Fatal("the locked source was accepted while its lockout is still running")
+	}
+	g.mu.Lock()
+	st, ok := g.source["192.0.2.5"]
+	g.mu.Unlock()
+	if !ok {
+		t.Fatal("an active lockout was pruned by the idle sweep")
+	}
+	if st.until.Sub(now) <= 0 {
+		t.Fatal("lockout state was reset by the idle sweep")
+	}
+}
+
+// TestLoginGuardEvictsEmptySourceKey pins F13: the eviction used the empty
+// string as its "nothing selected yet" sentinel, but "" is a legal source key
+// (clientip.ClientIP falls back to r.RemoteAddr, and a request without one
+// yields ""). An entry under "" was therefore never evictable: the loop
+// selected it and the delete was skipped, so the source table grew past
+// maxGuardSources instead of making room for a new source.
+func TestLoginGuardEvictsEmptySourceKey(t *testing.T) {
+	now := time.Unix(1700000000, 0)
+	g := newLoginGuard(AuthConfig{
+		MaxSourceFailures: 1000,
+		MaxGlobalFailures: 1000000,
+		Now:               func() time.Time { return now },
+	})
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.source[""] = &failState{last: now.Add(-2 * time.Hour)}
+	g.source["10.0.0.1"] = &failState{last: now.Add(-time.Hour)}
+
+	g.evictOldestSourceLocked()
+
+	if _, ok := g.source[""]; ok {
+		t.Fatal("the empty source key survived the eviction")
+	}
+	if _, ok := g.source["10.0.0.1"]; !ok {
+		t.Fatal("the eviction dropped the newer source instead of the oldest one")
+	}
+	if len(g.source) != 1 {
+		t.Fatalf("source table = %d entries after the eviction, want 1", len(g.source))
+	}
+}

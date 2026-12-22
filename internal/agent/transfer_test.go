@@ -171,6 +171,37 @@ func TestPushSFTPRequestPaths(t *testing.T) {
 
 // An existing UNC share root is not skipped by name any more; MkdirAll Stats
 // it and returns, so a push to a file directly on the share sends no Mkdir.
+// TestPushOpensWriteOnly pins which host path an agent push takes: SSH_FXP_OPEN
+// must ask for WRITE|CREAT|TRUNC without READ. The write-only open is served by
+// the host's Filewrite handler, whose audit reconciles the resulting file size;
+// Client.Create opens read-write, and a read-write handle has no size reference
+// at all, so a push that stops early would be audited as completed.
+func TestPushOpensWriteOnly(t *testing.T) {
+	client, _, wire := newTransferTestClient(t, "/")
+	local := transferTestSource(t)
+	if err := Push(client, local, "/upload.bin"); err != nil {
+		t.Fatalf("Push: %v", err)
+	}
+	const (
+		fRead  = 0x1
+		fWrite = 0x2
+		fCreat = 0x8
+		fTrunc = 0x10
+	)
+	var flags []uint32
+	for _, r := range wire.snapshot() {
+		if r.kind == 3 {
+			flags = append(flags, r.pflags)
+		}
+	}
+	if len(flags) != 1 {
+		t.Fatalf("open requests = %#x, want exactly one", flags)
+	}
+	if flags[0]&fRead != 0 || flags[0]&fWrite == 0 || flags[0]&fCreat == 0 || flags[0]&fTrunc == 0 {
+		t.Fatalf("push open pflags = %#x, want WRITE|CREAT|TRUNC without READ", flags[0])
+	}
+}
+
 func TestPushExistingUNCRootNeedsNoMkdir(t *testing.T) {
 	client, fs, wire := newTransferTestClient(t, "//srv/share")
 	if err := Push(client, transferTestSource(t), `\\srv\share\file.txt`); err != nil {
@@ -347,6 +378,8 @@ func newTransferTestClient(t *testing.T, root string, seed ...string) (*sftp.Cli
 type transferRequest struct {
 	kind byte
 	path string
+	// pflags is the SSH_FXP_OPEN flag word (kind 3); zero for other requests.
+	pflags uint32
 }
 
 // RequestServer cleans paths according to its OS before invoking handlers.
@@ -373,7 +406,11 @@ func (w *transferWire) Read(p []byte) (int, error) {
 		if len(packet) >= 9 && (packet[0] == 3 || packet[0] == 7 || packet[0] == 14 || packet[0] == 17) {
 			length := int(binary.BigEndian.Uint32(packet[5:9]))
 			if length <= len(packet)-9 {
-				w.requests = append(w.requests, transferRequest{packet[0], string(packet[9 : 9+length])})
+				var pflags uint32
+				if packet[0] == 3 && len(packet) >= 9+length+4 {
+					pflags = binary.BigEndian.Uint32(packet[9+length : 13+length])
+				}
+				w.requests = append(w.requests, transferRequest{packet[0], string(packet[9 : 9+length]), pflags})
 			}
 		}
 		w.pending = w.pending[4+size:]

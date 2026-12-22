@@ -49,7 +49,11 @@ func (f *fakeFC) snapshot() []proto.Frame {
 
 func newAuditTestConn() (*Conn, *fakeFC) {
 	fc := &fakeFC{}
-	return &Conn{fc: fc, acks: make(chan Ack, 8), auditSeen: make(chan string, 1)}, fc
+	return &Conn{
+		fc:        fc,
+		acks:      make(chan Ack, 8),
+		auditSeen: make(chan string, 1),
+	}, fc
 }
 
 func decodeAudit(t *testing.T, f proto.Frame) auditFrame {
@@ -1075,7 +1079,7 @@ func beginFileWithAck(t *testing.T, gate *auditGate, fc *fakeFC, path string) ui
 		id, err := gate.BeginFile(context.Background(), "push", path)
 		done <- result{id, err}
 	}()
-	deadline := time.Now().Add(time.Second)
+	deadline := time.Now().Add(10 * time.Second)
 	for len(fc.snapshot()) == before && time.Now().Before(deadline) {
 		time.Sleep(time.Millisecond)
 	}
@@ -1102,6 +1106,25 @@ func beginFileWithAck(t *testing.T, gate *auditGate, fc *fakeFC, path string) ui
 	}
 }
 
+// waitFileResult polls the fake relay until a result frame with the given id
+// shows up, returning it decoded.
+func waitFileResult(t *testing.T, fc *fakeFC, id uint64) auditFrame {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		for _, f := range fc.snapshot() {
+			a := decodeAudit(t, f)
+			if a.Phase == "result" && a.ID == id {
+				return a
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("no result frame for id %d", id)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
 // TestInterruptedTransfersReleaseOpenSlots covers dropped transfers: each one
 // releases its per-session slot, so repeated disconnects do not permanently
 // exhaust the open-transfer limit.
@@ -1117,8 +1140,19 @@ func TestInterruptedTransfersReleaseOpenSlots(t *testing.T) {
 		id := beginFileWithAck(t, gate, fc, fmt.Sprintf("/srv/drop-%d.bin", i))
 		tr := newFileTransfer(context.Background(), gate, "push", true, "/srv/remote", "/srv/local", id, nil, nil)
 		tr.TransferError(errors.New("connection dropped"))
-		if err := tr.Close(); err != nil {
-			t.Fatalf("Close interrupted transfer: %v", err)
+		// The session is alive here, so Close reports the transfer as unknown and
+		// waits for that record's ack; ack it as the relay would.
+		closed := make(chan error, 1)
+		go func() { closed <- tr.Close() }()
+		waitFileResult(t, fc, id)
+		gate.ack(auditKindFile, id, "result")
+		select {
+		case err := <-closed:
+			if err != nil {
+				t.Fatalf("Close interrupted transfer: %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("Close did not return after the unknown result ack")
 		}
 	}
 	if got := gate.openTransfers.Load(); got != 0 {
@@ -1259,4 +1293,409 @@ func TestFinishFileReleasesSlotAfterResultRegistered(t *testing.T) {
 		t.Fatal("transfer slot was not released after FinishFile")
 	}
 	gate.releaseTransferSlot()
+}
+
+// beginFileCmdAcked starts one destructive FileCmd and acks its start record,
+// returning the audit id once BeginFileCmd admits it.
+func beginFileCmdAcked(t *testing.T, gate *auditGate, fc *fakeFC, op, path string) uint64 {
+	t.Helper()
+	type res struct {
+		id  uint64
+		err error
+	}
+	// Sample the frame baseline before the goroutine starts: sampling after
+	// the launch can already include the start frame it just wrote, and the
+	// wait below would then be for one more frame that never comes (same
+	// reason beginFileWithAck samples first).
+	before := len(fc.snapshot())
+	done := make(chan res, 1)
+	go func() {
+		id, err := gate.BeginFileCmd(context.Background(), op, path, "")
+		done <- res{id: id, err: err}
+	}()
+	// The deadline is generous on purpose: CI runners share the box with the
+	// other package suites under -race, and a scheduling stall must not be
+	// reported as a missing start frame.
+	deadline := time.Now().Add(10 * time.Second)
+	for len(fc.snapshot()) <= before && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	frames := fc.snapshot()
+	if len(frames) <= before {
+		select {
+		case r := <-done:
+			t.Fatalf("BeginFileCmd sent no start frame (it returned %v)", r.err)
+		default:
+			t.Fatalf("BeginFileCmd sent no start frame")
+		}
+	}
+	start := decodeAudit(t, frames[len(frames)-1])
+	gate.ack(auditKindFile, start.ID, "start")
+	select {
+	case r := <-done:
+		if r.err != nil || r.id == 0 {
+			t.Fatalf("BeginFileCmd = %d, %v", r.id, r.err)
+		}
+		return r.id
+	case <-time.After(2 * time.Second):
+		t.Fatalf("BeginFileCmd did not return after its ack")
+		return 0
+	}
+}
+
+// TestFileCmdSharesOpenTransferBudget pins the host-side admission for
+// destructive FileCmd requests: BeginFile (content moves) and BeginFileCmd
+// (remove/rename/…) share one open-handle budget, matching the relay's
+// per-session pending cap for kind=file. Without a slot for FileCmd, 64 open
+// transfers plus one FileCmd is refused by the relay, and that refusal used to
+// hard-pause the whole session so every later exec/push/pull failed.
+func TestFileCmdSharesOpenTransferBudget(t *testing.T) {
+	conn, fc := newAuditTestConn()
+	gate := newAuditGate(conn, 2*time.Second)
+	defer func(prev int64) { MaxOpenFileTransfers = prev }(MaxOpenFileTransfers)
+	MaxOpenFileTransfers = 2
+
+	idA := beginFileCmdAcked(t, gate, fc, "remove", "/srv/a")
+	beginFileCmdAcked(t, gate, fc, "remove", "/srv/b")
+
+	before := len(fc.snapshot())
+	if _, err := gate.BeginFileCmd(context.Background(), "remove", "/srv/c", ""); !errors.Is(err, errTooManyTransfers) {
+		t.Fatalf("third FileCmd = %v, want the host's own %v refusal", err, errTooManyTransfers)
+	}
+	if after := len(fc.snapshot()); after != before {
+		t.Fatalf("over-budget FileCmd sent %d extra frames, want 0 (the relay must not be asked)", after-before)
+	}
+
+	// A content transfer shares the same budget: with two FileCmd handles open,
+	// BeginFile is refused too.
+	if _, err := gate.BeginFile(context.Background(), "push", "/srv/x"); !errors.Is(err, errTooManyTransfers) {
+		t.Fatalf("BeginFile over the shared budget = %v, want errTooManyTransfers", err)
+	}
+
+	// Finishing a FileCmd releases its slot again: the next start is sent and
+	// admitted after its ack.
+	finishFileCmdAcked(t, gate, fc, idA, "remove", "/srv/a")
+	beginFileCmdAcked(t, gate, fc, "remove", "/srv/d")
+}
+
+// finishFileCmdAcked finishes one FileCmd and acks the result record.
+func finishFileCmdAcked(t *testing.T, gate *auditGate, fc *fakeFC, id uint64, op, path string) {
+	t.Helper()
+	done := make(chan bool, 1)
+	go func() {
+		done <- gate.FinishFileCmd(context.Background(), id, op, path, "", "completed", "")
+	}()
+	deadline := time.Now().Add(2 * time.Second)
+	before := len(fc.snapshot())
+	for len(fc.snapshot()) <= before && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	frames := fc.snapshot()
+	if len(frames) <= before {
+		t.Fatalf("FinishFileCmd sent no result frame")
+	}
+	gate.ack(auditKindFile, id, "result")
+	select {
+	case ok := <-done:
+		if !ok {
+			t.Fatal("FinishFileCmd reported failure after its ack")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("FinishFileCmd did not return after its ack")
+	}
+}
+
+// TestStartRefusalDoesNotPauseSession pins the relay's per-session pending-cap
+// refusal: when the relay refuses one start record because the session already
+// has too many pending records, that is a refusal of this operation, not an
+// audit outage. The waiting start fails with errAuditRefused, the gate stays
+// unpaused, and the next start is admitted normally.
+func TestStartRefusalDoesNotPauseSession(t *testing.T) {
+	conn, fc := newAuditTestConn()
+	gate := newAuditGate(conn, 10*time.Second)
+
+	res := make(chan error, 1)
+	go func() {
+		_, err := gate.BeginFileCmd(context.Background(), "remove", "/srv/one-too-many", "")
+		res <- err
+	}()
+	deadline := time.Now().Add(10 * time.Second)
+	for len(fc.snapshot()) == 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	frames := fc.snapshot()
+	if len(frames) == 0 {
+		t.Fatal("BeginFileCmd sent no start frame")
+	}
+	start := decodeAudit(t, frames[0])
+	conn.noteStartRefusal(auditKindFile, start.ID)
+	select {
+	case err := <-res:
+		if !errors.Is(err, errAuditRefused) {
+			t.Fatalf("refused begin error = %v, want errAuditRefused", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("begin did not return after the start refusal")
+	}
+	if gate.paused || gate.hardPaused {
+		t.Fatal("a per-session pending-cap refusal paused the session")
+	}
+	if conn.AuditFailed() {
+		t.Fatal("a per-session pending-cap refusal marked the audit channel as failed")
+	}
+
+	// The next start still goes through and is admitted after its ack.
+	id := beginFileCmdAcked(t, gate, fc, "remove", "/srv/next")
+	if id == 0 {
+		t.Fatal("next start after a refusal was not admitted")
+	}
+}
+
+// TestResultRefusalSettlesWithoutPause pins the teardown-window case: the
+// relay refused a result by name because the record's start is no longer
+// pending (its close sweep already settled the record as unknown). That
+// refusal ends this result's wait without marking the channel failed or
+// hard-pausing the session: a host that is already finishing up must not show
+// an audit-outage pause it never needed.
+func TestResultRefusalSettlesWithoutPause(t *testing.T) {
+	conn, fc := newAuditTestConn()
+	gate := newAuditGate(conn, 10*time.Second)
+
+	done := make(chan bool, 1)
+	go func() { done <- gate.result(context.Background(), 7, 0) }()
+	deadline := time.Now().Add(10 * time.Second)
+	for len(fc.snapshot()) == 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if len(fc.snapshot()) == 0 {
+		t.Fatal("result frame was never sent")
+	}
+	conn.noteResultRefusal(auditKindCommand, 7)
+	select {
+	case ok := <-done:
+		if ok {
+			t.Fatal("refused result reported success")
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("result wait did not end after the result refusal")
+	}
+	if gate.paused || gate.hardPaused {
+		t.Fatal("a per-record result refusal paused the session")
+	}
+	if conn.AuditFailed() {
+		t.Fatal("a per-record result refusal marked the audit channel failed")
+	}
+	gate.mu.Lock()
+	pending := len(gate.pendingResults)
+	gate.mu.Unlock()
+	if pending != 0 {
+		t.Fatalf("pending results after the refusal = %d, want 0", pending)
+	}
+	// The session stays usable: the next start is admitted after its ack.
+	id := beginFileCmdAcked(t, gate, fc, "remove", "/srv/next")
+	if id == 0 {
+		t.Fatal("next start after a result refusal was not admitted")
+	}
+}
+
+// TestOversizedAuditFrameFailsOperationOnly covers the fallback for a frame
+// Dispatch refuses before sending (the file payloads are truncated to fit, so
+// this is defense in depth): because the frame never reaches the relay no ack
+// can clear a pause, so the refusal must fail only that operation.
+func TestOversizedAuditFrameFailsOperationOnly(t *testing.T) {
+	conn, _ := newScriptedServeConn(t)
+	gate := newAuditGate(conn, 2*time.Second)
+
+	huge, _ := json.Marshal(auditFrame{
+		Kind:  auditKindFile,
+		Phase: "start",
+		ID:    1,
+		Dir:   "pull",
+		Path:  strings.Repeat("x", proto.MaxControlFrame),
+	})
+	if err := gate.beginKind(context.Background(), auditKindFile, 1, huge); !errors.Is(err, errAuditRecordTooLarge) {
+		t.Fatalf("oversized begin error = %v, want %v", err, errAuditRecordTooLarge)
+	}
+	if gate.paused || gate.hardPaused {
+		t.Fatal("an oversized frame the relay never saw paused the session")
+	}
+	gate.mu.Lock()
+	_, pending := gate.pendingStarts[ackKey{kind: auditKindFile, id: 1}]
+	gate.mu.Unlock()
+	if pending {
+		t.Fatal("refused start stayed registered in the gate")
+	}
+
+	// The next start still goes through.
+	small, _ := json.Marshal(auditFrame{Kind: auditKindFile, Phase: "start", ID: 2, Dir: "pull", Path: "/srv/ok"})
+	res := make(chan error, 1)
+	go func() { res <- gate.beginKind(context.Background(), auditKindFile, 2, small) }()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		gate.ack(auditKindFile, 2, "start")
+		select {
+		case err := <-res:
+			if err != nil {
+				t.Fatalf("begin after the refusal = %v, want success", err)
+			}
+			return
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	t.Fatal("begin after the oversized refusal never returned")
+}
+
+// beginOnePath starts one audited FileCmd and waits until its start frame is
+// on the wire, returning the audit id from that frame. The settle sleep lets
+// this begin park in the gate's select before the next begin starts, which
+// fixes the order the waiters queue up in — the refusal signal is handed to the
+// first parked waiter, so a decoy begun first is the one that eats it.
+func beginOnePath(t *testing.T, gate *auditGate, fc *fakeFC, done chan beginOutcome, path string) uint64 {
+	t.Helper()
+	// Baseline before the launch: sampling after it can already include the
+	// frame the goroutine just wrote, and then the wait is for one more frame
+	// that never comes (same reason beginFileWithAck samples first).
+	before := len(fc.snapshot())
+	p := path
+	go func() {
+		_, err := gate.BeginFileCmd(context.Background(), "remove", p, "")
+		done <- beginOutcome{path: p, err: err}
+	}()
+	deadline := time.Now().Add(10 * time.Second)
+	for len(fc.snapshot()) <= before && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	frames := fc.snapshot()
+	if len(frames) <= before {
+		t.Fatalf("BeginFileCmd for %s sent no start frame", path)
+	}
+	start := decodeAudit(t, frames[len(frames)-1])
+	if start.Path != path {
+		t.Fatalf("last start frame path = %q, want %q", start.Path, path)
+	}
+	time.Sleep(30 * time.Millisecond)
+	return start.ID
+}
+
+type beginOutcome struct {
+	path string
+	err  error
+}
+
+// TestConcurrentStartRefusalsWakeEveryWaiter pins the wake-up path when
+// refusals land while several begins are parked. The gate signals refusals on
+// one shared token and then looks up only its own (kind, id): a token taken by
+// a waiter whose start was not refused is neither re-armed nor re-checked, so
+// the refused begin sits out AuditTimeout, aborts and soft-pauses the whole
+// session — the behaviour the per-(kind,id) routing was added to avoid. The
+// decoy parks first, so the first refusal is consumed by the wrong waiter; the
+// second refusal then wakes a waiter that is not its owner either.
+func TestConcurrentStartRefusalsWakeEveryWaiter(t *testing.T) {
+	for round := 0; round < 6; round++ {
+		t.Run(fmt.Sprintf("round%d", round), func(t *testing.T) {
+			conn, fc := newAuditTestConn()
+			const ackTimeout = 5 * time.Second
+			gate := newAuditGate(conn, ackTimeout)
+			done := make(chan beginOutcome, 3)
+
+			decoy := beginOnePath(t, gate, fc, done, "/srv/decoy")
+			first := beginOnePath(t, gate, fc, done, "/srv/refused-1")
+			second := beginOnePath(t, gate, fc, done, "/srv/refused-2")
+
+			started := time.Now()
+			conn.noteStartRefusal(auditKindFile, first)
+			conn.noteStartRefusal(auditKindFile, second)
+
+			for seen := 0; seen < 2; seen++ {
+				select {
+				case r := <-done:
+					if !errors.Is(r.err, errAuditRefused) {
+						t.Fatalf("refused begin %s: error = %v, want errAuditRefused", r.path, r.err)
+					}
+					if elapsed := time.Since(started); elapsed > ackTimeout {
+						t.Fatalf("refused begin %s returned only after %v, i.e. on the ack timeout", r.path, elapsed)
+					}
+				case <-time.After(3 * ackTimeout):
+					t.Fatalf("only %d of the two refused begins returned", seen)
+				}
+			}
+			gate.ack(auditKindFile, decoy, "start")
+			select {
+			case r := <-done:
+				if r.err != nil {
+					t.Fatalf("decoy begin error = %v, want nil", r.err)
+				}
+			case <-time.After(3 * ackTimeout):
+				t.Fatal("decoy begin did not return after its ack")
+			}
+			gate.mu.Lock()
+			paused := gate.paused || gate.hardPaused
+			gate.mu.Unlock()
+			if paused {
+				t.Fatal("per-session pending-cap refusals paused the session")
+			}
+			conn.refusedMu.Lock()
+			leftover := len(conn.refusedStarts)
+			conn.refusedMu.Unlock()
+			if leftover != 0 {
+				t.Fatalf("%d refusals left unconsumed in the gate", leftover)
+			}
+		})
+	}
+}
+
+// TestStartRefusalWakesOwnerAmongOtherWaiters is the reviewer's probe: three
+// begins wait, only the last one is refused, and the two unrelated waiters are
+// parked first. The shared token goes to a waiter that does not own the
+// refusal, and nothing re-checks the pending refusals afterwards, so the
+// refused begin never wakes.
+func TestStartRefusalWakesOwnerAmongOtherWaiters(t *testing.T) {
+	for round := 0; round < 6; round++ {
+		t.Run(fmt.Sprintf("round%d", round), func(t *testing.T) {
+			conn, fc := newAuditTestConn()
+			const ackTimeout = 5 * time.Second
+			gate := newAuditGate(conn, ackTimeout)
+			done := make(chan beginOutcome, 3)
+
+			firstDecoy := beginOnePath(t, gate, fc, done, "/srv/decoy-1")
+			secondDecoy := beginOnePath(t, gate, fc, done, "/srv/decoy-2")
+			refused := beginOnePath(t, gate, fc, done, "/srv/refused")
+
+			started := time.Now()
+			conn.noteStartRefusal(auditKindFile, refused)
+
+			select {
+			case r := <-done:
+				if r.path != "/srv/refused" {
+					t.Fatalf("unexpected begin %s returned before the refused one was acked", r.path)
+				}
+				if !errors.Is(r.err, errAuditRefused) {
+					t.Fatalf("refused begin error = %v, want errAuditRefused", r.err)
+				}
+				if elapsed := time.Since(started); elapsed > ackTimeout {
+					t.Fatalf("refused begin returned only after %v, i.e. on the ack timeout, not on its refusal", elapsed)
+				}
+			case <-time.After(3 * ackTimeout):
+				t.Fatal("the refused begin timed out instead of waking on its refusal")
+			}
+			gate.ack(auditKindFile, firstDecoy, "start")
+			gate.ack(auditKindFile, secondDecoy, "start")
+			for i := 0; i < 2; i++ {
+				select {
+				case r := <-done:
+					if r.err != nil {
+						t.Fatalf("decoy begin %s error = %v, want nil", r.path, r.err)
+					}
+				case <-time.After(3 * ackTimeout):
+					t.Fatalf("only %d of the two acked decoys returned", i)
+				}
+			}
+			gate.mu.Lock()
+			paused := gate.paused || gate.hardPaused
+			gate.mu.Unlock()
+			if paused {
+				t.Fatal("a routed refusal paused the session")
+			}
+		})
+	}
 }
