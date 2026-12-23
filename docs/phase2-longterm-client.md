@@ -220,7 +220,7 @@ enrollment 码的生成与管理强烈建议参考 Tailscale pre-authenticated k
 
 - 升级顺序已定：**先升 relay，再升 host/agent**，两个版本不要混跑；心跳有 `capabilities:["pong"]` 能力协商，旧 host 接新 relay 向后兼容。完整口径（含混合版本的已知审计误判边界）见 [`docs/deploy-lan.md`](deploy-lan.md#升级顺序)「升级顺序」节；代码见 `internal/proto/frame.go` 的 `CapabilityPong` 与 `internal/relay/wshandler.go` 的 hello 处理（已验证）。
 - host 已在 hello 帧上报 `version`（构建期 ldflags 注入；host 侧是 `internal/host/client.go` 的 `Version` 变量与 `helloPayload.Version`，relay 侧解析为 `internal/relay/wshandler.go` 的 `hostHello.Version`，已验证）——**relay 天然能看到每台受管设备的版本**，控制台设备列表据此可做版本汇总，这是二期灰度观测的现成通道。
-- `build.sh --deploytag` 已把「部署版冻结产物」定为流程，产物带 tag、SHA256SUMS 齐全；该产物（exe 与安装包）的属性清单与 SHA256SUMS 是 IP-Guard 属性匹配加白与发布核对的依据（主人 2026-12-22 拍板，决策 10：按安装包属性匹配加白、哈希不做加白）。一期设计文档「已确认的部署与环境事实」第 3 条写的是「哈希审批」旧口径——本文件按主人 2026-12-22 拍板更新，一期文档旧哈希口径随二期实现文档同步（本次不改其他文件，详见 6.1 的口径说明）。
+- `build.sh --deploytag` 已把「部署版冻结产物」定为流程，产物带 tag、SHA256SUMS 齐全；该产物（exe 与安装包）的属性清单与 SHA256SUMS 是 IP-Guard 属性匹配加白与发布核对的依据（主人 2026-12-22 拍板，决策 10：按安装包属性匹配加白、哈希不做加白）。一期设计文档「已确认的部署与环境事实」第 3 条原为「哈希审批」旧口径，已于 2026-12-23 按本文件同一口径改写（IP-Guard 按安装包属性匹配加白、哈希不做加白），两份文档现行口径一致（详见 6.1 的口径说明）。
 
 ### 5.2 自动更新：调研结论是不做（客户端自更新）
 
@@ -243,7 +243,7 @@ enrollment 码的生成与管理强烈建议参考 Tailscale pre-authenticated k
 - Windows 提权基线：发布产物内置 `requireAdministrator` manifest（本体见 `build/windows-manifest.xml`），`go build` 产物无 manifest 等现行口径见 [`docs/config.md`](config.md)「host 参数」，本文不复述。一期真机另确认：内置 Administrator 账户不弹 UAC、普通管理员且 EnableLUA=1 才弹——此口径来自任务简报中的一期实测记录，仓库内暂无书面条目，二期应把真机结论补录进 docs（见 8.3）。
 - 目标机装有溢信 IP-Guard。**主人 2026-12-22 更正：IP-Guard 按安装包属性匹配加白，哈希不做加白**（原一期口径为「按文件哈希放行」，决策 10）。我方义务是产物与安装包属性稳定、可匹配：版本信息（ProductName / CompanyName / FileDescription / FileVersion，exe 侧由 `build/versioninfo.json` + `goversioninfo` 生成、`build.sh` 注入版本号，已验证）、文件名与版本号规范、每版 SHA256SUMS（`build.sh` 生成）、可复现构建（`build.sh --deploytag` 冻结单一产物、验收不重编译）。每版发布附属性清单与 SHA256SUMS；属性被改坏或换了构建方式导致匹配不上，就是放行失败，发布 checklist 要查属性。
 - 主人 2026-12-22 拍板（决策 3）：**不做代码签名，继续支持三平台**（不采购 Apple Developer Program 与 Windows 代码签名证书）；Windows 维持「预留签名槽位 + 厂商误报申诉 + IP-Guard 属性白名单」路线（release 工作流预留槽位现状见 README 安全边界节）；macOS 未签名在默认 Gatekeeper 下被拦属已知限制（2.3）。
-- 口径说明：本文件按主人 2026-12-22 拍板更新；一期设计文档与 README 的旧「哈希审批/哈希放行」口径随二期实现文档同步（本次不改其他文件）。
+- 口径说明：本文件按主人 2026-12-22 拍板更新；一期设计文档的旧「哈希审批/哈希放行」口径已于 2026-12-23 按同一拍板改写（IP-Guard 按安装包属性匹配加白、哈希不做加白、不要求我方发起 OA），README 经核对本就不含该口径、无需改动。
 
 ### 6.2 常驻形态的额外触发点逐条评估
 
@@ -332,7 +332,7 @@ Tailscale（正规开源组网客户端，同样常驻、同样内嵌网络/加�
 7. **门店机加域情况** — 原问题：门店收银机是否域环境、能否用 GPO。拍板：**没有域环境**。影响：确认无域，**GPO 分发渠道不做**，走人工/脚本单台安装；2.2 的 GPO 段与全文所有「若加域则 GPO」「有域则作分发渠道」类条件表述按已确认无域改写；8.3 域环境行关闭；2.5、7.2、8.1 同步。
 8. **安装管理员权限执行** — 原问题：安装管理员权限由谁提供、谁执行。拍板：**门店人员用本地管理员账号按 SOP 执行**。影响：IT 下发 MSI，SOP 写明属性清单与 SHA256SUMS 校验及安装步骤；2.2 MSI 段、7.1 流程与文档行、8.1 Windows 行按此写；不擅自加回混合选项。
 9. **OA 流程** — 原问题：OA「办公电脑权限申请流程」的发起人与路径。拍板（原话）：「你不需要考虑这个，做出来的可执行文件，安装包，维护好相应的属性，我在IPGuard上可以按照安装包属性匹配来加白」。影响：不要求我方发起 OA 流程；4.1 合法性支柱改为「IP-Guard 按安装包属性匹配加白（主人侧）+ 全量事后审计 + 开源可审查」；我方职责是维护可执行文件与安装包属性——版本信息（ProductName / CompanyName / FileDescription / FileVersion）、文件名与版本号规范、每版 SHA256SUMS、可复现构建——供主人按属性匹配加白；7.1 流程与文档行去掉 OA 申请模板。
-10. **IP-Guard 行为策略** — 原问题：行为策略加白的审批主体与申请路径。拍板（原话）：「我在IPG加白安装包的属性，哈希不做加白，只要你生成的安装包属性就是匹配的那就可以被放行」。影响：放行口径从「按文件哈希放行/哈希审批」改为**按安装包属性匹配加白，哈希不做加白**；我方义务是产物/安装包属性稳定、可匹配，每版发布附属性清单与 SHA256SUMS，属性被改坏或换了构建方式导致匹配不上就是放行失败，发布 checklist 要查属性；行为策略（服务创建/自启/注册表写入）是否被属性白名单完全放行仍属**未覆盖**，待二期首个原型机实测（8.3）。本文件按主人 2026-12-22 拍板更新；一期设计文档与 README 的旧哈希口径随二期实现文档同步（本次不改其他文件）。
+10. **IP-Guard 行为策略** — 原问题：行为策略加白的审批主体与申请路径。拍板（原话）：「我在IPG加白安装包的属性，哈希不做加白，只要你生成的安装包属性就是匹配的那就可以被放行」。影响：放行口径从「按文件哈希放行/哈希审批」改为**按安装包属性匹配加白，哈希不做加白**；我方义务是产物/安装包属性稳定、可匹配，每版发布附属性清单与 SHA256SUMS，属性被改坏或换了构建方式导致匹配不上就是放行失败，发布 checklist 要查属性；行为策略（服务创建/自启/注册表写入）是否被属性白名单完全放行仍属**未覆盖**，待二期首个原型机实测（8.3）。本文件按主人 2026-12-22 拍板更新；一期设计文档的旧哈希口径已于 2026-12-23 按本项拍板同步改写，README 经核对本就不含该口径、无需改动。
 
 ### 8.3 阻塞项与未覆盖清单
 
@@ -359,7 +359,7 @@ Tailscale（正规开源组网客户端，同样常驻、同样内嵌网络/加�
 - [`../README.md`](../README.md)：安全边界（反目标清单、不做代码签名）、架构（授权链、管理员 shell）、审计概览与「已知限制」摘要（单副本内存态、审计单文件）。
 - [`audit.md`](audit.md)、[`config.md`](config.md)：审计各 `kind` 的完整字段与「不审计」边界（目录枚举不审计的出处）；服务端与 host 参数口径（UAC manifest、sudo 提权重启、`internal/serverurl` 地址校验、trusted-proxy 约定）。
 - [`known-limitations.md`](known-limitations.md)、[`build.md`](build.md)：已知限制逐字正文；CI 明细、build.sh 产物与校验、发布工作流。
-- [`2026-12-15-remote-ops-tunnel-design.md`](2026-12-15-remote-ops-tunnel-design.md)：目标/非目标/反目标、威胁模型、杀毒误报对策、已确认的部署与环境事实、验收标准、二期展望（item 139）。其中「按文件哈希放行」「OA 审批」为一期旧口径——本文件按主人 2026-12-22 拍板更新，一期文档旧哈希口径随二期实现文档同步。
+- [`2026-12-15-remote-ops-tunnel-design.md`](2026-12-15-remote-ops-tunnel-design.md)：目标/非目标/反目标、威胁模型、杀毒误报对策、已确认的部署与环境事实、验收标准、二期展望（item 139）。其中「按文件哈希放行」「OA 审批」为一期旧口径，已于 2026-12-23 按主人 2026-12-22 拍板改写（现行为 IP-Guard 按安装包属性匹配加白、非我方发起 OA），本文件与之自洽。
 - [`threat-model.md`](threat-model.md)：信任域与「明确不做的防护」；威胁模型表「host 冒充机器名」行。
 - [`deploy-lan.md`](deploy-lan.md)：systemd 服务单元先例、`data/` 权限与口令文件纪律、deploytag 产物清单；「升级顺序」小节（混合版本完整口径）。
 - 代码：`internal/relay/store.go`（会话/令牌纯内存）、`internal/host/client.go`（`Version` 上报与 hello 帧）、`internal/proto/frame.go`（`CapabilityPong`）、`internal/serverurl`（地址校验）、`build/windows-manifest.xml`（requireAdministrator）、`build/versioninfo.json`（Windows 版本资源模板：ProductName / CompanyName / FileDescription / FileVersion）、`build.sh`（deploytag、版本注入与 SHA256SUMS）。

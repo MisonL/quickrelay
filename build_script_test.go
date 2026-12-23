@@ -63,14 +63,19 @@ func newBuildScriptSandbox(t *testing.T) *buildScriptSandbox {
 	if err := os.WriteFile(sb.buildPath, src, 0o755); err != nil {
 		t.Fatalf("copy build.sh: %v", err)
 	}
-	info, err := os.ReadFile(filepath.Join("build", "versioninfo.json"))
-	if err != nil {
-		t.Fatalf("read build/versioninfo.json: %v", err)
+	for _, name := range []string{"versioninfo.json", "versioninfo.agent.json"} {
+		info, err := os.ReadFile(filepath.Join("build", name))
+		if err != nil {
+			t.Fatalf("read build/%s: %v", name, err)
+		}
+		if err := os.WriteFile(filepath.Join(sb.repo, "build", name), info, 0o644); err != nil {
+			t.Fatalf("copy %s: %v", name, err)
+		}
 	}
-	if err := os.WriteFile(filepath.Join(sb.repo, "build", "versioninfo.json"), info, 0o644); err != nil {
-		t.Fatalf("copy versioninfo.json: %v", err)
-	}
-	for _, name := range []string{"check_manifest.py", "check_version.py", "pe_resources.py"} {
+	for _, name := range []string{
+		"check_manifest.py", "check_version.py", "pe_resources.py",
+		"artifact_props.py", "gen_versioninfo.py", "check_properties.py", "artifact_manifest.py",
+	} {
 		script, err := os.ReadFile(filepath.Join("build", name))
 		if err != nil {
 			t.Fatalf("read build/%s: %v", name, err)

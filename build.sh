@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# 交叉编译全部 QuickRelay 产物并写出 SHA256SUMS。
+# 交叉编译全部 QuickRelay 产物并写出 SHA256SUMS 与属性清单
+# ARTIFACT_PROPERTIES.json（Windows 产物版本资源字段，从产物本体读回）。
 # 可复现构建：-trimpath、固定模块依赖、无 cgo。
 #
 # 用法:
@@ -113,16 +114,23 @@ mkdir -p -- "$OUT"
 # tag prefix; this also normalizes a direct `--version v1.2.3`.
 RAW_VERSION="${VERSION#v}"
 
-SYSO="cmd/host/versioninfo_windows_amd64.syso"
+# 两个 Windows 产物都带完整版本资源属性（IP-Guard 按安装包属性匹配加白的
+# 依据，item 195 决策 9/10）：规范与渲染在 build/artifact_props.py，构建后由
+# build/check_properties.py 逐字段核对产物本体，属性清单由
+# build/artifact_manifest.py 从产物读回。host 另外嵌入 requireAdministrator
+# manifest；agent 不嵌 manifest，维持无提权要求。
+SYSO_HOST="cmd/host/versioninfo_windows_amd64.syso"
+SYSO_AGENT="cmd/agent/versioninfo_windows_amd64.syso"
 # Keep the X's at the end: BSD/macOS mktemp does not randomize a template with
 # a suffix after XXXXXX, so a second run (or a concurrent one) would hit the
 # same literal path and fail with "File exists".
-VERSIONINFO_TMP="$(mktemp "${TMPDIR:-/tmp}/quickrelay-versioninfo.XXXXXX")"
-trap 'rm -f "$SYSO" "$VERSIONINFO_TMP"' EXIT
+VERSIONINFO_TMP_HOST="$(mktemp "${TMPDIR:-/tmp}/quickrelay-versioninfo-host.XXXXXX")"
+VERSIONINFO_TMP_AGENT="$(mktemp "${TMPDIR:-/tmp}/quickrelay-versioninfo-agent.XXXXXX")"
+trap 'rm -f "$SYSO_HOST" "$SYSO_AGENT" "$VERSIONINFO_TMP_HOST" "$VERSIONINFO_TMP_AGENT"' EXIT
 
-# The Windows manifest and version resource are required for the Windows host
-# artifact; goversioninfo cannot be skipped, so a missing or uninstallable
-# tool fails here with the real cause instead of a later manifest check.
+# The Windows version resources (and the host manifest) are required;
+# goversioninfo cannot be skipped, so a missing or uninstallable tool fails
+# here with the real cause instead of a later manifest check.
 if ! command -v goversioninfo >/dev/null 2>&1; then
   if ! go install "github.com/josephspurrier/goversioninfo/cmd/goversioninfo@${GOVERSIONINFO_VERSION}"; then
     echo "build.sh: 需要 goversioninfo 生成 Windows manifest 与版本资源；请安装 github.com/josephspurrier/goversioninfo/cmd/goversioninfo@${GOVERSIONINFO_VERSION} 后重试" >&2
@@ -130,31 +138,17 @@ if ! command -v goversioninfo >/dev/null 2>&1; then
   fi
 fi
 
-# The version resource is generated from RAW_VERSION instead of the fixed
-# numbers in build/versioninfo.json. The checked-in file stays the template;
-# the generated copy is temporary and never committed.
-VERSIONINFO_CHECK="$(python3 - "$RAW_VERSION" build/versioninfo.json "$VERSIONINFO_TMP" <<'PY'
-import json, re, sys
-raw, template, out = sys.argv[1], sys.argv[2], sys.argv[3]
-m = re.match(r"^(\d+)\.(\d+)\.(\d+)", raw)
-if not m:
-    raise SystemExit(f"版本号必须以 MAJOR.MINOR.PATCH 开头（不带前缀 v）：{raw!r}")
-major, minor, patch = (int(part) for part in m.groups())
-fixed = {"Major": major, "Minor": minor, "Patch": patch, "Build": 0}
-with open(template, encoding="utf-8") as f:
-    data = json.load(f)
-data["FixedFileInfo"]["FileVersion"] = fixed
-data["FixedFileInfo"]["ProductVersion"] = dict(fixed)
-data["StringFileInfo"]["FileVersion"] = raw
-data["StringFileInfo"]["ProductVersion"] = raw
-with open(out, "w", encoding="utf-8") as f:
-    json.dump(data, f, indent="\t")
-    f.write("\n")
-print(raw)
-PY
-)"
+# The version resources are generated from RAW_VERSION instead of the fixed
+# numbers in the templates. The checked-in templates (build/versioninfo.json
+# for host, build/versioninfo.agent.json for agent) stay the spec; the
+# generated copies are temporary and never committed. gen_versioninfo.py
+# validates the version format and the templates before writing either.
+python3 build/gen_versioninfo.py build/versioninfo.json "$RAW_VERSION" "$VERSIONINFO_TMP_HOST" >/dev/null
+python3 build/gen_versioninfo.py build/versioninfo.agent.json "$RAW_VERSION" "$VERSIONINFO_TMP_AGENT" >/dev/null
+VERSIONINFO_CHECK="$RAW_VERSION"
 echo "版本信息：${VERSIONINFO_CHECK}"
-goversioninfo -64 -o "$SYSO" -manifest build/windows-manifest.xml "$VERSIONINFO_TMP"
+goversioninfo -64 -o "$SYSO_HOST" -manifest build/windows-manifest.xml "$VERSIONINFO_TMP_HOST"
+goversioninfo -64 -o "$SYSO_AGENT" "$VERSIONINFO_TMP_AGENT"
 
 LDFLAGS="-s -w -X github.com/MisonL/quickrelay/internal/host.Version=${RAW_VERSION}"
 if [ -n "$SERVER_URL" ]; then
@@ -195,11 +189,20 @@ build linux amd64 ./cmd/server "server_linux_amd64${suffix}"
 # (build/check_version.py) parses the VS_VERSION_INFO tree inside the
 # RT_VERSION resource and requires the FileVersion and ProductVersion string
 # entries to equal RAW_VERSION: a whole-file UTF-16LE scan would also accept a
-# decoy copy in another resource or a string literal.
+# decoy copy in another resource or a string literal. The property check
+# (build/check_properties.py) then compares the FULL agreed field set of both
+# Windows artifacts against the role template: IP-Guard whitelists by these
+# properties, so a drifted OriginalFilename, a missing Comments or an unagreed
+# extra field must fail the gate, not just survive into the release manifest.
 WINDOWS_HOST="${OUT}/host_windows_amd64${suffix}.exe"
+WINDOWS_AGENT="${OUT}/agent_windows_amd64${suffix}.exe"
 if [ -f "$WINDOWS_HOST" ]; then
   python3 build/check_manifest.py "$WINDOWS_HOST"
   python3 build/check_version.py "$WINDOWS_HOST" "$VERSIONINFO_CHECK"
+  python3 build/check_properties.py "$WINDOWS_HOST" build/versioninfo.json "$VERSIONINFO_CHECK"
+fi
+if [ -f "$WINDOWS_AGENT" ]; then
+  python3 build/check_properties.py "$WINDOWS_AGENT" build/versioninfo.agent.json "$VERSIONINFO_CHECK"
 fi
 
 if [ -n "$SERVER_URL" ]; then
@@ -223,6 +226,10 @@ if command -v sha256sum >/dev/null 2>&1; then
 else
   (cd "$OUT" && shasum -a 256 ./* > SHA256SUMS)
 fi
+
+# 属性清单从产物本体解析读回（非模板回显）：每个产物的文件名、大小、SHA256
+# 与版本资源字段，和 SHA256SUMS 一起供每版核对/更新 IP-Guard 匹配规则。
+python3 build/artifact_manifest.py "${OUT}/ARTIFACT_PROPERTIES.json" "${OUT}"/*
 
 echo "产物目录 ${OUT}/："
 ls -1 "$OUT"
