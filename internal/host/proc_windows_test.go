@@ -39,3 +39,7 @@ func processGone(pid int) bool {
 	}
 	return code != stillActive
 }
+
+// killTestProcessGroup is the POSIX process-group kill; Windows goes through
+// taskkill /T in killCommandTree instead.
+func killTestProcessGroup(pid int) error { return nil }
