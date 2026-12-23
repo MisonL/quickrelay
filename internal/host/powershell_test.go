@@ -657,10 +657,23 @@ const freshCommandTimeout = 180 * time.Second
 //
 // A timeout fails the test rather than returning a status for the caller to
 // interpret: a killed child has no exit code the assertions mean, and returning
-// one would let a case that expects a failure go green on a hang. A child that
-// exits but leaves a grandchild holding the pipes returns exec.ErrWaitDelay
-// after commandCancelGrace instead of hanging; exitCode maps that to 1, which
-// shows up as a loud failure rather than a silently passing case.
+// one would let a case that expects a failure go green on a hang.
+//
+// Two layers of loudness, and only the first is guaranteed:
+//   - the deadline while the child is still alive always reaches t.Fatalf above,
+//     whatever the case asserts;
+//   - a child that exits but leaves a grandchild holding the pipes does not
+//     hang - Go closes the pipes at commandCancelGrace and returns
+//     exec.ErrWaitDelay in place of the success it would have reported (the
+//     real status survives as *exec.ExitError when the child failed: os/exec
+//     substitutes ErrWaitDelay only when err == nil, Go 1.27.5). exitCode in
+//     sshd.go turns any non-ExitError into 1, so a case expecting anything
+//     other than 1 is caught by its exit-code assertion. A case that already
+//     expects 1 is not caught there - 1 from a hang-recovery error reads the
+//     same as 1 from the command failing (the Windows fresh cases such as
+//     TestWindowsPowerShellRealErrorSurvivesNativeStderrFlood are the ones in
+//     that position) - and only its stdout/stderr content assertions stand
+//     guard, which is what keeps those cases honest rather than their exit code.
 func runFreshBounded(t *testing.T, cmd *exec.Cmd, label string, combine bool, timeout time.Duration) (stdout, stderr string, err error) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
@@ -1303,9 +1316,12 @@ const persistentSequenceTimeout = 60 * time.Second
 // (runFreshBounded).
 const commandCancelGrace = 3 * time.Second
 
-// commandTreeKillGrace bounds the external tree-kill command run on timeout
-// (pkill on POSIX, taskkill on Windows) so a stuck killer cannot hold Cancel,
-// and therefore Wait, past its own budget.
+// commandTreeKillGrace bounds the external tree-kill command Windows runs on
+// timeout (taskkill /T) so a stuck killer cannot hold Cancel, and therefore
+// Wait, past its own budget. POSIX does not spawn a killer: under a loaded
+// machine pkill could miss this bound, leaving the grandchild alive and the
+// timeout case red for the wrong reason, so POSIX sends SIGKILL to the group
+// directly in killTestProcessGroup.
 const commandTreeKillGrace = 2 * time.Second
 
 // commandTailLines and commandTailBytes cap each stream in a timeout failure
@@ -1333,23 +1349,19 @@ func commandSetpgidAttr() *syscall.SysProcAttr {
 // mirroring product killProcessTree (POSIX process group, Windows taskkill /T)
 // without reaping the child: exec.Cmd.Wait stays the only waiter. On POSIX the
 // group kill needs Setpgid from commandSetpgidAttr; without it - or when
-// pkill/taskkill is missing or fails - the direct Kill still runs, a surviving
+// taskkill is missing or fails - the direct Kill still runs, a surviving
 // grandchild can hold the pipes only until WaitDelay, and the function still
 // returns at that bound without reaping the grandchild.
 func killCommandTree(cmd *exec.Cmd) error {
 	if cmd == nil || cmd.Process == nil {
 		return nil
 	}
-	pid := strconv.Itoa(cmd.Process.Pid)
-	ctx, cancel := context.WithTimeout(context.Background(), commandTreeKillGrace)
-	defer cancel()
 	if runtime.GOOS == "windows" {
-		_ = exec.CommandContext(ctx, "taskkill", "/F", "/T", "/PID", pid).Run()
+		ctx, cancel := context.WithTimeout(context.Background(), commandTreeKillGrace)
+		defer cancel()
+		_ = exec.CommandContext(ctx, "taskkill", "/F", "/T", "/PID", strconv.Itoa(cmd.Process.Pid)).Run()
 	} else {
-		// pkill -g matches the child's process group; Setpgid makes the child
-		// its own group leader, so grandchildren holding stdout/stderr go too.
-		// If Setpgid could not be set, no group has this id and it matches nothing.
-		_ = exec.CommandContext(ctx, "pkill", "-9", "-g", pid).Run()
+		_ = killTestProcessGroup(cmd.Process.Pid)
 	}
 	return cmd.Process.Kill()
 }
@@ -1737,6 +1749,12 @@ const (
 	qrFreshHangPIDFileEnv  = "QR_FRESH_HANG_PIDFILE"
 )
 
+// freshHangSleeperCommand is the background sleeper the hang script starts. It
+// doubles as the identity check for that pid: the same string is what the script
+// runs and what the tree-kill assertions look for in ps output, so the script and
+// the judgement cannot drift apart.
+const freshHangSleeperCommand = "sleep 600"
+
 // freshHangShellCommand is a fresh command that never exits: it writes one
 // stdout line, starts a sleeper in the background, records that child's pid and
 // waits. The sleeper inherits the command's stdout and stderr pipes, so
@@ -1744,7 +1762,7 @@ const (
 // would leave the sleeper holding the pipes until WaitDelay and running after the
 // test returned.
 func freshHangShellCommand() string {
-	return "echo fresh-hang-marker; sleep 600 & echo $! > \"$" + qrFreshHangPIDFileEnv + "\"; wait"
+	return "echo fresh-hang-marker; " + freshHangSleeperCommand + " & echo $! > \"$" + qrFreshHangPIDFileEnv + "\"; wait"
 }
 
 // freshHangPowerShellCommand is the same hang in the shape the product's fresh
@@ -1864,6 +1882,42 @@ func runFreshTimeoutChild(t *testing.T, mode string, env []string, want ...strin
 	return output
 }
 
+// freshHangSleeperAlive reports whether a `ps -o command= -p <pid>` output still
+// names the hang script's sleeper.
+//
+// The command line, not just the pid, is the evidence: a pid that has already been
+// recycled by an unrelated process would otherwise read as a surviving child and
+// fail the test red for a tree kill that did work. Both callers use this one
+// judgement, so the assertion and the cleanup cannot ask different questions about
+// the same pid.
+func freshHangSleeperAlive(psOutput string) bool {
+	return strings.Contains(psOutput, freshHangSleeperCommand)
+}
+
+// TestFreshHangSleeperAlive pins the identity check on a recorded pid: the tree-kill
+// assertion must fail when our sleeper is still running and must not fail when the
+// pid has been recycled by an unrelated process, which is what a pid check without
+// this judgement would do on a busy machine inside the test's own budget.
+func TestFreshHangSleeperAlive(t *testing.T) {
+	cases := []struct {
+		name     string
+		psOutput string
+		want     bool
+	}{
+		{name: "sleeper still running", psOutput: freshHangSleeperCommand + "\n", want: true},
+		{name: "pid recycled, no process listed", psOutput: "", want: false},
+		{name: "pid taken over by another command", psOutput: "/usr/local/bin/pwsh -NoProfile -Command Write-Output hi\n", want: false},
+		{name: "hang shell itself still running", psOutput: "/bin/sh -c echo fresh-hang-marker; " + freshHangSleeperCommand + " & echo $! > /tmp/p; wait\n", want: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := freshHangSleeperAlive(tc.psOutput); got != tc.want {
+				t.Fatalf("freshHangSleeperAlive(%q) = %v, want %v", tc.psOutput, got, tc.want)
+			}
+		})
+	}
+}
+
 // assertFreshHangTreeGone checks that the sleeper the hang script left behind is
 // gone - the difference between killing the process tree and killing only the
 // shell. A surviving sleeper also means the pipes were held until WaitDelay, so
@@ -1880,8 +1934,15 @@ func assertFreshHangTreeGone(t *testing.T, pidFile, childOutput string) {
 		t.Fatalf("the recorded pid is empty:\n%s", truncForLog(childOutput))
 	}
 	out, _ := exec.Command("ps", "-o", "command=", "-p", pid).Output()
-	if strings.TrimSpace(string(out)) != "" {
-		t.Fatalf("the fresh command's child pid %s is still alive after the timeout (%s): the process tree was not killed", pid, strings.TrimSpace(string(out)))
+	psOutput := strings.TrimSpace(string(out))
+	if freshHangSleeperAlive(psOutput) {
+		t.Fatalf("the fresh command's child pid %s is still alive after the timeout (%s): the process tree was not killed", pid, psOutput)
+	}
+	// A pid that answers with some other command line is a recycled pid: our
+	// sleeper is gone and the tree kill holds. Logged, not silent, because it is
+	// the one case where this check cannot name the process it saw die.
+	if psOutput != "" {
+		t.Logf("pid %s now runs %q: the sleeper itself is gone, so the tree kill holds", pid, psOutput)
 	}
 }
 
@@ -1899,7 +1960,7 @@ func killFreshHangSleeperFromPIDFile(t *testing.T, pidFile string) {
 		return
 	}
 	out, _ := exec.Command("ps", "-o", "command=", "-p", pid).Output()
-	if !strings.Contains(string(out), "sleep 600") {
+	if !freshHangSleeperAlive(string(out)) {
 		return
 	}
 	_ = exec.Command("kill", "-9", pid).Run()
