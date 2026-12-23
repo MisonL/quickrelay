@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/MisonL/quickrelay/internal/testproc"
 )
 
 // The checked-in templates are the property spec the release artifacts are
@@ -425,25 +427,16 @@ func TestGenVersioninfoRendersAndValidates(t *testing.T) {
 	}
 	runGen := func(templatePath, version string) (string, int) {
 		out := filepath.Join(t.TempDir(), "rendered.json")
-		cmd := exec.Command(python, filepath.Join("build", "gen_versioninfo.py"), templatePath, version, out)
-		combined, err := cmd.CombinedOutput()
-		code := 0
-		if err != nil {
-			var exitErr *exec.ExitError
-			if asExitError(err, &exitErr) {
-				code = exitErr.ExitCode()
-			} else {
-				t.Fatalf("run gen_versioninfo.py: %v\n%s", err, combined)
-			}
-		}
-		if code == 0 {
+		res := testproc.Run(t, testproc.Options{Budget: pythonCheckBudget}, python,
+			filepath.Join("build", "gen_versioninfo.py"), templatePath, version, out)
+		if res.Err == nil {
 			raw, err := os.ReadFile(out)
 			if err != nil {
 				t.Fatalf("read rendered: %v", err)
 			}
 			return string(raw), 0
 		}
-		return string(combined), code
+		return string(res.Combined()), res.ExitCode()
 	}
 
 	strs := propTemplateHostStrings("0.0.1")
@@ -511,9 +504,9 @@ func buildWindowsArtifactWithTemplate(t *testing.T, templateRel string, withMani
 		t.Fatalf("write main.go: %v", err)
 	}
 	rendered := filepath.Join(dir, "versioninfo.json")
-	gen := exec.Command(python, filepath.Join("build", "gen_versioninfo.py"), templateAbs, "0.0.1", rendered)
-	if out, err := gen.CombinedOutput(); err != nil {
-		t.Fatalf("gen_versioninfo.py: %v\n%s", err, out)
+	if gen := testproc.Run(t, testproc.Options{Budget: pythonCheckBudget}, python,
+		filepath.Join("build", "gen_versioninfo.py"), templateAbs, "0.0.1", rendered); gen.Err != nil {
+		t.Fatalf("gen_versioninfo.py: %v\n%s", gen.Err, gen.Combined())
 	}
 	syso := filepath.Join(dir, "props_windows_amd64.syso")
 	args := []string{"-64", "-o", syso}
@@ -521,16 +514,16 @@ func buildWindowsArtifactWithTemplate(t *testing.T, templateRel string, withMani
 		args = append(args, "-manifest", manifestAbs)
 	}
 	args = append(args, rendered)
-	run := exec.Command(gvi, args...)
-	if out, err := run.CombinedOutput(); err != nil {
-		t.Fatalf("goversioninfo: %v\n%s", err, out)
+	if run := testproc.Run(t, testproc.Options{Budget: gviBudget}, gvi, args...); run.Err != nil {
+		t.Fatalf("goversioninfo: %v\n%s", run.Err, run.Combined())
 	}
 	exe := filepath.Join(dir, "sample.exe")
-	build := exec.Command(gobin, "build", "-trimpath", "-buildvcs=false", "-o", exe, ".")
-	build.Dir = dir
-	build.Env = append(os.Environ(), "GOOS=windows", "GOARCH=amd64", "CGO_ENABLED=0")
-	if out, err := build.CombinedOutput(); err != nil {
-		t.Fatalf("go build: %v\n%s", err, out)
+	if build := testproc.Run(t, testproc.Options{
+		Budget: goBuildBudget,
+		Dir:    dir,
+		Env:    append(os.Environ(), "GOOS=windows", "GOARCH=amd64", "CGO_ENABLED=0"),
+	}, gobin, "build", "-trimpath", "-buildvcs=false", "-o", exe, "."); build.Err != nil {
+		t.Fatalf("go build: %v\n%s", build.Err, build.Combined())
 	}
 	return exe
 }
@@ -545,33 +538,33 @@ func TestPropertyChecksOnRealGoversioninfoArtifacts(t *testing.T) {
 	hostExe := buildWindowsArtifactWithTemplate(t, filepath.Join("build", "versioninfo.json"), true)
 	agentExe := buildWindowsArtifactWithTemplate(t, filepath.Join("build", "versioninfo.agent.json"), false)
 
-	out, err := exec.Command(python, filepath.Join("build", "check_properties.py"), hostExe,
-		filepath.Join("build", "versioninfo.json"), "0.0.1").CombinedOutput()
-	if err != nil {
-		t.Fatalf("check_properties.py rejected the real host artifact: %v\n%s", err, out)
+	res := testproc.Run(t, testproc.Options{Budget: pythonCheckBudget}, python, filepath.Join("build", "check_properties.py"), hostExe,
+		filepath.Join("build", "versioninfo.json"), "0.0.1")
+	if res.Err != nil {
+		t.Fatalf("check_properties.py rejected the real host artifact: %v\n%s", res.Err, res.Combined())
 	}
-	out, err = exec.Command(python, filepath.Join("build", "check_properties.py"), agentExe,
-		filepath.Join("build", "versioninfo.agent.json"), "0.0.1").CombinedOutput()
-	if err != nil {
-		t.Fatalf("check_properties.py rejected the real agent artifact: %v\n%s", err, out)
+	res = testproc.Run(t, testproc.Options{Budget: pythonCheckBudget}, python, filepath.Join("build", "check_properties.py"), agentExe,
+		filepath.Join("build", "versioninfo.agent.json"), "0.0.1")
+	if res.Err != nil {
+		t.Fatalf("check_properties.py rejected the real agent artifact: %v\n%s", res.Err, res.Combined())
 	}
 
 	// Role mix-up must fail: the artifacts differ in four stable fields
 	// (whichever one the checker reports first depends on template order).
-	out, err = exec.Command(python, filepath.Join("build", "check_properties.py"), agentExe,
-		filepath.Join("build", "versioninfo.json"), "0.0.1").CombinedOutput()
-	if err == nil || !strings.Contains(string(out), "属性校验失败") {
-		t.Fatalf("check_properties.py accepted the agent artifact against the host template:\n%s", out)
+	res = testproc.Run(t, testproc.Options{Budget: pythonCheckBudget}, python, filepath.Join("build", "check_properties.py"), agentExe,
+		filepath.Join("build", "versioninfo.json"), "0.0.1")
+	if res.Err == nil || !strings.Contains(string(res.Combined()), "属性校验失败") {
+		t.Fatalf("check_properties.py accepted the agent artifact against the host template:\n%s", res.Combined())
 	}
 
 	// The agent carries a version resource but no manifest of its own.
-	out, err = exec.Command(python, filepath.Join("build", "check_manifest.py"), agentExe).CombinedOutput()
-	if err == nil || !strings.Contains(string(out), "没有 RT_MANIFEST") {
-		t.Fatalf("the real agent artifact unexpectedly satisfies the host manifest gate:\n%s", out)
+	res = testproc.Run(t, testproc.Options{Budget: pythonCheckBudget}, python, filepath.Join("build", "check_manifest.py"), agentExe)
+	if res.Err == nil || !strings.Contains(string(res.Combined()), "没有 RT_MANIFEST") {
+		t.Fatalf("the real agent artifact unexpectedly satisfies the host manifest gate:\n%s", res.Combined())
 	}
-	out, err = exec.Command(python, filepath.Join("build", "check_manifest.py"), hostExe).CombinedOutput()
-	if err != nil {
-		t.Fatalf("check_manifest.py rejected the real host artifact: %v\n%s", err, out)
+	res = testproc.Run(t, testproc.Options{Budget: pythonCheckBudget}, python, filepath.Join("build", "check_manifest.py"), hostExe)
+	if res.Err != nil {
+		t.Fatalf("check_manifest.py rejected the real host artifact: %v\n%s", res.Err, res.Combined())
 	}
 }
 
@@ -609,10 +602,9 @@ func TestArtifactManifestReadsBackFromBinary(t *testing.T) {
 	}
 
 	manifestPath := filepath.Join(dir, "ARTIFACT_PROPERTIES.json")
-	out, err := exec.Command(python, filepath.Join("build", "artifact_manifest.py"), manifestPath,
-		hostCopy, agentCopy, textPath, sumsPath).CombinedOutput()
-	if err != nil {
-		t.Fatalf("artifact_manifest.py failed: %v\n%s", err, out)
+	if res := testproc.Run(t, testproc.Options{Budget: pythonCheckBudget}, python, filepath.Join("build", "artifact_manifest.py"), manifestPath,
+		hostCopy, agentCopy, textPath, sumsPath); res.Err != nil {
+		t.Fatalf("artifact_manifest.py failed: %v\n%s", res.Err, res.Combined())
 	}
 	entries := readManifest(t, manifestPath)
 	if len(entries) != 3 {
@@ -663,18 +655,18 @@ func TestArtifactManifestReadsBackFromBinary(t *testing.T) {
 		t.Fatalf("write patched agent copy: %v", err)
 	}
 
-	gateOut, err := exec.Command(python, filepath.Join("build", "check_properties.py"), agentCopy,
-		filepath.Join("build", "versioninfo.agent.json"), "0.0.1").CombinedOutput()
-	if err == nil {
-		t.Fatalf("check_properties.py accepted a tampered artifact:\n%s", gateOut)
+	gate := testproc.Run(t, testproc.Options{Budget: pythonCheckBudget}, python, filepath.Join("build", "check_properties.py"), agentCopy,
+		filepath.Join("build", "versioninfo.agent.json"), "0.0.1")
+	if gate.Err == nil {
+		t.Fatalf("check_properties.py accepted a tampered artifact:\n%s", gate.Combined())
 	}
-	if !strings.Contains(string(gateOut), "OriginalFilename") {
-		t.Fatalf("gate output %q does not name the tampered field", gateOut)
+	if !strings.Contains(string(gate.Combined()), "OriginalFilename") {
+		t.Fatalf("gate output %q does not name the tampered field", gate.Combined())
 	}
 
 	manifestPath2 := filepath.Join(dir, "ARTIFACT_PROPERTIES.patched.json")
-	if out, err := exec.Command(python, filepath.Join("build", "artifact_manifest.py"), manifestPath2, agentCopy).CombinedOutput(); err != nil {
-		t.Fatalf("artifact_manifest.py on patched artifact failed: %v\n%s", err, out)
+	if res := testproc.Run(t, testproc.Options{Budget: pythonCheckBudget}, python, filepath.Join("build", "artifact_manifest.py"), manifestPath2, agentCopy); res.Err != nil {
+		t.Fatalf("artifact_manifest.py on patched artifact failed: %v\n%s", res.Err, res.Combined())
 	}
 	patched := manifestStrings(t, entryByName(t, readManifest(t, manifestPath2), "agent_windows_amd64.exe"))
 	if patched["OriginalFilename"] != "Agent_windows_amd64.exe" {

@@ -103,14 +103,15 @@ func (sb *buildScriptSandbox) writeStub(name, body string) {
 }
 
 // buildScriptBudget bounds one sandboxed build.sh run. Measured per run on
-// the development machine under extreme ambient load: 0.15-0.87s (the stub go
-// exits 43 immediately, so the script only runs its guards, the git probe and
-// the python3 OUT check). 30s is ~35x the slowest measured run. It still
-// bounds a wedged script quickly (for example a stdin read that a future
-// guard rewrite introduces), and a real build leaking into the sandbox should
-// fail fast rather than be tolerated by a huge budget; the earlier unbounded
-// exec.Command turned either case into a package-wide go-test timeout
-// (item 202).
+// the development machine under extreme ambient load: 0.15-0.87s before
+// item 199 restructured build.sh (one syso to two, EXIT trap, property gate
+// and manifest wiring), 0.15-1.90s after it - the valid OUT path now reaches
+// the stubbed goversioninfo/go chain twice. 30s is ~16x the slowest measured
+// run. It still bounds a wedged script quickly (for example a stdin read that
+// a future guard rewrite introduces), and a real build leaking into the
+// sandbox should fail fast rather than be tolerated by a huge budget; the
+// earlier unbounded exec.Command turned either case into a package-wide
+// go-test timeout (item 202).
 const buildScriptBudget = 30 * time.Second
 
 // run invokes the copied build.sh with the sandbox HOME and stub PATH and
