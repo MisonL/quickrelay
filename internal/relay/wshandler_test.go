@@ -1418,18 +1418,19 @@ func TestDeployProxyTemplatesOverwriteForwardedFor(t *testing.T) {
 // the development machine under extreme ambient load (load average 300-800,
 // 16-core host): the probe ran 0.24-1.07s per call and the render 0.23-0.42s;
 // the relay package's whole three-render test took 1.23s in that state.
-// Windows CI is much slower on a cold docker start: pull_request run
-// 51267346057 (2026-12-23, windows job) measured
-// TestComposeDownloadMountUsesHostVariable at 10.67s end to end (probe +
+// Windows CI is much slower on a cold docker start: push run 51310200709
+// (head 18cc0cf, 2026-12-23, windows job) measured
+// TestComposeDownloadMountUsesHostVariable at 17.52s end to end (probe +
 // render, split not visible in the log) while the Linux check job on the same
-// commit took 0.38s. The budgets are sized against that worst observation:
-// probe 30s and render 60s each exceed it by ~2.8x and ~5.6x even if the whole
-// 10.67s sat in one call, so a slow-but-working docker on a cold runner stays
-// green while a wedged daemon (a credential helper or context resolution can
-// stall the CLI for much longer than the interpolation itself) still trips the
-// bound inside one case.
+// commit took 1.18s; pull_request run 51310211798 measured 10.58s on Windows
+// and 0.31s on the check job. The budgets are sized against that worst
+// observation (17.52s): probe 45s and render 60s each exceed it by ~2.5x and
+// ~3.4x even if the whole 17.52s sat in one call, so a slow-but-working docker
+// on a cold runner stays green while a wedged daemon (a credential helper or
+// context resolution can stall the CLI for much longer than the interpolation
+// itself) still trips the bound inside one case.
 const (
-	composeProbeBudget  = 30 * time.Second
+	composeProbeBudget  = 45 * time.Second
 	composeRenderBudget = 60 * time.Second
 )
 

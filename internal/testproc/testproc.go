@@ -1,12 +1,13 @@
 // Package testproc is a test-only helper (no product code imports it) that
 // runs external helper processes with a hard bound. Every run carries a total
-// deadline, kills the whole child process tree when the deadline fires (POSIX
-// process group, Windows taskkill /T), and caps the wait on the child's
-// stdout/stderr pipes (Cmd.WaitDelay) so a grandchild that outlives the kill
-// cannot hold Wait open forever. This mirrors the helpers item #39 established
-// in internal/host/powershell_test.go: a stuck docker, python or bash must
-// fail its own test case with a tail of output instead of dragging the whole
-// package into the go-test global timeout, where the failure context is lost.
+// deadline, kills the whole child process tree when the deadline fires (a
+// direct process-group signal on POSIX, taskkill /T on Windows), and caps the
+// wait on the child's stdout/stderr pipes (Cmd.WaitDelay) so a grandchild that
+// outlives the kill cannot hold Wait open forever. This mirrors the helpers
+// item #39 established in internal/host/powershell_test.go: a stuck docker,
+// python or bash must fail its own test case with a tail of output instead of
+// dragging the whole package into the go-test global timeout, where the
+// failure context is lost.
 package testproc
 
 import (
@@ -15,8 +16,6 @@ import (
 	"errors"
 	"os/exec"
 	"reflect"
-	"runtime"
-	"strconv"
 	"sync"
 	"syscall"
 	"testing"
@@ -29,8 +28,10 @@ import (
 // still returns at this bound.
 const DefaultGrace = 3 * time.Second
 
-// killGrace bounds the external tree-kill command itself (pkill / taskkill) so
-// a stuck killer cannot hold Cancel, and therefore Wait, past its budget.
+// killGrace bounds the external tree-kill command on Windows (taskkill /F /T)
+// so a stuck taskkill cannot hold Cancel, and therefore Wait, past its budget.
+// The POSIX tree kill is a direct syscall (killtree_unix.go) and needs no
+// external command or timeout of its own.
 const killGrace = 2 * time.Second
 
 // tailBytes caps each stream in a timeout failure message: a hung process may
@@ -54,8 +55,9 @@ type Options struct {
 // Result is the outcome of a bounded run. TimedOut marks a deadline kill: the
 // child was still running when the budget expired and was killed. Err keeps
 // the raw wait error for the caller's own assertions. TreeKilled reports
-// whether the platform tree-kill tool (pkill -9 -g on POSIX, taskkill /F /T on
-// Windows) actually exited 0 when the deadline fired: when it is false (tool
+// whether the platform tree kill (SIGKILL to the child's own process group on
+// POSIX, taskkill /F /T on Windows) actually succeeded when the deadline
+// fired: when it is false (the child had no group of its own, or taskkill was
 // missing or failed) only the direct child was killed, and a grandchild that
 // outlives the child is unblocked by WaitDelay closing the pipes - the
 // timeout message says which case happened.
@@ -156,6 +158,11 @@ func RunQuiet(opts Options, name string, args ...string) Result {
 	// and watchCtx delivered its result before the deadline was seen (so
 	// Cancel never ran, cancelCalled false), that exit is the child's own,
 	// not the bound - it stays an ordinary *exec.ExitError for the caller.
+	// Known narrow boundary: when the child exits in the very same tick as
+	// the deadline and watchCtx's select picks <-ctx.Done(), Cancel still
+	// runs (cancelCalled true) and the exit is attributed to the bound. That
+	// window is narrower than #39's rule and is accepted rather than
+	// distinguishing the two outcomes further.
 	if err != nil && ctx.Err() == context.DeadlineExceeded && cancelCalled {
 		res.TimedOut = true
 	}
@@ -163,14 +170,15 @@ func RunQuiet(opts Options, name string, args ...string) Result {
 }
 
 // killDescription names what was actually killed when the deadline fired: the
-// whole tree when pkill/taskkill succeeded, or only the direct child when the
-// tree-kill tool was missing or failed (then WaitDelay, not a tree kill, is
-// what unblocks the pipes).
+// whole tree when the platform tree kill succeeded, or only the direct child
+// when the child had no process group of its own or the Windows taskkill was
+// missing or failed (then WaitDelay, not a tree kill, is what unblocks the
+// pipes).
 func (r Result) killDescription() string {
 	if r.TreeKilled {
 		return "process tree killed"
 	}
-	return "direct child kill only: tree-kill tool unavailable or failed"
+	return "direct child kill only: no own process group, or tree-kill failed"
 }
 
 // isExitError reports whether err is the child exiting with a non-zero status
@@ -194,12 +202,11 @@ func setpgidAttr() *syscall.SysProcAttr {
 	return attr
 }
 
-// killTree kills the child and, best effort, its descendants: pkill -9 -g on
-// POSIX (the child leads its own group thanks to setpgidAttr), taskkill /F /T
-// on Windows, each under killGrace so a stuck killer cannot hold Cancel. The
-// tool's own exit status is reported back as treeKilled rather than only
-// logged: when the tool is missing or fails (pkill -g also exits 1 when no
-// group has this id, e.g. Setpgid could not be set), only the direct
+// killTree kills the child and, best effort, its descendants through the
+// platform killProcessGroup (SIGKILL to the child's own process group on
+// POSIX, taskkill /F /T bounded by killGrace on Windows). Its outcome is
+// reported back as treeKilled rather than only logged: when the child had no
+// group of its own or taskkill was missing or failed, only the direct
 // Process.Kill runs and a surviving grandchild can hold the pipes only until
 // WaitDelay. The Cancel error is Process.Kill's, so exec treats the cancel as
 // successful whenever the direct child itself was killed.
@@ -207,19 +214,18 @@ func killTree(cmd *exec.Cmd) (treeKilled bool, cancelErr error) {
 	if cmd == nil || cmd.Process == nil {
 		return false, nil
 	}
-	pid := strconv.Itoa(cmd.Process.Pid)
-	ctx, cancel := context.WithTimeout(context.Background(), killGrace)
-	defer cancel()
-	if runtime.GOOS == "windows" {
-		treeKilled = exec.CommandContext(ctx, "taskkill", "/F", "/T", "/PID", pid).Run() == nil
-	} else {
-		// pkill -g matches the child's process group; Setpgid makes the child
-		// its own group leader, so grandchildren holding stdout/stderr go too.
-		// If Setpgid could not be set, no group has this id and it matches nothing.
-		treeKilled = exec.CommandContext(ctx, "pkill", "-9", "-g", pid).Run() == nil
-	}
+	treeKilled = killProcessGroup(cmd.Process.Pid) == nil
 	return treeKilled, cmd.Process.Kill()
 }
+
+// errNoOwnGroup reports that the child has no process group of its own to
+// signal: syscall.Getpgid failed (the process is already gone), or its group
+// is not led by the child (Setpgid did not take effect, so the child shares
+// the test process's group, which must never be signalled). Only the direct
+// child is killed in that case, so killTree reports treeKilled=false. Shared
+// here rather than in killtree_unix.go so the test referencing it also
+// compiles on Windows.
+var errNoOwnGroup = errors.New("no own process group to signal")
 
 // tailUTF8 keeps the last max bytes of b, advancing past any continuation
 // byte so a truncated Chinese message cannot leak half a rune into the test

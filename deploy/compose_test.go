@@ -15,11 +15,13 @@ import (
 // and composeRenderBudget the full render. Measured with the same procedure as
 // internal/relay/wshandler_test.go: on the development machine under extreme
 // ambient load the probe ran 0.24-1.07s, the render 0.23-0.42s, and this test
-// 0.66s end to end; on Windows CI (pull_request run 51267346057, 2026-12-23,
-// windows job) the same test took 10.67s end to end on a cold docker start.
-// The 30s/60s budgets exceed that worst observation by ~2.8x/~5.6x even if the
-// whole time sat in one call, sized to keep a slow runner green while still
-// failing a wedged docker inside this one case.
+// 0.66s end to end; on Windows CI the same test took 17.52s end to end on a
+// cold docker start (push run 51310200709, head 18cc0cf, 2026-12-23, windows
+// job; Linux check job 1.18s) and 10.58s on pull_request run 51310211798
+// (Linux check job 0.31s). The 45s/60s budgets exceed that worst observation
+// (17.52s) by ~2.5x/~3.4x even if the whole time sat in one call, sized to
+// keep a slow runner green while still failing a wedged docker inside this one
+// case.
 //
 // Both docker calls were previously unbounded: a docker CLI whose daemon is
 // wedged blocked the test goroutine forever, so one environment problem
@@ -29,7 +31,7 @@ import (
 // unavailable, skip" — while a stuck or failing render now fails this case
 // alone, with the stream tails.
 const (
-	composeProbeBudget  = 30 * time.Second
+	composeProbeBudget  = 45 * time.Second
 	composeRenderBudget = 60 * time.Second
 )
 

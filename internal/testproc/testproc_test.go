@@ -1,11 +1,13 @@
 package testproc
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -21,9 +23,10 @@ func posixOnly(t *testing.T) {
 }
 
 // TestRunQuietKillsHangingTree pins the core bound (item 202): a command that
-// never exits must come back within budget + killGrace + DefaultGrace with
-// TimedOut set, and the same-group sibling it spawned must die with it -
-// Process.Kill alone would leave that sibling holding the pipes forever.
+// never exits must come back within budget + killGrace (Windows only) +
+// DefaultGrace with TimedOut set, and the same-group sibling it spawned must
+// die with it - Process.Kill alone would leave that sibling holding the pipes
+// forever.
 func TestRunQuietKillsHangingTree(t *testing.T) {
 	posixOnly(t)
 	// Unique sentinel argument so pgrep only matches this fixture.
@@ -34,7 +37,8 @@ func TestRunQuietKillsHangingTree(t *testing.T) {
 	if !res.TimedOut {
 		t.Fatalf("hanging command did not report TimedOut (err %v after %s)", res.Err, elapsed)
 	}
-	// 1s budget + up to 2s killGrace + 3s DefaultGrace, plus scheduler slack.
+	// 1s budget + 3s DefaultGrace (the POSIX group kill is a direct syscall,
+	// no killGrace), plus scheduler slack.
 	if elapsed > 8*time.Second {
 		t.Fatalf("bounded run took %s, want within budget+graces", elapsed)
 	}
@@ -120,22 +124,21 @@ func TestTailUTF8NeverSplitsARune(t *testing.T) {
 
 // TestKilledRunReportsHowItWasStopped pins the timeout diagnostic wording:
 // a run whose group kill succeeded reports the tree kill, and the message for
-// the fallback (pkill/taskkill missing or failed) names the direct-child-only
-// path instead of claiming the tree died. The fallback branch is asserted on
-// the pure killDescription result because exec.CommandContext resolves
-// pkill/taskkill through the test process's own PATH before cmd.Env applies,
-// so a subprocess cannot hide those tools without mutating the global env.
+// the fallback (no own process group, or a failed Windows taskkill) names the
+// direct-child-only path instead of claiming the tree died. The fallback
+// branch is asserted on the pure killDescription result because forcing it
+// live would need Setpgid to fail for a bounded run, which the test cannot
+// provoke without touching the global process environment. The POSIX tree
+// kill is a direct syscall now, so no external tool (pkill) is looked up or
+// needed.
 func TestKilledRunReportsHowItWasStopped(t *testing.T) {
 	posixOnly(t)
-	if _, err := exec.LookPath("pkill"); err != nil {
-		t.Skip("pkill not installed; the fallback wording is covered by the unit assertion below")
-	}
 	run := RunQuiet(Options{Budget: 500 * time.Millisecond}, "/bin/sh", "-c", "sleep 424242 & sleep 424242")
 	if !run.TimedOut {
 		t.Fatalf("plain hang did not report TimedOut (err %v)", run.Err)
 	}
 	if !run.TreeKilled {
-		t.Fatal("plain hang under a working pkill reported TreeKilled=false")
+		t.Fatal("plain hang reported TreeKilled=false under the direct process-group kill")
 	}
 	if got := run.killDescription(); got != "process tree killed" {
 		t.Fatalf("killDescription = %q", got)
@@ -143,7 +146,32 @@ func TestKilledRunReportsHowItWasStopped(t *testing.T) {
 	if got := run.ExitCode(); got != -1 {
 		t.Fatalf("killed run ExitCode = %d, want -1", got)
 	}
-	if got := (Result{TreeKilled: false}).killDescription(); got != "direct child kill only: tree-kill tool unavailable or failed" {
+	if got := (Result{TreeKilled: false}).killDescription(); got != "direct child kill only: no own process group, or tree-kill failed" {
 		t.Fatalf("fallback killDescription = %q", got)
+	}
+}
+
+// TestKillProcessGroupSkipsNonLeaderPid pins the safety rule carried over
+// from #45: a pid that is not its own process group leader shares the test
+// process's own group, so killProcessGroup must neither signal that group nor
+// claim a tree kill - it returns errNoOwnGroup and the child stays alive.
+func TestKillProcessGroupSkipsNonLeaderPid(t *testing.T) {
+	posixOnly(t)
+	// Started without Setpgid, so it inherits this test's process group: its
+	// pid is not the group id, the "not a leader" shape.
+	cmd := exec.Command("/bin/sleep", "30")
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start sleep: %v", err)
+	}
+	defer func() {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+	}()
+	err := killProcessGroup(cmd.Process.Pid)
+	if !errors.Is(err, errNoOwnGroup) {
+		t.Fatalf("killProcessGroup on a non-leader pid = %v, want errNoOwnGroup", err)
+	}
+	if err := cmd.Process.Signal(syscall.Signal(0)); err != nil {
+		t.Fatalf("non-leader child was killed by killProcessGroup: %v", err)
 	}
 }
