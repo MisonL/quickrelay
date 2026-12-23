@@ -57,6 +57,26 @@ gofmt -l .
 3. 属性字段（含值）有任何变更：在合并该 PR 时通知主人同步 IP-Guard 匹配规则，未同步前不发版；变更必须同时更新模板、canonical 表与本文，三者不一致 CI 直接红。
 4. 可复现构建要求不变（`-trimpath`、无 cgo、锁依赖）：加白走属性而非哈希，但同版本重复构建仍应可复核；产物若被本地手工构建交付，需说明未走 CI 门禁。
 
+## 版本与发布口径
+
+**SemVer 与 0.x 边界**。版本号遵循 SemVer（`MAJOR.MINOR.PATCH`），项目处于 0.x 阶段：`0.y.0` 允许包含不兼容变更，但必须在 CHANGELOG 条目里写明迁移点；`0.y.z` 只用于兼容修复。目前仓库还没有打过任何 tag，也没有已发布的正式版本；面向用户的变更记录在仓库根 [`CHANGELOG.md`](../CHANGELOG.md)，`## [Unreleased]` 累积已合入 main 但尚未发版的条目，不编造版本号或日期。
+
+**版本号的几种形态**：
+
+- git tag 形态是 `vX.Y.Z`（带 `v` 前缀），例如 `v0.2.0`；`version` 是去掉 `v` 的 `X.Y.Z`，即产物属性的 `RAW_VERSION`（`build.sh:115`，`build/check_version.py` 与 `build/artifact_props.py` 都按它校验）。tag 触发发布时 `.github/workflows/release.yml:62-63` 直接把 `GITHUB_REF_NAME` 去前缀得到 `version`，同一串既进 `--version`/`VERSION`，也进 `FileVersion`/`ProductVersion` 版本串和 `build.sh:153` 的 `-X github.com/MisonL/quickrelay/internal/host.Version`；直接跑 `build.sh --version v1.2.3` 也会被 `RAW_VERSION="${VERSION#v}"` 归一化，两种入口得到同一份属性与同一份运行期版本号。`build.sh:22` 的默认 `0.0.1` 只是没给 `--version` 时的本地占位，不是正式版本。
+- `--deploytag`（tag 发布时等于 `vX.Y.Z`）只追加到产物文件名 `dist/<role>_<goos>_<goarch>[-<deploytag>][.exe]` 上，不进入版本资源属性；`OriginalFilename` 固定为基础名 `<role>_windows_amd64.exe`（`build/artifact_props.py:21-22`），规则见上节「Windows 产物版本属性」。
+- `workflow_dispatch` 手动验证构建的版本是 `0.0.0-dispatch.<sha7>`、deploytag 为 `dispatch-<sha7>`（未烧录服务端地址时再加 `-noserverurl`，见 `.github/workflows/release.yml:65-69`），**不是正式版本**，不发布 Release；`build/check_version.py` 要求 `FileVersion`/`ProductVersion` 字符串等于 `RAW_VERSION`、`FixedFileInfo` 数字取 `(major, minor, patch, 0)`，带后缀的 dispatch 版本按 `parse_version` 前缀解析（`build/artifact_props.py:69-73`）照样能过门禁。
+- 需要预发布时建议用 SemVer 预发布后缀（如 `v0.2.0-rc.1`），GitHub Release 勾选 prerelease，不与 `[X.Y.Z]` 正式节混写；是否采用由主人在发版时决定，本文不预设流程。
+
+**tag 与 CHANGELOG 规范**：
+
+- 发版 tag 必须是带注释的 annotated tag：`git tag -a vX.Y.Z -m "vX.Y.Z"`。已发布的 tag 不移动、不删除；回退已发布内容用新版本或 revert，不改写历史。
+- 每个已发布 tag 与 `CHANGELOG.md` 里的 `## [X.Y.Z] - YYYY-MM-DD` 节一一对应：发版时把 `[Unreleased]` 的条目移入新节并补发布日期，版本号与 tag 去前缀后一致，再推 tag 触发 `.github/workflows/release.yml`（tag 路径校验 `QUICKRELAY_SERVER_URL` 非空才构建，发布步骤以 `refs/tags/` 且 `has_server_url == 'true'` 为前提，由 `softprops/action-gh-release@v2` 建 Release 并附 `dist/*`，见 `.github/workflows/release.yml:107-115`）。
+- Release 说明按 [`CHANGELOG.md`](../CHANGELOG.md) 条目的面向用户口径写：这版有什么、修了什么、怎么升级、已知问题与回滚方式；`generate_release_notes` 生成的提交列表只是附注，不替代人写的那几段。
+- 主人在 2026-12-23 定 QuickRelay **暂不上生产**（阿里云生产部署暂缓，与 `docs/2026-12-15-remote-ops-tunnel-design.md` 第 157 行、`docs/phase2-longterm-client.md` §7.3/§8.3 口径一致）；**发版与打 tag 由主人决定**，代码或文档改动不会自动触发 tag、Release 或生产发布，`workflow_dispatch` 手动构建也不产生正式版本。
+
+**与 `ARTIFACT_PROPERTIES.json` 的衔接**。每版发布按上节「每版发布清单」第 2 步核对 `ARTIFACT_PROPERTIES.json`（`build/artifact_manifest.py` 从产物本体读回）与 `SHA256SUMS`：Windows 两个产物的 `FileVersion`/`ProductVersion` 必须等于本次 `RAW_VERSION`，`OriginalFilename` 固定基础名，其余九个必匹配字段与三个空字段逐项对照上节「Windows 产物版本属性」的属性表（完整 12 字段表在那里，此处不重复）。长期 IP-Guard 规则不写版本号：用跨版本稳定的 `ProductName` + `CompanyName` + `FileDescription`（或 `InternalName`/`OriginalFilename`）区分 host 与 agent；逐版本放行时才叠加当次 `FileVersion`/`ProductVersion`。**哈希不做加白**，属性匹配即放行；`SHA256SUMS` 与属性清单仅作人工核对。
+
 ## 发布工作流
 
 发布工作流（`.github/workflows/release.yml`）从仓库变量 `QUICKRELAY_SERVER_URL` 取服务端地址：先去除首尾空白再判空（纯空格/制表符视同未配置），非空值交给 `go run ./cmd/checkurl` 校验——它与 host 拨号用的是同一个解析器（`internal/serverurl` 包 `net/url`），要求 scheme 为 http/https、主机名非空且为 ASCII（国际化域名用 punycode `xn--`）、端口若出现必须是 1–65535 的数字、不允许带用户名密码（`@`）、不含空白/控制字符/格式字符（`Cf`）/反斜杠坏 authority/坏百分号转义、整串不超过 2048 字节（查询串只验百分号转义，不按表单语义拆键值，`?x=a;b` 这类未编码分号照常通过与原样保留），不满足则在构建前直接失败（校验口径与 host 实际能否拨通一致，不会出现「门禁通过、产物连不上」；错误文案只给固定分类，不回显原值片段——如端口位 token、scheme 前缀或 host——避免凭据形状片段进 CI 日志）；tag 触发时该变量为空会让工作流在构建前失败（避免产出启动即退出的 host）；`workflow_dispatch` 手动验证构建允许为空，但产物名会带 `noserverurl` 标记、运行摘要标注「未烧录服务端地址，不可交付」，且 Release 发布步骤以 `has_server_url == 'true'` 为前提，未烧录地址的构建不会发布 Release。构建步骤使用去除空白后的 `server_url` 输出值。
