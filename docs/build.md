@@ -25,7 +25,7 @@ gofmt -l .
 
 ## Windows 产物版本属性（IP-Guard 按属性加白的依据）
 
-2026-12-22 主人拍板（item 195 决策 9/10）：不采购代码签名，由主人在溢信 IP-Guard 上按「安装包属性」匹配加白，**哈希不做加白**——只要我方产物属性匹配上就放行。因此每个 Windows 产物必须携带完整、稳定、可匹配的版本资源属性，且每版发布的属性可核对、变更可追踪。server 只出 Linux 产物，无 Windows 形态，不涉及属性；若未来新增 Windows server 产物，必须按同一套规范补模板与门禁，不允许出现「有 host/agent、server 裸奔」的不一致。
+2026-12-22 主人拍板（item 195 决策 9/10）：不采购代码签名，由主人在溢信 IP-Guard 上按「安装包属性」匹配加白，**哈希不做加白**；匹配规则由主人侧维护，本 PR 交付的口径是我方产物/安装包携带的版本资源属性完整、稳定、可核对（我方核对的即安装包属性中的版本资源字段）。属性白名单是否同时放行服务创建/自启/注册表写入等行为策略**属未覆盖**，待二期原型机实测，见 `docs/phase2-longterm-client.md` §8.3，本文不将其作为已验证结论。因此每个 Windows 产物必须携带完整、稳定、可匹配的版本资源属性，且每版发布的属性可核对、变更可追踪。server 只出 Linux 产物，无 Windows 形态，不涉及属性；若未来新增 Windows server 产物，必须按同一套规范补模板与门禁，不允许出现「有 host/agent、server 裸奔」的不一致。
 
 **属性规范**。host 与 agent 的 Windows 产物都嵌入完整版本资源，模板即规范：`build/versioninfo.json`（host）、`build/versioninfo.agent.json`（agent）。两份模板的 StringFileInfo 必须恰好是下表 12 个字段（多一个、少一个、该空的字段非空，`build/gen_versioninfo.py` 在构建前就报错）：
 
