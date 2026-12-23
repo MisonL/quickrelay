@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -114,13 +115,10 @@ func (sb *buildScriptSandbox) writeStub(name, body string) {
 // go-test timeout (item 202).
 const buildScriptBudget = 30 * time.Second
 
-// run invokes the copied build.sh with the sandbox HOME and stub PATH and
-// returns the combined output and exit code.
-func (sb *buildScriptSandbox) run(env ...string) (string, int) {
-	sb.t.Helper()
-	bash := buildScriptNeedsBash(sb.t)
-	// Drop inherited PATH/HOME/OUT so later duplicates cannot lose: getenv
-	// returns the first matching entry.
+// commandEnv builds the environment one sandboxed run gets: the sandbox HOME
+// and stub PATH plus the caller's extra entries. Drop inherited PATH/HOME/OUT
+// so later duplicates cannot lose: getenv returns the first matching entry.
+func (sb *buildScriptSandbox) commandEnv(env ...string) []string {
 	base := make([]string, 0, len(os.Environ())+len(env)+2)
 	for _, kv := range os.Environ() {
 		key, _, _ := strings.Cut(kv, "=")
@@ -134,10 +132,18 @@ func (sb *buildScriptSandbox) run(env ...string) (string, int) {
 		"PATH="+sb.stubPath+string(os.PathListSeparator)+os.Getenv("PATH"),
 		"HOME="+sb.home,
 	)
+	return append(base, env...)
+}
+
+// run invokes the copied build.sh with the sandbox HOME and stub PATH and
+// returns the combined output and exit code.
+func (sb *buildScriptSandbox) run(env ...string) (string, int) {
+	sb.t.Helper()
+	bash := buildScriptNeedsBash(sb.t)
 	res := testproc.Run(sb.t, testproc.Options{
 		Budget: buildScriptBudget,
 		Dir:    sb.repo,
-		Env:    append(base, env...),
+		Env:    sb.commandEnv(env...),
 	}, bash, sb.buildPath)
 	return string(res.Combined()), res.ExitCode()
 }
@@ -342,4 +348,69 @@ func TestBuildScriptRefusesExistingNonArtifactOut(t *testing.T) {
 			}
 		}
 	})
+}
+
+// TestBuildScriptSerializesConcurrentRuns pins the worktree build lock: both
+// Windows artifacts get their *resources from syso files that go build only
+// picks up under fixed names inside cmd/host and cmd/agent. Without
+// serialization two runs in the same worktree share those paths, so one run's
+// goversioninfo overwrites the other's version resource and an EXIT trap
+// deletes the syso the other run still needs. The goversioninfo stub below
+// detects overlapping runs through an exclusive marker file; two concurrent
+// build.sh runs with different OUT must both reach the stubbed go build
+// (exit 43) with no overlap, and no lock file may be left in the worktree.
+func TestBuildScriptSerializesConcurrentRuns(t *testing.T) {
+	sb := newBuildScriptSandbox(t)
+	bash := buildScriptNeedsBash(t)
+	marker := filepath.Join(sb.root, "goversioninfo-overlap.marker")
+	sb.writeStub("goversioninfo", "#!/bin/sh\nexec python3 - \"$QSTUB_OVERLAP\" <<'PY'\n"+
+		"import os, sys, time\n"+
+		"marker = sys.argv[1]\n"+
+		"try:\n"+
+		"    fd = os.open(marker, os.O_CREAT | os.O_EXCL | os.O_WRONLY)\n"+
+		"except FileExistsError:\n"+
+		"    print('OVERLAP: concurrent build.sh runs reached goversioninfo together', flush=True)\n"+
+		"    sys.exit(9)\n"+
+		"os.close(fd)\n"+
+		"time.sleep(0.6)\n"+
+		"os.unlink(marker)\n"+
+		"PY\n")
+
+	outs := []string{"dist-a", "dist-b"}
+	results := make([]testproc.Result, len(outs))
+	var wg sync.WaitGroup
+	for i, out := range outs {
+		env := sb.commandEnv("OUT="+out, "QSTUB_OVERLAP="+marker)
+		wg.Add(1)
+		go func(i int, env []string) {
+			defer wg.Done()
+			// The lock re-exec must pass the original arguments through: the
+			// version flag has to survive into the re-executed script.
+			results[i] = testproc.RunQuiet(testproc.Options{
+				Budget: buildScriptBudget,
+				Dir:    sb.repo,
+				Env:    env,
+			}, bash, sb.buildPath, "--version", "1.2.3")
+		}(i, env)
+	}
+	wg.Wait()
+	for i, res := range results {
+		combined := string(res.Combined())
+		if res.TimedOut {
+			t.Fatalf("concurrent run OUT=%s timed out after %s\n%s", outs[i], buildScriptBudget, combined)
+		}
+		if code := res.ExitCode(); code != 43 {
+			t.Fatalf("concurrent run OUT=%s: exit %d, want 43 from the stub go build; overlapping runs share the syso paths\n%s",
+				outs[i], code, combined)
+		}
+		if strings.Contains(combined, "OVERLAP") {
+			t.Fatalf("concurrent run OUT=%s ran goversioninfo while another run held the syso paths:\n%s", outs[i], combined)
+		}
+		if !strings.Contains(combined, "版本信息：1.2.3") {
+			t.Fatalf("concurrent run OUT=%s lost --version 1.2.3 across the lock re-exec:\n%s", outs[i], combined)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(sb.repo, ".build.lock")); !os.IsNotExist(err) {
+		t.Fatalf("build.sh left a lock file inside the worktree: %v", err)
+	}
 }

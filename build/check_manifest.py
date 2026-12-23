@@ -9,7 +9,14 @@ level declared next to it. This reads the PE resource directory instead, takes
 every RT_MANIFEST resource, parses it as XML and requires the elevation level to
 be exactly requireAdministrator with uiAccess=false.
 
-Usage: check_manifest.py <file.exe> [...]
+With --no-manifest the check inverts for the agent artifact: the agent embeds
+only its version resource and no manifest at all, so the file must carry no
+RT_MANIFEST resource. A manifest that requests elevation (or any manifest
+whatsoever) fails: that is the mis-wiring this mode exists to catch. The
+resource directory itself still has to be walkable; a PE that cannot be walked
+fails closed rather than counting as "no manifest".
+
+Usage: check_manifest.py [--no-manifest] <file.exe> [...]
 Exits non-zero with a one-line reason when a file fails.
 """
 
@@ -131,17 +138,67 @@ def check_file(path):
     return len(resources), total
 
 
+def describe_manifest(raw, index):
+    """One short phrase for a forbidden RT_MANIFEST resource: readable in the
+    one-line rejection even when the XML is malformed."""
+    try:
+        root, _ = decode_manifest(raw)
+    except ManifestError:
+        return f"资源 {index} 不是可解析的 XML"
+    levels = [el for el in root.iter() if split_tag(el.tag)[1] == "requestedExecutionLevel"]
+    if not levels:
+        return f"资源 {index} 未声明 requestedExecutionLevel"
+    parts = []
+    for el in levels:
+        parts.append(f'level="{el.get("level") or ""}" uiAccess="{el.get("uiAccess") or ""}"')
+    return f"资源 {index} 声明 " + "、".join(parts)
+
+
+def check_no_manifest_file(path):
+    """Require a PE with no RT_MANIFEST resources at all (the agent artifact).
+
+    The resource directory still has to be walkable: a file that cannot be read
+    as a PE with a .rsrc section fails, so a missing walk never counts as "no
+    manifest". Any RT_MANIFEST resource is rejected, naming the resource count
+    and what each one declares.
+    """
+    with open(path, "rb") as handle:
+        data = handle.read()
+    try:
+        sections, rsrc_rva, rsrc_size = parse_pe(data)
+        resources = resources_of_type(data, sections, rsrc_rva, rsrc_size, RT_MANIFEST)
+    except ResourceError as exc:
+        raise ManifestError(str(exc))
+    if resources:
+        details = "；".join(describe_manifest(raw, index) for index, raw in enumerate(resources, start=1))
+        raise ManifestError(
+            f"agent 产物不得嵌入任何 RT_MANIFEST 资源（发现 {len(resources)} 个；{details}）"
+        )
+    return len(resources)
+
+
 def main(argv):
     # Windows pipes default to the ANSI code page; force UTF-8 so build.sh and
     # go test read the Chinese messages under any console encoding.
     sys.stdout.reconfigure(encoding="utf-8")
     sys.stderr.reconfigure(encoding="utf-8")
-    if len(argv) < 2:
-        print("用法：check_manifest.py <file.exe> [...]", file=sys.stderr)
+    no_manifest = False
+    paths = []
+    for arg in argv[1:]:
+        if arg == "--no-manifest":
+            no_manifest = True
+        else:
+            paths.append(arg)
+    if not paths:
+        print("用法：check_manifest.py [--no-manifest] <file.exe> [...]", file=sys.stderr)
         return 2
     failed = False
-    for path in argv[1:]:
+    for path in paths:
         try:
+            if no_manifest:
+                check_no_manifest_file(path)
+                print(f"manifest 校验通过：{path}：无 RT_MANIFEST 资源（agent 不得嵌入 manifest）")
+                continue
             count, levels = check_file(path)
         except OSError as exc:
             print(f"manifest 校验失败：{path}：{exc}", file=sys.stderr)

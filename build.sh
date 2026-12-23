@@ -20,6 +20,9 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 VERSION="${VERSION:-0.0.1}"
+# Keep the original arguments for the lock re-exec below: the parsing loop
+# shifts the positional parameters away.
+ORIGINAL_ARGS=("$@")
 # OUT is kept exactly as given so an explicitly empty OUT is rejected below
 # instead of silently falling back to dist.
 OUT="${OUT-dist}"
@@ -93,6 +96,45 @@ if [ -e "$OUT" ]; then
     fi
   fi
 fi
+
+# The Windows artifacts get their resources from syso files that go build only
+# picks up under fixed names inside cmd/host and cmd/agent, so concurrent runs
+# in one worktree would share those paths: one run's goversioninfo overwrites
+# the other's version resource and either EXIT trap deletes the syso the other
+# run still needs. A go build overlay cannot inject a .syso (Go reads syso files
+# straight from disk), so the runs are serialized instead: this re-exec holds an
+# exclusive flock on a lock file outside the worktree until the script exits.
+# The second run waits for the first (a message says why), then proceeds; the
+# lock disappears with the process even after a kill -9.
+if [ "${_QUICKRELAY_BUILD_LOCKED:-}" != "1" ]; then
+  export _QUICKRELAY_BUILD_LOCKED=1
+  exec python3 - "$0" "${ORIGINAL_ARGS[@]+"${ORIGINAL_ARGS[@]}"}" <<'PY'
+import fcntl
+import hashlib
+import os
+import sys
+import tempfile
+
+script = os.path.realpath(sys.argv[1])
+root = os.path.dirname(script)
+uid = getattr(os, "getuid", lambda: 0)()
+digest = hashlib.sha256(root.encode("utf-8", "surrogateescape")).hexdigest()[:16]
+lock_path = os.path.join(tempfile.gettempdir(), f"quickrelay-build-{uid}-{digest}.lock")
+fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+try:
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError:
+    print("build.sh: 同一工作区已有另一个 build.sh 在运行，等待其完成…", file=sys.stderr, flush=True)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+os.ftruncate(fd, 0)
+os.write(fd, f"{os.getpid()}\n".encode())
+# The lock lives on this open file description: keep it inheritable so it stays
+# held through the re-exec'd script and every child until the process exits.
+os.set_inheritable(fd, True)
+os.execvp("bash", ["bash", script, *sys.argv[2:]])
+PY
+fi
+unset _QUICKRELAY_BUILD_LOCKED
 
 if [ -z "$SERVER_URL" ]; then
   echo "警告：未烧录 --server-url，host 二进制会拒绝启动" >&2
@@ -185,7 +227,10 @@ build linux amd64 ./cmd/server "server_linux_amd64${suffix}"
 # each embedded RT_MANIFEST as XML: the requestedExecutionLevel must be exactly
 # requireAdministrator with uiAccess="false" and no asInvoker may be declared.
 # A substring scan is not enough: "requireAdministrator" anywhere in the binary
-# (or an asInvoker manifest next to it) would pass it. The version check
+# (or an asInvoker manifest next to it) would pass it. The agent embeds no
+# manifest at all, so its artifact is checked with --no-manifest: any
+# RT_MANIFEST resource fails the build, which catches a goversioninfo call that
+# accidentally wires the host manifest into the agent. The version check
 # (build/check_version.py) parses the VS_VERSION_INFO tree inside the
 # RT_VERSION resource and requires the FileVersion and ProductVersion string
 # entries to equal RAW_VERSION: a whole-file UTF-16LE scan would also accept a
@@ -202,6 +247,7 @@ if [ -f "$WINDOWS_HOST" ]; then
   python3 build/check_properties.py "$WINDOWS_HOST" build/versioninfo.json "$VERSIONINFO_CHECK"
 fi
 if [ -f "$WINDOWS_AGENT" ]; then
+  python3 build/check_manifest.py --no-manifest "$WINDOWS_AGENT"
   python3 build/check_properties.py "$WINDOWS_AGENT" build/versioninfo.agent.json "$VERSIONINFO_CHECK"
 fi
 
