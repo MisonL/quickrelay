@@ -898,8 +898,17 @@ func TestWaitCloseSubscribersCoversCloseBeforeSubscriberSpawn(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("WaitCloseSubscribers did not return after the blocked Close finished")
 	}
-	if err := <-closeDone; err != nil {
-		t.Fatalf("Close: %v", err)
+	// Bounded receive (item 202): closeDone is buffered and the Close
+	// goroutine sends after releasing its drain slot, which the bounded
+	// waitDone wait above already observed; the select keeps a regression
+	// that leaves Send unexecuted from hanging the package.
+	select {
+	case err := <-closeDone:
+		if err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Close goroutine never returned its result after the drain")
 	}
 	if !teardownDone.Load() {
 		t.Fatal("WaitCloseSubscribers returned before the teardown subscriber ran")
@@ -1195,7 +1204,15 @@ func TestWaitCloseSubscribersWaitsForSessionEvents(t *testing.T) {
 			case <-time.After(2 * time.Second):
 				t.Fatal("WaitCloseSubscribers did not return after the session event finished")
 			}
-			<-done
+			// Bounded receive (item 202): done closes when the goroutine
+			// driving Register/Approve returns; waitDone above proves the
+			// event callback finished, but not yet that the goroutine's
+			// deferred close ran, so wait with a bound instead of bare.
+			select {
+			case <-done:
+			case <-time.After(2 * time.Second):
+				t.Fatalf("%s goroutine never finished after its event callback", event)
+			}
 			if err != nil {
 				t.Fatalf("%s failed: %v", event, err)
 			}

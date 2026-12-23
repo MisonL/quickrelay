@@ -117,3 +117,33 @@ func TestTailUTF8NeverSplitsARune(t *testing.T) {
 		}
 	}
 }
+
+// TestKilledRunReportsHowItWasStopped pins the timeout diagnostic wording:
+// a run whose group kill succeeded reports the tree kill, and the message for
+// the fallback (pkill/taskkill missing or failed) names the direct-child-only
+// path instead of claiming the tree died. The fallback branch is asserted on
+// the pure killDescription result because exec.CommandContext resolves
+// pkill/taskkill through the test process's own PATH before cmd.Env applies,
+// so a subprocess cannot hide those tools without mutating the global env.
+func TestKilledRunReportsHowItWasStopped(t *testing.T) {
+	posixOnly(t)
+	if _, err := exec.LookPath("pkill"); err != nil {
+		t.Skip("pkill not installed; the fallback wording is covered by the unit assertion below")
+	}
+	run := RunQuiet(Options{Budget: 500 * time.Millisecond}, "/bin/sh", "-c", "sleep 424242 & sleep 424242")
+	if !run.TimedOut {
+		t.Fatalf("plain hang did not report TimedOut (err %v)", run.Err)
+	}
+	if !run.TreeKilled {
+		t.Fatal("plain hang under a working pkill reported TreeKilled=false")
+	}
+	if got := run.killDescription(); got != "process tree killed" {
+		t.Fatalf("killDescription = %q", got)
+	}
+	if got := run.ExitCode(); got != -1 {
+		t.Fatalf("killed run ExitCode = %d, want -1", got)
+	}
+	if got := (Result{TreeKilled: false}).killDescription(); got != "direct child kill only: tree-kill tool unavailable or failed" {
+		t.Fatalf("fallback killDescription = %q", got)
+	}
+}

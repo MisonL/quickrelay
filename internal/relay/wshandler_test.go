@@ -1417,16 +1417,20 @@ func TestDeployProxyTemplatesOverwriteForwardedFor(t *testing.T) {
 // and composeRenderBudget the full "docker compose config" render. Measured on
 // the development machine under extreme ambient load (load average 300-800,
 // 16-core host): the probe ran 0.24-1.07s per call and the render 0.23-0.42s;
-// the relay package's whole three-render test took 1.23s in that state. The
-// probe only asks the CLI for its plugin version and the render only
-// interpolates the bundled YAML, so healthy runs stay near a second; the
-// 20s/30s budgets sit at roughly 19x/70x the slowest measured call and exist
-// to separate a slow-but-working docker from a wedged daemon (a credential
-// helper or context resolution can stall the CLI for much longer than the
-// interpolation itself).
+// the relay package's whole three-render test took 1.23s in that state.
+// Windows CI is much slower on a cold docker start: pull_request run
+// 51267346057 (2026-12-23, windows job) measured
+// TestComposeDownloadMountUsesHostVariable at 10.67s end to end (probe +
+// render, split not visible in the log) while the Linux check job on the same
+// commit took 0.38s. The budgets are sized against that worst observation:
+// probe 30s and render 60s each exceed it by ~2.8x and ~5.6x even if the whole
+// 10.67s sat in one call, so a slow-but-working docker on a cold runner stays
+// green while a wedged daemon (a credential helper or context resolution can
+// stall the CLI for much longer than the interpolation itself) still trips the
+// bound inside one case.
 const (
-	composeProbeBudget  = 20 * time.Second
-	composeRenderBudget = 30 * time.Second
+	composeProbeBudget  = 30 * time.Second
+	composeRenderBudget = 60 * time.Second
 )
 
 // composeProbeOnce caches the "docker compose version" availability probe

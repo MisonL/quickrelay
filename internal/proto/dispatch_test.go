@@ -803,7 +803,7 @@ func TestSendControlQueueOverflowClosesSession(t *testing.T) {
 		_, err := d.Stream().Write([]byte("blocked-binary"))
 		streamDone <- err
 	}()
-	<-fc.started
+	awaitWithin(t, "the blocked binary write reaching the connection", fc.started)
 
 	var overflow error
 	for i := 0; i < DefaultControlSendQueue+DefaultUrgentSendQueue+4; i++ {
@@ -844,7 +844,7 @@ func TestUrgentControlJumpsOrdinaryQueue(t *testing.T) {
 		t.Fatalf("send ack: %v", err)
 	}
 	close(block)
-	if err := <-streamDone; err != nil {
+	if err := awaitErrWithin(t, "the released stream write", streamDone); err != nil {
 		t.Fatalf("stream write: %v", err)
 	}
 	deadline := time.Now().Add(2 * time.Second)
@@ -902,7 +902,7 @@ func TestStreamWriteSplitsAndReassembles(t *testing.T) {
 			t.Fatalf("read after %d bytes: %v", len(got), err)
 		}
 	}
-	if err := <-writeDone; err != nil {
+	if err := awaitErrWithin(t, "the reassembled stream write", writeDone); err != nil {
 		t.Fatalf("write: %v", err)
 	}
 	if !bytes.Equal(got, payload) {

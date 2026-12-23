@@ -53,16 +53,23 @@ type Options struct {
 
 // Result is the outcome of a bounded run. TimedOut marks a deadline kill: the
 // child was still running when the budget expired and was killed. Err keeps
-// the raw wait error for the caller's own assertions.
+// the raw wait error for the caller's own assertions. TreeKilled reports
+// whether the platform tree-kill tool (pkill -9 -g on POSIX, taskkill /F /T on
+// Windows) actually exited 0 when the deadline fired: when it is false (tool
+// missing or failed) only the direct child was killed, and a grandchild that
+// outlives the child is unblocked by WaitDelay closing the pipes - the
+// timeout message says which case happened.
 type Result struct {
-	Stdout   []byte
-	Stderr   []byte
-	Err      error // nil, *exec.ExitError, or a start error; see TimedOut
-	TimedOut bool
+	Stdout     []byte
+	Stderr     []byte
+	Err        error // nil, *exec.ExitError, or a start error; see TimedOut
+	TimedOut   bool
+	TreeKilled bool
 }
 
 // Combined returns stdout followed by stderr for failure messages that want
-// the whole picture.
+// the whole picture. The streams are concatenated, not interleaved: a migrated
+// caller that used CombinedOutput keeps substring assertions, never ordering.
 func (r Result) Combined() []byte {
 	out := make([]byte, 0, len(r.Stdout)+len(r.Stderr))
 	out = append(out, r.Stdout...)
@@ -92,8 +99,8 @@ func Run(t *testing.T, opts Options, name string, args ...string) Result {
 	t.Helper()
 	res := RunQuiet(opts, name, args...)
 	if res.TimedOut {
-		t.Fatalf("%s timed out after %s (process tree killed, wait error: %v)\nstdout tail:\n%s\nstderr tail:\n%s",
-			name, opts.Budget, res.Err, tailUTF8(res.Stdout, tailBytes), tailUTF8(res.Stderr, tailBytes))
+		t.Fatalf("%s timed out after %s (%s, wait error: %v)\nstdout tail:\n%s\nstderr tail:\n%s",
+			name, opts.Budget, res.killDescription(), res.Err, tailUTF8(res.Stdout, tailBytes), tailUTF8(res.Stderr, tailBytes))
 	}
 	if res.Err != nil && !isExitError(res.Err) {
 		t.Fatalf("run %s: %v\nstdout tail:\n%s\nstderr tail:\n%s",
@@ -124,7 +131,16 @@ func RunQuiet(opts Options, name string, args ...string) Result {
 		cmd.Env = opts.Env
 	}
 	cmd.SysProcAttr = setpgidAttr()
-	cmd.Cancel = func() error { return killTree(cmd) }
+	// cancelCalled/treeKilled are written only inside Cancel, which watchCtx
+	// runs before it delivers its result to Wait; cmd.Run returning
+	// happens-after that, so both reads below are synchronized.
+	var cancelCalled, treeKilled bool
+	cmd.Cancel = func() error {
+		cancelCalled = true
+		var err error
+		treeKilled, err = killTree(cmd)
+		return err
+	}
 	cmd.WaitDelay = grace
 	// lockedBuffer rather than bytes.Buffer: when the deadline fires the
 	// failure message reads the buffers while the pipe-copy goroutines may
@@ -133,16 +149,28 @@ func RunQuiet(opts Options, name string, args ...string) Result {
 	cmd.Stdout = &outBuf
 	cmd.Stderr = &errBuf
 	err := cmd.Run()
-	res := Result{Stdout: outBuf.Bytes(), Stderr: errBuf.Bytes(), Err: err}
-	// Same attribution rule as #39's runPersistentSequenceWithin: any error
-	// while the deadline has passed is reported as the bound firing. The
-	// race window (the child exiting with a real failure within the same
-	// tick as the deadline) is negligible, and the message still carries
-	// both stream tails.
-	if err != nil && ctx.Err() == context.DeadlineExceeded {
+	res := Result{Stdout: outBuf.Bytes(), Stderr: errBuf.Bytes(), Err: err, TreeKilled: treeKilled}
+	// Same attribution rule as #39's runPersistentSequenceWithin: an error
+	// while the deadline has passed is the bound firing. One refinement over
+	// #39: if the child raced to a real non-zero exit within the same tick
+	// and watchCtx delivered its result before the deadline was seen (so
+	// Cancel never ran, cancelCalled false), that exit is the child's own,
+	// not the bound - it stays an ordinary *exec.ExitError for the caller.
+	if err != nil && ctx.Err() == context.DeadlineExceeded && cancelCalled {
 		res.TimedOut = true
 	}
 	return res
+}
+
+// killDescription names what was actually killed when the deadline fired: the
+// whole tree when pkill/taskkill succeeded, or only the direct child when the
+// tree-kill tool was missing or failed (then WaitDelay, not a tree kill, is
+// what unblocks the pipes).
+func (r Result) killDescription() string {
+	if r.TreeKilled {
+		return "process tree killed"
+	}
+	return "direct child kill only: tree-kill tool unavailable or failed"
 }
 
 // isExitError reports whether err is the child exiting with a non-zero status
@@ -168,30 +196,36 @@ func setpgidAttr() *syscall.SysProcAttr {
 
 // killTree kills the child and, best effort, its descendants: pkill -9 -g on
 // POSIX (the child leads its own group thanks to setpgidAttr), taskkill /F /T
-// on Windows, each under killGrace so a stuck killer cannot hold Cancel. When
-// the group kill tool is missing or fails, the direct Process.Kill still runs;
-// a surviving grandchild can then hold the pipes only until WaitDelay.
-func killTree(cmd *exec.Cmd) error {
+// on Windows, each under killGrace so a stuck killer cannot hold Cancel. The
+// tool's own exit status is reported back as treeKilled rather than only
+// logged: when the tool is missing or fails (pkill -g also exits 1 when no
+// group has this id, e.g. Setpgid could not be set), only the direct
+// Process.Kill runs and a surviving grandchild can hold the pipes only until
+// WaitDelay. The Cancel error is Process.Kill's, so exec treats the cancel as
+// successful whenever the direct child itself was killed.
+func killTree(cmd *exec.Cmd) (treeKilled bool, cancelErr error) {
 	if cmd == nil || cmd.Process == nil {
-		return nil
+		return false, nil
 	}
 	pid := strconv.Itoa(cmd.Process.Pid)
 	ctx, cancel := context.WithTimeout(context.Background(), killGrace)
 	defer cancel()
 	if runtime.GOOS == "windows" {
-		_ = exec.CommandContext(ctx, "taskkill", "/F", "/T", "/PID", pid).Run()
+		treeKilled = exec.CommandContext(ctx, "taskkill", "/F", "/T", "/PID", pid).Run() == nil
 	} else {
 		// pkill -g matches the child's process group; Setpgid makes the child
 		// its own group leader, so grandchildren holding stdout/stderr go too.
 		// If Setpgid could not be set, no group has this id and it matches nothing.
-		_ = exec.CommandContext(ctx, "pkill", "-9", "-g", pid).Run()
+		treeKilled = exec.CommandContext(ctx, "pkill", "-9", "-g", pid).Run() == nil
 	}
-	return cmd.Process.Kill()
+	return treeKilled, cmd.Process.Kill()
 }
 
 // tailUTF8 keeps the last max bytes of b, advancing past any continuation
 // byte so a truncated Chinese message cannot leak half a rune into the test
-// log.
+// log. Bytes are the only cap (#39's tailForLog also limits line count; here
+// two 2000-byte tails bound the message at ~4 KB, which is what the failure
+// line can carry, and the marker anchors to the rune boundary).
 func tailUTF8(b []byte, max int) []byte {
 	if len(b) <= max {
 		return b
