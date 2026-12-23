@@ -7,7 +7,6 @@ import (
 	"os/exec"
 	"runtime"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 )
@@ -154,7 +153,12 @@ func TestKilledRunReportsHowItWasStopped(t *testing.T) {
 // TestKillProcessGroupSkipsNonLeaderPid pins the safety rule carried over
 // from #45: a pid that is not its own process group leader shares the test
 // process's own group, so killProcessGroup must neither signal that group nor
-// claim a tree kill - it returns errNoOwnGroup and the child stays alive.
+// claim a tree kill - it returns errNoOwnGroup and the child keeps running.
+// "Keeps running" is checked with Wait4 + WNOHANG (waitprobe_unix_test.go),
+// not with Process.Signal(syscall.Signal(0)): a SIGKILLed child that nobody
+// has reaped yet is a zombie and a zombie still answers kill(pid, 0) with
+// success on both Linux and macOS, so the signal probe would also pass for an
+// implementation that degraded to killing only the direct child.
 func TestKillProcessGroupSkipsNonLeaderPid(t *testing.T) {
 	posixOnly(t)
 	// Started without Setpgid, so it inherits this test's process group: its
@@ -164,6 +168,10 @@ func TestKillProcessGroupSkipsNonLeaderPid(t *testing.T) {
 		t.Fatalf("start sleep: %v", err)
 	}
 	defer func() {
+		// Either the child is still running (Kill then reap it) or Wait4 in the
+		// probe already reaped it, in which case both calls fail harmlessly
+		// with "process already finished" / ECHILD. Neither error is a
+		// finding here, so both are ignored.
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
 	}()
@@ -171,7 +179,13 @@ func TestKillProcessGroupSkipsNonLeaderPid(t *testing.T) {
 	if !errors.Is(err, errNoOwnGroup) {
 		t.Fatalf("killProcessGroup on a non-leader pid = %v, want errNoOwnGroup", err)
 	}
-	if err := cmd.Process.Signal(syscall.Signal(0)); err != nil {
-		t.Fatalf("non-leader child was killed by killProcessGroup: %v", err)
+	// 200ms of zero WNOHANG results: enough for a queued SIGKILL to land (the
+	// probe polls every 5ms), short enough not to slow the suite.
+	running, status, probeErr := childStillRunning(cmd.Process.Pid, 200*time.Millisecond)
+	if probeErr != nil {
+		t.Fatalf("Wait4 probe on the non-leader child: %v", probeErr)
+	}
+	if !running {
+		t.Fatalf("non-leader child was killed by killProcessGroup (%s); only the group kill is allowed to reach it", status)
 	}
 }
