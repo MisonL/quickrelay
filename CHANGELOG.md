@@ -55,6 +55,6 @@
 - 依赖升级到无已知可达漏洞的版本（`golang.org/x/crypto`、`pkg/sftp`、`coder/websocket`、`golang.org/x/sys`），修复 pkg/sftp 数据竞争与 x/crypto/ssh KEX 无界内存等问题，并在 CI 增加 `govulncheck ./...` 与 `-race` (#10)。
 - 控制台与服务端加固：待批准列表不再显示配对码（运维向用户索取窗口上的配对码）；页面统一带 CSP、X-Frame-Options、nosniff，HTTPS 外部地址另带 HSTS；非 WebSocket 请求限时 30 秒、表单体限 64 KiB；登录 argon2id 降到 32 MiB 且并发上限 2；`data/` 启动时收紧到 0700。**迁移**：服务端不再接受 `--admin-password` flag，管理员口令只从 `ADMIN_PASSWORD` 环境变量读取，启动脚本请改用环境变量 (#12)。
 - 反代部署限速塌缩修复：面向部署的 `docker-compose.yml` 默认设置 `QUICKRELAY_TRUSTED_PROXY_HEADER=X-Forwarded-For`，nginx / Caddy 模板改为覆盖（而非追加）客户端传入的转发头；握手预算按 `/ws/host` 与 `/ws/agent` 分开计数，认证失败预算独立；未配置信任头时启动给出单 key 限速告警。**迁移**：自行反代部署需在 relay 侧显式开启信任头并由边缘写入（详见部署文档）(#11)。
-- 主机密钥与会话结束：`FramePong` 协议层应答 ping，relay 以 pong 超时/写失败关闭对端并记 `heartbeat-timeout`；双向 `capabilities:["pong"]` 协商，升级顺序仍为「先升 relay+console，再升 host/agent」，两个版本不要混跑 (#18、[`docs/deploy-lan.md`](docs/deploy-lan.md)「升级顺序」)。
+- 心跳与会话结束：`FramePong` 协议层应答 ping，relay 以 pong 超时/写失败关闭对端并记 `heartbeat-timeout`；双向 `capabilities:["pong"]` 协商，升级顺序仍为「先升 relay+console，再升 host/agent」，两个版本不要混跑 (#18、[`docs/deploy-lan.md`](docs/deploy-lan.md)「升级顺序」)。
 
 [Unreleased]: https://github.com/MisonL/quickrelay/commits/main
