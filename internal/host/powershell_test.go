@@ -1833,9 +1833,9 @@ func runFreshTimeoutChild(t *testing.T, mode string, env []string, want ...strin
 	child.Env = append(child.Env, env...)
 	// The same bound the helper is supposed to apply, applied to the child: the
 	// child test binary is what hangs when the helper has no deadline, and
-	// killing only it leaves the hung PowerShell or shell behind as an orphan
-	// (observed during the fault-injection run below, where a pwsh outlived the
-	// capped child). Own process group plus the tree kill takes both.
+	// killing only it leaves the hung PowerShell or shell behind as an orphan -
+	// a pwsh outlived the capped child during the fault injection for this
+	// change. Own process group plus the tree kill takes both.
 	child.SysProcAttr = commandSetpgidAttr()
 	child.Cancel = func() error { return killCommandTree(child) }
 	child.WaitDelay = commandCancelGrace
