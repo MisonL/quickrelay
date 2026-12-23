@@ -65,7 +65,7 @@ gofmt -l .
 
 - git tag 形态是 `vX.Y.Z`（带 `v` 前缀），例如 `v0.2.0`；`version` 是去掉 `v` 的 `X.Y.Z`，即产物属性的 `RAW_VERSION`（`build.sh:115`，`build/check_version.py` 与 `build/artifact_props.py` 都按它校验）。tag 触发发布时 `.github/workflows/release.yml:62-63` 直接把 `GITHUB_REF_NAME` 去前缀得到 `version`，同一串既进 `--version`/`VERSION`，也进 `FileVersion`/`ProductVersion` 版本串和 `build.sh:153` 的 `-X github.com/MisonL/quickrelay/internal/host.Version`；直接跑 `build.sh --version v1.2.3` 也会被 `RAW_VERSION="${VERSION#v}"` 归一化，两种入口得到同一份属性与同一份运行期版本号。`build.sh:22` 的默认 `0.0.1` 只是没给 `--version` 时的本地占位，不是正式版本。
 - `--deploytag`（tag 发布时等于 `vX.Y.Z`）只追加到产物文件名 `dist/<role>_<goos>_<goarch>[-<deploytag>][.exe]` 上，不进入版本资源属性；`OriginalFilename` 固定为基础名 `<role>_windows_amd64.exe`（`build/artifact_props.py:21-22`），规则见上节「Windows 产物版本属性」。
-- `workflow_dispatch` 手动验证构建的版本是 `0.0.0-dispatch.<sha7>`、deploytag 为 `dispatch-<sha7>`（未烧录服务端地址时再加 `-noserverurl`，见 `.github/workflows/release.yml:65-69`），**不是正式版本**，不发布 Release；`build/check_version.py` 要求 `FileVersion`/`ProductVersion` 字符串等于 `RAW_VERSION`、`FixedFileInfo` 数字取 `(major, minor, patch, 0)`，带后缀的 dispatch 版本按 `parse_version` 前缀解析（`build/artifact_props.py:69-73`）照样能过门禁。
+- `workflow_dispatch` 手动验证构建的版本是 `0.0.0-dispatch.<sha7>`、deploytag 为 `dispatch-<sha7>`（未烧录服务端地址时再加 `-noserverurl`，见 `.github/workflows/release.yml:65-69`），**不是正式版本**，不发布 Release；`build/check_version.py` 要求 `FileVersion`/`ProductVersion` 字符串等于 `RAW_VERSION`（另只校验 `VS_FIXEDFILEINFO` 的长度/签名/结构版本，`build/check_version.py:93-114`），`build/check_properties.py` 才要求 `FixedFileInfo` 的 file/product 两组 4 元组数字等于 `parse_version` 解析的前缀 `(major, minor, patch, 0)`（`build/check_properties.py:54-60`、`:103`，`build/artifact_props.py:69-73`），带后缀的 dispatch 版本按前缀解析照样能过门禁。
 - 需要预发布时建议用 SemVer 预发布后缀（如 `v0.2.0-rc.1`），GitHub Release 勾选 prerelease，不与 `[X.Y.Z]` 正式节混写；是否采用由主人在发版时决定，本文不预设流程。
 
 **tag 与 CHANGELOG 规范**：
@@ -75,7 +75,7 @@ gofmt -l .
 - Release 说明按 [`CHANGELOG.md`](../CHANGELOG.md) 条目的面向用户口径写：这版有什么、修了什么、怎么升级、已知问题与回滚方式；`generate_release_notes` 生成的提交列表只是附注，不替代人写的那几段。
 - 主人在 2026-12-23 定 QuickRelay **暂不上生产**（阿里云生产部署暂缓，与 `docs/2026-12-15-remote-ops-tunnel-design.md` 第 157 行、`docs/phase2-longterm-client.md` §7.3/§8.3 口径一致）；**发版与打 tag 由主人决定**，代码或文档改动不会自动触发 tag、Release 或生产发布，`workflow_dispatch` 手动构建也不产生正式版本。
 
-**与 `ARTIFACT_PROPERTIES.json` 的衔接**。每版发布按上节「每版发布清单」第 2 步核对 `ARTIFACT_PROPERTIES.json`（`build/artifact_manifest.py` 从产物本体读回）与 `SHA256SUMS`：Windows 两个产物的 `FileVersion`/`ProductVersion` 必须等于本次 `RAW_VERSION`，`OriginalFilename` 固定基础名，其余九个必匹配字段与三个空字段逐项对照上节「Windows 产物版本属性」的属性表（完整 12 字段表在那里，此处不重复）。长期 IP-Guard 规则不写版本号：用跨版本稳定的 `ProductName` + `CompanyName` + `FileDescription`（或 `InternalName`/`OriginalFilename`）区分 host 与 agent；逐版本放行时才叠加当次 `FileVersion`/`ProductVersion`。**哈希不做加白**，属性匹配即放行；`SHA256SUMS` 与属性清单仅作人工核对。
+**与 `ARTIFACT_PROPERTIES.json` 的衔接**。每版发布按上节「每版发布清单」第 2 步核对 `ARTIFACT_PROPERTIES.json`（`build/artifact_manifest.py` 从产物本体读回）与 `SHA256SUMS`：Windows 两个产物的 `FileVersion`/`ProductVersion` 必须等于本次 `RAW_VERSION`，`OriginalFilename` 固定基础名，其余六个必匹配字段与三个空字段逐项对照上节「Windows 产物版本属性」的属性表（完整 12 字段表在那里，此处不重复）。长期 IP-Guard 规则不写版本号：用跨版本稳定的 `ProductName` + `CompanyName` + `FileDescription`（或 `InternalName`/`OriginalFilename`）区分 host 与 agent；逐版本放行时才叠加当次 `FileVersion`/`ProductVersion`。**哈希不做加白**，属性匹配即放行；`SHA256SUMS` 与属性清单仅作人工核对。
 
 ## 发布工作流
 
