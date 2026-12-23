@@ -3,7 +3,6 @@
 package host
 
 import (
-	"bytes"
 	"io"
 	"strings"
 	"syscall"
@@ -113,6 +112,23 @@ func TestWindowsPersistentPowerShellEncodingAndExitCodes(t *testing.T) {
 	}
 }
 
+// runWindowsFresh runs one one-shot powershell.exe command through the
+// product's fresh builder under the shared freshCommandTimeout budget, keeping
+// stdout and stderr apart unless combine merges them the way
+// exec.Cmd.CombinedOutput does.
+//
+// The bound is not optional here: freshExecCmd returns a command built with
+// exec.Command, so a plain Run or CombinedOutput waits for powershell.exe
+// without a deadline - one shell that stays alive without exiting blocks the
+// package until go test's global timeout (10m; the CI job allows 20m) and the
+// run loses every other case's result. runFreshBounded kills the process tree at
+// the deadline and fails with the streams the command did write; see there for
+// why the rebuild under a context is needed.
+func runWindowsFresh(t *testing.T, command string, combine bool) (stdout, stderr string, err error) {
+	t.Helper()
+	return runFreshBounded(t, freshExecCmd(command), command, combine, freshCommandTimeout)
+}
+
 // TestWindowsFreshPowerShellUTF8AndExitCodes drives the one-shot exec path
 // from a clean CP 936 console. Without the UTF-8 output switch, Chinese output
 // arrives as GBK bytes and is relayed as replacement characters; the exit
@@ -146,12 +162,12 @@ func TestWindowsFreshPowerShellUTF8AndExitCodes(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			out, err := freshExecCmd(tc.command).CombinedOutput()
+			out, _, err := runWindowsFresh(t, tc.command, true)
 			if exit := exitCode(err); exit != tc.wantExit {
-				t.Fatalf("exit = %d, want %d (output %q)", exit, tc.wantExit, out)
+				t.Fatalf("exit = %d, want %d (output %q)", exit, tc.wantExit, truncForLog(out))
 			}
-			if tc.wantOut != "" && !strings.Contains(string(out), tc.wantOut) {
-				t.Fatalf("output %q lacks %q", out, tc.wantOut)
+			if tc.wantOut != "" && !strings.Contains(out, tc.wantOut) {
+				t.Fatalf("output %q lacks %q", truncForLog(out), tc.wantOut)
 			}
 			if tc.name == "near-cap command runs" && len(out) < proto.MaxCommandBytes-40 {
 				t.Fatalf("near-cap command output carried %d bytes, want at least %d", len(out), proto.MaxCommandBytes-40)
@@ -189,19 +205,15 @@ func TestWindowsFreshPowerShellFailureStderrIsReadableText(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			cmd := freshExecCmd(tc.command)
-			var stdout, stderr bytes.Buffer
-			cmd.Stdout = &stdout
-			cmd.Stderr = &stderr
-			err := cmd.Run()
+			stdout, stderr, err := runWindowsFresh(t, tc.command, false)
 			if exit := exitCode(err); exit != tc.wantExit {
-				t.Fatalf("exit = %d, want %d (stdout %q stderr %q)", exit, tc.wantExit, stdout.String(), stderr.String())
+				t.Fatalf("exit = %d, want %d (stdout %q stderr %q)", exit, tc.wantExit, truncForLog(stdout), truncForLog(stderr))
 			}
-			if strings.HasPrefix(stderr.String(), "#< CLIXML") || strings.Contains(stderr.String(), "<Objs") {
-				t.Fatalf("stderr is CLIXML-serialized:\n%s", stderr.String())
+			if strings.HasPrefix(stderr, "#< CLIXML") || strings.Contains(stderr, "<Objs") {
+				t.Fatalf("stderr is CLIXML-serialized:\n%s", truncForLog(stderr))
 			}
-			if tc.wantText != "" && !strings.Contains(stderr.String(), tc.wantText) {
-				t.Fatalf("stderr lacks readable error text %q:\n%s", tc.wantText, stderr.String())
+			if tc.wantText != "" && !strings.Contains(stderr, tc.wantText) {
+				t.Fatalf("stderr lacks readable error text %q:\n%s", tc.wantText, truncForLog(stderr))
 			}
 		})
 	}
@@ -368,19 +380,15 @@ func TestWindowsPowerShellNativeStderrIsNotAFailure(t *testing.T) {
 	command := `cmd /c "echo ` + diagnostic + ` 1>&2 & exit /b 0"`
 
 	t.Run("fresh", func(t *testing.T) {
-		cmd := freshExecCmd(command)
-		var stdout, stderr bytes.Buffer
-		cmd.Stdout = &stdout
-		cmd.Stderr = &stderr
-		err := cmd.Run()
+		stdout, stderr, err := runWindowsFresh(t, command, false)
 		if exit := exitCode(err); exit != 0 {
-			t.Fatalf("exit = %d, want 0 (stdout %q stderr %q)", exit, stdout.String(), stderr.String())
+			t.Fatalf("exit = %d, want 0 (stdout %q stderr %q)", exit, truncForLog(stdout), truncForLog(stderr))
 		}
-		if strings.HasPrefix(stderr.String(), "#< CLIXML") || strings.Contains(stderr.String(), "<Objs") {
-			t.Fatalf("stderr is CLIXML-serialized:\n%s", stderr.String())
+		if strings.HasPrefix(stderr, "#< CLIXML") || strings.Contains(stderr, "<Objs") {
+			t.Fatalf("stderr is CLIXML-serialized:\n%s", truncForLog(stderr))
 		}
-		if !strings.Contains(stderr.String(), diagnostic) {
-			t.Fatalf("stderr lacks the native diagnostic %q:\n%s", diagnostic, stderr.String())
+		if !strings.Contains(stderr, diagnostic) {
+			t.Fatalf("stderr lacks the native diagnostic %q:\n%s", diagnostic, truncForLog(stderr))
 		}
 	})
 
@@ -434,16 +442,12 @@ func TestWindowsPowerShellSilentlyIgnoredFailureAfterNativeSuccess(t *testing.T)
 	// (H7).
 	command := `cmd /c exit 0; Get-Item "C:\quickrelay-missing-h3" -ErrorAction Ignore`
 
-	cmd := freshExecCmd(command)
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	err := cmd.Run()
+	stdout, stderr, err := runWindowsFresh(t, command, false)
 	if exit := exitCode(err); exit != 0 {
-		t.Fatalf("exit = %d, want 0 (stdout %q stderr %q)", exit, stdout.String(), stderr.String())
+		t.Fatalf("exit = %d, want 0 (stdout %q stderr %q)", exit, truncForLog(stdout), truncForLog(stderr))
 	}
-	if strings.Contains(stderr.String(), "quickrelay-missing-h3") {
-		t.Fatalf("stderr carries the ignored error text:\n%s", stderr.String())
+	if strings.Contains(stderr, "quickrelay-missing-h3") {
+		t.Fatalf("stderr carries the ignored error text:\n%s", truncForLog(stderr))
 	}
 }
 
@@ -502,16 +506,12 @@ func TestWindowsPowerShellRealErrorSurvivesNativeStderrFlood(t *testing.T) {
 	command := `Write-Error "real-boom"; cmd /c "for /l %i in (1,1,300) do @echo noise 1>&2"`
 
 	t.Run("fresh", func(t *testing.T) {
-		cmd := freshExecCmd(command)
-		var stdout, stderr bytes.Buffer
-		cmd.Stdout = &stdout
-		cmd.Stderr = &stderr
-		err := cmd.Run()
+		stdout, stderr, err := runWindowsFresh(t, command, false)
 		if exit := exitCode(err); exit != 1 {
-			t.Fatalf("exit = %d, want 1 (stdout %q stderr %q)", exit, stdout.String(), stderr.String())
+			t.Fatalf("exit = %d, want 1 (stdout %q stderr %q)", exit, truncForLog(stdout), truncForLog(stderr))
 		}
-		if !strings.Contains(stderr.String(), "real-boom") {
-			t.Fatalf("stderr lacks the real error text:\n%s", stderr.String())
+		if !strings.Contains(stderr, "real-boom") {
+			t.Fatalf("stderr lacks the real error text:\n%s", truncForLog(stderr))
 		}
 	})
 
@@ -593,16 +593,12 @@ func TestWindowsPowerShellNativeStderrFloodsTheErrorBuffer(t *testing.T) {
 	command := `Write-Error "real-boom"; cmd /c "for /l %i in (1,1,300) do @echo noise 1>&2"; ` +
 		`Write-Output ("still=" + @($Error | Where-Object { $_.Exception.Message -eq 'real-boom' }).Count)`
 
-	cmd := freshExecCmd(command)
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	err := cmd.Run()
+	stdout, stderr, err := runWindowsFresh(t, command, false)
 	if exit := exitCode(err); exit != 1 {
-		t.Fatalf("exit = %d, want 1 (stdout %q stderr %q)", exit, stdout.String(), stderr.String())
+		t.Fatalf("exit = %d, want 1 (stdout %q stderr %q)", exit, truncForLog(stdout), truncForLog(stderr))
 	}
-	if !strings.Contains(stdout.String(), "still=0") {
-		t.Fatalf("the real error is still in $Error after the flood: %q", stdout.String())
+	if !strings.Contains(stdout, "still=0") {
+		t.Fatalf("the real error is still in $Error after the flood: %q", truncForLog(stdout))
 	}
 }
 
@@ -623,15 +619,11 @@ func TestWindowsPowerShellNativeStderrReachesTheErrorBuffer(t *testing.T) {
 	command := `cmd /c "echo native-diag 1>&2"; ` +
 		`Write-Output ("native=" + @($Error | Where-Object { $_.FullyQualifiedErrorId -like 'NativeCommandError*' }).Count)`
 
-	cmd := freshExecCmd(command)
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	err := cmd.Run()
+	stdout, stderr, err := runWindowsFresh(t, command, false)
 	if exit := exitCode(err); exit != 0 {
-		t.Fatalf("exit = %d, want 0 (stdout %q stderr %q)", exit, stdout.String(), stderr.String())
+		t.Fatalf("exit = %d, want 0 (stdout %q stderr %q)", exit, truncForLog(stdout), truncForLog(stderr))
 	}
-	if strings.Contains(stdout.String(), "native=0") {
-		t.Fatalf("the native stderr did not reach $Error: %q", stdout.String())
+	if strings.Contains(stdout, "native=0") {
+		t.Fatalf("the native stderr did not reach $Error: %q", truncForLog(stdout))
 	}
 }

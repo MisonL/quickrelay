@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -108,13 +109,16 @@ func TestPowerShellExitSemantics(t *testing.T) {
 			script := tc.prefix + psWrapCommand(tc.command, sentinel)
 			// Each case starts a fresh pwsh, so the budget has to cover cold
 			// start (observed 2.4-9.1s under load) as well as the command.
-			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-			defer cancel()
-			out, err := exec.CommandContext(ctx, pwsh, "-NoLogo", "-NoProfile", "-Command", script).CombinedOutput()
+			// runFreshBounded keeps that budget and adds the tree kill and the
+			// bounded pipe drain, so a child that never exits cannot hold Wait
+			// open past the grace.
+			out, _, err := runFreshBounded(t,
+				exec.Command(pwsh, "-NoLogo", "-NoProfile", "-Command", script),
+				script, true, 60*time.Second)
 			if err != nil {
 				t.Fatalf("pwsh failed: %v\n%s", err, out)
 			}
-			exit, ok := sentinelExit(string(out), sentinel)
+			exit, ok := sentinelExit(out, sentinel)
 			if !ok {
 				t.Fatalf("no sentinel in output:\n%s", out)
 			}
@@ -605,17 +609,153 @@ func TestPowerShellErrorBufferFullStillFails(t *testing.T) {
 	}
 }
 
+// freshCommandTimeout is the wall-clock budget for one one-shot (fresh) command
+// run through the helpers below: a command that stays alive without exiting is
+// killed with its process tree at this bound and the test fails with the
+// streams it did produce, instead of blocking the package until go test's
+// global timeout (10m by default; the CI jobs allow 20m).
+//
+// Budget from measurements on the development machine (macOS amd64, 16
+// threads, pwsh 7.5.4, go test -race, every fresh case shape run through
+// psFreshCommand so the -EncodedCommand wrapper and its stdin route are
+// included; the box carried loadavg 210-700 from other work through every pass,
+// so these are pessimistic rather than quiet-machine numbers):
+//
+//	ambient pass:  trivial command 1.78-9.57s, slowest non-flood case 11.30s
+//	               (Chinese here-string), 60 KiB near-cap 5.13s, the
+//	               5000-error case 16.36-16.99s;
+//	loaded pass:   with 12 CPU spinners started and verified alive, cold
+//	               start 8.11-16.75s, near-cap 60 KiB 15.00s, the
+//	               5000-error case 30.87s.
+//
+// 180s is 10.7x the slowest ordinary case measured (180/16.75) and 5.8x the
+// slowest case in the suite (180/30.87) - the same margin
+// persistentSequenceTimeout keeps. It also stays above the 120s wall-clock
+// bound TestPowerShellFreshErrorCollectionIsBounded already documents for its
+// 5000-error case, so a slow but finished run still reports that test's own
+// message instead of a helper timeout. The Windows-only fresh cases
+// (powershell.exe 5.1) take this budget unmeasured: no Windows host was
+// available for this change, and the Windows CI job is the check.
+const freshCommandTimeout = 180 * time.Second
+
+// runFreshBounded runs a one-shot command the product's fresh builders produce
+// (psFreshCommand, or freshExecCmd on Windows) and returns what it wrote.
+//
+// The bound needs a command created with a context: exec.Cmd calls Cancel and
+// applies WaitDelay only then, and Start refuses a non-nil Cancel on a
+// context-less command ("exec: command with a non-nil Cancel was not created
+// with CommandContext", Go 1.27.5 os/exec). Both builders use exec.Command, so
+// freshCommandContext rebuilds it under the deadline instead of running it in
+// place; that also puts the child in its own process group on POSIX (product
+// shellproc_posix.go already does this for the real exec path), so the timeout
+// can kill the tree rather than only the shell.
+//
+// combine merges stderr into one stream the way exec.Cmd.CombinedOutput does
+// (a single pipe, order preserved). label names the command in the timeout
+// message: the fresh invocation carries the user command base64-encoded on
+// stdin, so the argument vector alone does not say what hung.
+//
+// A timeout fails the test rather than returning a status for the caller to
+// interpret: a killed child has no exit code the assertions mean, and returning
+// one would let a case that expects a failure go green on a hang. A child that
+// exits but leaves a grandchild holding the pipes returns exec.ErrWaitDelay
+// after commandCancelGrace instead of hanging; exitCode maps that to 1, which
+// shows up as a loud failure rather than a silently passing case.
+func runFreshBounded(t *testing.T, cmd *exec.Cmd, label string, combine bool, timeout time.Duration) (stdout, stderr string, err error) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	bounded, err := freshCommandContext(ctx, cmd)
+	if err != nil {
+		t.Fatalf("bound fresh command %q: %v", truncForLog(label), err)
+	}
+	// lockedBuffer rather than bytes.Buffer: when the deadline fires the failure
+	// message reads the buffers while the pipe-copy goroutines may still be
+	// draining them, which the race detector flags on bytes.Buffer.
+	var outBuf, errBuf lockedBuffer
+	if combine {
+		bounded.Stdout = &outBuf
+		bounded.Stderr = &outBuf
+	} else {
+		bounded.Stdout = &outBuf
+		bounded.Stderr = &errBuf
+	}
+	err = bounded.Run()
+	out, errOut := outBuf.String(), errBuf.String()
+	if err != nil && ctx.Err() == context.DeadlineExceeded {
+		t.Fatalf("fresh command did not exit within %s (process tree killed; wait error: %v)\n%s",
+			timeout, err, freshTimeoutDetail(label, out, errOut))
+	}
+	if combine {
+		return out, "", err
+	}
+	return out, errOut, err
+}
+
+// freshCommandContext rebuilds a builder-produced command under ctx. The
+// builders set the child through the fields copied here, so anything else they
+// start setting is refused instead of being silently dropped - a fresh command
+// that quietly lost a descriptor would take a different path than the product's.
+func freshCommandContext(ctx context.Context, cmd *exec.Cmd) (*exec.Cmd, error) {
+	if cmd == nil {
+		return nil, errors.New("the builder returned no command")
+	}
+	if cmd.Err != nil {
+		return nil, fmt.Errorf("builder command %q: %w", cmd.Path, cmd.Err)
+	}
+	if cmd.Dir != "" || len(cmd.ExtraFiles) > 0 || cmd.Stdout != nil || cmd.Stderr != nil ||
+		cmd.Cancel != nil || cmd.WaitDelay != 0 || cmd.Process != nil || cmd.ProcessState != nil {
+		return nil, fmt.Errorf("builder command %q sets a field (Dir %q, %d ExtraFiles, Stdout/Stderr/Cancel/WaitDelay set, or already started) that freshCommandContext does not copy", cmd.Path, cmd.Dir, len(cmd.ExtraFiles))
+	}
+	bounded := exec.CommandContext(ctx, cmd.Path)
+	// Copy the argument vector verbatim: the child's argv[0] is what the builder
+	// put there, which is not always the resolved Path.
+	bounded.Args = append([]string(nil), cmd.Args...)
+	bounded.Env = cmd.Env
+	bounded.Stdin = cmd.Stdin
+	bounded.SysProcAttr = cmd.SysProcAttr
+	if bounded.SysProcAttr == nil {
+		// Setpgid so the timeout's group kill reaches grandchildren; on
+		// Windows the field is empty and taskkill /T does the tree kill.
+		bounded.SysProcAttr = commandSetpgidAttr()
+	}
+	bounded.Cancel = func() error { return killCommandTree(bounded) }
+	bounded.WaitDelay = commandCancelGrace
+	return bounded, nil
+}
+
+// freshTimeoutDetail describes a fresh command that outlived its budget: the
+// command as sent, and the tail of each stream it did write.
+func freshTimeoutDetail(label, stdout, stderr string) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "command: %s\n", truncForLog(label))
+	fmt.Fprintf(&b, "stdout tail (last %d lines, at most %d bytes):\n%s\n",
+		commandTailLines, commandTailBytes,
+		tailForLog(stdout, commandTailLines, commandTailBytes))
+	fmt.Fprintf(&b, "stderr tail (last %d lines, at most %d bytes):\n%s",
+		commandTailLines, commandTailBytes,
+		tailForLog(stderr, commandTailLines, commandTailBytes))
+	return b.String()
+}
+
 // runFreshCapture runs one fresh-mode command with stdout and stderr kept
-// apart, the way the host's exec path relays them.
+// apart, the way the host's exec path relays them. It is bounded by
+// freshCommandTimeout; see runFreshBounded.
 func runFreshCapture(t *testing.T, exe, command string) (stdout, stderr string, exit int) {
+	t.Helper()
+	return runFreshCaptureWithin(t, exe, command, freshCommandTimeout)
+}
+
+// runFreshCaptureWithin is runFreshCapture with a caller-chosen budget. No
+// regular case needs one today - freshCommandTimeout already clears the
+// slowest measured command by 5.8x - but the timeout regression test proves the
+// bound in seconds instead of waiting the default.
+func runFreshCaptureWithin(t *testing.T, exe, command string, timeout time.Duration) (stdout, stderr string, exit int) {
 	t.Helper()
 	cmd := psFreshCommand(exe, command)
 	cmd.Env = append(os.Environ(), "TERM=dumb")
-	var outBuf, errBuf bytes.Buffer
-	cmd.Stdout = &outBuf
-	cmd.Stderr = &errBuf
-	err := cmd.Run()
-	return outBuf.String(), errBuf.String(), exitCode(err)
+	out, errOut, err := runFreshBounded(t, cmd, command, false, timeout)
+	return out, errOut, exitCode(err)
 }
 
 // TestPowerShellFreshFailureStderrIsReadableText pins F4: after the fresh
@@ -864,13 +1004,19 @@ func TestPowerShellSilentlyIgnoredFailureAfterNativeSuccess(t *testing.T) {
 
 // freshCommandOutput runs a one-shot PowerShell command through psFreshCommand,
 // the same helper the Windows fresh path uses, against a real PowerShell where
-// one is installed.
+// one is installed. It is bounded by freshCommandTimeout; see runFreshBounded.
 func freshCommandOutput(t *testing.T, exe, command string) (string, int) {
+	t.Helper()
+	return freshCommandOutputWithin(t, exe, command, freshCommandTimeout)
+}
+
+// freshCommandOutputWithin is freshCommandOutput with a caller-chosen budget.
+func freshCommandOutputWithin(t *testing.T, exe, command string, timeout time.Duration) (string, int) {
 	t.Helper()
 	cmd := psFreshCommand(exe, command)
 	cmd.Env = append(os.Environ(), "TERM=dumb")
-	out, err := cmd.CombinedOutput()
-	return string(out), exitCode(err)
+	out, _, err := runFreshBounded(t, cmd, command, true, timeout)
+	return out, exitCode(err)
 }
 
 // TestPowerShellFreshCommandRunsOverStdin pins the fresh-mode invocation shape:
@@ -997,13 +1143,15 @@ func TestPowerShellQuotedTempPath(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			sentinel := fmt.Sprintf("__QRQ_%d__", i)
 			script := tc.prefix + psWrapCommand(tc.command, sentinel)
-			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-			defer cancel()
-			out, err := exec.CommandContext(ctx, pwsh, "-NoLogo", "-NoProfile", "-Command", script).CombinedOutput()
+			// Same one-shot pwsh shape and budget as TestPowerShellExitSemantics
+			// above, now through the bounded helper.
+			out, _, err := runFreshBounded(t,
+				exec.Command(pwsh, "-NoLogo", "-NoProfile", "-Command", script),
+				script, true, 60*time.Second)
 			if err != nil {
 				t.Fatalf("pwsh failed: %v\n%s", err, out)
 			}
-			exit, ok := sentinelExit(string(out), sentinel)
+			exit, ok := sentinelExit(out, sentinel)
 			if !ok {
 				t.Fatalf("no sentinel in output:\n%s", out)
 			}
@@ -1147,32 +1295,33 @@ type wrappedSequenceCommand struct {
 // package until go test's global timeout (10m by default).
 const persistentSequenceTimeout = 60 * time.Second
 
-// persistentSequenceCancelGrace bounds how long Wait keeps waiting on the
-// child's stdout/stderr pipes after the timeout kills the process tree: a
-// grandchild that outlives the tree kill can hold them open after pwsh is
-// gone, and Wait still returns at this bound.
-const persistentSequenceCancelGrace = 3 * time.Second
+// commandCancelGrace bounds how long Wait keeps waiting on the child's
+// stdout/stderr pipes after a timeout kills the process tree: a grandchild
+// that outlives the tree kill can hold them open after the child is gone, and
+// Wait still returns at this bound. It serves both bounded helpers - the
+// persistent sequence (runPersistentSequence) and the one-shot fresh command
+// (runFreshBounded).
+const commandCancelGrace = 3 * time.Second
 
-// persistentSequenceTreeKillGrace bounds the external tree-kill command run
-// on timeout (pkill on POSIX, taskkill on Windows) so a stuck killer cannot
-// hold Cancel, and therefore Wait, past its own budget.
-const persistentSequenceTreeKillGrace = 2 * time.Second
+// commandTreeKillGrace bounds the external tree-kill command run on timeout
+// (pkill on POSIX, taskkill on Windows) so a stuck killer cannot hold Cancel,
+// and therefore Wait, past its own budget.
+const commandTreeKillGrace = 2 * time.Second
 
-// persistentSequenceTailLines and persistentSequenceTailBytes cap each stream
-// in a timeout failure message: a hung pwsh may have written far more than a
-// test log can carry.
+// commandTailLines and commandTailBytes cap each stream in a timeout failure
+// message: a hung child may have written far more than a test log can carry.
 const (
-	persistentSequenceTailLines = 20
-	persistentSequenceTailBytes = 2000
+	commandTailLines = 20
+	commandTailBytes = 2000
 )
 
-// persistentSequenceSysProcAttr returns the SysProcAttr for the sequence's
-// pwsh. On POSIX it sets Setpgid so the child leads its own process group
-// and a timeout can kill the whole tree - the same shape product
-// shellproc_posix.go uses. Setpgid exists only in the POSIX
-// syscall.SysProcAttr while this file also builds on Windows, so the field is
-// set by name; on Windows it is absent and taskkill /T does the tree kill.
-func persistentSequenceSysProcAttr() *syscall.SysProcAttr {
+// commandSetpgidAttr returns the SysProcAttr that puts a test child in its own
+// process group. On POSIX it sets Setpgid so a timeout can kill the whole tree
+// - the same shape product shellproc_posix.go uses for the shells it starts.
+// Setpgid exists only in the POSIX syscall.SysProcAttr while this file also
+// builds on Windows, so the field is set by name; on Windows it is absent and
+// taskkill /T does the tree kill.
+func commandSetpgidAttr() *syscall.SysProcAttr {
 	attr := &syscall.SysProcAttr{}
 	if field := reflect.ValueOf(attr).Elem().FieldByName("Setpgid"); field.IsValid() && field.Kind() == reflect.Bool {
 		field.SetBool(true)
@@ -1180,20 +1329,19 @@ func persistentSequenceSysProcAttr() *syscall.SysProcAttr {
 	return attr
 }
 
-// killPersistentSequenceTree kills the sequence process and, best effort, its
-// descendants, mirroring product killProcessTree (POSIX process group,
-// Windows taskkill /T) without reaping the child: exec.Cmd.Wait stays the
-// only waiter. On POSIX the group kill needs Setpgid from
-// persistentSequenceSysProcAttr; without it - or when pkill/taskkill is
-// missing or fails - the direct Kill still runs, a surviving grandchild can
-// hold the pipes only until WaitDelay, and the function still returns at that
-// bound without reaping the grandchild.
-func killPersistentSequenceTree(cmd *exec.Cmd) error {
+// killCommandTree kills the test child and, best effort, its descendants,
+// mirroring product killProcessTree (POSIX process group, Windows taskkill /T)
+// without reaping the child: exec.Cmd.Wait stays the only waiter. On POSIX the
+// group kill needs Setpgid from commandSetpgidAttr; without it - or when
+// pkill/taskkill is missing or fails - the direct Kill still runs, a surviving
+// grandchild can hold the pipes only until WaitDelay, and the function still
+// returns at that bound without reaping the grandchild.
+func killCommandTree(cmd *exec.Cmd) error {
 	if cmd == nil || cmd.Process == nil {
 		return nil
 	}
 	pid := strconv.Itoa(cmd.Process.Pid)
-	ctx, cancel := context.WithTimeout(context.Background(), persistentSequenceTreeKillGrace)
+	ctx, cancel := context.WithTimeout(context.Background(), commandTreeKillGrace)
 	defer cancel()
 	if runtime.GOOS == "windows" {
 		_ = exec.CommandContext(ctx, "taskkill", "/F", "/T", "/PID", pid).Run()
@@ -1231,9 +1379,9 @@ func runPersistentSequenceWithin(t *testing.T, exe string, commands []wrappedSeq
 	defer cancel()
 	cmd := exec.CommandContext(ctx, exe, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", strings.Join(lines, "\n"))
 	cmd.Env = append(os.Environ(), "TERM=dumb")
-	cmd.SysProcAttr = persistentSequenceSysProcAttr()
-	cmd.Cancel = func() error { return killPersistentSequenceTree(cmd) }
-	cmd.WaitDelay = persistentSequenceCancelGrace
+	cmd.SysProcAttr = commandSetpgidAttr()
+	cmd.Cancel = func() error { return killCommandTree(cmd) }
+	cmd.WaitDelay = commandCancelGrace
 	// lockedBuffer rather than bytes.Buffer: when the deadline fires the
 	// failure message reads the buffers while the pipe-copy goroutines may
 	// still be draining them, which the race detector flags on bytes.Buffer.
@@ -1289,11 +1437,11 @@ func persistentSequenceTimeoutDetail(commands []wrappedSequenceCommand, stdout, 
 		fmt.Fprintf(&b, "first missing sentinel: %s (command %q)\n", commands[stuck].sentinel, truncForLog(commands[stuck].command))
 	}
 	fmt.Fprintf(&b, "stdout tail (last %d lines, at most %d bytes):\n%s\n",
-		persistentSequenceTailLines, persistentSequenceTailBytes,
-		tailForLog(stdout, persistentSequenceTailLines, persistentSequenceTailBytes))
+		commandTailLines, commandTailBytes,
+		tailForLog(stdout, commandTailLines, commandTailBytes))
 	fmt.Fprintf(&b, "stderr tail (last %d lines, at most %d bytes):\n%s",
-		persistentSequenceTailLines, persistentSequenceTailBytes,
-		tailForLog(stderr, persistentSequenceTailLines, persistentSequenceTailBytes))
+		commandTailLines, commandTailBytes,
+		tailForLog(stderr, commandTailLines, commandTailBytes))
 	return b.String()
 }
 
@@ -1571,6 +1719,187 @@ func killPersistentSequenceFakeFromPIDFile(t *testing.T, pidFile string) {
 	}
 	out, _ := exec.Command("ps", "-o", "command=", "-p", pid).Output()
 	if !strings.Contains(string(out), "sleep 999") {
+		return
+	}
+	_ = exec.Command("kill", "-9", pid).Run()
+}
+
+// qrFreshTimeoutChildEnv selects the child mode of
+// TestPowerShellFreshCommandTimeoutIsBounded: the helper reports through
+// t.Fatalf, so each mode runs in a child test process and the parent asserts on
+// its exit code and output. The budgets are seconds-level so the regular suite
+// pays seconds, not the default freshCommandTimeout.
+// qrFreshHangPIDFileEnv is where the shell hang script records the background
+// sleeper's pid, so the parent can check the process tree really was killed and
+// clean up what a failing or injected run left behind.
+const (
+	qrFreshTimeoutChildEnv = "QR_FRESH_TIMEOUT_CHILD"
+	qrFreshHangPIDFileEnv  = "QR_FRESH_HANG_PIDFILE"
+)
+
+// freshHangShellCommand is a fresh command that never exits: it writes one
+// stdout line, starts a sleeper in the background, records that child's pid and
+// waits. The sleeper inherits the command's stdout and stderr pipes, so
+// releasing them takes a process-tree kill: a timeout that only killed the shell
+// would leave the sleeper holding the pipes until WaitDelay and running after the
+// test returned.
+func freshHangShellCommand() string {
+	return "echo fresh-hang-marker; sleep 600 & echo $! > \"$" + qrFreshHangPIDFileEnv + "\"; wait"
+}
+
+// freshHangPowerShellCommand is the same hang in the shape the product's fresh
+// wrapper runs: an endless loop, so the wrapper never reaches its epilogue and
+// the process stays alive.
+const freshHangPowerShellCommand = "while ($true) { Start-Sleep -Milliseconds 200 }"
+
+// TestPowerShellFreshCommandTimeoutIsBounded pins runFreshBounded: a fresh
+// command that stays alive must fail the test at its budget with the command and
+// the tails of both streams, and its process tree must be gone, instead of
+// blocking the package until go test's global timeout (which is what an
+// unbounded cmd.Run/CombinedOutput on the fresh path did - item 194, the fresh
+// counterpart of the persistent-sequence bound in item 191).
+//
+// Two shapes, because the fresh path has two builders:
+//   - shell/freshExecCmd runs the product's POSIX fresh builder directly, so the
+//     hang does not wait on a PowerShell cold start and the leftover-process
+//     check has a pid to look at. POSIX only: the hang script is shell syntax,
+//     and on Windows the equivalent shape is the pwsh case below (freshExecCmd
+//     there builds powershell.exe, which cannot run this script).
+//   - pwsh/psFreshCommand runs the -EncodedCommand builder with a real
+//     PowerShell, which is the invocation the Windows host uses in production. It
+//     asserts the bound and the diagnostics only: the loop hangs inside the
+//     shell itself, and a leftover check there would need PowerShell process
+//     enumeration this file does not have.
+func TestPowerShellFreshCommandTimeoutIsBounded(t *testing.T) {
+	switch mode := os.Getenv(qrFreshTimeoutChildEnv); mode {
+	case "shell":
+		_, _, err := runFreshBounded(t, freshExecCmd(freshHangShellCommand()), freshHangShellCommand(), false, 5*time.Second)
+		t.Fatalf("runFreshBounded returned without failing the test (err %v): the fresh command was not bounded", err)
+	case "pwsh":
+		pwsh, lookErr := exec.LookPath("pwsh")
+		if lookErr != nil {
+			t.Skip("pwsh not installed")
+		}
+		_, _, exit := runFreshCaptureWithin(t, pwsh, freshHangPowerShellCommand, 5*time.Second)
+		t.Fatalf("runFreshCaptureWithin returned without failing the test (exit %d): the fresh command was not bounded", exit)
+	case "":
+		// Not the child: run the parent checks below.
+	default:
+		t.Fatalf("unknown %s mode %q", qrFreshTimeoutChildEnv, mode)
+	}
+
+	if runtime.GOOS == "windows" {
+		t.Run("shell/freshExecCmd", func(t *testing.T) {
+			t.Skip("the hang script is POSIX shell syntax; the pwsh case below covers the bounded fresh path on Windows")
+		})
+	} else {
+		t.Run("shell/freshExecCmd", func(t *testing.T) {
+			pidFile := filepath.Join(t.TempDir(), "hang-sleeper.pid")
+			// Registered before the run: an injected or failing bound leaves the
+			// sleeper behind, and the test process must not.
+			t.Cleanup(func() { killFreshHangSleeperFromPIDFile(t, pidFile) })
+			out := runFreshTimeoutChild(t, "shell", []string{qrFreshHangPIDFileEnv + "=" + pidFile},
+				"fresh command did not exit within 5s",
+				"stdout tail", "fresh-hang-marker",
+				"stderr tail",
+				"command: "+freshHangShellCommand())
+			assertFreshHangTreeGone(t, pidFile, out)
+		})
+	}
+
+	t.Run("pwsh/psFreshCommand", func(t *testing.T) {
+		if _, err := exec.LookPath("pwsh"); err != nil {
+			t.Skip("pwsh not installed; the fresh PowerShell invocation is covered on Windows")
+		}
+		runFreshTimeoutChild(t, "pwsh", nil,
+			"fresh command did not exit within 5s",
+			"command: "+freshHangPowerShellCommand,
+			"stdout tail", "stderr tail")
+	})
+}
+
+// runFreshTimeoutChild runs one child mode of the test above, returns its
+// combined output, and checks it failed through the helper's timeout within a
+// bounded wall clock. A helper without a deadline hangs the child, and the
+// child's own exec.Cmd has no bound either, so the wall clock is what turns that
+// into a red test instead of a package-wide timeout panic.
+func runFreshTimeoutChild(t *testing.T, mode string, env []string, want ...string) string {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	child := exec.CommandContext(ctx, os.Args[0],
+		"-test.run=^TestPowerShellFreshCommandTimeoutIsBounded$", "-test.count=1", "-test.v")
+	child.Env = append(os.Environ(), qrFreshTimeoutChildEnv+"="+mode)
+	child.Env = append(child.Env, env...)
+	// The same bound the helper is supposed to apply, applied to the child: the
+	// child test binary is what hangs when the helper has no deadline, and
+	// killing only it leaves the hung PowerShell or shell behind as an orphan
+	// (observed during the fault-injection run below, where a pwsh outlived the
+	// capped child). Own process group plus the tree kill takes both.
+	child.SysProcAttr = commandSetpgidAttr()
+	child.Cancel = func() error { return killCommandTree(child) }
+	child.WaitDelay = commandCancelGrace
+	start := time.Now()
+	out, err := child.CombinedOutput()
+	elapsed := time.Since(start)
+	if ctx.Err() == context.DeadlineExceeded {
+		t.Fatalf("child test process did not exit within 90s; the fresh command timeout did not bound the hang:\n%s", truncForLog(string(out)))
+	}
+	if err == nil {
+		t.Fatalf("child test process exited 0; the helper was expected to fail the child through t.Fatalf:\n%s", truncForLog(string(out)))
+	}
+	// The budget is 5s and WaitDelay adds 3s, so a healthy run is a few seconds
+	// even on a loaded machine; 40s means the bound was not what stopped it.
+	if elapsed > 40*time.Second {
+		t.Fatalf("child test process took %s, want a failure near the 5s budget", elapsed)
+	}
+	output := string(out)
+	for _, s := range append([]string{
+		"--- FAIL: TestPowerShellFreshCommandTimeoutIsBounded",
+	}, want...) {
+		if !strings.Contains(output, s) {
+			t.Fatalf("child output lacks %q:\n%s", s, truncForLog(output))
+		}
+	}
+	return output
+}
+
+// assertFreshHangTreeGone checks that the sleeper the hang script left behind is
+// gone - the difference between killing the process tree and killing only the
+// shell. A surviving sleeper also means the pipes were held until WaitDelay, so
+// the timeout message and the wall clock above would already be off, but the pid
+// check is the direct evidence.
+func assertFreshHangTreeGone(t *testing.T, pidFile, childOutput string) {
+	t.Helper()
+	data, err := os.ReadFile(pidFile)
+	if err != nil {
+		t.Fatalf("the hang script did not record its background pid (%v); it never reached the sleeper, so the tree kill was not exercised:\n%s", err, truncForLog(childOutput))
+	}
+	pid := strings.TrimSpace(string(data))
+	if pid == "" {
+		t.Fatalf("the recorded pid is empty:\n%s", truncForLog(childOutput))
+	}
+	out, _ := exec.Command("ps", "-o", "command=", "-p", pid).Output()
+	if strings.TrimSpace(string(out)) != "" {
+		t.Fatalf("the fresh command's child pid %s is still alive after the timeout (%s): the process tree was not killed", pid, strings.TrimSpace(string(out)))
+	}
+}
+
+// killFreshHangSleeperFromPIDFile kills the sleeper the hang script started if it
+// outlived the run (for example when the tree kill was injected out). It checks
+// the command before signalling so a recycled pid is left alone.
+func killFreshHangSleeperFromPIDFile(t *testing.T, pidFile string) {
+	t.Helper()
+	data, err := os.ReadFile(pidFile)
+	if err != nil {
+		return
+	}
+	pid := strings.TrimSpace(string(data))
+	if pid == "" {
+		return
+	}
+	out, _ := exec.Command("ps", "-o", "command=", "-p", pid).Output()
+	if !strings.Contains(string(out), "sleep 600") {
 		return
 	}
 	_ = exec.Command("kill", "-9", pid).Run()
