@@ -106,7 +106,7 @@ go test ./... -race
 gofmt -l .
 ```
 
-`gofmt -l .` 必须为空输出。平台矩阵：host 与 agent 出 Windows amd64、macOS arm64/amd64、Linux amd64/arm64，server 出 Linux amd64；CI 明细、`build.sh` 产物校验、发布工作流与 Docker 下载目录挂载，逐字见 [`docs/build.md`](docs/build.md)。
+`gofmt -l .` 必须为空输出。平台矩阵：host 与 agent 出 Windows amd64、macOS arm64/amd64、Linux amd64/arm64，server 出 Linux amd64；CI 明细、`build.sh` 产物校验、发布工作流、版本与发布口径、Docker 自托管与下载目录，逐字见 [`docs/build.md`](docs/build.md)；面向用户的变更记录见 [`CHANGELOG.md`](CHANGELOG.md)。
 
 ## 文档索引
 
