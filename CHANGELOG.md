@@ -29,7 +29,7 @@
 - Windows 自动提权只对带 `requireAdministrator` manifest 的 `build.sh` 产物生效；`go build` 产物不做运行时提权，管理员操作请从管理员终端启动 (#33)。
 - 安装/启动行为：`--session-ttl` / `--token-ttl` / `--code-ttl` 为 0 或负值时启动失败；`PORT` 非数字或越界（1–65535）启动失败；监听失败以非零退出码结束，不再静默回落默认值或退出 0 (#32、#33)。
 - 发布与放行口径（文档，不改行为）：IP-Guard 由主人按**安装包属性匹配**加白，哈希不做加白、我方不采购代码签名、不发起公司 OA；2026-12-23 主人定 QuickRelay **暂不上生产**，发版与打 tag 由主人决定。完整口径见 [`docs/build.md`](docs/build.md)「Windows 产物版本属性」「版本与发布口径」与 [`docs/phase2-longterm-client.md`](docs/phase2-longterm-client.md)(#41、#42、#44)。
-- 开发与 CI 侧（不影响运行时行为）：测试里的外部进程调用加总时限与进程树清理——fresh 一次性命令（item 194）、持久 PowerShell 序列（item 191）、其他包对 docker / python3 / go build / 自身测试二进制的外呼（item 202），单个用例挂死不再把整包拖到 `go test` 全局超时丢掉其他结论；CI 增加 windows-latest 上的 vet/build/test (#29、#39、#45、#46)。
+- 开发与 CI 侧（不影响运行时行为）：测试里的外部进程调用加总时限与进程树清理——fresh 一次性命令（item 194）、持久 PowerShell 序列（item 191）、其他包对 docker / python3 / go build / 自身测试二进制的外呼（item 202），单个用例挂死不再把整包拖到 `go test` 全局超时丢掉其他结论；CI 增加 windows-latest 上的 vet/build/test (#29、#39、#45、#46)；`build.sh` 同工作区并发运行加文件锁串行化，避免共用 syso 路径互删互盖，`agent` 的 Windows 产物加无 `RT_MANIFEST` 的构建期守卫（`build/check_manifest.py --no-manifest`）(item 210、#49)。
 
 ### Fixed
 

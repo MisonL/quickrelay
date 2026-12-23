@@ -36,6 +36,7 @@ type buildScriptSandbox struct {
 	root      string
 	repo      string
 	home      string
+	tmpDir    string
 	stubPath  string
 	buildPath string
 }
@@ -52,10 +53,11 @@ func newBuildScriptSandbox(t *testing.T) *buildScriptSandbox {
 		root:      root,
 		repo:      filepath.Join(root, "repo"),
 		home:      filepath.Join(root, "home"),
+		tmpDir:    filepath.Join(root, "tmp"),
 		stubPath:  filepath.Join(root, "stubs"),
 		buildPath: filepath.Join(root, "repo", "build"),
 	}
-	for _, dir := range []string{sb.repo, sb.home, sb.stubPath, sb.buildPath} {
+	for _, dir := range []string{sb.repo, sb.home, sb.tmpDir, sb.stubPath, sb.buildPath} {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			t.Fatalf("mkdir %s: %v", dir, err)
 		}
@@ -115,15 +117,18 @@ func (sb *buildScriptSandbox) writeStub(name, body string) {
 // go-test timeout (item 202).
 const buildScriptBudget = 30 * time.Second
 
-// commandEnv builds the environment one sandboxed run gets: the sandbox HOME
-// and stub PATH plus the caller's extra entries. Drop inherited PATH/HOME/OUT
-// so later duplicates cannot lose: getenv returns the first matching entry.
+// commandEnv builds the environment one sandboxed run gets: the sandbox HOME,
+// TMPDIR and stub PATH plus the caller's extra entries. Drop inherited
+// PATH/HOME/OUT/TMPDIR so later duplicates cannot lose: getenv returns the
+// first matching entry. TMPDIR points into the sandbox so both the lock file
+// and the mktemp files stay inside t.TempDir() instead of accumulating in the
+// real user temp dir.
 func (sb *buildScriptSandbox) commandEnv(env ...string) []string {
-	base := make([]string, 0, len(os.Environ())+len(env)+2)
+	base := make([]string, 0, len(os.Environ())+len(env)+3)
 	for _, kv := range os.Environ() {
 		key, _, _ := strings.Cut(kv, "=")
 		switch key {
-		case "PATH", "HOME", "OUT":
+		case "PATH", "HOME", "OUT", "TMPDIR":
 			continue
 		}
 		base = append(base, kv)
@@ -131,6 +136,7 @@ func (sb *buildScriptSandbox) commandEnv(env ...string) []string {
 	base = append(base,
 		"PATH="+sb.stubPath+string(os.PathListSeparator)+os.Getenv("PATH"),
 		"HOME="+sb.home,
+		"TMPDIR="+sb.tmpDir,
 	)
 	return append(base, env...)
 }
@@ -350,18 +356,11 @@ func TestBuildScriptRefusesExistingNonArtifactOut(t *testing.T) {
 	})
 }
 
-// TestBuildScriptSerializesConcurrentRuns pins the worktree build lock: both
-// Windows artifacts get their *resources from syso files that go build only
-// picks up under fixed names inside cmd/host and cmd/agent. Without
-// serialization two runs in the same worktree share those paths, so one run's
-// goversioninfo overwrites the other's version resource and an EXIT trap
-// deletes the syso the other run still needs. The goversioninfo stub below
-// detects overlapping runs through an exclusive marker file; two concurrent
-// build.sh runs with different OUT must both reach the stubbed go build
-// (exit 43) with no overlap, and no lock file may be left in the worktree.
-func TestBuildScriptSerializesConcurrentRuns(t *testing.T) {
-	sb := newBuildScriptSandbox(t)
-	bash := buildScriptNeedsBash(t)
+// installOverlapStub replaces the goversioninfo stub with one that detects
+// overlapping concurrent runs through an exclusive marker file: the second run
+// to enter while the marker exists prints OVERLAP and exits 9. It returns the
+// marker path, also passed to the runs as QSTUB_OVERLAP.
+func installOverlapStub(sb *buildScriptSandbox) string {
 	marker := filepath.Join(sb.root, "goversioninfo-overlap.marker")
 	sb.writeStub("goversioninfo", "#!/bin/sh\nexec python3 - \"$QSTUB_OVERLAP\" <<'PY'\n"+
 		"import os, sys, time\n"+
@@ -375,25 +374,34 @@ func TestBuildScriptSerializesConcurrentRuns(t *testing.T) {
 		"time.sleep(0.6)\n"+
 		"os.unlink(marker)\n"+
 		"PY\n")
+	return marker
+}
 
-	outs := []string{"dist-a", "dist-b"}
+// runConcurrentBuildScripts starts one build.sh per OUT concurrently from the
+// sandbox repo root and returns their results in the same order.
+func runConcurrentBuildScripts(sb *buildScriptSandbox, bash string, outs []string, envPerRun func(out string) []string, args ...string) []testproc.Result {
 	results := make([]testproc.Result, len(outs))
 	var wg sync.WaitGroup
 	for i, out := range outs {
-		env := sb.commandEnv("OUT="+out, "QSTUB_OVERLAP="+marker)
+		env := envPerRun(out)
 		wg.Add(1)
 		go func(i int, env []string) {
 			defer wg.Done()
-			// The lock re-exec must pass the original arguments through: the
-			// version flag has to survive into the re-executed script.
 			results[i] = testproc.RunQuiet(testproc.Options{
 				Budget: buildScriptBudget,
 				Dir:    sb.repo,
 				Env:    env,
-			}, bash, sb.buildPath, "--version", "1.2.3")
+			}, bash, append([]string{sb.buildPath}, args...)...)
 		}(i, env)
 	}
 	wg.Wait()
+	return results
+}
+
+// assertConcurrentSerialized checks that both concurrent runs finished through
+// the stubbed go build with no goversioninfo overlap.
+func assertConcurrentSerialized(t *testing.T, outs []string, results []testproc.Result) {
+	t.Helper()
 	for i, res := range results {
 		combined := string(res.Combined())
 		if res.TimedOut {
@@ -406,11 +414,118 @@ func TestBuildScriptSerializesConcurrentRuns(t *testing.T) {
 		if strings.Contains(combined, "OVERLAP") {
 			t.Fatalf("concurrent run OUT=%s ran goversioninfo while another run held the syso paths:\n%s", outs[i], combined)
 		}
-		if !strings.Contains(combined, "版本信息：1.2.3") {
-			t.Fatalf("concurrent run OUT=%s lost --version 1.2.3 across the lock re-exec:\n%s", outs[i], combined)
+	}
+}
+
+// TestBuildScriptSerializesConcurrentRuns pins the worktree build lock: both
+// Windows artifacts get their *resources from syso files that go build only
+// picks up under fixed names inside cmd/host and cmd/agent. Without
+// serialization two runs in the same worktree share those paths, so one run's
+// goversioninfo overwrites the other's version resource and an EXIT trap
+// deletes the syso the other run still needs. The stub detects overlapping
+// runs through an exclusive marker file; two concurrent build.sh runs with
+// different OUT must both reach the stubbed go build (exit 43) with no
+// overlap, the lock file must stay inside the sandbox TMPDIR, and no lock file
+// may be left in the worktree.
+func TestBuildScriptSerializesConcurrentRuns(t *testing.T) {
+	sb := newBuildScriptSandbox(t)
+	bash := buildScriptNeedsBash(t)
+	marker := installOverlapStub(sb)
+
+	outs := []string{"dist-a", "dist-b"}
+	results := runConcurrentBuildScripts(sb, bash, outs, func(out string) []string {
+		return sb.commandEnv("OUT="+out, "QSTUB_OVERLAP="+marker)
+	}, "--version", "1.2.3")
+	assertConcurrentSerialized(t, outs, results)
+	for i, res := range results {
+		// The lock re-exec must pass the original arguments through: the
+		// version flag has to survive into the re-executed script.
+		if !strings.Contains(string(res.Combined()), "版本信息：1.2.3") {
+			t.Fatalf("concurrent run OUT=%s lost --version 1.2.3 across the lock re-exec:\n%s", outs[i], res.Combined())
 		}
+	}
+	lockFiles, err := filepath.Glob(filepath.Join(sb.tmpDir, "quickrelay-build-*.lock"))
+	if err != nil {
+		t.Fatalf("glob sandbox tmp: %v", err)
+	}
+	if len(lockFiles) == 0 {
+		t.Fatalf("build.sh did not put its lock file under the sandbox TMPDIR (%s)", sb.tmpDir)
 	}
 	if _, err := os.Stat(filepath.Join(sb.repo, ".build.lock")); !os.IsNotExist(err) {
 		t.Fatalf("build.sh left a lock file inside the worktree: %v", err)
+	}
+}
+
+// TestBuildScriptIgnoresSpoofedLockEnv pins that the serialization cannot be
+// turned off by preset environment values: the old _QUICKRELAY_BUILD_LOCKED
+// marker is ignored, and a spoofed _QUICKRELAY_BUILD_LOCK_FD is only accepted
+// when it provably holds this worktree's lock. Either way two concurrent runs
+// must stay serialized and reach the stubbed go build.
+func TestBuildScriptIgnoresSpoofedLockEnv(t *testing.T) {
+	for _, spoof := range []string{"_QUICKRELAY_BUILD_LOCKED=1", "_QUICKRELAY_BUILD_LOCK_FD=0", "_QUICKRELAY_BUILD_LOCK_FD=9999"} {
+		t.Run(spoof, func(t *testing.T) {
+			sb := newBuildScriptSandbox(t)
+			bash := buildScriptNeedsBash(t)
+			marker := installOverlapStub(sb)
+			outs := []string{"dist-a", "dist-b"}
+			results := runConcurrentBuildScripts(sb, bash, outs, func(out string) []string {
+				return sb.commandEnv("OUT="+out, "QSTUB_OVERLAP="+marker, spoof)
+			})
+			assertConcurrentSerialized(t, outs, results)
+		})
+	}
+}
+
+// TestBuildScriptRelativeInvocationAndHelp pins invocation through a relative
+// path from another directory: build.sh cd's to its own directory before
+// running, so a relative "$0" resolved after the cd points at the wrong file.
+// Both the lock re-exec and the --help sed used to break that way (exit 127 or
+// missing usage). Running via `bash <repo>/build.sh` from the parent directory
+// and via `bash ../build.sh` from a subdirectory must reach the stubbed go
+// build, and `--help` through the same form must print the usage header.
+func TestBuildScriptRelativeInvocationAndHelp(t *testing.T) {
+	sb := newBuildScriptSandbox(t)
+	bash := buildScriptNeedsBash(t)
+	cases := []struct {
+		name string
+		dir  string
+		arg  string
+	}{
+		{name: "from parent directory", dir: sb.root, arg: filepath.Base(sb.repo) + "/build.sh"},
+		{name: "from subdirectory", dir: filepath.Join(sb.repo, "build"), arg: "../build.sh"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			res := testproc.Run(t, testproc.Options{
+				Budget: buildScriptBudget,
+				Dir:    tc.dir,
+				Env:    sb.commandEnv("OUT=dist-rel"),
+			}, bash, tc.arg, "--version", "1.2.3")
+			if code := res.ExitCode(); code != 43 {
+				t.Fatalf("relative invocation %q (cwd %s): exit %d, want 43 from the stub go build\n%s",
+					tc.arg, tc.dir, code, res.Combined())
+			}
+			if !strings.Contains(string(res.Combined()), "版本信息：1.2.3") {
+				t.Fatalf("relative invocation %q lost the version flag:\n%s", tc.arg, res.Combined())
+			}
+		})
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name+" --help", func(t *testing.T) {
+			res := testproc.Run(t, testproc.Options{
+				Budget: buildScriptBudget,
+				Dir:    tc.dir,
+				Env:    sb.commandEnv(),
+			}, bash, tc.arg, "--help")
+			if code := res.ExitCode(); code != 0 {
+				t.Fatalf("relative --help %q (cwd %s): exit %d, want 0\n%s",
+					tc.arg, tc.dir, code, res.Combined())
+			}
+			combined := string(res.Combined())
+			if !strings.Contains(combined, "用法:") || !strings.Contains(combined, "交叉编译全部 QuickRelay 产物") {
+				t.Fatalf("relative --help %q did not print the usage header:\n%s", tc.arg, combined)
+			}
+		})
 	}
 }

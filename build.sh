@@ -17,7 +17,12 @@
 # 示例：
 #   OUT=dist ./build.sh --server-url https://relay.example.com --deploytag demo
 set -euo pipefail
-cd "$(dirname "$0")"
+# Resolve the script to an absolute path before changing directory: build.sh
+# may be invoked through a relative path from another directory (`bash
+# repo/build.sh`, `bash ../build.sh`), and both --help and the lock re-exec
+# need a path that still resolves after the cd below.
+SCRIPT_PATH="$(cd "$(dirname "$0")" && pwd -P)/$(basename "$0")"
+cd "$(dirname "$SCRIPT_PATH")"
 
 VERSION="${VERSION:-0.0.1}"
 # Keep the original arguments for the lock re-exec below: the parsing loop
@@ -35,7 +40,7 @@ while [ $# -gt 0 ]; do
     --deploytag) DEPLOYTAG="${2:-}"; shift 2 ;;
     --version) VERSION="${2:-}"; shift 2 ;;
     -h|--help)
-      sed -n '2,/^set -euo pipefail/p' "$0" | sed '$d'
+      sed -n '2,/^set -euo pipefail/p' "$SCRIPT_PATH" | sed '$d'
       exit 0
       ;;
     *) echo "未知参数：$1" >&2; exit 2 ;;
@@ -102,17 +107,35 @@ fi
 # in one worktree would share those paths: one run's goversioninfo overwrites
 # the other's version resource and either EXIT trap deletes the syso the other
 # run still needs. A go build overlay cannot inject a .syso (Go reads syso files
-# straight from disk), so the runs are serialized instead: this re-exec holds an
-# exclusive flock on a lock file outside the worktree until the script exits.
+# straight from disk), so the runs are serialized instead: an exclusive flock
+# on a lock file outside the worktree is held until the script exits.
 # The second run waits for the first (a message says why), then proceeds; the
 # lock disappears with the process even after a kill -9.
-if [ "${_QUICKRELAY_BUILD_LOCKED:-}" != "1" ]; then
-  export _QUICKRELAY_BUILD_LOCKED=1
-  exec python3 - "$0" "${ORIGINAL_ARGS[@]+"${ORIGINAL_ARGS[@]}"}" <<'PY'
-import fcntl
+#
+# The lock path is TMPDIR (or the system temp dir when TMPDIR is unset), so two
+# runs of the same worktree with different TMPDIR values do not exclude each
+# other. POSIX only: the lock uses Python fcntl, which the Python shipped with
+# Windows Git Bash lacks; the block fails there with a clear message instead of
+# running unlocked.
+#
+# The re-exec passes the inherited lock descriptor in _QUICKRELAY_BUILD_LOCK_FD.
+# That value is not trusted by itself: before skipping the lock, the inherited
+# descriptor must point at this worktree's lock file's inode, a fresh
+# descriptor must conflict with it (BlockingIOError), and the inherited
+# descriptor must itself still own the exclusive lock. A preset environment
+# value that fails the proof is discarded and the normal locking path runs, so
+# serialization cannot be turned off from the environment.
+acquire_lock_and_reexec() {
+  exec python3 - "$SCRIPT_PATH" "${ORIGINAL_ARGS[@]+"${ORIGINAL_ARGS[@]}"}" <<'PY'
+import sys
+
+try:
+    import fcntl
+except ImportError:
+    print("build.sh: 并发锁需要 POSIX 环境下的 python3（fcntl 不可用；Windows Git Bash 的 Python 没有 fcntl）", file=sys.stderr)
+    sys.exit(2)
 import hashlib
 import os
-import sys
 import tempfile
 
 script = os.path.realpath(sys.argv[1])
@@ -131,10 +154,66 @@ os.write(fd, f"{os.getpid()}\n".encode())
 # The lock lives on this open file description: keep it inheritable so it stays
 # held through the re-exec'd script and every child until the process exits.
 os.set_inheritable(fd, True)
-os.execvp("bash", ["bash", script, *sys.argv[2:]])
+env = dict(os.environ)
+env["_QUICKRELAY_BUILD_LOCK_FD"] = str(fd)
+os.execvpe("bash", ["bash", script, *sys.argv[2:]], env)
 PY
+}
+
+if [ -n "${_QUICKRELAY_BUILD_LOCK_FD:-}" ]; then
+  if python3 - "$SCRIPT_PATH" "${_QUICKRELAY_BUILD_LOCK_FD:-}" <<'PY'
+import os
+import sys
+
+try:
+    import fcntl
+except ImportError:
+    sys.exit(2)
+import hashlib
+import tempfile
+
+script = os.path.realpath(sys.argv[1])
+root = os.path.dirname(script)
+uid = getattr(os, "getuid", lambda: 0)()
+digest = hashlib.sha256(root.encode("utf-8", "surrogateescape")).hexdigest()[:16]
+lock_path = os.path.join(tempfile.gettempdir(), f"quickrelay-build-{uid}-{digest}.lock")
+try:
+    fd = int(sys.argv[2])
+    held = os.fstat(fd)
+    current = os.stat(lock_path)
+except (ValueError, OSError):
+    sys.exit(1)
+if (held.st_dev, held.st_ino) != (current.st_dev, current.st_ino):
+    sys.exit(1)
+# Re-locking the same open file description succeeds for the holder and fails
+# for a bystander that merely points at the lock file.
+try:
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except OSError:
+    sys.exit(1)
+# A fresh descriptor for the same path must conflict: someone (this fd) holds
+# the exclusive lock. Taking it instead means the inherited fd owns nothing.
+probe = os.open(lock_path, os.O_RDWR)
+try:
+    try:
+        fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        sys.exit(0)
+    fcntl.flock(probe, fcntl.LOCK_UN)
+    sys.exit(1)
+finally:
+    os.close(probe)
+PY
+  then
+    :
+  else
+    unset _QUICKRELAY_BUILD_LOCK_FD
+    acquire_lock_and_reexec
+  fi
+else
+  acquire_lock_and_reexec
 fi
-unset _QUICKRELAY_BUILD_LOCKED
+unset _QUICKRELAY_BUILD_LOCK_FD _QUICKRELAY_BUILD_LOCKED
 
 if [ -z "$SERVER_URL" ]; then
   echo "警告：未烧录 --server-url，host 二进制会拒绝启动" >&2

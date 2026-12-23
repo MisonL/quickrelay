@@ -187,6 +187,10 @@ def main(argv):
     for arg in argv[1:]:
         if arg == "--no-manifest":
             no_manifest = True
+        elif arg.startswith("--"):
+            print(f"未知选项：{arg}", file=sys.stderr)
+            print("用法：check_manifest.py [--no-manifest] <file.exe> [...]", file=sys.stderr)
+            return 2
         else:
             paths.append(arg)
     if not paths:

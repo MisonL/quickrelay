@@ -435,6 +435,34 @@ func TestManifestCheckNoManifestRejectsEmbeddedManifest(t *testing.T) {
 	}
 }
 
+// TestManifestCheckRejectsUnknownOption pins that a mistyped --flag fails as
+// an unknown option with the usage line (exit 2) instead of being treated as a
+// file path and dying with a confusing "No such file" error.
+func TestManifestCheckRejectsUnknownOption(t *testing.T) {
+	python, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 not installed")
+	}
+	path := filepath.Join(t.TempDir(), "sample.exe")
+	if err := os.WriteFile(path, buildSyntheticPE([][]byte{validManifest(t)}, nil), 0o644); err != nil {
+		t.Fatalf("write sample PE: %v", err)
+	}
+	for _, flag := range []string{"--bogus-flag", "--no-manifests"} {
+		res := testproc.Run(t, testproc.Options{Budget: pythonCheckBudget}, python,
+			filepath.Join("build", "check_manifest.py"), flag, path)
+		combined := string(res.Combined())
+		if code := res.ExitCode(); code != 2 {
+			t.Fatalf("check_manifest.py with %s = %d, want 2 for an unknown option\n%s", flag, code, combined)
+		}
+		if !strings.Contains(combined, "用法：check_manifest.py") {
+			t.Fatalf("output %q does not print the usage line", combined)
+		}
+		if strings.Contains(combined, "No such file") || strings.Contains(combined, "[Errno 2]") {
+			t.Fatalf("unknown option %s was treated as a file path:\n%s", flag, combined)
+		}
+	}
+}
+
 // TestBuildScriptWiresAgentManifestGuard pins that build.sh runs the
 // no-manifest assertion on the agent artifact: the agent is built without a
 // manifest and must stay that way, so a mis-wired goversioninfo that embeds
