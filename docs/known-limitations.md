@@ -1,6 +1,6 @@
 # QuickRelay 已知限制详解
 
-本文是 README「已知限制」每条摘要的完整正文，逐字保留，顺序与 README 一致。
+本文是 README「已知限制」每条摘要的完整正文，逐字保留，顺序与 README 一致；文末「命令执行没有命令级超时」一条没有写进 README 摘要（README 的行数与字数有上限），只在本文件展开。
 
 ## 单副本部署
 
@@ -49,3 +49,7 @@ fresh 模式额外带 `-OutputFormat Text`，并且包装脚本自己把错误�
 ## 持久 PowerShell 的 stdin 处理
 
 持久 PowerShell 的命令执行期间 `[Console]::In` 被临时换成空读取器并随后恢复（同 POSIX 包装的 `</dev/null` 思路）：命令里读 stdin 拿到 EOF，不会吞掉包装的 epilogue 与哨兵行；但原生子进程继承真实 stdin 句柄仍可能直接读到后续包装行（与 POSIX 保留 `/dev/fd/10` 的例外同类，不是面向已授权运维的安全边界）。
+
+## 命令执行没有命令级超时
+
+持久 shell 与 `--fresh` 一次性命令都没有命令级超时，长跑命令是有意支持的。挂死（不返回、不退出）的命令在会话存活期间一直占着该会话，同一会话的后续命令排在它后面；它最长占用等于会话剩余 TTL——服务端 `--session-ttl`（默认 30 分钟，从批准时刻起算）到期，relay 拆除会话。命令被终止并回收进程树只有这几条路径：运维端 Ctrl-C（agent 关闭 shell 通道，命令被终止而会话仍存活，host 当场回报 `status` 为 `unknown`、`reason` 为「命令被中断」的 result，口径见 [docs/audit.md](audit.md) 的 `command-result` 一段）；会话结束（TTL 到期、运维退出、心跳超时、任一端断开等），host 在连接结束时回收全部受跟踪的进程树（POSIX 按进程组发 SIGKILL，Windows 用 `taskkill /F /T`）；host 自己的会话 deadline 到期，到点直接取消会话上下文并回收，不依赖 relay 的关闭通知——这个 deadline 就是 relay 在批准接入时下发的同一截止时刻，服务端没给时用 host 的 `--session-ttl` 兜底。因此服务端不可达时，连接直接断开则 host 立即结束会话并回收，连接黑洞（读不到 FIN/RST）则最迟到会话 TTL 结束回收，挂死进程不会活过会话 TTL。relay 侧心跳通常更早发现对端失联：默认每 30 秒 ping 一次，ping 写入或等 pong 各 10 秒超时，超时即以 `heartbeat-timeout` 关闭会话并通知另一侧，host 可达时立即回收（见 [docs/config.md](config.md) 的 `--heartbeat-timeout` 说明）。host 进程被强杀或崩溃（SIGKILL、crash、断电）时来不及执行回收：POSIX 子进程在独立进程组里，Windows 上也没有随父进程退出的 Job Object，这类孤儿进程不受会话 TTL 约束，属于已知边界。之所以不引入命令级超时：长跑命令是有意支持，且超时杀掉与审计语义不对称——`command-result` 的 `unknown` 固定文案「命令被中断」表达的是中断，不是超时；加命令级超时需要新的 reason 与配置项，属后续设计决定，本文不做承诺。
