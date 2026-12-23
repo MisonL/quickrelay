@@ -768,6 +768,12 @@ func TestWaitCloseSubscribersWaitsForConcurrentClose(t *testing.T) {
 	}
 
 	release := make(chan struct{})
+	// Deferred unblock barrier (item 202): the parked subscribers hold drain
+	// slots, so every unwinding path must release them - the same idiom as
+	// the TestSessionEvent... barrier below and in handler/audit tests.
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	defer unblock()
 	var started, finished atomic.Int32
 	st.SubscribeClose(func(string, string) {
 		started.Add(1)
@@ -801,7 +807,7 @@ func TestWaitCloseSubscribersWaitsForConcurrentClose(t *testing.T) {
 		t.Fatal("WaitCloseSubscribers returned while close subscribers were blocked")
 	case <-time.After(50 * time.Millisecond):
 	}
-	close(release)
+	unblock()
 	select {
 	case <-waitDone:
 	case <-time.After(2 * time.Second):
@@ -916,6 +922,12 @@ func TestLazyExpiryCloseSubscribersHoldDrainSlot(t *testing.T) {
 	sess := mustRegister(t, st, (&infoBuilder{}).next())
 	started := make(chan struct{})
 	release := make(chan struct{})
+	// Deferred unblock barrier (item 202): release the parked subscriber on
+	// every unwinding path, matching the idempotent unblock style used by
+	// the sibling drain tests (leak hygiene on failed runs).
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	defer unblock()
 	finished := make(chan struct{})
 	var startOnce sync.Once
 	st.SubscribeClose(func(id, reason string) {
@@ -947,7 +959,7 @@ func TestLazyExpiryCloseSubscribersHoldDrainSlot(t *testing.T) {
 		t.Fatal("WaitCloseSubscribers returned while the lazy-expiry teardown was still running")
 	case <-time.After(50 * time.Millisecond):
 	}
-	close(release)
+	unblock()
 	select {
 	case <-waitDone:
 	case <-time.After(2 * time.Second):
@@ -1005,6 +1017,12 @@ func TestLazyExpirySessionEventIsDrained(t *testing.T) {
 	clock := newFakeClock()
 	entered := make(chan struct{})
 	release := make(chan struct{})
+	// Deferred unblock barrier (item 202): release the parked subscriber on
+	// every unwinding path, matching the idempotent unblock style used by
+	// the sibling drain tests (leak hygiene on failed runs).
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	defer unblock()
 	cfg := testConfig()
 	cfg.Now = clock.Now
 	cfg.CodeTTL = time.Minute
@@ -1038,7 +1056,7 @@ func TestLazyExpirySessionEventIsDrained(t *testing.T) {
 		t.Fatal("WaitCloseSubscribers returned while the lazy-expiry session event was still running")
 	case <-time.After(50 * time.Millisecond):
 	}
-	close(release)
+	unblock()
 	select {
 	case <-waitDone:
 	case <-time.After(2 * time.Second):
@@ -1125,6 +1143,11 @@ func TestWaitCloseSubscribersWaitsForSessionEvents(t *testing.T) {
 		t.Run(event, func(t *testing.T) {
 			entered := make(chan struct{})
 			release := make(chan struct{})
+			// Deferred unblock barrier (item 202): release the parked session
+			// event on every unwinding path (drain slot leak hygiene).
+			var releaseOnce sync.Once
+			unblock := func() { releaseOnce.Do(func() { close(release) }) }
+			defer unblock()
 			var enterOnce sync.Once
 			cfg := testConfig()
 			cfg.OnSessionEvent = func(_ Session, ev string) {
@@ -1166,7 +1189,7 @@ func TestWaitCloseSubscribersWaitsForSessionEvents(t *testing.T) {
 				t.Fatal("WaitCloseSubscribers returned while the session event was still running")
 			case <-time.After(50 * time.Millisecond):
 			}
-			close(release)
+			unblock()
 			select {
 			case <-waitDone:
 			case <-time.After(2 * time.Second):
@@ -1192,6 +1215,12 @@ func TestSessionEventsRunInOrder(t *testing.T) {
 	closedEntered := make(chan struct{})
 	releaseRegistered := make(chan struct{})
 	releaseApproved := make(chan struct{})
+	// Deferred unblock barriers (item 202): both background callbacks park on
+	// these channels holding drain slots; every unwinding path releases them
+	// (the deferred st.Stop itself does not join the drain).
+	var unblockRegistered, unblockApproved sync.Once
+	defer unblockRegistered.Do(func() { close(releaseRegistered) })
+	defer unblockApproved.Do(func() { close(releaseApproved) })
 	var mu sync.Mutex
 	var events []string
 	cfg := testConfig()
@@ -1236,13 +1265,13 @@ func TestSessionEventsRunInOrder(t *testing.T) {
 	case <-time.After(200 * time.Millisecond):
 	}
 
-	close(releaseRegistered)
+	unblockRegistered.Do(func() { close(releaseRegistered) })
 	select {
 	case <-approvedEntered:
 	case <-time.After(2 * time.Second):
 		t.Fatal("approved callback never ran after registered finished")
 	}
-	close(releaseApproved)
+	unblockApproved.Do(func() { close(releaseApproved) })
 
 	select {
 	case <-closedEntered:

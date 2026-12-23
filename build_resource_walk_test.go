@@ -1,7 +1,6 @@
 package quickrelay_test
 
 import (
-	"context"
 	"encoding/binary"
 	"os"
 	"os/exec"
@@ -9,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/MisonL/quickrelay/internal/testproc"
 )
 
 // rsEntry is one IMAGE_RESOURCE_DIRECTORY_ENTRY: an id (or name pointer) and
@@ -47,8 +48,10 @@ func putRSData(t *testing.T, blob []byte, off, bodyOff, bodyLen int) {
 }
 
 // runResourceChecker runs build/check_manifest.py or build/check_version.py on
-// a crafted PE under a 5-second budget; a walker that never returns fails here
-// instead of hanging the suite.
+// a crafted PE under a bounded budget; a walker that never returns fails here
+// instead of hanging the suite. The bound also covers the pipe case (a hung
+// child's stdout must not hold Wait open): testproc runs the command with
+// cmd.Cancel tree kill and Cmd.WaitDelay, the shape #39 established.
 func runResourceChecker(t *testing.T, script string, pe []byte, args ...string) (string, int) {
 	t.Helper()
 	python, err := exec.LookPath("python3")
@@ -59,23 +62,9 @@ func runResourceChecker(t *testing.T, script string, pe []byte, args ...string) 
 	if err := os.WriteFile(path, pe, 0o644); err != nil {
 		t.Fatalf("write crafted PE: %v", err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
 	cmdArgs := append([]string{filepath.Join("build", script), path}, args...)
-	out, err := exec.CommandContext(ctx, python, cmdArgs...).CombinedOutput()
-	if ctx.Err() == context.DeadlineExceeded {
-		t.Fatalf("%s did not finish within 5s on a crafted resource directory (unbounded walk):\n%s", script, out)
-	}
-	code := 0
-	if err != nil {
-		var exitErr *exec.ExitError
-		if asExitError(err, &exitErr) {
-			code = exitErr.ExitCode()
-		} else {
-			t.Fatalf("run %s: %v\n%s", script, err, out)
-		}
-	}
-	return string(out), code
+	res := testproc.Run(t, testproc.Options{Budget: 5 * time.Second}, python, cmdArgs...)
+	return string(res.Combined()), res.ExitCode()
 }
 
 // craftedBody returns a resource body that both checkers accept, so a

@@ -22,6 +22,7 @@ import (
 	"github.com/coder/websocket"
 
 	"github.com/MisonL/quickrelay/internal/proto"
+	"github.com/MisonL/quickrelay/internal/testproc"
 )
 
 const (
@@ -1412,18 +1413,50 @@ func TestDeployProxyTemplatesOverwriteForwardedFor(t *testing.T) {
 	}
 }
 
+// composeProbeBudget bounds the "docker compose version" availability probe
+// and composeRenderBudget the full "docker compose config" render. Measured on
+// the development machine under extreme ambient load (load average 300-800,
+// 16-core host): the probe ran 0.24-1.07s per call and the render 0.23-0.42s;
+// the relay package's whole three-render test took 1.23s in that state. The
+// probe only asks the CLI for its plugin version and the render only
+// interpolates the bundled YAML, so healthy runs stay near a second; the
+// 20s/30s budgets sit at roughly 19x/70x the slowest measured call and exist
+// to separate a slow-but-working docker from a wedged daemon (a credential
+// helper or context resolution can stall the CLI for much longer than the
+// interpolation itself).
+const (
+	composeProbeBudget  = 20 * time.Second
+	composeRenderBudget = 30 * time.Second
+)
+
+// composeProbeOnce caches the "docker compose version" availability probe
+// across the package's render calls: a wedged docker costs one bounded timeout
+// skip, not one per caller.
+var composeProbeOnce sync.Once
+var composeProbeErr error
+
 // runComposeConfig renders the bundled compose file with the given extra
 // environment and returns the relay service's environment map. It passes an
 // empty --env-file so a developer's deploy/.env (which the compose file's own
 // instructions tell them to create) cannot leak into the probe. It skips when
 // docker compose is unavailable, so the suite stays runnable without it.
+//
+// Both docker calls are bounded through testproc (item 202): a docker CLI
+// whose daemon is wedged used to block here with no deadline at all, which
+// dragged the whole relay package into the go-test global timeout and lost
+// every other case's result. A stuck probe now skips this case with the
+// timeout visible, and a stuck render fails this case with stream tails.
 func runComposeConfig(t *testing.T, extraEnv []string) map[string]string {
 	t.Helper()
 	if _, err := exec.LookPath("docker"); err != nil {
 		t.Skip("docker not installed; the compose interpolation probe needs it")
 	}
-	if err := exec.Command("docker", "compose", "version").Run(); err != nil {
-		t.Skip("docker compose plugin unavailable")
+	composeProbeOnce.Do(func() {
+		probe := testproc.RunQuiet(testproc.Options{Budget: composeProbeBudget}, "docker", "compose", "version")
+		composeProbeErr = probe.Err
+	})
+	if composeProbeErr != nil {
+		t.Skipf("docker compose plugin unavailable (probe error: %v)", composeProbeErr)
 	}
 	emptyEnv := filepath.Join(t.TempDir(), "empty.env")
 	if err := os.WriteFile(emptyEnv, nil, 0o600); err != nil {
@@ -1439,17 +1472,12 @@ func runComposeConfig(t *testing.T, extraEnv []string) map[string]string {
 	}
 	env = append(env, "QUICKRELAY_EXTERNAL_URL=https://relay.example.com", "ADMIN_PASSWORD=test-password")
 	env = append(env, extraEnv...)
-	cmd := exec.Command("docker", "compose", "--env-file", emptyEnv,
+	render := testproc.Run(t, testproc.Options{Budget: composeRenderBudget, Env: env}, "docker", "compose", "--env-file", emptyEnv,
 		"-f", "../../deploy/docker-compose.yml", "config", "--format", "json")
-	cmd.Env = env
-	out, err := cmd.Output()
-	if err != nil {
-		var exitErr *exec.ExitError
-		if errors.As(err, &exitErr) {
-			t.Fatalf("docker compose config: %v: %s", err, exitErr.Stderr)
-		}
-		t.Fatalf("docker compose config: %v", err)
+	if render.Err != nil {
+		t.Fatalf("docker compose config: %v: %s", render.Err, render.Stderr)
 	}
+	out := render.Stdout
 	var doc struct {
 		Services map[string]struct {
 			Environment map[string]string `json:"environment"`
@@ -1915,7 +1943,16 @@ func TestAuditStartPersistedDuringCloseIsMarkedUnknown(t *testing.T) {
 				payload.Text = "echo race"
 			}
 			writeJSON(t, host.fc, proto.FrameCmd, payload)
-			<-entered
+			// Bounded wait (item 202): the entered signal comes from the
+			// handler goroutine reaching the audit sink. An unbounded receive
+			// here turned a pipeline regression into a package-wide test
+			// timeout that hid every other result.
+			select {
+			case <-entered:
+			case <-time.After(3 * time.Second):
+				release()
+				t.Fatal("the command never reached the blocked audit sink")
+			}
 
 			// Close the session while the start record is still blocked.
 			agent.close()

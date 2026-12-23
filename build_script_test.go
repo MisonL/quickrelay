@@ -7,6 +7,9 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/MisonL/quickrelay/internal/testproc"
 )
 
 // buildScriptNeedsBash skips on platforms without the bash this repo's build
@@ -94,13 +97,22 @@ func (sb *buildScriptSandbox) writeStub(name, body string) {
 	}
 }
 
+// buildScriptBudget bounds one sandboxed build.sh run. Measured per run on
+// the development machine under extreme ambient load: 0.15-0.87s (the stub go
+// exits 43 immediately, so the script only runs its guards, the git probe and
+// the python3 OUT check). 30s is ~35x the slowest measured run. It still
+// bounds a wedged script quickly (for example a stdin read that a future
+// guard rewrite introduces), and a real build leaking into the sandbox should
+// fail fast rather than be tolerated by a huge budget; the earlier unbounded
+// exec.Command turned either case into a package-wide go-test timeout
+// (item 202).
+const buildScriptBudget = 30 * time.Second
+
 // run invokes the copied build.sh with the sandbox HOME and stub PATH and
 // returns the combined output and exit code.
 func (sb *buildScriptSandbox) run(env ...string) (string, int) {
 	sb.t.Helper()
 	bash := buildScriptNeedsBash(sb.t)
-	cmd := exec.Command(bash, sb.buildPath)
-	cmd.Dir = sb.repo
 	// Drop inherited PATH/HOME/OUT so later duplicates cannot lose: getenv
 	// returns the first matching entry.
 	base := make([]string, 0, len(os.Environ())+len(env)+2)
@@ -116,26 +128,12 @@ func (sb *buildScriptSandbox) run(env ...string) (string, int) {
 		"PATH="+sb.stubPath+string(os.PathListSeparator)+os.Getenv("PATH"),
 		"HOME="+sb.home,
 	)
-	cmd.Env = append(base, env...)
-	out, err := cmd.CombinedOutput()
-	code := 0
-	if err != nil {
-		var exitErr *exec.ExitError
-		if ok := asExitError(err, &exitErr); ok {
-			code = exitErr.ExitCode()
-		} else {
-			sb.t.Fatalf("run build.sh: %v\n%s", err, out)
-		}
-	}
-	return string(out), code
-}
-
-func asExitError(err error, target **exec.ExitError) bool {
-	e, ok := err.(*exec.ExitError)
-	if ok {
-		*target = e
-	}
-	return ok
+	res := testproc.Run(sb.t, testproc.Options{
+		Budget: buildScriptBudget,
+		Dir:    sb.repo,
+		Env:    append(base, env...),
+	}, bash, sb.buildPath)
+	return string(res.Combined()), res.ExitCode()
 }
 
 func (sb *buildScriptSandbox) placeMarker(dir string) string {

@@ -2,11 +2,13 @@ package quickrelay_test
 
 import (
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/MisonL/quickrelay/internal/testproc"
 )
 
 // workflowStepScript returns the indented `run: |` block of the step named
@@ -109,6 +111,16 @@ type workflowRunResult struct {
 	summary  string
 }
 
+// workflowStepBudget bounds one extracted release-workflow step run. The step
+// shells out to `go run ./cmd/checkurl`: measured on the development machine
+// under extreme ambient load, 0.33-1.23s warm and 9.79s for the first call
+// while the validator compiles (the package's slowest observed step; the
+// whole 40-step test measured 14.00s). 60s is about 6x the cold-compile worst
+// - the margin ratio #39 used - so a slower CI runner still fits, while a
+// wedged go build (module cache lock, proxy stall) fails this case with the
+// step's output instead of hanging the package (item 202).
+const workflowStepBudget = 60 * time.Second
+
 func runWorkflowStep(t *testing.T, script string, env map[string]string) workflowRunResult {
 	t.Helper()
 	bash := buildScriptNeedsBash(t)
@@ -138,8 +150,6 @@ func runWorkflowStep(t *testing.T, script string, env map[string]string) workflo
 	for k, v := range env {
 		cmdEnv = append(cmdEnv, k+"="+v)
 	}
-	cmd := exec.Command(bash, scriptFile)
-	cmd.Env = cmdEnv
 	// Run from the module root like GitHub does: the step shells out to the
 	// in-repo Go validator (go run ./cmd/checkurl), which needs the go.mod
 	// above it. Only the outputs, which are absolute temp paths, are written.
@@ -147,34 +157,26 @@ func runWorkflowStep(t *testing.T, script string, env map[string]string) workflo
 	if err != nil {
 		t.Fatalf("resolve working directory: %v", err)
 	}
-	cmd.Dir = repoRoot
-	out, err := cmd.CombinedOutput()
-	res := workflowRunResult{output: string(out)}
-	if err != nil {
-		var exitErr *exec.ExitError
-		if ok := asExitError(err, &exitErr); ok {
-			res.exitCode = exitErr.ExitCode()
-		} else {
-			t.Fatalf("run workflow step: %v\n%s", err, out)
-		}
-	}
+	res := testproc.Run(t, testproc.Options{Budget: workflowStepBudget, Dir: repoRoot, Env: cmdEnv}, bash, scriptFile)
+	out := string(res.Combined())
+	run := workflowRunResult{output: out, exitCode: res.ExitCode()}
 	outputs, err := os.ReadFile(outFile)
 	if err != nil {
 		t.Fatalf("read GITHUB_OUTPUT: %v", err)
 	}
-	res.outputs = map[string]string{}
+	run.outputs = map[string]string{}
 	for _, line := range strings.Split(string(outputs), "\n") {
 		key, value, ok := strings.Cut(line, "=")
 		if ok {
-			res.outputs[key] = value
+			run.outputs[key] = value
 		}
 	}
 	summary, err := os.ReadFile(summaryFile)
 	if err != nil {
 		t.Fatalf("read GITHUB_STEP_SUMMARY: %v", err)
 	}
-	res.summary = string(summary)
-	return res
+	run.summary = string(summary)
+	return run
 }
 
 // TestReleaseWorkflowRequiresServerURL pins the release workflow's server URL

@@ -14,6 +14,36 @@ import (
 	"time"
 )
 
+// asyncGrace bounds a test-goroutine wait for the dispatch loops' asynchronous
+// convergence (Done close, a parked write settling, a producer draining its
+// feed). These waits only depend on in-process goroutines, but a product
+// regression that never converges used to hang the proto package until the
+// go-test global timeout, losing every other case's result (item 202).
+const asyncGrace = 2 * time.Second
+
+// awaitWithin fails the case when ch does not close within asyncGrace.
+func awaitWithin(t *testing.T, what string, ch <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(asyncGrace):
+		t.Fatalf("%s did not happen within %s", what, asyncGrace)
+	}
+}
+
+// awaitErrWithin returns the error ch delivers, failing the case when nothing
+// arrives within asyncGrace.
+func awaitErrWithin(t *testing.T, what string, ch <-chan error) error {
+	t.Helper()
+	select {
+	case err := <-ch:
+		return err
+	case <-time.After(asyncGrace):
+		t.Fatalf("%s did not return within %s", what, asyncGrace)
+		return nil
+	}
+}
+
 // channelFC is a controllable FrameConn for dispatch tests.
 type channelFC struct {
 	in     chan Frame
@@ -210,7 +240,7 @@ func TestDispatchControlQueueOverflowCloses(t *testing.T) {
 	defer d.Close()
 	fc.in <- Frame{Type: FramePing}
 	fc.in <- Frame{Type: FramePing}
-	<-d.Done()
+	awaitWithin(t, "dispatch close after control queue overflow", d.Done())
 	if !errors.Is(d.Err(), errControlOverflow) {
 		t.Fatalf("dispatch err = %v, want control overflow", d.Err())
 	}
@@ -228,7 +258,7 @@ func TestDispatchStreamBackpressureCloses(t *testing.T) {
 	defer d.Close()
 	fc.in <- Frame{Type: FrameData, Binary: []byte("one")}
 	fc.in <- Frame{Type: FrameData, Binary: []byte("two")}
-	<-d.Done()
+	awaitWithin(t, "dispatch close after stream backpressure", d.Done())
 	if !errors.Is(d.Err(), errStreamOverflow) {
 		t.Fatalf("dispatch err = %v, want stream overflow", d.Err())
 	}
@@ -499,7 +529,7 @@ func TestDispatchStreamByteBudget(t *testing.T) {
 	defer d.Close()
 	fc.in <- Frame{Type: FrameData, Binary: []byte("123456")}
 	fc.in <- Frame{Type: FrameData, Binary: []byte("abcdef")}
-	<-d.Done()
+	awaitWithin(t, "dispatch close after exceeding the byte budget", d.Done())
 	if !errors.Is(d.Err(), errStreamOverflow) {
 		t.Fatalf("dispatch err = %v, want stream overflow after exceeding the byte budget", d.Err())
 	}
@@ -546,7 +576,7 @@ func TestDispatchSmallFrameBurstWithinBudget(t *testing.T) {
 			t.Fatalf("read after %d of %d bytes: %v", got, frames*chunk, err)
 		}
 	}
-	<-writeDone
+	awaitWithin(t, "the frame producer draining its feed", writeDone)
 	if err := d.Err(); err != nil {
 		t.Fatalf("dispatch err = %v, want nil after a burst within the byte budget", err)
 	}
@@ -564,7 +594,7 @@ func TestDispatchStreamOverflowReportsReason(t *testing.T) {
 	defer d.Close()
 	fc.in <- Frame{Type: FrameData, Binary: []byte("123456")}
 	fc.in <- Frame{Type: FrameData, Binary: []byte("abcdef")}
-	<-d.Done()
+	awaitWithin(t, "dispatch close with the overflow reason", d.Done())
 	if got := d.Reason(); got != CloseReasonStreamBackpressure {
 		t.Fatalf("dispatch reason = %q, want %q", got, CloseReasonStreamBackpressure)
 	}
@@ -715,7 +745,7 @@ func TestSendControlReturnsDuringBlockedStreamWrite(t *testing.T) {
 		_, err := d.Stream().Write([]byte("blocked-binary"))
 		streamDone <- err
 	}()
-	<-fc.started
+	awaitWithin(t, "the blocked binary write reaching the connection", fc.started)
 
 	controlDone := make(chan error, 1)
 	go func() {
@@ -730,7 +760,7 @@ func TestSendControlReturnsDuringBlockedStreamWrite(t *testing.T) {
 		t.Fatal("SendControl did not return while the stream write was blocked")
 	}
 	close(block)
-	if err := <-streamDone; err != nil {
+	if err := awaitErrWithin(t, "the released stream write", streamDone); err != nil {
 		t.Fatalf("stream write: %v", err)
 	}
 	deadline := time.Now().Add(2 * time.Second)
@@ -791,7 +821,7 @@ func TestSendControlQueueOverflowClosesSession(t *testing.T) {
 		t.Fatal("session stayed open after the control send queue overflowed")
 	}
 	close(block)
-	<-streamDone
+	awaitErrWithin(t, "the released stream write", streamDone)
 }
 
 func TestUrgentControlJumpsOrdinaryQueue(t *testing.T) {
@@ -806,7 +836,7 @@ func TestUrgentControlJumpsOrdinaryQueue(t *testing.T) {
 		_, err := d.Stream().Write([]byte("blocked-binary"))
 		streamDone <- err
 	}()
-	<-fc.started
+	awaitWithin(t, "the blocked binary write reaching the connection", fc.started)
 	if err := d.SendControl(context.Background(), Frame{Type: FramePing}); err != nil {
 		t.Fatalf("send ping: %v", err)
 	}
@@ -895,7 +925,7 @@ func TestSendControlSyncHonoursContext(t *testing.T) {
 		_, err := d.Stream().Write([]byte("blocked-binary"))
 		streamDone <- err
 	}()
-	<-fc.started
+	awaitWithin(t, "the blocked binary write reaching the connection", fc.started)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
@@ -904,7 +934,7 @@ func TestSendControlSyncHonoursContext(t *testing.T) {
 		t.Fatalf("SendControlSync = %v, want context deadline exceeded", err)
 	}
 	close(block)
-	<-streamDone
+	awaitErrWithin(t, "the released stream write", streamDone)
 }
 
 // TestSendControlRefusesOversizeFrame covers P2-1's transport guard: an

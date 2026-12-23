@@ -128,7 +128,15 @@ func TestInterruptWhileTheShellOpensIsNotSwallowed(t *testing.T) {
 	}()
 
 	_, _, err := sess.beginExec()
-	<-interrupted
+	// Bounded wait (item 202): the helper goroutine only returns after the
+	// shell-open hook fires; if beginExec ever stops calling the hook this
+	// receive would block the agent package into the go-test timeout instead
+	// of failing the case.
+	select {
+	case <-interrupted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("the interrupt goroutine never finished (shell-open hook not reached?)")
+	}
 
 	honoured := errors.Is(err, ErrInterrupted)
 	if sess.takeInterrupted() {

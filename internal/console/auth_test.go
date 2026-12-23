@@ -1,16 +1,16 @@
 package console
 
 import (
-	"context"
 	"fmt"
 	"os"
-	"os/exec"
 	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/MisonL/quickrelay/internal/testproc"
 )
 
 // TestSecureCookieForNormalizesExternalURL pins the URL handling behind the
@@ -117,14 +117,29 @@ func TestLoginCapacityPeak(t *testing.T) {
 	if os.Getenv(capacityChildEnv) == "1" {
 		t.Skip("child process runs TestLoginCapacityChild")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestLoginCapacityChild$", "-test.count=1")
-	cmd.Env = append(os.Environ(), capacityChildEnv+"=1")
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("capacity child failed: %v\n%s", err, out)
+	// The old code had a 30s context but no cmd.Cancel tree kill and no
+	// WaitDelay: the Go semantics are that Wait keeps draining the
+	// stdout/stderr pipes after the ctx kills the child, so any grandchild
+	// that inherits them (a leaked helper, a stuck shell) held the wait open
+	// forever despite the "30s" budget (item 202, mirroring #39 in
+	// internal/host).
+	//
+	// capacityChildBudget bounds the whole child test binary run: measured
+	// 1.56s end to end under extreme ambient load (load average ~690, 16-core
+	// host; the child runs 20 Argon2id verifications, two in flight). The CI
+	// matrix has 2-4 core runners where the same work costs a few hundred ms
+	// per verification (see BenchmarkPasswordVerify), so the slowest plausible
+	// child is around 20-30s; 45s sits near 30x the measured worst and still
+	// fails a wedged child - with its process tree - inside one case.
+	const capacityChildBudget = 45 * time.Second
+	res := testproc.Run(t, testproc.Options{
+		Budget: capacityChildBudget,
+		Env:    append(os.Environ(), capacityChildEnv+"=1"),
+	}, os.Args[0], "-test.run=^TestLoginCapacityChild$", "-test.count=1")
+	if res.Err != nil {
+		t.Fatalf("capacity child failed: %v\n%s", res.Err, res.Combined())
 	}
+	out := res.Combined()
 	var baseline, peak uint64
 	var maxConcurrent int32
 	found := false
