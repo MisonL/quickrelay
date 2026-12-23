@@ -254,8 +254,17 @@ func TestStreamFragmentationOverWebSocket(t *testing.T) {
 	if !bytes.Equal(got, payload) {
 		t.Fatalf("reassembled %d bytes, payload differs", len(got))
 	}
-	if n := <-frames; n != 3 {
-		t.Fatalf("2.5 MiB write produced %d binary frames, want 3", n)
+	// Bounded receive (item 202): by the time the client reassembled the
+	// payload the handler has normally already sent its count into the
+	// buffered channel, but nothing guarantees it - a handler stuck anywhere
+	// between the last write and the send would block the test forever.
+	select {
+	case n := <-frames:
+		if n != 3 {
+			t.Fatalf("2.5 MiB write produced %d binary frames, want 3", n)
+		}
+	case <-time.After(asyncGrace):
+		t.Fatal("the server handler never reported its frame count")
 	}
 	select {
 	case err := <-errs:
@@ -386,7 +395,7 @@ func TestStreamDeliversQueuedFramesBeforeEnd(t *testing.T) {
 				d := NewDispatch(fc)
 				defer d.Close()
 				if !variant.inboundEnd {
-					<-fc.awaitingFrames()
+					awaitWithin(t, "the scripted frames reaching the dispatch read loop", fc.awaitingFrames())
 					fc.end()
 				}
 				select {

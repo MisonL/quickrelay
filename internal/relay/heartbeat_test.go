@@ -587,7 +587,15 @@ func TestPeerCloseReasonWriteFailedDuringPing(t *testing.T) {
 
 	p.sendingPing.Store(true)
 	_ = p.dispatch.SendControlSync(context.Background(), proto.Frame{Type: proto.FramePing})
-	<-p.dispatch.Done()
+	// Bounded wait (item 202): Done is closed by the dispatch write loop
+	// reacting to the failed write. Without a grace here, a regression that
+	// never ends the session would hang the relay package until the go-test
+	// global timeout instead of failing this case.
+	select {
+	case <-p.dispatch.Done():
+	case <-time.After(3 * time.Second):
+		t.Fatal("dispatch never closed after the failed ping write")
+	}
 	if got := p.dispatch.Reason(); got != "write-failed" {
 		t.Fatalf("dispatch reason = %q, want write-failed", got)
 	}

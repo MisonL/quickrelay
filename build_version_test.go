@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"unicode/utf16"
+
+	"github.com/MisonL/quickrelay/internal/testproc"
 )
 
 // syntheticResource is one entry for buildSyntheticMultiPE: a resource type
@@ -201,18 +203,8 @@ func runVersionCheck(t *testing.T, pe []byte, expected string) (string, int) {
 	if err := os.WriteFile(path, pe, 0o644); err != nil {
 		t.Fatalf("write sample PE: %v", err)
 	}
-	cmd := exec.Command(python, filepath.Join("build", "check_version.py"), path, expected)
-	out, err := cmd.CombinedOutput()
-	code := 0
-	if err != nil {
-		var exitErr *exec.ExitError
-		if asExitError(err, &exitErr) {
-			code = exitErr.ExitCode()
-		} else {
-			t.Fatalf("run check_version.py: %v\n%s", err, out)
-		}
-	}
-	return string(out), code
+	res := testproc.Run(t, testproc.Options{Budget: pythonCheckBudget}, python, filepath.Join("build", "check_version.py"), path, expected)
+	return string(res.Combined()), res.ExitCode()
 }
 
 func versionPE(body []byte, fileTail []byte) []byte {
@@ -483,20 +475,20 @@ func TestVersionResourceCheckOnRealGoversioninfoArtifact(t *testing.T) {
 	python, _, _ := realWindowsArtifactTools(t)
 	exe := buildRealWindowsArtifact(t, nil)
 
-	out, err := exec.Command(python, filepath.Join("build", "check_version.py"), exe, "0.0.1").CombinedOutput()
-	if err != nil {
-		t.Fatalf("check_version.py rejected the real artifact: %v\n%s", err, out)
+	res := testproc.Run(t, testproc.Options{Budget: pythonCheckBudget}, python, filepath.Join("build", "check_version.py"), exe, "0.0.1")
+	if res.Err != nil {
+		t.Fatalf("check_version.py rejected the real artifact: %v\n%s", res.Err, res.Combined())
 	}
-	if !strings.Contains(string(out), "版本校验通过") {
-		t.Fatalf("unexpected output: %s", out)
+	if !strings.Contains(string(res.Stdout), "版本校验通过") {
+		t.Fatalf("unexpected output: %s", res.Stdout)
 	}
 
-	out, err = exec.Command(python, filepath.Join("build", "check_version.py"), exe, "9.9.9").CombinedOutput()
-	if err == nil {
-		t.Fatalf("check_version.py accepted a real artifact for the wrong version:\n%s", out)
+	res = testproc.Run(t, testproc.Options{Budget: pythonCheckBudget}, python, filepath.Join("build", "check_version.py"), exe, "9.9.9")
+	if res.Err == nil {
+		t.Fatalf("check_version.py accepted a real artifact for the wrong version:\n%s", res.Combined())
 	}
-	if !strings.Contains(string(out), "FileVersion") {
-		t.Fatalf("output %q does not name the mismatching field", out)
+	if !strings.Contains(string(res.Combined()), "FileVersion") {
+		t.Fatalf("output %q does not name the mismatching field", res.Combined())
 	}
 }
 

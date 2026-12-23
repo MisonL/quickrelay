@@ -8,6 +8,9 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/MisonL/quickrelay/internal/testproc"
 )
 
 // buildSyntheticPE assembles a minimal PE32+ image whose .rsrc section holds
@@ -133,6 +136,30 @@ func manifestWithLevel(t *testing.T, level, uiAccess string) []byte {
 	return []byte(strings.Replace(src, want, `<requestedExecutionLevel level="`+level+`" uiAccess="`+uiAccess+`"/>`, 1))
 }
 
+// pythonCheckBudget bounds every build/*.py checker invocation in the root
+// package tests. Measured on the development machine under extreme ambient
+// load (16-core, load average 300-800, re-checked with 16 dedicated CPU
+// burners): 0.13-0.46s per call, including the 2000-level nesting fixture at
+// 0.46s. The scripts parse a small PE; the budget covers python startup on
+// slower CI runners, not the parse. 20s is roughly 40x the slowest measured
+// call; without a bound one wedged python (for example a future version that
+// starts reading stdin) hung the whole package in the go-test timeout
+// (item 202).
+const pythonCheckBudget = 20 * time.Second
+
+// gviBudget bounds one goversioninfo resource generation: measured 0.07-0.14s
+// under extreme ambient load, 15s is ~100x and only a wedged tool reaches it.
+// goBuildBudget bounds one cross-compile of the tiny fixture program; the
+// dominant cost is the first build of the Windows standard-library target
+// (minutes on a cold cache), so 120s keeps a cold-cache compile possible while
+// still bounding a stalled one. The whole
+// TestManifestCheckOnRealGoversioninfoArtifact (two artifacts plus checkers)
+// measured 2.50s with a warm cache under the same load.
+const (
+	gviBudget     = 15 * time.Second
+	goBuildBudget = 120 * time.Second
+)
+
 // runManifestCheck runs build/check_manifest.py on the given PE file.
 func runManifestCheck(t *testing.T, pe []byte) (string, int) {
 	t.Helper()
@@ -144,18 +171,8 @@ func runManifestCheck(t *testing.T, pe []byte) (string, int) {
 	if err := os.WriteFile(path, pe, 0o644); err != nil {
 		t.Fatalf("write sample PE: %v", err)
 	}
-	cmd := exec.Command(python, filepath.Join("build", "check_manifest.py"), path)
-	out, err := cmd.CombinedOutput()
-	code := 0
-	if err != nil {
-		var exitErr *exec.ExitError
-		if asExitError(err, &exitErr) {
-			code = exitErr.ExitCode()
-		} else {
-			t.Fatalf("run check_manifest.py: %v\n%s", err, out)
-		}
-	}
-	return string(out), code
+	res := testproc.Run(t, testproc.Options{Budget: pythonCheckBudget}, python, filepath.Join("build", "check_manifest.py"), path)
+	return string(res.Combined()), res.ExitCode()
 }
 
 func TestManifestCheckAcceptsRequireAdministrator(t *testing.T) {
@@ -178,19 +195,11 @@ func runPythonScriptWithEnv(t *testing.T, extraEnv []string, script string, args
 		t.Skip("python3 not installed")
 	}
 	cmdArgs := append([]string{filepath.Join("build", script)}, args...)
-	cmd := exec.Command(python, cmdArgs...)
-	cmd.Env = append(os.Environ(), extraEnv...)
-	out, err := cmd.CombinedOutput()
-	code := 0
-	if err != nil {
-		var exitErr *exec.ExitError
-		if asExitError(err, &exitErr) {
-			code = exitErr.ExitCode()
-		} else {
-			t.Fatalf("run %s: %v\n%s", script, err, out)
-		}
-	}
-	return string(out), code
+	res := testproc.Run(t, testproc.Options{
+		Budget: pythonCheckBudget,
+		Env:    append(os.Environ(), extraEnv...),
+	}, python, cmdArgs...)
+	return string(res.Combined()), res.ExitCode()
 }
 
 // TestManifestCheckWritesUTF8UnderWindowsCodePage pins that the checker's
@@ -411,16 +420,16 @@ func buildRealWindowsArtifact(t *testing.T, manifest []byte) string {
 		}
 	}
 	syso := filepath.Join(dir, "manifest_windows_amd64.syso")
-	gen := exec.Command(gvi, "-64", "-o", syso, "-manifest", manifestPath, versioninfoAbs)
-	if out, err := gen.CombinedOutput(); err != nil {
-		t.Fatalf("goversioninfo: %v\n%s", err, out)
+	if res := testproc.Run(t, testproc.Options{Budget: gviBudget}, gvi, "-64", "-o", syso, "-manifest", manifestPath, versioninfoAbs); res.Err != nil {
+		t.Fatalf("goversioninfo: %v\n%s", res.Err, res.Combined())
 	}
 	exe := filepath.Join(dir, "sample.exe")
-	build := exec.Command(gobin, "build", "-trimpath", "-buildvcs=false", "-o", exe, ".")
-	build.Dir = dir
-	build.Env = append(os.Environ(), "GOOS=windows", "GOARCH=amd64", "CGO_ENABLED=0")
-	if out, err := build.CombinedOutput(); err != nil {
-		t.Fatalf("go build: %v\n%s", err, out)
+	if res := testproc.Run(t, testproc.Options{
+		Budget: goBuildBudget,
+		Dir:    dir,
+		Env:    append(os.Environ(), "GOOS=windows", "GOARCH=amd64", "CGO_ENABLED=0"),
+	}, gobin, "build", "-trimpath", "-buildvcs=false", "-o", exe, "."); res.Err != nil {
+		t.Fatalf("go build: %v\n%s", res.Err, res.Combined())
 	}
 	return exe
 }
@@ -434,20 +443,20 @@ func TestManifestCheckOnRealGoversioninfoArtifact(t *testing.T) {
 	python, _, _ := realWindowsArtifactTools(t)
 
 	exe := buildRealWindowsArtifact(t, nil)
-	out, err := exec.Command(python, filepath.Join("build", "check_manifest.py"), exe).CombinedOutput()
-	if err != nil {
-		t.Fatalf("check_manifest.py rejected the real requireAdministrator artifact: %v\n%s", err, out)
+	res := testproc.Run(t, testproc.Options{Budget: pythonCheckBudget}, python, filepath.Join("build", "check_manifest.py"), exe)
+	if res.Err != nil {
+		t.Fatalf("check_manifest.py rejected the real requireAdministrator artifact: %v\n%s", res.Err, res.Combined())
 	}
-	if !strings.Contains(string(out), "manifest 校验通过") {
-		t.Fatalf("unexpected output: %s", out)
+	if !strings.Contains(string(res.Stdout), "manifest 校验通过") {
+		t.Fatalf("unexpected output: %s", res.Stdout)
 	}
 
 	badExe := buildRealWindowsArtifact(t, manifestWithLevel(t, "asInvoker", "false"))
-	out, err = exec.Command(python, filepath.Join("build", "check_manifest.py"), badExe).CombinedOutput()
-	if err == nil {
-		t.Fatalf("check_manifest.py accepted a real asInvoker artifact:\n%s", out)
+	res = testproc.Run(t, testproc.Options{Budget: pythonCheckBudget}, python, filepath.Join("build", "check_manifest.py"), badExe)
+	if res.Err == nil {
+		t.Fatalf("check_manifest.py accepted a real asInvoker artifact:\n%s", res.Combined())
 	}
-	if !strings.Contains(string(out), `level="asInvoker"`) {
-		t.Fatalf("output %q does not name the offending level", out)
+	if !strings.Contains(string(res.Combined()), `level="asInvoker"`) {
+		t.Fatalf("output %q does not name the offending level", res.Combined())
 	}
 }
