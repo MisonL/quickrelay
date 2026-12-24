@@ -566,6 +566,25 @@ func TestPropertyChecksOnRealGoversioninfoArtifacts(t *testing.T) {
 	if res.Err != nil {
 		t.Fatalf("check_manifest.py rejected the real host artifact: %v\n%s", res.Err, res.Combined())
 	}
+
+	// The agent guard (--no-manifest) accepts the real agent artifact and
+	// rejects an agent artifact that embeds the host's elevated manifest: the
+	// mis-wired goversioninfo build.sh must catch.
+	res = testproc.Run(t, testproc.Options{Budget: pythonCheckBudget}, python, filepath.Join("build", "check_manifest.py"), "--no-manifest", agentExe)
+	if res.Err != nil {
+		t.Fatalf("check_manifest.py --no-manifest rejected the real agent artifact: %v\n%s", res.Err, res.Combined())
+	}
+	if !strings.Contains(string(res.Stdout), "无 RT_MANIFEST") {
+		t.Fatalf("unexpected output: %s", res.Stdout)
+	}
+	elevatedAgent := buildWindowsArtifactWithTemplate(t, filepath.Join("build", "versioninfo.agent.json"), true)
+	res = testproc.Run(t, testproc.Options{Budget: pythonCheckBudget}, python, filepath.Join("build", "check_manifest.py"), "--no-manifest", elevatedAgent)
+	if res.Err == nil {
+		t.Fatalf("check_manifest.py --no-manifest accepted an agent artifact carrying the host manifest:\n%s", res.Combined())
+	}
+	if !strings.Contains(string(res.Combined()), "不得嵌入") || !strings.Contains(string(res.Combined()), "requireAdministrator") {
+		t.Fatalf("output %q does not name the forbidden manifest", res.Combined())
+	}
 }
 
 // TestArtifactManifestReadsBackFromBinary pins that ARTIFACT_PROPERTIES.json

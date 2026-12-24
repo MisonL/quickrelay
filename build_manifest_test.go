@@ -175,6 +175,23 @@ func runManifestCheck(t *testing.T, pe []byte) (string, int) {
 	return string(res.Combined()), res.ExitCode()
 }
 
+// runManifestCheckNoManifest runs build/check_manifest.py --no-manifest, the
+// agent-side guard that requires the binary to carry no RT_MANIFEST resource.
+func runManifestCheckNoManifest(t *testing.T, pe []byte) (string, int) {
+	t.Helper()
+	python, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 not installed")
+	}
+	path := filepath.Join(t.TempDir(), "sample.exe")
+	if err := os.WriteFile(path, pe, 0o644); err != nil {
+		t.Fatalf("write sample PE: %v", err)
+	}
+	res := testproc.Run(t, testproc.Options{Budget: pythonCheckBudget}, python,
+		filepath.Join("build", "check_manifest.py"), "--no-manifest", path)
+	return string(res.Combined()), res.ExitCode()
+}
+
 func TestManifestCheckAcceptsRequireAdministrator(t *testing.T) {
 	out, code := runManifestCheck(t, buildSyntheticPE([][]byte{validManifest(t)}, nil))
 	if code != 0 {
@@ -341,6 +358,126 @@ func TestManifestCheckRejectsWrongNamespaceOrPath(t *testing.T) {
 				t.Fatalf("output %q does not report the required element path", out)
 			}
 		})
+	}
+}
+
+// TestManifestCheckNoManifestAcceptsAgentArtifact pins the agent guard: the
+// agent carries only its version resource and embeds no manifest at all. The
+// --no-manifest mode must accept such a binary even when its body happens to
+// contain the word requireAdministrator, and must fail closed on a PE whose
+// resource directory cannot be walked.
+func TestManifestCheckNoManifestAcceptsAgentArtifact(t *testing.T) {
+	out, code := runManifestCheckNoManifest(t, buildSyntheticPE(nil, []byte("requireAdministrator\x00requireAdministrator")))
+	if code != 0 {
+		t.Fatalf("check_manifest.py --no-manifest = %d, want 0\n%s", code, out)
+	}
+	if !strings.Contains(out, "manifest 校验通过") || !strings.Contains(out, "无 RT_MANIFEST") {
+		t.Fatalf("unexpected output: %s", out)
+	}
+
+	// A PE without a resource directory cannot be shown to carry no manifest:
+	// fail closed instead of treating the missing walk as "no RT_MANIFEST".
+	noRsrc := buildSyntheticPE(nil, nil)
+	binary.LittleEndian.PutUint32(noRsrc[0x40+24+112+2*8:], 0)
+	binary.LittleEndian.PutUint32(noRsrc[0x40+24+112+2*8+4:], 0)
+	out, code = runManifestCheckNoManifest(t, noRsrc)
+	if code == 0 {
+		t.Fatalf("check_manifest.py --no-manifest accepted a PE without a resource directory:\n%s", out)
+	}
+	if !strings.Contains(out, "未声明资源目录") {
+		t.Fatalf("output %q does not mention the missing resource directory", out)
+	}
+}
+
+// TestManifestCheckNoManifestRejectsEmbeddedManifest pins that any
+// RT_MANIFEST resource fails the agent guard, naming the resource count and
+// the declared elevation level so a mis-wired goversioninfo is obvious in the
+// build log.
+func TestManifestCheckNoManifestRejectsEmbeddedManifest(t *testing.T) {
+	cases := []struct {
+		name string
+		pe   []byte
+		want []string
+	}{
+		{
+			name: "requireAdministrator manifest",
+			pe:   buildSyntheticPE([][]byte{validManifest(t)}, nil),
+			want: []string{"不得嵌入", "RT_MANIFEST", `level="requireAdministrator"`},
+		},
+		{
+			name: "asInvoker manifest",
+			pe:   buildSyntheticPE([][]byte{manifestWithLevel(t, "asInvoker", "false")}, nil),
+			want: []string{"不得嵌入", "RT_MANIFEST", `level="asInvoker"`},
+		},
+		{
+			name: "manifest is not XML",
+			pe:   buildSyntheticPE([][]byte{[]byte("requireAdministrator")}, nil),
+			want: []string{"不得嵌入", "不是可解析的 XML"},
+		},
+		{
+			name: "two manifest resources",
+			pe:   buildSyntheticPE([][]byte{validManifest(t), manifestWithLevel(t, "asInvoker", "false")}, nil),
+			want: []string{"不得嵌入", "发现 2 个"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			out, code := runManifestCheckNoManifest(t, tc.pe)
+			if code == 0 {
+				t.Fatalf("check_manifest.py --no-manifest accepted a binary carrying a manifest:\n%s", out)
+			}
+			for _, want := range tc.want {
+				if !strings.Contains(out, want) {
+					t.Fatalf("output %q does not contain %q", out, want)
+				}
+			}
+		})
+	}
+}
+
+// TestManifestCheckRejectsUnknownOption pins that a mistyped --flag fails as
+// an unknown option with the usage line (exit 2) instead of being treated as a
+// file path and dying with a confusing "No such file" error.
+func TestManifestCheckRejectsUnknownOption(t *testing.T) {
+	python, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 not installed")
+	}
+	path := filepath.Join(t.TempDir(), "sample.exe")
+	if err := os.WriteFile(path, buildSyntheticPE([][]byte{validManifest(t)}, nil), 0o644); err != nil {
+		t.Fatalf("write sample PE: %v", err)
+	}
+	for _, flag := range []string{"--bogus-flag", "--no-manifests"} {
+		res := testproc.Run(t, testproc.Options{Budget: pythonCheckBudget}, python,
+			filepath.Join("build", "check_manifest.py"), flag, path)
+		combined := string(res.Combined())
+		if code := res.ExitCode(); code != 2 {
+			t.Fatalf("check_manifest.py with %s = %d, want 2 for an unknown option\n%s", flag, code, combined)
+		}
+		if !strings.Contains(combined, "用法：check_manifest.py") {
+			t.Fatalf("output %q does not print the usage line", combined)
+		}
+		if strings.Contains(combined, "No such file") || strings.Contains(combined, "[Errno 2]") {
+			t.Fatalf("unknown option %s was treated as a file path:\n%s", flag, combined)
+		}
+	}
+}
+
+// TestBuildScriptWiresAgentManifestGuard pins that build.sh runs the
+// no-manifest assertion on the agent artifact: the agent is built without a
+// manifest and must stay that way, so a mis-wired goversioninfo that embeds
+// one fails the build before any artifact is published.
+func TestBuildScriptWiresAgentManifestGuard(t *testing.T) {
+	src, err := os.ReadFile("build.sh")
+	if err != nil {
+		t.Fatalf("read build.sh: %v", err)
+	}
+	script := string(src)
+	if !strings.Contains(script, `python3 build/check_manifest.py --no-manifest "$WINDOWS_AGENT"`) {
+		t.Fatalf("build.sh does not run build/check_manifest.py --no-manifest on the Windows agent artifact")
+	}
+	if !strings.Contains(script, `goversioninfo -64 -o "$SYSO_AGENT" "$VERSIONINFO_TMP_AGENT"`) {
+		t.Fatalf("build.sh must keep the agent goversioninfo call free of a manifest")
 	}
 }
 

@@ -14,10 +14,11 @@ IP-Guard 按「安装包属性」匹配加白（2026-12-22 拍板，item 195 决
   清单（ARTIFACT_PROPERTIES.json），供主人核对并更新 IP-Guard 匹配规则。
 
 模板（build/versioninfo.json 为 host、build/versioninfo.agent.json 为 agent）
-就是规范本身：九个必须匹配的字段（ProductName、CompanyName、FileDescription、
-InternalName、OriginalFilename、LegalCopyright、Comments 加随版本变的
-FileVersion、ProductVersion）都必须非空；LegalTrademarks、PrivateBuild、
-SpecialBuild 为空、不用于匹配（goversioninfo 会直接省略空值条目）。
+就是规范本身：九个必须匹配的字段（七个稳定字段 ProductName、CompanyName、
+FileDescription、InternalName、OriginalFilename、LegalCopyright、Comments 加
+随版本变的 FileVersion、ProductVersion）在产物里都非空，模板里七个稳定字段
+非空、两个版本字段渲染时覆盖；LegalTrademarks、PrivateBuild、SpecialBuild
+为空、不用于匹配（goversioninfo 会直接省略空值条目）。
 OriginalFilename 固定为基础名 <role>_windows_amd64.exe：deploytag 与版本号只
 出现在发布文件名后缀里、不进属性，白名单因此可以长期稳定匹配。完整口径与
 IP-Guard 建议见 docs/build.md「Windows 产物版本属性」。
@@ -38,8 +39,9 @@ from check_version import (
 )
 from pe_resources import ResourceError, parse_pe, resources_of_type
 
-# 模板里必须非空、且必须逐字出现在产物版本资源里的字段（除下面两个版本串外
-# 都是跨版本稳定的部分，适合长期白名单匹配）。
+# 模板里必须非空、且必须逐字出现在产物版本资源里的七个跨版本稳定字段（对应
+# docs/build.md「Windows 产物版本属性」12 字段表中「随版本变化=否」的七行，
+# 含 OriginalFilename），适合长期白名单匹配。
 STABLE_STRINGS = (
     "ProductName",
     "CompanyName",
@@ -49,8 +51,11 @@ STABLE_STRINGS = (
     "LegalCopyright",
     "Comments",
 )
-# 随每次发布变化的两个字段：适合逐版本加白，不适合长期匹配规则。
+# 随每次发布变化的两个字段（表中「随版本变化=是」两行）：渲染时覆盖为
+# RAW_VERSION，适合逐版本加白，不适合长期匹配规则。
 VERSION_FIELDS = ("FileVersion", "ProductVersion")
+# 九个必匹配字段 = 上面七个稳定字段 + 两个版本字段；模板缺一、产物缺一或值不等
+# 都在门禁里变红。
 REQUIRED_STRINGS = STABLE_STRINGS + VERSION_FIELDS
 
 # 规范里明确「不用于匹配」的空字段。产物中允许缺失（goversioninfo 省略空值），
@@ -104,7 +109,8 @@ def render_document(template_path, raw_version):
 
     与旧的 build.sh 内联逻辑一致：FixedFileInfo 的 FileVersion/ProductVersion
     换成 (major, minor, patch, 0)，StringFileInfo 的两个版本串换成 raw_version。
-    模板先自检：九个必须字段齐全非空，三个「不用于匹配」字段必须为空。
+    模板先自检：九个必须字段齐全（七个稳定字段非空，两个版本字段渲染时覆盖为
+    raw_version），三个「不用于匹配」字段必须为空。
     返回 (document, expected_strings)。
     """
     data = load_template(template_path)
