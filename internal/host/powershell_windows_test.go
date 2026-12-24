@@ -240,10 +240,13 @@ func TestWindowsPersistentPowerShellExitEndsShell(t *testing.T) {
 			svc.retirePersistentShell(sh)
 			return
 		}
-		_ = sh.stdin.Close()
-		killProcessTree(sh.cmd)
-		if sh.releaseConsoleCP != nil {
-			sh.releaseConsoleCP()
+		// The shell may still be running: stopPersistentShell is the
+		// production teardown - it kills the tree, reaps it (killProcessTree
+		// alone does not wait), closes stdin and releases the console code
+		// page. The ProcessState check pins that the reap ran.
+		svc.stopPersistentShell(sh)
+		if sh.cmd.ProcessState == nil {
+			t.Errorf("persistent shell process was not reaped by teardown: ProcessState is nil after stopPersistentShell")
 		}
 	})
 

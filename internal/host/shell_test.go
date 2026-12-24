@@ -90,6 +90,20 @@ func runShellCommandWithin(t *testing.T, sh *persistentShell, uuid string, seq u
 	return shellResult{}
 }
 
+// stopTestPersistentShell tears a test's persistent shell down the way the
+// session loop does. killProcessTree only kills (the single-reap contract);
+// a bare `defer killProcessTree(sh.cmd)` left the shell unreaped - a zombie on
+// POSIX - and its three pipe ends open until the test binary exited. The
+// ProcessState check pins that the teardown waited.
+func stopTestPersistentShell(t *testing.T, sh *persistentShell) {
+	t.Helper()
+	svc := &sshService{}
+	svc.stopPersistentShell(sh)
+	if sh.cmd.ProcessState == nil {
+		t.Errorf("persistent shell process was not reaped by teardown: ProcessState is nil after stopPersistentShell")
+	}
+}
+
 func TestPersistentShell(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX shell assertions; Windows shell is covered on a real machine")
@@ -98,8 +112,7 @@ func TestPersistentShell(t *testing.T) {
 	if err != nil {
 		t.Fatalf("startPersistentShell: %v", err)
 	}
-	defer killProcessTree(sh.cmd)
-	defer sh.stdin.Close()
+	defer stopTestPersistentShell(t, sh)
 
 	res := runShellCommand(t, sh, "testuuid", 1, "echo hello")
 	if !strings.Contains(res.output, "hello") || res.exit != 0 {

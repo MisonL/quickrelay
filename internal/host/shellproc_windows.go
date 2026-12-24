@@ -81,9 +81,18 @@ func wrapShellCommand(command, uuid string, seq uint64) string {
 // killProcessTree kills the PowerShell process and its own child processes. It
 // does NOT reap: the caller owns the one and only exec.Cmd.Wait for the cmd
 // (directly or through reapCommand). A Process.Wait here released the process
-// handle early, so that caller's Wait came back with an invalid-handle error
-// and a nil ProcessState, and the exit status of a host-killed command was
-// lost (runFresh degraded it to exit code 1).
+// handle early, so that caller's Wait came back with an error instead of an
+// *exec.ExitError and a nil ProcessState, and the exit status of a host-killed
+// command was lost (runFresh degraded it to exit code 1). The Windows error
+// shape is inferred from Go's os/exec_windows.go (second wait returns
+// syscall.EINVAL after statusReleased); it was not measured on a Windows
+// machine - the macOS equivalent is "wait: no child processes".
+//
+// Known boundary (pre-existing, same shape as the POSIX group kill): taskkill
+// addresses the process by pid unconditionally, so if the process was already
+// reaped and its pid reused the /T kill would reach an unrelated tree.
+// cmd.Process.Kill is guarded by Go's done flag once the Process is released;
+// taskkill is not. Left for a follow-up.
 func killProcessTree(cmd *exec.Cmd) {
 	if cmd == nil || cmd.Process == nil {
 		return

@@ -63,8 +63,7 @@ func TestPersistentShellFallsBackFromNonPosixShell(t *testing.T) {
 	if err != nil {
 		t.Fatalf("startPersistentShell: %v", err)
 	}
-	defer killProcessTree(sh.cmd)
-	defer sh.stdin.Close()
+	defer stopTestPersistentShell(t, sh)
 
 	res := runShellCommandWithin(t, sh, "fallback-uuid", 1, "echo ok", 3*time.Second)
 	if res.exit != 0 || strings.TrimSpace(res.output) != "ok" {

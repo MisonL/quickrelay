@@ -136,6 +136,15 @@ func shellSingleQuote(s string) string {
 // really exited with another code or died from a signal, and killActive
 // (whose contract is to never wait) blocked here on a child stuck in an
 // uninterruptible syscall.
+//
+// Known boundary (pre-existing, not addressed by item 209): the group signal
+// targets -pgid unconditionally. When the caller's shell was already reaped
+// by an earlier Wait (waitExit wins the CAS, then a deferred teardown calls
+// this), the pid may have been reused by an unrelated process group and the
+// SIGKILL would hit it. Process.Kill is safe on a released Process (Go's done
+// flag skips the syscall); the raw group kill is not. A ProcessState shortcut
+// is not a correct narrowing either: a shell that exited on its own can still
+// leave grandchildren alive in its group. Left for a follow-up.
 func killProcessTree(cmd *exec.Cmd) {
 	if cmd == nil || cmd.Process == nil {
 		return
