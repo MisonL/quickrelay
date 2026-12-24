@@ -704,13 +704,23 @@ func TestTTLKillsRunningCommand(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 	waitAudit(t, rig.audit, 1, 0, 1)
-	// waitAudit polls a lower bound (s >= starts && r >= results && u >=
+	// waitAudit is a lower-bound poll (s >= starts && r >= results && u >=
 	// unknowns), so the results=0 above is also satisfied by a session that
-	// recorded extra completed results. Pin the exact recorded set: a command
-	// killed by the TTL teardown must never appear as a completed result, only
-	// as the unknown the close sweep wrote.
+	// recorded extra result frames. Pin what the audit actually holds for this
+	// session instead: no result frame at all, completed or aborted. The killed
+	// command must show up only as the unknown the close sweep wrote.
+	//
+	// The pin watches the recorded set, not whether the host intended to report:
+	// a report made after the session is gone cannot reach the audit anyway.
+	// Measured with temporary injections: forcing the teardown branch to call
+	// resultAfterRelease with a live context left the recorded set at 0 (the
+	// write fails once the session connection is closed, audit.go:607-619), and
+	// relaxing the relay's pending-start check on top of that changed nothing,
+	// which rules out "delivered but dropped" (wshandler.go:1023-1025, refused
+	// at :854-855). So an extra completed result can only reach the audit while
+	// the session is still connected, which is exactly what this asserts.
 	if results := rig.audit.commandResults(); len(results) != 0 {
-		t.Fatalf("completed command results after TTL teardown = %d (%s), want 0", len(results), results[0])
+		t.Fatalf("command result frames recorded for the TTL session = %d (%s), want 0", len(results), results[0])
 	}
 }
 
