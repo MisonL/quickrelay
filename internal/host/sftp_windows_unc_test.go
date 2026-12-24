@@ -97,15 +97,6 @@ func createTestShare(t *testing.T, dir string) string {
 	t.Helper()
 	name := fmt.Sprintf("qrunctest%d_%d", os.Getpid(), shareSeq.Add(1))
 	grant := shareIdentity(t)
-	res := testproc.RunQuiet(testproc.Options{Budget: netShareCreateBudget},
-		"net", "share", name+"="+dir, "/GRANT:"+grant+",FULL")
-	if res.Err != nil {
-		t.Fatalf("create SMB share %q for %q granted to %q: %v (killed at budget: %v)\nnet share output:\n%s\n"+
-			"these tests need an elevated process (net share requires administrator rights) "+
-			"and a running Server (LanmanServer) service", name, dir, grant, res.Err, res.TimedOut, res.Combined())
-	}
-	// TEMP BREAK (item 209 round-3 unc 取证): 清理登记退回「创建成功后才登记」的旧形态，
-	// 保留本轮 testproc 与精确共享名骨架，让 windows job 对新形态出红。取证后还原。
 	// The cleanup is registered before the create call runs: a create killed
 	// at its budget may have published the share server-side already (the RPC
 	// completes even when the client is killed), and without a registered
@@ -124,6 +115,13 @@ func createTestShare(t *testing.T, dir string) string {
 				name, del.Err, del.TimedOut, del.Combined())
 		}
 	})
+	res := testproc.RunQuiet(testproc.Options{Budget: netShareCreateBudget},
+		"net", "share", name+"="+dir, "/GRANT:"+grant+",FULL")
+	if res.Err != nil {
+		t.Fatalf("create SMB share %q for %q granted to %q: %v (killed at budget: %v)\nnet share output:\n%s\n"+
+			"these tests need an elevated process (net share requires administrator rights) "+
+			"and a running Server (LanmanServer) service", name, dir, grant, res.Err, res.TimedOut, res.Combined())
+	}
 	return name
 }
 
