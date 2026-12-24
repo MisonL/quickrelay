@@ -453,11 +453,21 @@ func TestUncFixtureCleanupIsBounded(t *testing.T) {
 			return
 		}
 		log := string(raw)
-		if !strings.Contains(log, "created "+shareName+"=") {
+		// The batch parser splits arguments on `=` too, so the create line
+		// records the share name only (name=path arrives as two tokens) -
+		// the name alone is the identity the cleanup must target, which is
+		// what this pins. Order matters: the delete attempt must follow the
+		// create, both for the name createTestShare minted.
+		createdAt := strings.Index(log, "created "+shareName)
+		deletedAt := strings.Index(log, "delete-attempted "+shareName)
+		if createdAt < 0 {
 			t.Errorf("stub create call missing for share %q in %q", shareName, log)
 		}
-		if !strings.Contains(log, "delete-attempted "+shareName) {
+		if deletedAt < 0 {
 			t.Errorf("cleanup never attempted the share name %q it created (marker %q)", shareName, log)
+		}
+		if createdAt >= 0 && deletedAt >= 0 && createdAt > deletedAt {
+			t.Errorf("cleanup attempted %q before the create was recorded (marker %q)", shareName, log)
 		}
 	})
 
