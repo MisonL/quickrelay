@@ -135,6 +135,12 @@ func TestSFTPOverwriteGuard(t *testing.T) {
 	}
 }
 
+// waitFileAudit is the file-transfer twin of waitAudit: it polls (for up to
+// 3s) until the sink has recorded at least the given number of file start /
+// result / unknown records. Same constraint - the comparison is a lower bound
+// (s >= starts && r >= results && u >= unknowns), so results=0 says nothing
+// about extra records. Exact-set checks must read fileTransferRecords() or
+// fileResultPayloads() themselves.
 func waitFileAudit(t *testing.T, sink *testAuditSink, starts, results, unknowns int) {
 	t.Helper()
 	deadline := time.Now().Add(3 * time.Second)

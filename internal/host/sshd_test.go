@@ -564,7 +564,13 @@ func (c *shellClient) reply(t *testing.T) shellResponse {
 	}
 }
 
-// waitAuditCounts waits for the asynchronous audit acks to settle.
+// waitAudit polls (for up to 3s) until the sink has recorded at least the
+// given number of command start / result / unknown frames. The comparison is
+// a lower bound - s >= starts && r >= results && u >= unknowns - so passing
+// results=0 is satisfied even by a session that recorded extra results, and a
+// missing record is only detectable through the counts one asked for. To pin
+// "no more than this", assert on the snapshot itself: see the commandResults()
+// exact count in TestTTLKillsRunningCommand (sshd_test.go:706-724).
 func waitAudit(t *testing.T, sink *testAuditSink, starts, results, unknowns int) {
 	t.Helper()
 	deadline := time.Now().Add(3 * time.Second)
