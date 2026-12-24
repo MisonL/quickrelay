@@ -99,24 +99,6 @@ func createTestShare(t *testing.T, dir string) string {
 	t.Helper()
 	name := fmt.Sprintf("qrunctest%d_%d", os.Getpid(), shareSeq.Add(1))
 	grant := shareIdentity(t)
-	// The cleanup is registered before the create call runs: a create killed
-	// at its budget may have published the share server-side already (the RPC
-	// completes even when the client is killed), and without a registered
-	// cleanup the share would be left behind with nobody to delete it. The
-	// delete is idempotent - deleting a share the create never made just
-	// fails and is logged.
-	t.Cleanup(func() {
-		// The delete runs bounded for a second reason beyond the budget above:
-		// cleanup hangs are invisible to the test that already passed, but they
-		// still hold the package open, and an undeleted share pollutes the next
-		// run. A timeout here is logged (the test itself succeeded).
-		del := testproc.RunQuiet(testproc.Options{Budget: netShareDeleteBudget},
-			"net", "share", name, "/delete", "/y")
-		if del.Err != nil {
-			t.Logf("delete SMB share %q: %v (killed at budget: %v)\nnet share output:\n%s",
-				name, del.Err, del.TimedOut, del.Combined())
-		}
-	})
 	res := testproc.RunQuiet(testproc.Options{Budget: netShareCreateBudget},
 		"net", "share", name+"="+dir, "/GRANT:"+grant+",FULL")
 	if res.Err != nil {
@@ -124,6 +106,14 @@ func createTestShare(t *testing.T, dir string) string {
 			"these tests need an elevated process (net share requires administrator rights) "+
 			"and a running Server (LanmanServer) service", name, dir, grant, res.Err, res.TimedOut, res.Combined())
 	}
+	// TEMP red-evidence mutation (P3-7): pre-item-209 cleanup shape - registered
+	// only after a successful create, and unbounded.
+	t.Cleanup(func() {
+		out, err := exec.Command("net", "share", name, "/delete", "/y").CombinedOutput()
+		if err != nil {
+			t.Logf("delete SMB share %q: %v\n%s", name, err, out)
+		}
+	})
 	return name
 }
 
