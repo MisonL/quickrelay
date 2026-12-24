@@ -704,6 +704,14 @@ func TestTTLKillsRunningCommand(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 	waitAudit(t, rig.audit, 1, 0, 1)
+	// waitAudit polls a lower bound (s >= starts && r >= results && u >=
+	// unknowns), so the results=0 above is also satisfied by a session that
+	// recorded extra completed results. Pin the exact recorded set: a command
+	// killed by the TTL teardown must never appear as a completed result, only
+	// as the unknown the close sweep wrote.
+	if results := rig.audit.commandResults(); len(results) != 0 {
+		t.Fatalf("completed command results after TTL teardown = %d (%s), want 0", len(results), results[0])
+	}
 }
 
 func TestSSHAuthenticationAndShell(t *testing.T) {
@@ -972,7 +980,7 @@ func TestPersistentShellLargeOutputKeepsFinalNewline(t *testing.T) {
 // shellClient caller uses: the loop used to be a private unbounded
 // ReadBytes('\n') loop that ignored replyBudget entirely, so a host that
 // stopped replying mid-giant-line hung this case into the go test global
-// timeout (the item 209 review round's P2-2).
+// timeout (item 209, PR #50).
 func TestPersistentShellHugeLineStaysBounded(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX shell assertions")
@@ -1378,8 +1386,8 @@ func (c *shellClient) runWithin(t *testing.T, timeout time.Duration, command str
 // TestShellClientReadsAreBounded: run/collect/reply report a bound overrun
 // through t.Fatal, so each mode must be observed from a child test process
 // while the parent asserts on its exit status, output, and wall clock (item
-// 209's review round, the shared-read counterpart of the bounded helpers from
-// items 194/202).
+// 209, PR #50: the shared-read counterpart of the bounded helpers from items
+// 194/202).
 const qrShellReadBoundChildEnv = "QR_SHELL_READ_BOUND_CHILD"
 
 // shellReadProbeBudget is the tiny budget the children inject through

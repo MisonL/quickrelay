@@ -630,10 +630,13 @@ const shellReapTimeout = 2 * time.Second
 // garbage collector finalises the os.File values, so every killed session
 // leaks file descriptors until a GC happens to run. The wait runs in its own
 // goroutine because a child stuck in an uninterruptible syscall never exits.
-// It reports whether this call's Wait completed within shellReapTimeout:
-// true means the shell is reaped and cmd.ProcessState is final, false means
-// nothing was waited for here (nil cmd, or another waiter claimed the single
-// reap) or the wait is still running past the budget.
+//
+// The result is reapCommand's, plus one case of its own: when the reaped flag
+// was already set, this call did not wait and no waiter here is running. Some
+// other path owns the single Wait for this shell — waitExit after the shell
+// ended on its own, or the reap call that won the flag first — and
+// cmd.ProcessState is final only once that owner's Wait has returned, which
+// this call cannot tell from here.
 func (sh *persistentShell) reap() bool {
 	if sh.cmd == nil {
 		return false
@@ -659,10 +662,24 @@ func (sh *persistentShell) waitExit() error {
 
 // reapCommand waits for a killed command so the parent's ends of its pipes
 // are closed. The wait is bounded: a process stuck in a syscall the kernel
-// cannot interrupt never exits, and the caller must not hang on it. It
-// reports whether Wait returned within the budget: true means the command is
-// reaped and cmd.ProcessState is final; false means the wait is still running
-// in the background goroutine, so cmd.ProcessState must not be read yet.
+// cannot interrupt never exits, and the caller must not hang on it.
+//
+// true means this call's Wait returned within the budget: the command is
+// reaped and cmd.ProcessState is final, so the caller may read it.
+//
+// false means one of two different things, and they differ in who owns the
+// wait and what may be read:
+//   - Nothing to wait for: cmd or cmd.Process is nil, so the command was never
+//     started. No goroutine was launched, nobody is reaping, and
+//     cmd.ProcessState stays nil forever; a caller must treat this as "no
+//     status exists", not as "wait a bit longer".
+//   - Budget exhausted: the background goroutine is still inside cmd.Wait and
+//     it is the one that writes cmd.ProcessState. Reading the field now is a
+//     data race, and waiting again would break the single-Wait contract, so
+//     the caller must leave both the process and its state alone.
+//
+// persistentShell.reap adds a third false of its own, where the wait was
+// claimed by another path.
 func reapCommand(cmd *exec.Cmd, timeout time.Duration) bool {
 	if cmd == nil || cmd.Process == nil {
 		return false
