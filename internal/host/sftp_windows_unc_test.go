@@ -24,14 +24,39 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/MisonL/quickrelay/internal/agent"
+	"github.com/MisonL/quickrelay/internal/testproc"
+)
+
+// Budgets for the SMB fixture calls (item 209, the sftp_windows_unc counterpart
+// of the item 202 bounded calls elsewhere): every external command here is a
+// local call - `whoami` prints a name, `net share` and `icacls` are one RPC to
+// LanmanServer / one ACL write. Measured on the CI windows runner these tests
+// run their whole bodies (two shares, push, pull, audit assertions) in
+// 0.13-0.33s end to end (0.33/0.28/0.19s on the pull_request job, 0.27/0.25/
+// 0.13s on the push job), so a single call costs tens of milliseconds; 30s
+// sits about two orders of magnitude above the normal case and still fails a
+// wedged SMB stack - or a cleanup call that would otherwise hang the package
+// into the go test global timeout while leaving the share and the deny ACL
+// behind.
+//
+// They are package variables rather than constants so a test can inject a
+// seconds-level budget (TestUncFixtureCleanupIsBounded) instead of making the
+// whole suite pay the 30s bound on every CI run; production code does not
+// read them.
+var (
+	whoamiBudget           = 30 * time.Second
+	netShareCreateBudget   = 30 * time.Second
+	netShareDeleteBudget   = 30 * time.Second
+	icaclsDenyBudget       = 30 * time.Second
+	icaclsRemoveDenyBudget = 30 * time.Second
 )
 
 // shareSeq keeps temporary share names unique within one test binary run (both
@@ -47,9 +72,9 @@ var shareSeq atomic.Int64
 // identity also keeps the share no broader than the test needs.
 func shareIdentity(t *testing.T) string {
 	t.Helper()
-	out, err := exec.Command("whoami").Output()
-	if err == nil {
-		if name := strings.TrimSpace(string(out)); name != "" {
+	res := testproc.RunQuiet(testproc.Options{Budget: whoamiBudget}, "whoami")
+	if res.Err == nil {
+		if name := strings.TrimSpace(string(res.Stdout)); name != "" {
 			return name
 		}
 	}
@@ -59,7 +84,7 @@ func shareIdentity(t *testing.T) string {
 		}
 		return user
 	}
-	t.Fatalf("resolve the current Windows account for the share grant: whoami failed: %v", err)
+	t.Fatalf("resolve the current Windows account for the share grant: whoami failed (killed at budget: %v): %v", res.TimedOut, res.Err)
 	return ""
 }
 
@@ -72,18 +97,31 @@ func createTestShare(t *testing.T, dir string) string {
 	t.Helper()
 	name := fmt.Sprintf("qrunctest%d_%d", os.Getpid(), shareSeq.Add(1))
 	grant := shareIdentity(t)
-	out, err := exec.Command("net", "share", name+"="+dir, "/GRANT:"+grant+",FULL").CombinedOutput()
-	if err != nil {
-		t.Fatalf("create SMB share %q for %q granted to %q: %v\nnet share output:\n%s\n"+
-			"these tests need an elevated process (net share requires administrator rights) "+
-			"and a running Server (LanmanServer) service", name, dir, grant, err, out)
-	}
+	// The cleanup is registered before the create call runs: a create killed
+	// at its budget may have published the share server-side already (the RPC
+	// completes even when the client is killed), and without a registered
+	// cleanup the share would be left behind with nobody to delete it. The
+	// delete is idempotent - deleting a share the create never made just
+	// fails and is logged.
 	t.Cleanup(func() {
-		out, err := exec.Command("net", "share", name, "/delete", "/y").CombinedOutput()
-		if err != nil {
-			t.Logf("delete SMB share %q: %v\nnet share output:\n%s", name, err, out)
+		// The delete runs bounded for a second reason beyond the budget above:
+		// cleanup hangs are invisible to the test that already passed, but they
+		// still hold the package open, and an undeleted share pollutes the next
+		// run. A timeout here is logged (the test itself succeeded).
+		del := testproc.RunQuiet(testproc.Options{Budget: netShareDeleteBudget},
+			"net", "share", name, "/delete", "/y")
+		if del.Err != nil {
+			t.Logf("delete SMB share %q: %v (killed at budget: %v)\nnet share output:\n%s",
+				name, del.Err, del.TimedOut, del.Combined())
 		}
 	})
+	res := testproc.RunQuiet(testproc.Options{Budget: netShareCreateBudget},
+		"net", "share", name+"="+dir, "/GRANT:"+grant+",FULL")
+	if res.Err != nil {
+		t.Fatalf("create SMB share %q for %q granted to %q: %v (killed at budget: %v)\nnet share output:\n%s\n"+
+			"these tests need an elevated process (net share requires administrator rights) "+
+			"and a running Server (LanmanServer) service", name, dir, grant, res.Err, res.TimedOut, res.Combined())
+	}
 	return name
 }
 
@@ -296,14 +334,25 @@ func TestSFTPWindowsUNCWriteDeniedDirPushFails(t *testing.T) {
 	// on the system language. WD and AD deny creating files and subdirectories
 	// while leaving list/read access intact, which is what the push needs to
 	// reach Create and fail there.
-	if out, err := exec.Command("icacls", denied, "/deny", "*S-1-1-0:(WD,AD)").CombinedOutput(); err != nil {
-		t.Fatalf("icacls deny on %q: %v\n%s", denied, err, out)
-	}
+	// Registered before the deny call for the same reason as the share
+	// cleanup: a deny killed at its budget after the ACL was written still
+	// gets the removal attempted; removing a deny that was never written just
+	// fails and is logged.
 	t.Cleanup(func() {
-		if out, err := exec.Command("icacls", denied, "/remove:d", "*S-1-1-0").CombinedOutput(); err != nil {
-			t.Logf("icacls remove deny on %q: %v\n%s", denied, err, out)
+		// Bounded for the same reason as the share delete: a hung cleanup would
+		// keep the deny ACL on disk for the next run while holding the package.
+		remove := testproc.RunQuiet(testproc.Options{Budget: icaclsRemoveDenyBudget},
+			"icacls", denied, "/remove:d", "*S-1-1-0")
+		if remove.Err != nil {
+			t.Logf("icacls remove deny on %q: %v (killed at budget: %v)\n%s",
+				denied, remove.Err, remove.TimedOut, remove.Combined())
 		}
 	})
+	deny := testproc.RunQuiet(testproc.Options{Budget: icaclsDenyBudget},
+		"icacls", denied, "/deny", "*S-1-1-0:(WD,AD)")
+	if deny.Err != nil {
+		t.Fatalf("icacls deny on %q: %v (killed at budget: %v)\n%s", denied, deny.Err, deny.TimedOut, deny.Combined())
+	}
 
 	// Canary: the deny must actually block a create, or the push below would
 	// pass for the wrong reason.
@@ -355,3 +404,207 @@ func TestSFTPWindowsUNCWriteDeniedDirPushFails(t *testing.T) {
 		t.Fatalf("reason = %q, want the SFTP spelling, not the native UNC prefix %q", result.Reason, native)
 	}
 }
+
+// writeStubNetCmd drops a stub net.cmd into dir that stands in for the real
+// net.exe for PATH-resolved calls (Go resolves a bare "net" against PATH
+// first, and the stub directory goes in front of the real one). Each branch
+// records the share name it was handed into marker before it acts: the delete
+// branch records delete-attempted and then pings for deleteHang, the create
+// branch records created and then pings for createHang (0 = succeed at once).
+// A non-zero hang simulates the two "LanmanServer wedged" shapes the bound
+// tests need - the cleanup hung past its budget (TestUncFixtureCleanupIsBounded)
+// and the create never returning after the share was published
+// (TestUncFixtureCleanupRunsWhenCreateIsKilled). A hung branch still exits 0
+// when its ping eventually returns, so an unbounded caller finishes after the
+// hang instead of failing on the exit code.
+func writeStubNetCmd(t *testing.T, dir, marker string, createHang, deleteHang time.Duration) {
+	t.Helper()
+	// ping -n N sleeps roughly N-1 seconds; +1 keeps the stub alive clearly
+	// past any of the fixture budgets so an unbounded call cannot slip past
+	// the assertions.
+	ping := func(hang time.Duration) string {
+		return "ping -n " + strconv.Itoa(int(hang/time.Second)+1) + " 127.0.0.1 >nul"
+	}
+	lines := []string{
+		"@echo off",
+		`if /i not "%~1"=="share" exit /b 1`,
+		`if /i not "%~3"=="/delete" goto create`,
+		`echo delete-attempted %~2>>"` + marker + `"`,
+	}
+	if deleteHang > 0 {
+		lines = append(lines, ping(deleteHang))
+	}
+	lines = append(lines, "exit /b 0", ":create", `echo created %~2>>"`+marker+`"`)
+	if createHang > 0 {
+		lines = append(lines, ping(createHang))
+	}
+	lines = append(lines, "exit /b 0")
+	script := strings.Join(lines, "\r\n") + "\r\n"
+	if err := os.WriteFile(filepath.Join(dir, "net.cmd"), []byte(script), 0o644); err != nil {
+		t.Fatalf("write stub net.cmd: %v", err)
+	}
+}
+
+// TestUncFixtureCleanupIsBounded pins the item 209 bound on the share fixture
+// itself with an injected hang: the stub net (first on PATH) creates the share
+// happily but hangs 20s on the /delete cleanup. The delete budget is injected
+// at seconds level (2s; the fixture default stays 30s), so CI pays the budget
+// instead of 30s per run, and the wall-clock limit is an absolute literal
+// (15s), not derived from the budget, so raising the budget would also trip
+// it. The cleanup must return at its budget (testproc kills the stub's process
+// tree) so the test ends shortly after 2s, and the marker must show the delete
+// was attempted on exactly the share name createTestShare minted - an
+// unbounded cleanup, which is what these fixtures called before item 209, sits
+// through the whole 20s hang instead: the package pays it in wall clock (red
+// against the 15s limit) and the go-test global timeout is what eventually
+// kills the run with every other case's outcome. The stub writes only inside
+// its own temp dir, so no real share ever exists and nothing survives the
+// test; on a bounded-but-tree-kill-failed run a leftover ping exits on its own
+// within the stub's 20s.
+func TestUncFixtureCleanupIsBounded(t *testing.T) {
+	stubDir := t.TempDir()
+	marker := filepath.Join(stubDir, "calls.log")
+	const (
+		stubHang = 20 * time.Second
+		// Bounded teardown finishes within budget+grace (5s); an unbounded one
+		// sits through the stub's 20s hang, so 15s separates them with ~10s of
+		// headroom on the green side.
+		deleteBudget = 2 * time.Second
+		limit        = 15 * time.Second
+	)
+	writeStubNetCmd(t, stubDir, marker, 0, stubHang)
+	t.Setenv("PATH", stubDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	savedDeleteBudget := netShareDeleteBudget
+	netShareDeleteBudget = deleteBudget
+	t.Cleanup(func() { netShareDeleteBudget = savedDeleteBudget })
+
+	var shareName string
+	start := time.Now()
+	// Registered before createTestShare's own cleanup so LIFO ordering runs it
+	// after the bounded delete attempt finishes (either killed at budget or,
+	// before the bound, after the stub's full hang).
+	t.Cleanup(func() {
+		elapsed := time.Since(start)
+		if elapsed > limit {
+			t.Errorf("fixture teardown took %s, want at most %s: the cleanup net call is not bounded (the stub hung %s)", elapsed, limit, stubHang)
+		}
+		raw, err := os.ReadFile(marker)
+		if err != nil {
+			t.Errorf("read stub call marker: %v", err)
+			return
+		}
+		log := string(raw)
+		// The batch parser splits arguments on `=` too, so the create line
+		// records the share name only (name=path arrives as two tokens) -
+		// the name alone is the identity the cleanup must target, which is
+		// what this pins. Order matters: the delete attempt must follow the
+		// create, both for the name createTestShare minted.
+		createdAt := strings.Index(log, "created "+shareName)
+		deletedAt := strings.Index(log, "delete-attempted "+shareName)
+		if createdAt < 0 {
+			t.Errorf("stub create call missing for share %q in %q", shareName, log)
+		}
+		if deletedAt < 0 {
+			t.Errorf("cleanup never attempted the share name %q it created (marker %q)", shareName, log)
+		}
+		if createdAt >= 0 && deletedAt >= 0 && createdAt > deletedAt {
+			t.Errorf("cleanup attempted %q before the create was recorded (marker %q)", shareName, log)
+		}
+	})
+
+	shareName = createTestShare(t, t.TempDir())
+}
+
+// TestUncFixtureCleanupRunsWhenCreateIsKilled pins the registration order of
+// the share cleanup: t.Cleanup must be registered before the create call
+// runs. The stub's create branch records the share name and then hangs, so
+// the create call is killed at its injected seconds-level budget (2s) - the
+// shape where net share may already have published the share server-side
+// while the client never returns. createTestShare then fails the probe test,
+// and the cleanup must still run and attempt the delete on the share name it
+// minted; with the cleanup registered only after a successful create, a
+// killed create leaves the share behind with nobody to delete it.
+//
+// The probe runs in a child test process because the create failure is a
+// t.Fatalf inside createTestShare, which would fail this test directly. The
+// child re-runs this test with the probe env var set, against the same stub;
+// the parent asserts the child failed at the create budget and that the
+// marker shows the delete attempt on the exact share name the child minted
+// (parsed from the child's own failure message, not a hand-written name).
+func TestUncFixtureCleanupRunsWhenCreateIsKilled(t *testing.T) {
+	if os.Getenv(qrUncCreateKilledProbeEnv) == "1" {
+		netShareCreateBudget = 2 * time.Second
+		netShareDeleteBudget = 10 * time.Second
+		createTestShare(t, t.TempDir())
+		t.Fatal("createTestShare succeeded against a stub whose create hangs; the budget kill never fired")
+	}
+	stubDir := t.TempDir()
+	marker := filepath.Join(stubDir, "calls.log")
+	const createHang = 20 * time.Second
+	writeStubNetCmd(t, stubDir, marker, createHang, 0)
+	// The child runs through testproc (item 202's bounded helper, the same
+	// self-test-binary shape internal/console's capacity child uses): a child
+	// that ignores its own create budget and hangs must fail this case with
+	// the tree killed instead of holding the package into the go test global
+	// timeout. testproc.Run is the right entry here because a timed-out child
+	// must fail the test; RunQuiet is for tests that inspect TimedOut.
+	// The single PATH entry: os/exec deduplicates the environment and the
+	// last value wins, so this prepend replaces the inherited PATH in the
+	// child.
+	res := testproc.Run(t, testproc.Options{
+		Budget: 90 * time.Second,
+		Env: append(os.Environ(),
+			"PATH="+stubDir+string(os.PathListSeparator)+os.Getenv("PATH"),
+			qrUncCreateKilledProbeEnv+"=1",
+		),
+	}, os.Args[0], "-test.run=^TestUncFixtureCleanupRunsWhenCreateIsKilled$", "-test.count=1", "-test.v")
+	if res.Err == nil {
+		t.Fatalf("probe child passed, want the create killed at its budget to fail it:\n%s", truncForLog(string(res.Combined())))
+	}
+	out := string(res.Combined())
+	if !strings.Contains(out, "create SMB share") || !strings.Contains(out, "killed at budget: true") {
+		t.Fatalf("probe child output lacks the create budget failure:\n%s", truncForLog(out))
+	}
+	// The share name comes from the child's own create failure: the %q of the
+	// name createTestShare minted and handed to net share. The marker is
+	// checked against that exact name - a cleanup that deleted some other
+	// share with the same prefix must not pass.
+	const sharePrefix = `create SMB share "`
+	at := strings.Index(out, sharePrefix)
+	if at < 0 {
+		t.Fatalf("probe child output lacks the create failure naming the share:\n%s", truncForLog(out))
+	}
+	rest := out[at+len(sharePrefix):]
+	end := strings.Index(rest, `"`)
+	if end <= 0 {
+		t.Fatalf("probe child output has an unterminated share name:\n%s", truncForLog(out))
+	}
+	shareName := rest[:end]
+	if !strings.HasPrefix(shareName, "qrunctest") {
+		t.Fatalf("share name parsed from the child output = %q, want the qrunctest<pid>_<seq> fixture name", shareName)
+	}
+	raw, err := os.ReadFile(marker)
+	if err != nil {
+		t.Fatalf("read stub call marker: %v", err)
+	}
+	var created, deleted []string
+	for _, line := range strings.Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n") {
+		if name, ok := strings.CutPrefix(line, "created "); ok {
+			created = append(created, name)
+		}
+		if name, ok := strings.CutPrefix(line, "delete-attempted "); ok {
+			deleted = append(deleted, name)
+		}
+	}
+	if len(created) != 1 || created[0] != shareName {
+		t.Fatalf("stub create branch recorded %q, want the single share %q the child minted (marker %q)", created, shareName, string(raw))
+	}
+	if len(deleted) != 1 || deleted[0] != shareName {
+		t.Fatalf("cleanup attempted %q, want the exact share %q the create was handed (marker %q)", deleted, shareName, string(raw))
+	}
+}
+
+// qrUncCreateKilledProbeEnv marks the child mode of
+// TestUncFixtureCleanupRunsWhenCreateIsKilled: the child runs the probe
+// against the stub and is expected to fail at the create budget.
+const qrUncCreateKilledProbeEnv = "QR_UNC_CREATE_KILLED_PROBE"

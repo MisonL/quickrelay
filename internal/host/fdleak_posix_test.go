@@ -25,10 +25,11 @@ func openFDCount(t *testing.T) int {
 }
 
 // TestInterruptedShellReleasesPipeDescriptors pins that the interrupt path
-// releases the shell's pipes. killProcessTree only reaps the process, so the
-// parent's ends of the stdin/stdout/stderr pipes stay open until the garbage
-// collector finalises them: with the collector switched off, a run of interrupted
-// shells grows the descriptor table by three per shell.
+// releases the shell's pipes. killProcessTree only signals the tree, so the
+// parent's ends of the stdin/stdout/stderr pipes stay open until
+// exec.Cmd.Wait (or the garbage collector finalising the os.File values)
+// closes them: with the collector switched off, a run of interrupted shells
+// grows the descriptor table by three per shell unless the teardown reaps.
 func TestInterruptedShellReleasesPipeDescriptors(t *testing.T) {
 	first := openFDCount(t)
 	if first < 0 {

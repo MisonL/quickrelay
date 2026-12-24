@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -293,6 +294,11 @@ type shellClient struct {
 	in     io.WriteCloser
 	reader *bufio.Reader
 	seq    uint64
+	// replyBudget overrides shellReplyBudget for the reply reads of run,
+	// collect and reply. Only the tests that pin the bound itself set it, so
+	// those cases fail in seconds instead of making the whole suite pay the
+	// 30s budget on the silence they simulate.
+	replyBudget time.Duration
 }
 
 func dialSSHClient(t *testing.T, rig *secureRig) *ssh.Client {
@@ -342,37 +348,128 @@ type shellReply struct {
 	stdout string
 	stderr string
 	exit   int
+	// maxStdout is the largest stdout payload seen in any single response
+	// frame while reading this reply. Tests that pin the pump's chunking
+	// (TestPersistentShellHugeLineStaysBounded) assert on it; the read itself
+	// is the same bounded readReplies loop every reply path uses.
+	maxStdout int
 }
 
-func (c *shellClient) run(t *testing.T, command string, fresh bool) shellReply {
+// shellReplyBudget bounds how long any shellClient reply read waits for the
+// final response of one command: run, collect, and reply all go through
+// readReplies/the reply() loop below, each with this budget (overridable per
+// client with replyBudget for the tests that pin the bound itself). Every
+// command the callers send (echo, cd, exit, printf, even `seq 1 20000`)
+// completes well under a second against a healthy host - CI ubuntu measures
+// 0.07s for seq 1 5000 and 0.21s for the fresh seq 1 20000 - so 30s leaves a
+// hundred-fold margin while still turning "the host stopped replying" into a
+// single fast case failure that names the command and the budget, instead of
+// blocking on the read until the go test global timeout kills the whole
+// package run and loses every other case's result (the reliability line
+// established in items 194/202, see CHANGELOG "开发与 CI 侧" and docs/build.md
+// "本地验证与 CI"). Tests that assert on the bound directly keep their own
+// explicit, much shorter budgets (runWithin, and replyBudget with the
+// child-process pinning tests below).
+const shellReplyBudget = 30 * time.Second
+
+// budget is the reply-read deadline this client applies by default.
+func (c *shellClient) budget() time.Duration {
+	if c.replyBudget > 0 {
+		return c.replyBudget
+	}
+	return shellReplyBudget
+}
+
+// noFinalResponse formats the budget-overrun failure for every read path: it
+// names the command (when the caller has one) and the budget, so a hung host
+// is diagnosable from the single failing case alone.
+func noFinalResponse(command string, budget time.Duration) string {
+	if command == "" {
+		return fmt.Sprintf("no final response within %s: the host stopped replying", budget)
+	}
+	return fmt.Sprintf("no final response for %q within %s: the host stopped replying to this command", command, budget)
+}
+
+// start sends one command line with the next sequence number.
+func (c *shellClient) start(t *testing.T, command string, fresh bool) {
 	t.Helper()
 	c.seq++
 	raw, _ := json.Marshal(shellRequest{ID: c.seq, Cmd: command, Fresh: fresh})
 	if _, err := c.in.Write(append(raw, '\n')); err != nil {
 		t.Fatalf("write command: %v", err)
 	}
-	var reply shellReply
-	for {
-		line, err := c.reader.ReadBytes('\n')
-		if len(line) > 0 {
-			var resp shellResponse
-			if json.Unmarshal(line, &resp) != nil {
-				t.Fatalf("host sent a non-JSON line: %q", line)
-			}
-			if resp.Error != "" {
-				t.Fatalf("host rejected %q: %s", command, resp.Error)
-			}
-			reply.stdout += resp.Stdout
-			reply.stderr += resp.Stderr
-			if resp.Done {
-				reply.exit = resp.Exit
-				return reply
-			}
-		}
-		if err != nil {
-			t.Fatalf("read shell output for %q: %v", command, err)
-		}
+}
+
+// readReplies reads response lines until the final done response, a parse
+// error, a host rejection, or the read error - or until budget expires, which
+// returns ok=false (the caller decides how to fail: the reply stays uncounted
+// because the goroutine may still hold c.reader). It is the single bounded
+// read loop behind run, runWithin, and collect; parse/reject/read errors fail
+// the test with the messages the callers always used. responses counts every
+// non-empty line seen, the tally collect's callers assert on. The read runs
+// in its own goroutine because only this call's timer - never the host - may
+// decide when the case ends.
+func (c *shellClient) readReplies(t *testing.T, budget time.Duration, command string) (shellReply, int, bool) {
+	t.Helper()
+	type outcome struct {
+		reply     shellReply
+		responses int
+		err       error
 	}
+	done := make(chan outcome, 1)
+	go func() {
+		var reply shellReply
+		var responses int
+		for {
+			line, err := c.reader.ReadBytes('\n')
+			if len(line) > 0 {
+				responses++
+				var resp shellResponse
+				if jerr := json.Unmarshal(line, &resp); jerr != nil {
+					done <- outcome{err: fmt.Errorf("non-JSON line %q", line)}
+					return
+				}
+				if resp.Error != "" {
+					done <- outcome{err: fmt.Errorf("host rejected %q: %s", command, resp.Error)}
+					return
+				}
+				reply.stdout += resp.Stdout
+				reply.stderr += resp.Stderr
+				if len(resp.Stdout) > reply.maxStdout {
+					reply.maxStdout = len(resp.Stdout)
+				}
+				if resp.Done {
+					reply.exit = resp.Exit
+					done <- outcome{reply: reply, responses: responses}
+					return
+				}
+			}
+			if err != nil {
+				done <- outcome{reply: reply, responses: responses, err: err}
+				return
+			}
+		}
+	}()
+	select {
+	case out := <-done:
+		if out.err != nil {
+			t.Fatalf("read shell output for %q: %v", command, out.err)
+		}
+		return out.reply, out.responses, true
+	case <-time.After(budget):
+		return shellReply{}, 0, false
+	}
+}
+
+func (c *shellClient) run(t *testing.T, command string, fresh bool) shellReply {
+	t.Helper()
+	budget := c.budget()
+	c.start(t, command, fresh)
+	reply, _, ok := c.readReplies(t, budget, command)
+	if !ok {
+		t.Fatal(noFinalResponse(command, budget))
+	}
+	return reply
 }
 
 func waitServe(t *testing.T, rig *secureRig) {
@@ -422,27 +519,58 @@ func (c *shellClient) send(t *testing.T, id uint64, command string, fresh bool) 
 	}
 }
 
-// reply reads JSON lines until a final done response.
+// reply reads JSON lines until a final done response. Unlike readReplies it
+// sends nothing (the caller used send) and returns rejection frames as the
+// final response instead of failing (the replay/conflict cases assert on
+// Error). The read is bounded by the same per-client budget so a host that
+// stops replying fails this one case in seconds instead of hanging the
+// package until the go test global timeout.
 func (c *shellClient) reply(t *testing.T) shellResponse {
 	t.Helper()
-	var last shellResponse
-	for {
-		line, err := c.reader.ReadBytes('\n')
-		if len(line) > 0 {
-			if json.Unmarshal(line, &last) != nil {
-				t.Fatalf("host sent a non-JSON line: %q", line)
+	type outcome struct {
+		resp shellResponse
+		err  error
+	}
+	done := make(chan outcome, 1)
+	go func() {
+		var last shellResponse
+		for {
+			line, err := c.reader.ReadBytes('\n')
+			if len(line) > 0 {
+				if json.Unmarshal(line, &last) != nil {
+					done <- outcome{err: fmt.Errorf("host sent a non-JSON line: %q", line)}
+					return
+				}
+				if last.Done {
+					done <- outcome{resp: last}
+					return
+				}
 			}
-			if last.Done {
-				return last
+			if err != nil {
+				done <- outcome{resp: last, err: err}
+				return
 			}
 		}
-		if err != nil {
-			t.Fatalf("read shell reply: %v", err)
+	}()
+	select {
+	case out := <-done:
+		if out.err != nil {
+			t.Fatalf("read shell reply: %v", out.err)
 		}
+		return out.resp
+	case <-time.After(c.budget()):
+		t.Fatal(noFinalResponse("", c.budget()))
+		return shellResponse{}
 	}
 }
 
-// waitAuditCounts waits for the asynchronous audit acks to settle.
+// waitAudit polls (for up to 3s) until the sink has recorded at least the
+// given number of command start / result / unknown frames. The comparison is
+// a lower bound - s >= starts && r >= results && u >= unknowns - so passing
+// results=0 is satisfied even by a session that recorded extra results, and a
+// missing record is only detectable through the counts one asked for. To pin
+// "no more than this", assert on the snapshot itself: the commandResults()
+// exact count at the end of TestTTLKillsRunningCommand is that pattern.
 func waitAudit(t *testing.T, sink *testAuditSink, starts, results, unknowns int) {
 	t.Helper()
 	deadline := time.Now().Add(3 * time.Second)
@@ -582,6 +710,24 @@ func TestTTLKillsRunningCommand(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 	waitAudit(t, rig.audit, 1, 0, 1)
+	// waitAudit is a lower-bound poll (s >= starts && r >= results && u >=
+	// unknowns), so the results=0 above is also satisfied by a session that
+	// recorded extra result frames. Pin what the audit actually holds for this
+	// session instead: no result frame at all, completed or aborted. The killed
+	// command must show up only as the unknown the close sweep wrote.
+	//
+	// The pin watches the recorded set, not whether the host intended to report:
+	// a report made after the session is gone cannot reach the audit anyway.
+	// Measured with temporary injections: forcing the teardown branch to call
+	// resultAfterRelease with a live context left the recorded set at 0 (the
+	// write fails once the session connection is closed, audit.go:607-619), and
+	// relaxing the relay's pending-start check on top of that changed nothing,
+	// which rules out "delivered but dropped" (wshandler.go:1023-1025, refused
+	// at :854-855). So an extra completed result can only reach the audit while
+	// the session is still connected, which is exactly what this asserts.
+	if results := rig.audit.commandResults(); len(results) != 0 {
+		t.Fatalf("command result frames recorded for the TTL session = %d (%s), want 0", len(results), results[0])
+	}
 }
 
 func TestSSHAuthenticationAndShell(t *testing.T) {
@@ -742,32 +888,13 @@ func TestLinePumpChunksOverlongLines(t *testing.T) {
 // what shows whether output was batched into larger SSH writes.
 func (c *shellClient) collect(t *testing.T, command string, fresh bool) (stdout string, responses, exit int) {
 	t.Helper()
-	c.seq++
-	raw, _ := json.Marshal(shellRequest{ID: c.seq, Cmd: command, Fresh: fresh})
-	if _, err := c.in.Write(append(raw, '\n')); err != nil {
-		t.Fatalf("write command: %v", err)
+	budget := c.budget()
+	c.start(t, command, fresh)
+	reply, responses, ok := c.readReplies(t, budget, command)
+	if !ok {
+		t.Fatal(noFinalResponse(command, budget))
 	}
-	var out strings.Builder
-	for {
-		line, err := c.reader.ReadBytes('\n')
-		if len(line) > 0 {
-			responses++
-			var resp shellResponse
-			if json.Unmarshal(line, &resp) != nil {
-				t.Fatalf("host sent a non-JSON line: %q", line)
-			}
-			if resp.Error != "" {
-				t.Fatalf("host rejected %q: %s", command, resp.Error)
-			}
-			out.WriteString(resp.Stdout)
-			if resp.Done {
-				return out.String(), responses, resp.Exit
-			}
-		}
-		if err != nil {
-			t.Fatalf("read shell output for %q: %v", command, err)
-		}
-	}
+	return reply.stdout, responses, reply.exit
 }
 
 func countOutputLines(s string) int {
@@ -864,6 +991,12 @@ func TestPersistentShellLargeOutputKeepsFinalNewline(t *testing.T) {
 // responses that each carry at most a batch (the pump chunks the line instead
 // of accumulating it), and the command must still finish, which proves the
 // sentinel behind the giant line was recognized.
+//
+// The read goes through shell.run, the same bounded reply read every other
+// shellClient caller uses: the loop used to be a private unbounded
+// ReadBytes('\n') loop that ignored replyBudget entirely, so a host that
+// stopped replying mid-giant-line hung this case into the go test global
+// timeout (item 209, PR #50).
 func TestPersistentShellHugeLineStaysBounded(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX shell assertions")
@@ -872,47 +1005,19 @@ func TestPersistentShellHugeLineStaysBounded(t *testing.T) {
 	shell := dialShell(t, rig)
 
 	const total = 3 << 20
-	shell.seq++
-	raw, _ := json.Marshal(shellRequest{ID: shell.seq, Cmd: fmt.Sprintf("head -c %d /dev/zero | tr '\\0' a", total)})
-	if _, err := shell.in.Write(append(raw, '\n')); err != nil {
-		t.Fatalf("write command: %v", err)
+	reply := shell.run(t, fmt.Sprintf("head -c %d /dev/zero | tr '\\0' a", total), false)
+	if reply.exit != 0 {
+		t.Fatalf("exit = %d, want 0", reply.exit)
 	}
-	var out strings.Builder
-	maxResponse := 0
-	for {
-		line, err := shell.reader.ReadBytes('\n')
-		if len(line) > 0 {
-			var resp shellResponse
-			if json.Unmarshal(line, &resp) != nil {
-				t.Fatalf("host sent a non-JSON line (%d bytes)", len(line))
-			}
-			if resp.Error != "" {
-				t.Fatalf("host rejected the command: %s", resp.Error)
-			}
-			out.WriteString(resp.Stdout)
-			if len(resp.Stdout) > maxResponse {
-				maxResponse = len(resp.Stdout)
-			}
-			if resp.Done {
-				if resp.Exit != 0 {
-					t.Fatalf("exit = %d, want 0", resp.Exit)
-				}
-				break
-			}
-		}
-		if err != nil {
-			t.Fatalf("read shell output: %v", err)
-		}
+	if len(reply.stdout) != total {
+		t.Fatalf("output = %d bytes, want %d", len(reply.stdout), total)
 	}
-	if out.Len() != total {
-		t.Fatalf("output = %d bytes, want %d", out.Len(), total)
-	}
-	if strings.Trim(out.String(), "a") != "" {
+	if strings.Trim(reply.stdout, "a") != "" {
 		t.Fatal("output contains bytes other than the expected 'a'")
 	}
 	const limit = 128 << 10
-	if maxResponse > limit {
-		t.Fatalf("one response carried %d stdout bytes, want <= %d", maxResponse, limit)
+	if reply.maxStdout > limit {
+		t.Fatalf("one response carried %d stdout bytes, want <= %d", reply.maxStdout, limit)
 	}
 }
 
@@ -1288,52 +1393,120 @@ func TestInflightRequestsAreBounded(t *testing.T) {
 // completes the command.
 func (c *shellClient) runWithin(t *testing.T, timeout time.Duration, command string, fresh bool) (shellReply, bool) {
 	t.Helper()
-	c.seq++
-	raw, _ := json.Marshal(shellRequest{ID: c.seq, Cmd: command, Fresh: fresh})
-	if _, err := c.in.Write(append(raw, '\n')); err != nil {
-		t.Fatalf("write command: %v", err)
+	c.start(t, command, fresh)
+	reply, _, ok := c.readReplies(t, timeout, command)
+	return reply, ok
+}
+
+// qrShellReadBoundChildEnv selects the child mode of
+// TestShellClientReadsAreBounded: run/collect/reply report a bound overrun
+// through t.Fatal, so each mode must be observed from a child test process
+// while the parent asserts on its exit status, output, and wall clock (item
+// 209, PR #50: the shared-read counterpart of the bounded helpers from items
+// 194/202).
+const qrShellReadBoundChildEnv = "QR_SHELL_READ_BOUND_CHILD"
+
+// shellReadProbeBudget is the tiny budget the children inject through
+// replyBudget, so the pinned failure arrives in seconds instead of the
+// suite paying shellReplyBudget.
+const shellReadProbeBudget = 2 * time.Second
+
+// shellReadSilentCommand never completes within the probe budget: the
+// persistent shell runs it in the foreground, so the sentinel wrapper never
+// reaches its epilogue until the sleep finishes. 20s is ten times the probe
+// budget (a bounded child must fail at ~2s, not ~20s) and sits past the
+// parent's 15s elapsed limit, so an unbounded child trips that check instead
+// of coming back quietly with the late reply; it stays far below the
+// parent's 60s ctx cap, and the shell still exits on its own shortly after.
+const shellReadSilentCommand = "sleep 20"
+
+// TestShellClientReadsAreBounded pins that run, collect, and reply each fail
+// their own case at the per-client budget when the host stops answering in
+// time, instead of hanging the package into the go test global timeout where
+// every other case's result is lost with it.
+//
+// What the red state actually looks like (each loop was unbounded in turn to
+// observe it): the child does NOT hang until the parent's cap. The injected
+// sleep finishes at ~20s, the late final reply unblocks the unbounded read,
+// the child then hits its own fallback assertion ("<method> returned without
+// failing the test: the reply read is not bounded") and exits, and the
+// parent's elapsed check below goes red because ~20s is past the 15s limit -
+// that branch is the primary discriminator for an unbounded read. The string
+// assertions are the discriminator for a bound that exists but is wrong (a
+// different duration, or a failure that does not name the budget). ctx's 60s
+// cap fires only if the child hangs outright (no timer and a host that never
+// replies at all), which the 20s command cannot produce on its own.
+func TestShellClientReadsAreBounded(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the silent-command shape is POSIX shell syntax; the bound lives in the shared read loops every platform uses")
 	}
-	type outcome struct {
-		reply shellReply
-		err   error
+	switch mode := os.Getenv(qrShellReadBoundChildEnv); mode {
+	case "run":
+		rig := newSecureRig(t)
+		shell := dialShell(t, rig)
+		shell.replyBudget = shellReadProbeBudget
+		shell.run(t, shellReadSilentCommand, false)
+		t.Fatalf("shell.run returned without failing the test: the reply read is not bounded")
+	case "collect":
+		rig := newSecureRig(t)
+		shell := dialShell(t, rig)
+		shell.replyBudget = shellReadProbeBudget
+		shell.collect(t, shellReadSilentCommand, false)
+		t.Fatalf("shell.collect returned without failing the test: the reply read is not bounded")
+	case "reply":
+		rig := newSecureRig(t)
+		shell := dialShell(t, rig)
+		shell.replyBudget = shellReadProbeBudget
+		shell.send(t, 1, shellReadSilentCommand, false)
+		shell.reply(t)
+		t.Fatalf("shell.reply returned without failing the test: the reply read is not bounded")
+	case "":
+		// Not the child: run the parent checks below.
+	default:
+		t.Fatalf("unknown %s mode %q", qrShellReadBoundChildEnv, mode)
 	}
-	done := make(chan outcome, 1)
-	go func() {
-		var reply shellReply
-		for {
-			line, err := c.reader.ReadBytes('\n')
-			if len(line) > 0 {
-				var resp shellResponse
-				if jerr := json.Unmarshal(line, &resp); jerr != nil {
-					done <- outcome{err: fmt.Errorf("non-JSON line %q", line)}
-					return
-				}
-				if resp.Error != "" {
-					done <- outcome{err: fmt.Errorf("host rejected %q: %s", command, resp.Error)}
-					return
-				}
-				reply.stdout += resp.Stdout
-				reply.stderr += resp.Stderr
-				if resp.Done {
-					reply.exit = resp.Exit
-					done <- outcome{reply: reply}
-					return
+
+	for _, probe := range []struct {
+		mode        string
+		wantFailure string
+	}{
+		{mode: "run", wantFailure: `no final response for "sleep 20" within 2s`},
+		{mode: "collect", wantFailure: `no final response for "sleep 20" within 2s`},
+		{mode: "reply", wantFailure: "no final response within 2s: the host stopped replying"},
+	} {
+		t.Run(probe.mode, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+			defer cancel()
+			child := exec.CommandContext(ctx, os.Args[0],
+				"-test.run=^TestShellClientReadsAreBounded$", "-test.count=1", "-test.v")
+			child.Env = append(os.Environ(), qrShellReadBoundChildEnv+"="+probe.mode)
+			start := time.Now()
+			out, err := child.CombinedOutput()
+			elapsed := time.Since(start)
+			if ctx.Err() == context.DeadlineExceeded {
+				t.Fatalf("child test process did not exit within 60s; %s hung instead of failing at its budget:\n%s", probe.mode, truncForLog(string(out)))
+			}
+			if err == nil {
+				t.Fatalf("child test process exited 0; %s was expected to fail the case through t.Fatal:\n%s", probe.mode, truncForLog(string(out)))
+			}
+			// 15s is 7.5x the child's 2s probe budget: a bounded child fails
+			// at ~2s, while an unbounded one returns only after the 20s sleep
+			// ends. The limit sits between the two so the check is reachable
+			// and still leaves a slow runner wide headroom.
+			if elapsed > 15*time.Second {
+				t.Fatalf("child test process took %s, want a failure near the child's 2s budget (not the %s's own 20s): %s", elapsed, shellReadSilentCommand, probe.mode)
+			}
+			output := string(out)
+			for _, want := range []string{
+				"--- FAIL: TestShellClientReadsAreBounded",
+				probe.wantFailure,
+				"the host stopped replying",
+			} {
+				if !strings.Contains(output, want) {
+					t.Fatalf("%s child output lacks %q:\n%s", probe.mode, want, truncForLog(output))
 				}
 			}
-			if err != nil {
-				done <- outcome{reply: reply, err: err}
-				return
-			}
-		}
-	}()
-	select {
-	case out := <-done:
-		if out.err != nil {
-			t.Fatalf("read shell output for %q: %v", command, out.err)
-		}
-		return out.reply, true
-	case <-time.After(timeout):
-		return shellReply{}, false
+		})
 	}
 }
 

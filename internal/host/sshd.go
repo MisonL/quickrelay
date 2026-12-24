@@ -630,14 +630,21 @@ const shellReapTimeout = 2 * time.Second
 // garbage collector finalises the os.File values, so every killed session
 // leaks file descriptors until a GC happens to run. The wait runs in its own
 // goroutine because a child stuck in an uninterruptible syscall never exits.
-func (sh *persistentShell) reap() {
+//
+// The result is reapCommand's, plus one case of its own: when the reaped flag
+// was already set, this call did not wait and no waiter here is running. Some
+// other path owns the single Wait for this shell — waitExit after the shell
+// ended on its own, or the reap call that won the flag first — and
+// cmd.ProcessState is final only once that owner's Wait has returned, which
+// this call cannot tell from here.
+func (sh *persistentShell) reap() bool {
 	if sh.cmd == nil {
-		return
+		return false
 	}
 	if !sh.reaped.CompareAndSwap(false, true) {
-		return
+		return false
 	}
-	reapCommand(sh.cmd, shellReapTimeout)
+	return reapCommand(sh.cmd, shellReapTimeout)
 }
 
 // waitExit waits for a shell that ended on its own and reports its exit
@@ -656,9 +663,26 @@ func (sh *persistentShell) waitExit() error {
 // reapCommand waits for a killed command so the parent's ends of its pipes
 // are closed. The wait is bounded: a process stuck in a syscall the kernel
 // cannot interrupt never exits, and the caller must not hang on it.
-func reapCommand(cmd *exec.Cmd, timeout time.Duration) {
+//
+// true means this call's Wait returned within the budget: the command is
+// reaped and cmd.ProcessState is final, so the caller may read it.
+//
+// false means one of two different things, and they differ in who owns the
+// wait and what may be read:
+//   - Nothing to wait for: cmd or cmd.Process is nil, so the command was never
+//     started. No goroutine was launched, nobody is reaping, and
+//     cmd.ProcessState stays nil forever; a caller must treat this as "no
+//     status exists", not as "wait a bit longer".
+//   - Budget exhausted: the background goroutine is still inside cmd.Wait and
+//     it is the one that writes cmd.ProcessState. Reading the field now is a
+//     data race, and waiting again would break the single-Wait contract, so
+//     the caller must leave both the process and its state alone.
+//
+// persistentShell.reap adds a third false of its own, where the wait was
+// claimed by another path.
+func reapCommand(cmd *exec.Cmd, timeout time.Duration) bool {
 	if cmd == nil || cmd.Process == nil {
-		return
+		return false
 	}
 	done := make(chan struct{})
 	go func() {
@@ -667,15 +691,18 @@ func reapCommand(cmd *exec.Cmd, timeout time.Duration) {
 	}()
 	select {
 	case <-done:
+		return true
 	case <-time.After(timeout):
+		return false
 	}
 }
 
 // stopPersistentShell tears down a live persistent shell when its channel
 // ends: the pumps stop, the process tree is killed, and the console output
 // code page the PowerShell wrapper switched to UTF-8 is put back (a no-op for
-// POSIX shells, where there is no such code page).
-func (s *sshService) stopPersistentShell(sh *persistentShell) {
+// POSIX shells, where there is no such code page). It reports whether the
+// shell was reaped within the reap budget (sh.reap's result).
+func (s *sshService) stopPersistentShell(sh *persistentShell) bool {
 	// The pumps are attached by the session loop, not by startPersistentShell,
 	// so a shell that never reached the loop has none to close.
 	if sh.stdoutLines != nil {
@@ -685,14 +712,15 @@ func (s *sshService) stopPersistentShell(sh *persistentShell) {
 		sh.stderrLines.close()
 	}
 	killProcessTree(sh.cmd)
-	// The kill reaps the process, but only exec.Cmd.Wait closes the parent's
-	// ends of the shell's pipes.
-	sh.reap()
+	// The kill leaves the process unreaped; this is the one reap, and it is
+	// also what closes the parent's ends of the shell's pipes.
+	reaped := sh.reap()
 	s.clearActive(sh.cmd)
 	if sh.releaseConsoleCP != nil {
 		sh.releaseConsoleCP()
 	}
 	_ = sh.stdin.Close()
+	return reaped
 }
 
 // retirePersistentShell cleans up a persistent shell that ended on its own (a

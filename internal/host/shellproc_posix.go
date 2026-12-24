@@ -128,7 +128,23 @@ func shellSingleQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", "'\\''") + "'"
 }
 
-// killProcessTree kills the shell and every child in its process group.
+// killProcessTree kills the shell and every child in its process group. It
+// does NOT reap: the caller owns the one and only exec.Cmd.Wait for the cmd
+// (directly or through reapCommand). A Process.Wait here released the pid
+// early, so that caller's Wait came back "wait: no child processes" with a nil
+// ProcessState - runFresh then reported exit code 1 for commands that had
+// really exited with another code or died from a signal, and killActive
+// (whose contract is to never wait) blocked here on a child stuck in an
+// uninterruptible syscall.
+//
+// Known boundary (pre-existing, not addressed by item 209): the group signal
+// targets -pgid unconditionally. When the caller's shell was already reaped
+// by an earlier Wait (waitExit wins the CAS, then a deferred teardown calls
+// this), the pid may have been reused by an unrelated process group and the
+// SIGKILL would hit it. Process.Kill is safe on a released Process (Go's done
+// flag skips the syscall); the raw group kill is not. A ProcessState shortcut
+// is not a correct narrowing either: a shell that exited on its own can still
+// leave grandchildren alive in its group. Left for a follow-up.
 func killProcessTree(cmd *exec.Cmd) {
 	if cmd == nil || cmd.Process == nil {
 		return
@@ -138,5 +154,4 @@ func killProcessTree(cmd *exec.Cmd) {
 		_ = syscall.Kill(-pgid, syscall.SIGKILL)
 	}
 	_ = cmd.Process.Kill()
-	_, _ = cmd.Process.Wait()
 }
