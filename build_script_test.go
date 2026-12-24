@@ -460,9 +460,16 @@ func TestBuildScriptSerializesConcurrentRuns(t *testing.T) {
 // turned off by preset environment values: the old _QUICKRELAY_BUILD_LOCKED
 // marker is ignored, and a spoofed _QUICKRELAY_BUILD_LOCK_FD is only accepted
 // when it provably holds this worktree's lock. Either way two concurrent runs
-// must stay serialized and reach the stubbed go build.
+// must stay serialized and reach the stubbed go build, and a rejected preset
+// value is discarded silently (no Python traceback in the output, including a
+// value too large for a C int, where os.fstat raises OverflowError).
 func TestBuildScriptIgnoresSpoofedLockEnv(t *testing.T) {
-	for _, spoof := range []string{"_QUICKRELAY_BUILD_LOCKED=1", "_QUICKRELAY_BUILD_LOCK_FD=0", "_QUICKRELAY_BUILD_LOCK_FD=9999"} {
+	for _, spoof := range []string{
+		"_QUICKRELAY_BUILD_LOCKED=1",
+		"_QUICKRELAY_BUILD_LOCK_FD=0",
+		"_QUICKRELAY_BUILD_LOCK_FD=9999",
+		"_QUICKRELAY_BUILD_LOCK_FD=99999999999999999999",
+	} {
 		t.Run(spoof, func(t *testing.T) {
 			sb := newBuildScriptSandbox(t)
 			bash := buildScriptNeedsBash(t)
@@ -472,6 +479,12 @@ func TestBuildScriptIgnoresSpoofedLockEnv(t *testing.T) {
 				return sb.commandEnv("OUT="+out, "QSTUB_OVERLAP="+marker, spoof)
 			})
 			assertConcurrentSerialized(t, outs, results)
+			for i, res := range results {
+				combined := string(res.Combined())
+				if strings.Contains(combined, "Traceback") || strings.Contains(combined, "OverflowError") {
+					t.Fatalf("preset %s leaked a Python traceback in OUT=%s:\n%s", spoof, outs[i], combined)
+				}
+			}
 		})
 	}
 }

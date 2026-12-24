@@ -114,9 +114,9 @@ fi
 #
 # The lock path is TMPDIR (or the system temp dir when TMPDIR is unset), so two
 # runs of the same worktree with different TMPDIR values do not exclude each
-# other. POSIX only: the lock uses Python fcntl, which the Python shipped with
-# Windows Git Bash lacks; the block fails there with a clear message instead of
-# running unlocked.
+# other. POSIX only: the lock uses Python fcntl, which the Python found under
+# Git Bash on Windows lacks; the block fails there with a clear message instead
+# of running unlocked.
 #
 # The re-exec passes the inherited lock descriptor in _QUICKRELAY_BUILD_LOCK_FD.
 # That value is not trusted by itself: before skipping the lock, the inherited
@@ -181,7 +181,7 @@ try:
     fd = int(sys.argv[2])
     held = os.fstat(fd)
     current = os.stat(lock_path)
-except (ValueError, OSError):
+except (ValueError, OSError, OverflowError):
     sys.exit(1)
 if (held.st_dev, held.st_ino) != (current.st_dev, current.st_ino):
     sys.exit(1)
