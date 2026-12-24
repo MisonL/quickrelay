@@ -128,7 +128,14 @@ func shellSingleQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", "'\\''") + "'"
 }
 
-// killProcessTree kills the shell and every child in its process group.
+// killProcessTree kills the shell and every child in its process group. It
+// does NOT reap: the caller owns the one and only exec.Cmd.Wait for the cmd
+// (directly or through reapCommand). A Process.Wait here released the pid
+// early, so that caller's Wait came back "wait: no child processes" with a nil
+// ProcessState - runFresh then reported exit code 1 for commands that had
+// really exited with another code or died from a signal, and killActive
+// (whose contract is to never wait) blocked here on a child stuck in an
+// uninterruptible syscall.
 func killProcessTree(cmd *exec.Cmd) {
 	if cmd == nil || cmd.Process == nil {
 		return
@@ -138,5 +145,4 @@ func killProcessTree(cmd *exec.Cmd) {
 		_ = syscall.Kill(-pgid, syscall.SIGKILL)
 	}
 	_ = cmd.Process.Kill()
-	_, _ = cmd.Process.Wait()
 }

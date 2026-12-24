@@ -685,8 +685,8 @@ func (s *sshService) stopPersistentShell(sh *persistentShell) {
 		sh.stderrLines.close()
 	}
 	killProcessTree(sh.cmd)
-	// The kill reaps the process, but only exec.Cmd.Wait closes the parent's
-	// ends of the shell's pipes.
+	// The kill leaves the process unreaped; this is the one reap, and it is
+	// also what closes the parent's ends of the shell's pipes.
 	sh.reap()
 	s.clearActive(sh.cmd)
 	if sh.releaseConsoleCP != nil {

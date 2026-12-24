@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -293,6 +294,11 @@ type shellClient struct {
 	in     io.WriteCloser
 	reader *bufio.Reader
 	seq    uint64
+	// replyBudget overrides shellReplyBudget for run. Only the test that
+	// pins the bound itself sets it, so that case fails in seconds instead
+	// of making the whole suite pay the 30s budget on the silence it
+	// simulates.
+	replyBudget time.Duration
 }
 
 func dialSSHClient(t *testing.T, rig *secureRig) *ssh.Client {
@@ -344,35 +350,29 @@ type shellReply struct {
 	exit   int
 }
 
+// shellReplyBudget bounds how long run waits for the final response of one
+// command. Every command its callers send (echo, cd, exit, printf) completes
+// well under a second against a healthy host; 30s covers a -race runner under
+// load with a wide margin, so a host that stopped replying fails the single
+// case - naming the command and the budget - instead of blocking on the read
+// until the go test global timeout kills the whole package run and loses every
+// other case's result (the reliability line established in items 194/202, see
+// CHANGELOG "开发与 CI 侧" and docs/build.md "本地验证与 CI"). runWithin keeps
+// its own explicit, usually much shorter budgets where a test asserts on the
+// bound directly.
+const shellReplyBudget = 30 * time.Second
+
 func (c *shellClient) run(t *testing.T, command string, fresh bool) shellReply {
 	t.Helper()
-	c.seq++
-	raw, _ := json.Marshal(shellRequest{ID: c.seq, Cmd: command, Fresh: fresh})
-	if _, err := c.in.Write(append(raw, '\n')); err != nil {
-		t.Fatalf("write command: %v", err)
+	budget := c.replyBudget
+	if budget <= 0 {
+		budget = shellReplyBudget
 	}
-	var reply shellReply
-	for {
-		line, err := c.reader.ReadBytes('\n')
-		if len(line) > 0 {
-			var resp shellResponse
-			if json.Unmarshal(line, &resp) != nil {
-				t.Fatalf("host sent a non-JSON line: %q", line)
-			}
-			if resp.Error != "" {
-				t.Fatalf("host rejected %q: %s", command, resp.Error)
-			}
-			reply.stdout += resp.Stdout
-			reply.stderr += resp.Stderr
-			if resp.Done {
-				reply.exit = resp.Exit
-				return reply
-			}
-		}
-		if err != nil {
-			t.Fatalf("read shell output for %q: %v", command, err)
-		}
+	reply, ok := c.runWithin(t, budget, command, fresh)
+	if !ok {
+		t.Fatalf("no final response for %q within %s: the host stopped replying to this command", command, budget)
 	}
+	return reply
 }
 
 func waitServe(t *testing.T, rig *secureRig) {
@@ -1334,6 +1334,66 @@ func (c *shellClient) runWithin(t *testing.T, timeout time.Duration, command str
 		return out.reply, true
 	case <-time.After(timeout):
 		return shellReply{}, false
+	}
+}
+
+// qrShellRunBoundChildEnv selects the child mode of
+// TestShellClientRunIsBoundedOnSilentHost: run reports a bound overrun through
+// t.Fatalf, so the failure must be observed from a child test process while
+// the parent asserts on its exit status and wall clock. Without the bound the
+// child hangs on the silent host until the parent's cap kills it, which is the
+// red state this test pins against (item 209, the run counterpart of the
+// bounded helpers from items 194/202).
+const qrShellRunBoundChildEnv = "QR_SHELL_RUN_BOUND_CHILD"
+
+// TestShellClientRunIsBoundedOnSilentHost pins that shellClient.run's reply
+// read carries a deadline: against a host that never completes the command,
+// the case fails at its budget with the command named, in seconds, instead of
+// hanging the package into the go test global timeout where the other cases'
+// results are lost with it. The child sends `sleep 25`: the persistent shell
+// runs it in the foreground, so the sentinel wrapper never reaches its epilogue
+// and no final response arrives within the child's 2s budget. When the child
+// test process is killed (the red state), the orphaned shell's stdin pipe
+// reports EOF, it finishes the sleep within 25s, reads nothing more and exits,
+// so the injection cannot outlive the test run; in the green state production
+// teardown kills the process tree immediately.
+func TestShellClientRunIsBoundedOnSilentHost(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the silent-command shape is POSIX shell syntax; the bound lives in the shared read loop run uses on every platform")
+	}
+	if os.Getenv(qrShellRunBoundChildEnv) == "1" {
+		rig := newSecureRig(t)
+		shell := dialShell(t, rig)
+		shell.replyBudget = 2 * time.Second
+		shell.run(t, "sleep 25", false)
+		t.Fatalf("shell.run returned without failing the test: the reply read is not bounded")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	child := exec.CommandContext(ctx, os.Args[0],
+		"-test.run=^TestShellClientRunIsBoundedOnSilentHost$", "-test.count=1", "-test.v")
+	child.Env = append(os.Environ(), qrShellRunBoundChildEnv+"=1")
+	start := time.Now()
+	out, err := child.CombinedOutput()
+	elapsed := time.Since(start)
+	if ctx.Err() == context.DeadlineExceeded {
+		t.Fatalf("child test process did not exit within 60s; run hung on the silent host instead of failing at its budget:\n%s", truncForLog(string(out)))
+	}
+	if err == nil {
+		t.Fatalf("child test process exited 0; run was expected to fail the case through t.Fatalf:\n%s", truncForLog(string(out)))
+	}
+	if elapsed > 30*time.Second {
+		t.Fatalf("child test process took %s, want a failure near the child's 2s budget", elapsed)
+	}
+	output := string(out)
+	for _, want := range []string{
+		"--- FAIL: TestShellClientRunIsBoundedOnSilentHost",
+		`no final response for "sleep 25" within 2s`,
+		"the host stopped replying to this command",
+	} {
+		if !strings.Contains(output, want) {
+			t.Fatalf("child output lacks %q:\n%s", want, truncForLog(output))
+		}
 	}
 }
 

@@ -78,7 +78,12 @@ func wrapShellCommand(command, uuid string, seq uint64) string {
 	return psWrapCommand(command, sentinelPrefix+uuid+"_"+seqStr+"__")
 }
 
-// killProcessTree kills the PowerShell process and its own child processes.
+// killProcessTree kills the PowerShell process and its own child processes. It
+// does NOT reap: the caller owns the one and only exec.Cmd.Wait for the cmd
+// (directly or through reapCommand). A Process.Wait here released the process
+// handle early, so that caller's Wait came back with an invalid-handle error
+// and a nil ProcessState, and the exit status of a host-killed command was
+// lost (runFresh degraded it to exit code 1).
 func killProcessTree(cmd *exec.Cmd) {
 	if cmd == nil || cmd.Process == nil {
 		return
@@ -86,5 +91,4 @@ func killProcessTree(cmd *exec.Cmd) {
 	pid := strconv.Itoa(cmd.Process.Pid)
 	_ = exec.Command("taskkill", "/F", "/T", "/PID", pid).Run()
 	_ = cmd.Process.Kill()
-	_, _ = cmd.Process.Wait()
 }
