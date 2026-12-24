@@ -569,8 +569,8 @@ func (c *shellClient) reply(t *testing.T) shellResponse {
 // a lower bound - s >= starts && r >= results && u >= unknowns - so passing
 // results=0 is satisfied even by a session that recorded extra results, and a
 // missing record is only detectable through the counts one asked for. To pin
-// "no more than this", assert on the snapshot itself: see the commandResults()
-// exact count in TestTTLKillsRunningCommand (sshd_test.go:706-724).
+// "no more than this", assert on the snapshot itself: the commandResults()
+// exact count at the end of TestTTLKillsRunningCommand is that pattern.
 func waitAudit(t *testing.T, sink *testAuditSink, starts, results, unknowns int) {
 	t.Helper()
 	deadline := time.Now().Add(3 * time.Second)
