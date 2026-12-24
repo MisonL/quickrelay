@@ -29,7 +29,7 @@
 - Windows 自动提权只对带 `requireAdministrator` manifest 的 `build.sh` 产物生效；`go build` 产物不做运行时提权，管理员操作请从管理员终端启动 (#33)。
 - 安装/启动行为：`--session-ttl` / `--token-ttl` / `--code-ttl` 为 0 或负值时启动失败；`PORT` 非数字或越界（1–65535）启动失败；监听失败以非零退出码结束，不再静默回落默认值或退出 0 (#32、#33)。
 - 发布与放行口径（文档，不改行为）：IP-Guard 由主人按**安装包属性匹配**加白，哈希不做加白、我方不采购代码签名、不发起公司 OA；2026-12-23 主人定 QuickRelay **暂不上生产**，发版与打 tag 由主人决定。完整口径见 [`docs/build.md`](docs/build.md)「Windows 产物版本属性」「版本与发布口径」与 [`docs/phase2-longterm-client.md`](docs/phase2-longterm-client.md)(#41、#42、#44)。
-- 开发与 CI 侧（不影响运行时行为）：测试里的外部进程调用加总时限与进程树清理——fresh 一次性命令（item 194）、持久 PowerShell 序列（item 191）、其他包对 docker / python3 / go build / 自身测试二进制的外呼（item 202），单个用例挂死不再把整包拖到 `go test` 全局超时丢掉其他结论；CI 增加 windows-latest 上的 vet/build/test (#29、#39、#45、#46)；`build.sh` 同工作区并发运行加文件锁串行化，避免共用 syso 路径互删互盖，`agent` 的 Windows 产物加无 `RT_MANIFEST` 的构建期守卫（`build/check_manifest.py --no-manifest`）(item 210、#49)；同一条线收口 item 209 顺带发现的两处：internal/host 测试的 `shellClient.run` 应答读并入 `runWithin` 的有界路径（默认 30s 预算，可注入小预算做秒级取证，host 不再回包时该用例带命令名与预算快速失败），Windows UNC 共享夹具的 5 处外呼（`whoami`、`net share` 创建/删除、`icacls` 加/撤 deny）收进 `internal/testproc` 有界执行——清理类调用挂死不再拖住整包，也不在夹具里留下共享与 deny ACL；新增先红后绿的钉住测试 `TestShellClientRunIsBoundedOnSilentHost`（子测试进程重入模式，挂死注入经管道 EOF 自清理）与 `TestUncFixtureCleanupIsBounded`（stub `net` 删除挂 90s，断言预算内返回且删除落到自建共享名）(item 209)。
+- 开发与 CI 侧（不影响运行时行为）：测试里的外部进程调用加总时限与进程树清理——fresh 一次性命令（item 194）、持久 PowerShell 序列（item 191）、其他包对 docker / python3 / go build / 自身测试二进制的外呼（item 202），单个用例挂死不再把整包拖到 `go test` 全局超时丢掉其他结论；CI 增加 windows-latest 上的 vet/build/test (#29、#39、#45、#46)；`build.sh` 同工作区并发运行加文件锁串行化，避免共用 syso 路径互删互盖，`agent` 的 Windows 产物加无 `RT_MANIFEST` 的构建期守卫（`build/check_manifest.py --no-manifest`）(item 210、#49)；同一条线收口 item 209 顺带发现的两处：internal/host 测试的 `shellClient.run` 应答读并入 `runWithin` 的有界路径（默认 30s 预算，可注入小预算做秒级取证，host 不再回包时该用例带命令名与预算快速失败），Windows UNC 共享夹具的 5 处外呼（`whoami`、`net share` 创建/删除、`icacls` 加/撤 deny）收进 `internal/testproc` 有界执行——清理类调用挂死不再拖住整包，也不在夹具里留下共享与 deny ACL；新增先红后绿的钉住测试 `TestShellClientRunIsBoundedOnSilentHost`（子测试进程重入模式，挂死注入经管道 EOF 自清理）与 `TestUncFixtureCleanupIsBounded`（stub `net` 删除挂 90s，断言预算内返回且删除落到自建共享名）(item 209、#50)。
 
 ### Fixed
 
@@ -49,7 +49,7 @@
 - 构建与发布门禁：`build.sh` 的 `OUT` 在删除前解析真实路径，拒绝空值、`/`、`$HOME`、仓库根、`.git`、仓库外路径及指向仓库外的软链，已存在目录只接受 `dist*` / `out*` / `artifacts*` / `release*` 且不含 git 跟踪文件；manifest 校验改为解析 PE 资源目录与 asm.v3 完整层级；版本资源按 `VS_VERSION_INFO` 结构逐表校验；`build.sh` 生成的临时版本信息不入库，`RAW_VERSION` 统一去掉 `v` 前缀 (#20、#32、#33)。
 - 下载页隐藏隐藏文件、标注校验文件并显示可读大小；`/dl/` 路径穿越检查在根处理器兜底（控制台内仍保留纵深检查）(#1、#13)。
 - 控制台登录失败来源表加上限（2048）并空闲收割；无审计 sink 时显式拒绝审计帧而不是静默 ack；会话事件按 registered → approved → closed 顺序落盘；`REPL` 请求 ID 去重窗口有界，stdin 读取协程可停；不可重试的注册拒绝立即报错 (#33)。
-- host 会话拆除杀掉的 fresh 一次性命令此前退出码统一压成 1：`killProcessTree` 自己回收了 pid，调用方的 `exec.Cmd.Wait` 只能拿到「已回收」错误、读不到真实状态（macOS 实测 `wait: no child processes`），杀到时已完成的命令真实退出码丢失、运行中被杀的信号死亡也报 1，且 `killActive` 会在不可中断的子进程上同步等待、违背其「不等待进程」的约定；改为 `killProcessTree` 只杀进程树（语义不变：POSIX 进程组 SIGKILL、Windows `taskkill /F /T`），回收唯一落在调用方的 `exec.Cmd.Wait`，退出码口径见 [known-limitations.md](docs/known-limitations.md)「命令执行没有命令级超时」(item 209)。
+- host 会话拆除杀掉的 fresh 一次性命令此前退出码统一压成 1：`killProcessTree` 自己回收了 pid，调用方的 `exec.Cmd.Wait` 只能拿到「已回收」错误、读不到真实状态（macOS 实测 `wait: no child processes`），杀到时已完成的命令真实退出码丢失、运行中被杀的信号死亡也报 1，且 `killActive` 会在不可中断的子进程上同步等待、违背其「不等待进程」的约定；改为 `killProcessTree` 只杀进程树（语义不变：POSIX 进程组 SIGKILL、Windows `taskkill /F /T`），回收唯一落在调用方的 `exec.Cmd.Wait`，退出码口径见 [known-limitations.md](docs/known-limitations.md)「命令执行没有命令级超时」(item 209、#50)。
 
 ### Security
 
