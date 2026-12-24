@@ -93,12 +93,19 @@ func runShellCommandWithin(t *testing.T, sh *persistentShell, uuid string, seq u
 // stopTestPersistentShell tears a test's persistent shell down the way the
 // session loop does. killProcessTree only kills (the single-reap contract);
 // a bare `defer killProcessTree(sh.cmd)` left the shell unreaped - a zombie on
-// POSIX - and its three pipe ends open until the test binary exited. The
-// ProcessState check pins that the teardown waited.
+// POSIX - and its three pipe ends open until the test binary exited.
+// stopPersistentShell reports whether its Wait completed within the reap
+// budget; only then is cmd.ProcessState final, so the ProcessState check runs
+// after that synchronization instead of racing the reap goroutine on the
+// timeout path (a -race probe with a tiny shellReapTimeout reproduces the
+// race: Wait writes ProcessState in the background goroutine while this
+// assertion reads it).
 func stopTestPersistentShell(t *testing.T, sh *persistentShell) {
 	t.Helper()
 	svc := &sshService{}
-	svc.stopPersistentShell(sh)
+	if !svc.stopPersistentShell(sh) {
+		t.Fatal("persistent shell teardown did not reap the shell within the reap budget")
+	}
 	if sh.cmd.ProcessState == nil {
 		t.Errorf("persistent shell process was not reaped by teardown: ProcessState is nil after stopPersistentShell")
 	}

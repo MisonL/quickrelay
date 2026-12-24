@@ -348,6 +348,11 @@ type shellReply struct {
 	stdout string
 	stderr string
 	exit   int
+	// maxStdout is the largest stdout payload seen in any single response
+	// frame while reading this reply. Tests that pin the pump's chunking
+	// (TestPersistentShellHugeLineStaysBounded) assert on it; the read itself
+	// is the same bounded readReplies loop every reply path uses.
+	maxStdout int
 }
 
 // shellReplyBudget bounds how long any shellClient reply read waits for the
@@ -430,6 +435,9 @@ func (c *shellClient) readReplies(t *testing.T, budget time.Duration, command st
 				}
 				reply.stdout += resp.Stdout
 				reply.stderr += resp.Stderr
+				if len(resp.Stdout) > reply.maxStdout {
+					reply.maxStdout = len(resp.Stdout)
+				}
 				if resp.Done {
 					reply.exit = resp.Exit
 					done <- outcome{reply: reply, responses: responses}
@@ -959,6 +967,12 @@ func TestPersistentShellLargeOutputKeepsFinalNewline(t *testing.T) {
 // responses that each carry at most a batch (the pump chunks the line instead
 // of accumulating it), and the command must still finish, which proves the
 // sentinel behind the giant line was recognized.
+//
+// The read goes through shell.run, the same bounded reply read every other
+// shellClient caller uses: the loop used to be a private unbounded
+// ReadBytes('\n') loop that ignored replyBudget entirely, so a host that
+// stopped replying mid-giant-line hung this case into the go test global
+// timeout (the item 209 review round's P2-2).
 func TestPersistentShellHugeLineStaysBounded(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX shell assertions")
@@ -967,47 +981,19 @@ func TestPersistentShellHugeLineStaysBounded(t *testing.T) {
 	shell := dialShell(t, rig)
 
 	const total = 3 << 20
-	shell.seq++
-	raw, _ := json.Marshal(shellRequest{ID: shell.seq, Cmd: fmt.Sprintf("head -c %d /dev/zero | tr '\\0' a", total)})
-	if _, err := shell.in.Write(append(raw, '\n')); err != nil {
-		t.Fatalf("write command: %v", err)
+	reply := shell.run(t, fmt.Sprintf("head -c %d /dev/zero | tr '\\0' a", total), false)
+	if reply.exit != 0 {
+		t.Fatalf("exit = %d, want 0", reply.exit)
 	}
-	var out strings.Builder
-	maxResponse := 0
-	for {
-		line, err := shell.reader.ReadBytes('\n')
-		if len(line) > 0 {
-			var resp shellResponse
-			if json.Unmarshal(line, &resp) != nil {
-				t.Fatalf("host sent a non-JSON line (%d bytes)", len(line))
-			}
-			if resp.Error != "" {
-				t.Fatalf("host rejected the command: %s", resp.Error)
-			}
-			out.WriteString(resp.Stdout)
-			if len(resp.Stdout) > maxResponse {
-				maxResponse = len(resp.Stdout)
-			}
-			if resp.Done {
-				if resp.Exit != 0 {
-					t.Fatalf("exit = %d, want 0", resp.Exit)
-				}
-				break
-			}
-		}
-		if err != nil {
-			t.Fatalf("read shell output: %v", err)
-		}
+	if len(reply.stdout) != total {
+		t.Fatalf("output = %d bytes, want %d", len(reply.stdout), total)
 	}
-	if out.Len() != total {
-		t.Fatalf("output = %d bytes, want %d", out.Len(), total)
-	}
-	if strings.Trim(out.String(), "a") != "" {
+	if strings.Trim(reply.stdout, "a") != "" {
 		t.Fatal("output contains bytes other than the expected 'a'")
 	}
 	const limit = 128 << 10
-	if maxResponse > limit {
-		t.Fatalf("one response carried %d stdout bytes, want <= %d", maxResponse, limit)
+	if reply.maxStdout > limit {
+		t.Fatalf("one response carried %d stdout bytes, want <= %d", reply.maxStdout, limit)
 	}
 }
 
@@ -1403,11 +1389,12 @@ const shellReadProbeBudget = 2 * time.Second
 
 // shellReadSilentCommand never completes within the probe budget: the
 // persistent shell runs it in the foreground, so the sentinel wrapper never
-// reaches its epilogue until the sleep finishes. 12s is six times the probe
-// budget (a bounded child must fail at ~2s, not ~12s) and stays far below the
-// parent's per-mode caps, so an unbounded child comes back with the late
-// reply while the shell still exits on its own shortly after.
-const shellReadSilentCommand = "sleep 12"
+// reaches its epilogue until the sleep finishes. 20s is ten times the probe
+// budget (a bounded child must fail at ~2s, not ~20s) and sits past the
+// parent's 15s elapsed limit, so an unbounded child trips that check instead
+// of coming back quietly with the late reply; it stays far below the
+// parent's 60s ctx cap, and the shell still exits on its own shortly after.
+const shellReadSilentCommand = "sleep 20"
 
 // TestShellClientReadsAreBounded pins that run, collect, and reply each fail
 // their own case at the per-client budget when the host stops answering in
@@ -1416,15 +1403,15 @@ const shellReadSilentCommand = "sleep 12"
 //
 // What the red state actually looks like (each loop was unbounded in turn to
 // observe it): the child does NOT hang until the parent's cap. The injected
-// sleep finishes at ~12s, the late final reply unblocks the unbounded read,
+// sleep finishes at ~20s, the late final reply unblocks the unbounded read,
 // the child then hits its own fallback assertion ("<method> returned without
-// failing the test: the reply read is not bounded"), and the parent goes red
-// because the child output lacks the budget message. That makes the string
-// assertions below the primary discriminator; the timing branches cover the
-// neighbours: ctx's 60s cap fires if the bound disappears together with a
-// host that truly never replies (the child would otherwise hang the parent
-// too), and the elapsed check fires if a bound exists but is broken wide
-// enough for the child to return far past the probe budget.
+// failing the test: the reply read is not bounded") and exits, and the
+// parent's elapsed check below goes red because ~20s is past the 15s limit -
+// that branch is the primary discriminator for an unbounded read. The string
+// assertions are the discriminator for a bound that exists but is wrong (a
+// different duration, or a failure that does not name the budget). ctx's 60s
+// cap fires only if the child hangs outright (no timer and a host that never
+// replies at all), which the 20s command cannot produce on its own.
 func TestShellClientReadsAreBounded(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("the silent-command shape is POSIX shell syntax; the bound lives in the shared read loops every platform uses")
@@ -1459,8 +1446,8 @@ func TestShellClientReadsAreBounded(t *testing.T) {
 		mode        string
 		wantFailure string
 	}{
-		{mode: "run", wantFailure: `no final response for "sleep 12" within 2s`},
-		{mode: "collect", wantFailure: `no final response for "sleep 12" within 2s`},
+		{mode: "run", wantFailure: `no final response for "sleep 20" within 2s`},
+		{mode: "collect", wantFailure: `no final response for "sleep 20" within 2s`},
 		{mode: "reply", wantFailure: "no final response within 2s: the host stopped replying"},
 	} {
 		t.Run(probe.mode, func(t *testing.T) {
@@ -1478,8 +1465,12 @@ func TestShellClientReadsAreBounded(t *testing.T) {
 			if err == nil {
 				t.Fatalf("child test process exited 0; %s was expected to fail the case through t.Fatal:\n%s", probe.mode, truncForLog(string(out)))
 			}
-			if elapsed > 30*time.Second {
-				t.Fatalf("child test process took %s, want a failure near the child's 2s budget (not the %s's own 12s): %s", elapsed, shellReadSilentCommand, probe.mode)
+			// 15s is 7.5x the child's 2s probe budget: a bounded child fails
+			// at ~2s, while an unbounded one returns only after the 20s sleep
+			// ends. The limit sits between the two so the check is reachable
+			// and still leaves a slow runner wide headroom.
+			if elapsed > 15*time.Second {
+				t.Fatalf("child test process took %s, want a failure near the child's 2s budget (not the %s's own 20s): %s", elapsed, shellReadSilentCommand, probe.mode)
 			}
 			output := string(out)
 			for _, want := range []string{

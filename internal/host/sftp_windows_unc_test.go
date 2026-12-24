@@ -19,13 +19,11 @@ package host
 
 import (
 	"bytes"
-	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -531,9 +529,10 @@ func TestUncFixtureCleanupIsBounded(t *testing.T) {
 // t.Fatalf inside createTestShare, which would fail this test directly. The
 // child re-runs this test with the probe env var set, against the same stub;
 // the parent asserts the child failed at the create budget and that the
-// marker shows the delete attempt.
+// marker shows the delete attempt on the exact share name the child minted
+// (parsed from the child's own failure message, not a hand-written name).
 func TestUncFixtureCleanupRunsWhenCreateIsKilled(t *testing.T) {
-	if os.Getenv("QR_UNC_CREATE_KILLED_PROBE") == "1" {
+	if os.Getenv(qrUncCreateKilledProbeEnv) == "1" {
 		netShareCreateBudget = 2 * time.Second
 		netShareDeleteBudget = 10 * time.Second
 		createTestShare(t, t.TempDir())
@@ -543,34 +542,69 @@ func TestUncFixtureCleanupRunsWhenCreateIsKilled(t *testing.T) {
 	marker := filepath.Join(stubDir, "calls.log")
 	const createHang = 20 * time.Second
 	writeStubNetCmd(t, stubDir, marker, createHang, 0)
-	// The single PATH entry: os/exec deduplicates the environment and the last
-	// value wins, so this prepend replaces the inherited PATH in the child.
-	// The wait is capped (item 202's self-test-binary shape): the probe child
-	// should finish in seconds (create killed at its 2s budget, delete returns
-	// at once), and a child that ignores the bound must not hang the package
-	// into the go test global timeout.
-	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestUncFixtureCleanupRunsWhenCreateIsKilled$", "-test.count=1", "-test.v")
-	cmd.Env = append(os.Environ(),
-		"PATH="+stubDir+string(os.PathListSeparator)+os.Getenv("PATH"),
-		"QR_UNC_CREATE_KILLED_PROBE=1",
-	)
-	out, err := cmd.CombinedOutput()
-	if ctx.Err() == context.DeadlineExceeded {
-		t.Fatalf("probe child did not exit within 90s; the create call hung past its budget instead of being killed:\n%s", truncForLog(string(out)))
+	// The child runs through testproc (item 202's bounded helper, the same
+	// self-test-binary shape internal/console's capacity child uses): a child
+	// that ignores its own create budget and hangs must fail this case with
+	// the tree killed instead of holding the package into the go test global
+	// timeout. testproc.Run is the right entry here because a timed-out child
+	// must fail the test; RunQuiet is for tests that inspect TimedOut.
+	// The single PATH entry: os/exec deduplicates the environment and the
+	// last value wins, so this prepend replaces the inherited PATH in the
+	// child.
+	res := testproc.Run(t, testproc.Options{
+		Budget: 90 * time.Second,
+		Env: append(os.Environ(),
+			"PATH="+stubDir+string(os.PathListSeparator)+os.Getenv("PATH"),
+			qrUncCreateKilledProbeEnv+"=1",
+		),
+	}, os.Args[0], "-test.run=^TestUncFixtureCleanupRunsWhenCreateIsKilled$", "-test.count=1", "-test.v")
+	if res.Err == nil {
+		t.Fatalf("probe child passed, want the create killed at its budget to fail it:\n%s", truncForLog(string(res.Combined())))
 	}
-	if err == nil {
-		t.Fatalf("probe child passed, want the create killed at its budget to fail it:\n%s", truncForLog(string(out)))
+	out := string(res.Combined())
+	if !strings.Contains(out, "create SMB share") || !strings.Contains(out, "killed at budget: true") {
+		t.Fatalf("probe child output lacks the create budget failure:\n%s", truncForLog(out))
 	}
-	if !strings.Contains(string(out), "create SMB share") || !strings.Contains(string(out), "killed at budget: true") {
-		t.Fatalf("probe child output lacks the create budget failure:\n%s", truncForLog(string(out)))
+	// The share name comes from the child's own create failure: the %q of the
+	// name createTestShare minted and handed to net share. The marker is
+	// checked against that exact name - a cleanup that deleted some other
+	// share with the same prefix must not pass.
+	const sharePrefix = `create SMB share "`
+	at := strings.Index(out, sharePrefix)
+	if at < 0 {
+		t.Fatalf("probe child output lacks the create failure naming the share:\n%s", truncForLog(out))
+	}
+	rest := out[at+len(sharePrefix):]
+	end := strings.Index(rest, `"`)
+	if end <= 0 {
+		t.Fatalf("probe child output has an unterminated share name:\n%s", truncForLog(out))
+	}
+	shareName := rest[:end]
+	if !strings.HasPrefix(shareName, "qrunctest") {
+		t.Fatalf("share name parsed from the child output = %q, want the qrunctest<pid>_<seq> fixture name", shareName)
 	}
 	raw, err := os.ReadFile(marker)
 	if err != nil {
 		t.Fatalf("read stub call marker: %v", err)
 	}
-	if !strings.Contains(string(raw), "delete-attempted qrunctest") {
-		t.Fatalf("cleanup never attempted to delete the share after the create was killed at its budget (marker %q)", string(raw))
+	var created, deleted []string
+	for _, line := range strings.Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n") {
+		if name, ok := strings.CutPrefix(line, "created "); ok {
+			created = append(created, name)
+		}
+		if name, ok := strings.CutPrefix(line, "delete-attempted "); ok {
+			deleted = append(deleted, name)
+		}
+	}
+	if len(created) != 1 || created[0] != shareName {
+		t.Fatalf("stub create branch recorded %q, want the single share %q the child minted (marker %q)", created, shareName, string(raw))
+	}
+	if len(deleted) != 1 || deleted[0] != shareName {
+		t.Fatalf("cleanup attempted %q, want the exact share %q the create was handed (marker %q)", deleted, shareName, string(raw))
 	}
 }
+
+// qrUncCreateKilledProbeEnv marks the child mode of
+// TestUncFixtureCleanupRunsWhenCreateIsKilled: the child runs the probe
+// against the stub and is expected to fail at the create budget.
+const qrUncCreateKilledProbeEnv = "QR_UNC_CREATE_KILLED_PROBE"

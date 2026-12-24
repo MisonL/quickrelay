@@ -630,14 +630,18 @@ const shellReapTimeout = 2 * time.Second
 // garbage collector finalises the os.File values, so every killed session
 // leaks file descriptors until a GC happens to run. The wait runs in its own
 // goroutine because a child stuck in an uninterruptible syscall never exits.
-func (sh *persistentShell) reap() {
+// It reports whether this call's Wait completed within shellReapTimeout:
+// true means the shell is reaped and cmd.ProcessState is final, false means
+// nothing was waited for here (nil cmd, or another waiter claimed the single
+// reap) or the wait is still running past the budget.
+func (sh *persistentShell) reap() bool {
 	if sh.cmd == nil {
-		return
+		return false
 	}
 	if !sh.reaped.CompareAndSwap(false, true) {
-		return
+		return false
 	}
-	reapCommand(sh.cmd, shellReapTimeout)
+	return reapCommand(sh.cmd, shellReapTimeout)
 }
 
 // waitExit waits for a shell that ended on its own and reports its exit
@@ -655,10 +659,13 @@ func (sh *persistentShell) waitExit() error {
 
 // reapCommand waits for a killed command so the parent's ends of its pipes
 // are closed. The wait is bounded: a process stuck in a syscall the kernel
-// cannot interrupt never exits, and the caller must not hang on it.
-func reapCommand(cmd *exec.Cmd, timeout time.Duration) {
+// cannot interrupt never exits, and the caller must not hang on it. It
+// reports whether Wait returned within the budget: true means the command is
+// reaped and cmd.ProcessState is final; false means the wait is still running
+// in the background goroutine, so cmd.ProcessState must not be read yet.
+func reapCommand(cmd *exec.Cmd, timeout time.Duration) bool {
 	if cmd == nil || cmd.Process == nil {
-		return
+		return false
 	}
 	done := make(chan struct{})
 	go func() {
@@ -667,15 +674,18 @@ func reapCommand(cmd *exec.Cmd, timeout time.Duration) {
 	}()
 	select {
 	case <-done:
+		return true
 	case <-time.After(timeout):
+		return false
 	}
 }
 
 // stopPersistentShell tears down a live persistent shell when its channel
 // ends: the pumps stop, the process tree is killed, and the console output
 // code page the PowerShell wrapper switched to UTF-8 is put back (a no-op for
-// POSIX shells, where there is no such code page).
-func (s *sshService) stopPersistentShell(sh *persistentShell) {
+// POSIX shells, where there is no such code page). It reports whether the
+// shell was reaped within the reap budget (sh.reap's result).
+func (s *sshService) stopPersistentShell(sh *persistentShell) bool {
 	// The pumps are attached by the session loop, not by startPersistentShell,
 	// so a shell that never reached the loop has none to close.
 	if sh.stdoutLines != nil {
@@ -687,12 +697,13 @@ func (s *sshService) stopPersistentShell(sh *persistentShell) {
 	killProcessTree(sh.cmd)
 	// The kill leaves the process unreaped; this is the one reap, and it is
 	// also what closes the parent's ends of the shell's pipes.
-	sh.reap()
+	reaped := sh.reap()
 	s.clearActive(sh.cmd)
 	if sh.releaseConsoleCP != nil {
 		sh.releaseConsoleCP()
 	}
 	_ = sh.stdin.Close()
+	return reaped
 }
 
 // retirePersistentShell cleans up a persistent shell that ended on its own (a
