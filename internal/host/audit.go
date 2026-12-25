@@ -198,8 +198,10 @@ func (g *auditGate) startCommand(ctx context.Context, id uint64, command string)
 const maxAuditCommandText = 8 << 10
 
 // truncatedCommandMarker ends a recorded command cut short by
-// maxAuditCommandText, so an audit reader knows the text is incomplete.
-const truncatedCommandMarker = "\n…（命令过长，已截断；完整内容见 text_sha256）"
+// maxAuditCommandText, so an audit reader knows the text is incomplete. The
+// value is shared on the protocol layer because the console sink must recognize
+// the same marker when judging request identity (proto.AuditTruncatedCommandMarker).
+const truncatedCommandMarker = proto.AuditTruncatedCommandMarker
 
 // truncatedPathMarker ends a recorded path/target cut short to keep a file
 // audit frame inside the control-frame budget.

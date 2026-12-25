@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/MisonL/quickrelay/internal/proto"
 )
 
 // hostTruncatedCommandMarker duplicates internal/host's truncation marker so the
@@ -25,6 +27,16 @@ func startPayloadSHA(t *testing.T, id uint64, text, sha string) json.RawMessage 
 		t.Fatalf("marshal: %v", err)
 	}
 	return raw
+}
+
+// TestAuditTruncatedMarkerIsShared keeps the test's crafted marker pinned to the
+// protocol constant the sink and the host both use, so the guard cannot be
+// satisfied by a stale literal.
+func TestAuditTruncatedMarkerIsShared(t *testing.T) {
+	if proto.AuditTruncatedCommandMarker != hostTruncatedCommandMarker {
+		t.Fatalf("test marker drifted from proto.AuditTruncatedCommandMarker: %q vs %q",
+			hostTruncatedCommandMarker, proto.AuditTruncatedCommandMarker)
+	}
 }
 
 // TestAuditCommandStartTruncatedIdentityIsNotIdempotent pins review R-2 (P2):

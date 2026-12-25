@@ -9,10 +9,12 @@ import (
 	"log"
 	"os"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/MisonL/quickrelay/internal/msg"
+	"github.com/MisonL/quickrelay/internal/proto"
 	"github.com/MisonL/quickrelay/internal/relay"
 )
 
@@ -622,13 +624,32 @@ func (a *AuditLog) setUnavailable(v bool) {
 	a.mu.Unlock()
 }
 
+// commandIdentityProvable reports whether a command-start carries enough to
+// prove it is the same request as one already recorded under the id. The host
+// always sends the full-text text_sha256, so identity is provable whenever that
+// sha is present. It is not provable from a text alone once the host truncated
+// it: the trailing marker means the recorded text is only a shared prefix, and
+// two genuinely different long commands cut to the same prefix would collide. A
+// missing sha plus truncated text therefore never backs an idempotent ack; the
+// repeated start is refused as a conflict instead of silently merging a distinct
+// request into one audit record (review R-2).
+func commandIdentityProvable(text, sha string) bool {
+	if sha != "" {
+		return true
+	}
+	return !strings.HasSuffix(text, proto.AuditTruncatedCommandMarker)
+}
+
 // RecordCommandStart durably appends the start record. A nil return is the
 // precondition for the relay's ack; any error leaves the command unexecuted.
 // A repeated start for an unsettled id is judged by its request fingerprint
 // (text + text_sha256, per the design's content-bound identity): the identical
 // request is an idempotent retry - no second record is written and the
 // in-flight entry is left intact - while different content is a conflict and
-// stays refused. Once the record has settled, even the identical request is a
+// stays refused. A fingerprint built from truncated text with no text_sha256
+// does not prove sameness (commandIdentityProvable, review R-2), so it is
+// refused as a conflict rather than acked idempotently. Once the record has
+// settled, even the identical request is a
 // violation again, because the id's outcome is already closed.
 func (a *AuditLog) RecordCommandStart(sessionID string, payload json.RawMessage) error {
 	var cmd struct {
@@ -655,7 +676,7 @@ func (a *AuditLog) RecordCommandStart(sessionID string, payload json.RawMessage)
 			}
 			return fmt.Errorf("console: command-start id %d replayed after settling", cmd.ID)
 		}
-		if prev == (startFingerprint{text: cmd.Text, sha: cmd.TextSHA256}) {
+		if prev == (startFingerprint{text: cmd.Text, sha: cmd.TextSHA256}) && commandIdentityProvable(cmd.Text, cmd.TextSHA256) {
 			// Idempotent retry of the same request: acknowledge without
 			// writing a second line and without clearing the in-flight entry.
 			return nil
@@ -663,7 +684,7 @@ func (a *AuditLog) RecordCommandStart(sessionID string, payload json.RawMessage)
 		if err := a.appendLine(auditLine{Kind: "console", SessionID: sessionID, Event: "command-start-conflict"}, false); err != nil {
 			return err
 		}
-		return fmt.Errorf("console: command-start id %d carries different content than the recorded request", cmd.ID)
+		return fmt.Errorf("console: command-start id %d does not provably match the recorded request", cmd.ID)
 	}
 	return a.appendLine(auditLine{
 		Kind:       "command-start",
