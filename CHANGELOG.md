@@ -52,6 +52,7 @@
 - host 会话拆除杀掉的 fresh 一次性命令此前在 agent 收到的响应里退出码统一压成 1：`killProcessTree` 自己回收了 pid，调用方的 `exec.Cmd.Wait` 只能拿到「已回收」错误、读不到真实状态（macOS 实测 `wait: no child processes`），杀到时已完成的命令真实退出码丢失、运行中被杀的信号死亡也报 1，且 `killActive` 会在不可中断的子进程上同步等待、违背其「不等待进程」的约定；改为 `killProcessTree` 只杀进程树（语义不变：POSIX 进程组 SIGKILL、Windows `taskkill /F /T`），回收唯一落在调用方的 `exec.Cmd.Wait`；审计侧不受影响（会话拆除击杀的命令本就不落 completed result，由 relay 关闭清扫记 unknown），退出码口径见 [known-limitations.md](docs/known-limitations.md)「命令执行没有命令级超时」(item 209、#50)。
 - 迟到的审计确认不再让在途记录悬空：host 的 start 确认在 `--audit-timeout` 内没等到时会拒绝本次命令 / 传输 / 破坏性文件操作，此前若这条确认随后迟到，relay 已落盘的 start 记录只能等会话关闭清扫才补 `unknown`，期间审计页挂 running 且占住每会话 64 条在途审计记录之一，满额后新 start 全部被拒；现在 host 把迟到的 start 确认当作记录已落盘的证据，当场为该 (kind, id) 回报 `status: unknown`、`reason: 审计确认迟到，操作未执行` 的结果结清在途记录（命令与文件两种 kind、传输与 FileCmd 同口径），迟到的确认同时按原语义解除审计软暂停；已正常确认并执行的命令不受重复确认帧影响 (#51、item 225)。
 - 重复 start 的判定与设计承诺对齐：同一 (kind, id) 的重复 start 此前一律按协议 violation 拒绝（含确认丢失后的同请求重试）；现按请求内容指纹判定——命令取 `text`+`text_sha256`、文件取 `dir`/`path`/`target`，同指纹且未结算时幂等回 ack、不写第二行、不清除在途记录，异指纹写 `command-start-conflict`/`file-start-conflict` 并拒绝（不覆盖已记录请求），记录结算后的同指纹重放仍按 `*-start-replay` 拒绝 (#51、item 225)。
+- 文件 result 的 `status` 增加白名单收口：host 上报的 `status` 此前原样落盘，异常或被改过的 host 可把任意字符串写进 `audit.jsonl` 的状态字段；console 落盘入口现按 `completed`/`failed`/`unknown` 白名单归一，白名单外（乱值、空串、大小写不符）一律记 `status: unknown` 并写固定 reason「状态非法，按未知结算」、不带 `bytes`/`sha256`，页面渲染与转义不变 (#51、item 225)。
 
 ### Security
 

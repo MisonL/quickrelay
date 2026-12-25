@@ -653,10 +653,21 @@ func (a *AuditLog) RecordFileStart(sessionID string, payload json.RawMessage) er
 	}, true)
 }
 
+// invalidFileResultReason is the fixed audit reason recorded when a host
+// reports a file result whose status is outside the completed/failed/unknown
+// enum: the record is settled as unknown with this reason instead of letting
+// an arbitrary host string into the status field of audit.jsonl (the sink is
+// the last gate before the file, per the reason-sanitizing rule above). The
+// literal is a kind-2 fixed phrase quoted verbatim by docs/audit.md and
+// docs/i18n.md.
+const invalidFileResultReason = "状态非法，按未知结算"
+
 // RecordFileResult durably appends the deduplicated file result (content move
 // or destructive file command).
 // An identical replay is idempotent; a different outcome for the same id is
-// refused.
+// refused. A host-reported status outside the completed/failed/unknown
+// whitelist is normalized to unknown with the fixed reason first, so dedup and
+// the byte-count rule see only in-enum values.
 func (a *AuditLog) RecordFileResult(sessionID string, payload json.RawMessage) error {
 	var rec struct {
 		ID            uint64 `json:"id"`
@@ -673,6 +684,19 @@ func (a *AuditLog) RecordFileResult(sessionID string, payload json.RawMessage) e
 	}
 	if err := json.Unmarshal(payload, &rec); err != nil {
 		return fmt.Errorf("console: malformed file-result payload: %w", err)
+	}
+	switch rec.Status {
+	case "completed", "failed", "unknown":
+	default:
+		rec.Status = "unknown"
+		rec.Reason = invalidFileResultReason
+		// An unknown result carries neither a byte count nor a checksum (the
+		// same shape as an interrupted transfer's unknown), so a replayed
+		// illegal frame dedups against the normalized record instead of
+		// conflicting with the values the normalization discarded.
+		rec.Bytes = 0
+		rec.SHA256 = ""
+		rec.SHA256Skipped = ""
 	}
 	// Same sink-side bound as RecordCommandResult: the reason is host text.
 	rec.Reason = relay.SanitizeAuditReason(rec.Reason)
