@@ -21,6 +21,7 @@ package host
 import (
 	"bytes"
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -99,7 +100,11 @@ func TestJobTerminateReportsDocumentedExitCode(t *testing.T) {
 		t.Fatal("startCommand registered no job for the running command: with no job there is nothing here to pin the termination status of")
 	}
 	job.terminateAndClose()
-	exitErr := waitExitError(t, cmd)
+	err := cmd.Wait()
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) {
+		t.Fatalf("cmd.Wait after the job terminate = %v (ProcessState nil: %v): want *exec.ExitError - the case owns the only Wait for this command, so a missing status means the job terminate did not end it the way killProcessTree does", pid, cmd.ProcessState == nil)
+	}
 	if !exitErr.Exited() {
 		t.Fatalf("command pid %d after the job terminate = %q, want a terminated process status (err %v)", pid, exitErr.ProcessState, exitErr)
 	}
