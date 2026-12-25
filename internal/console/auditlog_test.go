@@ -137,10 +137,16 @@ func TestAuditLoadsLegacyResultWithoutExitAsZero(t *testing.T) {
 	}
 }
 
-func TestAuditRejectsDuplicatedCommandPairs(t *testing.T) {
+// TestAuditCommandStartReplayIsIdempotent pins the design contract
+// (docs/2026-12-15-remote-ops-tunnel-design.md): a repeated command start with
+// the same request fingerprint is idempotent - accepted, no second record, the
+// in-flight entry untouched - while a different request under the same id is a
+// conflict and stays refused.
+func TestAuditCommandStartReplayIsIdempotent(t *testing.T) {
 	st := relay.NewStore(relay.Config{SessionTTL: 60, TokenTTL: 60, ExternalURL: consoleExternalURL})
 	defer st.Stop()
-	audit, err := OpenAuditLog(filepath.Join(t.TempDir(), "audit.jsonl"), st)
+	path := filepath.Join(t.TempDir(), "audit.jsonl")
+	audit, err := OpenAuditLog(path, st)
 	if err != nil {
 		t.Fatalf("open audit: %v", err)
 	}
@@ -149,9 +155,19 @@ func TestAuditRejectsDuplicatedCommandPairs(t *testing.T) {
 	if err := audit.RecordCommandStart("s1", startPayload(t, 1, "echo hi")); err != nil {
 		t.Fatalf("start: %v", err)
 	}
-	if err := audit.RecordCommandStart("s1", startPayload(t, 1, "echo hi")); err == nil {
-		t.Fatal("duplicate start was accepted")
+	if err := audit.RecordCommandStart("s1", startPayload(t, 1, "echo hi")); err != nil {
+		t.Fatalf("identical start replay: %v, want the idempotent ack", err)
 	}
+	if cmd1 := audit.Commands("s1"); len(cmd1) != 1 || cmd1[0].Status != "running" {
+		t.Fatalf("identical replay disturbed the in-flight record: %+v", cmd1)
+	}
+	if err := audit.RecordCommandStart("s1", startPayload(t, 1, "echo other")); err == nil {
+		t.Fatal("same id with different text was accepted")
+	}
+	if cmd1 := audit.Commands("s1"); len(cmd1) != 1 || cmd1[0].Text != "echo hi" {
+		t.Fatalf("conflicting start changed the record: %+v", cmd1)
+	}
+
 	if err := audit.RecordCommandResult("s1", resultPayload(t, 1, 0)); err != nil {
 		t.Fatalf("result: %v", err)
 	}
@@ -161,6 +177,21 @@ func TestAuditRejectsDuplicatedCommandPairs(t *testing.T) {
 	}
 	if err := audit.RecordCommandResult("s1", resultPayload(t, 1, 3)); err == nil {
 		t.Fatal("conflicting result exit was accepted")
+	}
+
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read audit: %v", err)
+	}
+	text := string(raw)
+	if n := strings.Count(text, `"kind":"command-start"`); n != 1 {
+		t.Fatalf("command-start lines = %d, want 1 (the replay adds none)", n)
+	}
+	if n := strings.Count(text, `"event":"command-start-conflict"`); n != 1 {
+		t.Fatalf("command-start-conflict lines = %d, want 1", n)
+	}
+	if n := strings.Count(text, `"event":"command-start-replay"`); n != 0 {
+		t.Fatalf("command-start-replay lines = %d, want 0 (the idempotent replay writes nothing)", n)
 	}
 }
 
@@ -197,8 +228,11 @@ func TestAuditLogFileTransfers(t *testing.T) {
 	if err := audit.RecordFileStart("s1", fileStartPayload(t, 2, "push", "/srv/data.bin")); err != nil {
 		t.Fatalf("file start: %v", err)
 	}
-	if err := audit.RecordFileStart("s1", fileStartPayload(t, 2, "push", "/srv/data.bin")); err == nil {
-		t.Fatal("duplicate file start was accepted")
+	// The identical request is an idempotent retry (design: identity bound to
+	// content), not a violation; TestAuditFileStartReplayIdempotentNoSecondLine
+	// pins the full replay matrix.
+	if err := audit.RecordFileStart("s1", fileStartPayload(t, 2, "push", "/srv/data.bin")); err != nil {
+		t.Fatalf("identical file start replay: %v", err)
 	}
 	if err := audit.RecordFileResult("s1", fileResultPayload(t, 2, "push", "/srv/data.bin", 4096, sha, "completed")); err != nil {
 		t.Fatalf("file result: %v", err)
@@ -338,7 +372,12 @@ func TestAuditLogZeroByteResultAndUnknownLine(t *testing.T) {
 	}
 }
 
-func TestAuditLogFileStartReplayWritesNoSecondLine(t *testing.T) {
+// TestAuditFileStartReplayIdempotentNoSecondLine mirrors the command-side
+// contract for file records: the same dir/path/target under a repeated id is
+// acknowledged idempotently without a second line and without clearing the
+// in-flight entry; a different request conflicts; once the record has settled,
+// even an identical start is a violation again.
+func TestAuditFileStartReplayIdempotentNoSecondLine(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "audit.jsonl")
 	audit, err := OpenAuditLog(path, nil)
 	if err != nil {
@@ -349,15 +388,39 @@ func TestAuditLogFileStartReplayWritesNoSecondLine(t *testing.T) {
 	if err := audit.RecordFileStart("s1", fileStartPayload(t, 1, "push", "/srv/x")); err != nil {
 		t.Fatalf("file start: %v", err)
 	}
-	if err := audit.RecordFileStart("s1", fileStartPayload(t, 1, "push", "/srv/x")); err == nil {
-		t.Fatal("duplicate file start was accepted")
+	if err := audit.RecordFileStart("s1", fileStartPayload(t, 1, "push", "/srv/x")); err != nil {
+		t.Fatalf("identical file start replay: %v, want the idempotent ack", err)
 	}
+	if files := audit.Files("s1"); len(files) != 1 || files[0].Status != "running" {
+		t.Fatalf("identical replay disturbed the in-flight record: %+v", files)
+	}
+	if err := audit.RecordFileStart("s1", fileStartPayload(t, 1, "push", "/srv/y")); err == nil {
+		t.Fatal("same id with a different path was accepted")
+	}
+	if err := audit.RecordFileStart("s1", fileStartPayload(t, 1, "pull", "/srv/x")); err == nil {
+		t.Fatal("same id with a different dir was accepted")
+	}
+
+	if err := audit.RecordFileResult("s1", fileResultPayload(t, 1, "push", "/srv/x", 3, "ab", "completed")); err != nil {
+		t.Fatalf("file result: %v", err)
+	}
+	if err := audit.RecordFileStart("s1", fileStartPayload(t, 1, "push", "/srv/x")); err == nil {
+		t.Fatal("a settled record must not accept even an identical start replay")
+	}
+
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatalf("read audit: %v", err)
 	}
-	if n := strings.Count(string(raw), `"kind":"file-start"`); n != 1 {
+	text := string(raw)
+	if n := strings.Count(text, `"kind":"file-start"`); n != 1 {
 		t.Fatalf("file-start lines = %d, want 1", n)
+	}
+	if n := strings.Count(text, `"event":"file-start-conflict"`); n != 2 {
+		t.Fatalf("file-start-conflict lines = %d, want 2", n)
+	}
+	if n := strings.Count(text, `"event":"file-start-replay"`); n != 1 {
+		t.Fatalf("file-start-replay lines = %d, want 1 (the post-settle attempt)", n)
 	}
 }
 

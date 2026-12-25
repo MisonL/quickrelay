@@ -885,10 +885,21 @@ func TestAuditLogStartIsDurable(t *testing.T) {
 	if !strings.Contains(string(raw), `"kind":"command-start"`) || !strings.Contains(string(raw), `"text":"echo hi"`) {
 		t.Fatalf("durable record missing kind/text (len=%d)", len(raw))
 	}
-	// A replayed start is rejected and does not add a second record; the host
-	// refuses id reuse before execution, so this is a protocol violation.
-	if err := audit.RecordCommandStart("s1", payload); err == nil {
-		t.Fatal("duplicate start was acknowledged")
+	// An identical replay of the same request is the design's idempotent retry:
+	// acknowledged, but no second record lands. Different content under the
+	// same id is a conflict and stays refused.
+	if err := audit.RecordCommandStart("s1", payload); err != nil {
+		t.Fatalf("identical start replay: %v, want the idempotent ack", err)
+	}
+	if err := audit.RecordCommandStart("s1", []byte(`{"phase":"start","id":1,"text":"echo bye"}`)); err == nil {
+		t.Fatal("same id with different content was accepted")
+	}
+	raw, err = os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read audit after replay: %v", err)
+	}
+	if n := strings.Count(string(raw), `"kind":"command-start"`); n != 1 {
+		t.Fatalf("command-start lines = %d, want 1 (neither replay nor conflict adds one)", n)
 	}
 	audit.RecordCommandResult("s1", []byte(`{"phase":"result","id":1,"exit":0}`))
 	audit.RecordCommandResult("s1", []byte(`{"phase":"result","id":1,"exit":0}`))
@@ -1096,15 +1107,20 @@ func TestAuditLogCommandIdentityIsBound(t *testing.T) {
 	}
 	defer audit.Close()
 
-	start := []byte(`{"phase":"start","id":1,"text":"echo one"}`)
+	start := []byte(`{"phase":"start","id":1,"text":"echo one","text_sha256":"aa"}`)
 	if err := audit.RecordCommandStart("s1", start); err != nil {
 		t.Fatalf("first start: %v", err)
 	}
-	if err := audit.RecordCommandStart("s1", start); err == nil {
-		t.Fatal("identical start replay was acknowledged")
+	// The design binds identity to the request content: an exact retry of the
+	// same request is idempotent, not a protocol violation.
+	if err := audit.RecordCommandStart("s1", start); err != nil {
+		t.Fatalf("identical start replay: %v, want the idempotent ack", err)
 	}
-	if err := audit.RecordCommandStart("s1", []byte(`{"phase":"start","id":1,"text":"echo two"}`)); err == nil {
-		t.Fatal("same id with different content was accepted; want a conflict error")
+	if err := audit.RecordCommandStart("s1", []byte(`{"phase":"start","id":1,"text":"echo two","text_sha256":"aa"}`)); err == nil {
+		t.Fatal("same id with different text was accepted; want a conflict error")
+	}
+	if err := audit.RecordCommandStart("s1", []byte(`{"phase":"start","id":1,"text":"echo one","text_sha256":"bb"}`)); err == nil {
+		t.Fatal("same id with a different text_sha256 was accepted; want a conflict error")
 	}
 	if err := audit.RecordCommandStart("s2", []byte(`{"phase":"start","id":1,"text":"echo other"}`)); err != nil {
 		t.Fatalf("same id in another session must be independent: %v", err)
@@ -1114,6 +1130,11 @@ func TestAuditLogCommandIdentityIsBound(t *testing.T) {
 	audit.RecordCommandResult("s1", []byte(`{"phase":"result","id":1,"exit":0}`))
 	if err := audit.RecordCommandResult("s1", []byte(`{"phase":"result","id":1,"exit":3}`)); err == nil {
 		t.Fatal("conflicting result exit was acknowledged")
+	}
+	// Once settled, the id is closed for business: even the identical request
+	// is a replay violation again rather than an idempotent retry.
+	if err := audit.RecordCommandStart("s1", start); err == nil {
+		t.Fatal("a start replay after the record settled was accepted")
 	}
 
 	cmd1 := audit.Commands("s1")
@@ -1129,11 +1150,18 @@ func TestAuditLogCommandIdentityIsBound(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read audit: %v", err)
 	}
-	if n := strings.Count(string(raw), `"kind":"command-start"`); n != 2 {
-		t.Fatalf("audit has %d start records, want 2 (one per session)", n)
+	text := string(raw)
+	if n := strings.Count(text, `"kind":"command-start"`); n != 2 {
+		t.Fatalf("audit has %d start records, want 2 (one per session; the idempotent replay adds none)", n)
 	}
-	if n := strings.Count(string(raw), `"kind":"command-result"`); n != 1 {
+	if n := strings.Count(text, `"kind":"command-result"`); n != 1 {
 		t.Fatalf("audit has %d result records, want 1", n)
+	}
+	if n := strings.Count(text, `"event":"command-start-conflict"`); n != 2 {
+		t.Fatalf("command-start-conflict lines = %d, want 2", n)
+	}
+	if n := strings.Count(text, `"event":"command-start-replay"`); n != 1 {
+		t.Fatalf("command-start-replay lines = %d, want 1 (the post-settle attempt)", n)
 	}
 }
 
