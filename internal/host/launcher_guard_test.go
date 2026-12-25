@@ -19,6 +19,11 @@ package host
 // parent-death signal can reach it: watching the launcher pid is the only thing
 // that takes it out, which is exactly the residual case LauncherGuard exists for.
 //
+// The shim reaps the guarded process the way sudo's monitor does, which is what
+// makes the parent's check mean anything: a process that exited but was never
+// reaped still answers signal 0 as alive, so without the reap an ending guard
+// would look like a missing one in both directions.
+//
 // Against the placeholder in launcher_posix.go this case fails: the guard never
 // fires, so the guarded process is still there when the window closes.
 
@@ -46,12 +51,11 @@ const (
 	// qrLauncherProbeLauncherEnv carries the pid the guarded process must watch.
 	qrLauncherProbeLauncherEnv = "QUICKRELAY_TEST_LAUNCHER_PID"
 
-	probeFileLauncherPID = "launcher.pid"
-	probeFileShimPID     = "shim.pid"
-	probeFileGuardedPID  = "guarded.pid"
-	probeFileGuardFired  = "guard-fired"
-	probeFileShimLog     = "shim.log"
-	probeFileGuardedLog  = "guarded.log"
+	probeFileShimPID    = "shim.pid"
+	probeFileGuardedPID = "guarded.pid"
+	probeFileGuardFired = "guard-fired"
+	probeFileShimLog    = "shim.log"
+	probeFileGuardedLog = "guarded.log"
 )
 
 // guardedPollInterval is the guard's poll interval inside the probe. Production
@@ -123,9 +127,6 @@ func TestElevatedHostExitsWhenLauncherDies(t *testing.T) {
 		t.Fatalf("the elevated host %d exited but the launcher guard never wrote %s: it died for some other reason, so the guard is not what reclaimed it (guarded log:\n%s)",
 			guardedPID, probeFileGuardFired, truncForLog(readProbeFile(t, scratch, probeFileGuardedLog)))
 	}
-	if !processGone(shimPID) {
-		t.Logf("the sudo stand-in %d is still running as expected: nothing here reaches it, only the launcher pid watch matters", shimPID)
-	}
 }
 
 // waitGuardedGone asserts the elevated probe ended on its own after its launcher
@@ -161,9 +162,6 @@ func mustProbeScratch(t *testing.T) string {
 // signal. Returning normally would run deferred cleanup, which is not what a
 // SIGKILL or a crash does.
 func probeLauncherKillsItself(t *testing.T, scratch string) {
-	if err := os.WriteFile(filepath.Join(scratch, probeFileLauncherPID), []byte(strconv.Itoa(os.Getpid())+"\n"), 0o600); err != nil {
-		t.Fatalf("write launcher pid: %v", err)
-	}
 	shim := exec.Command(os.Args[0], "-test.run=^TestElevatedHostExitsWhenLauncherDies$", "-test.count=1")
 	shim.Env = append(os.Environ(),
 		qrLauncherProbeModeEnv+"=shim",
@@ -197,8 +195,8 @@ func probeLauncherKillsItself(t *testing.T, scratch string) {
 }
 
 // probeShimSurvivesLauncher stands in for sudo's monitor: it starts the guarded
-// process and then keeps living, so that guarded process is never reparented when
-// the launcher dies.
+// process and then stays alive until that process ends, so the guarded process is
+// never reparented while the launcher's death is being noticed.
 func probeShimSurvivesLauncher(t *testing.T, scratch string) {
 	guarded := exec.Command(os.Args[0], "-test.run=^TestElevatedHostExitsWhenLauncherDies$", "-test.count=1")
 	guarded.Env = append(os.Environ(),
@@ -210,7 +208,11 @@ func probeShimSurvivesLauncher(t *testing.T, scratch string) {
 	if err := guarded.Start(); err != nil {
 		t.Fatalf("start the elevated probe: %v", err)
 	}
-	time.Sleep(guardedSelfTimeout)
+	// The reap is the monitor's job, not the parent test's: the guarded pid is two
+	// levels down and unreachable from there. guardedSelfTimeout in the guarded
+	// process bounds this wait when the guard is missing.
+	err := guarded.Wait()
+	fmt.Printf("shim: guarded %d returned: %v\n", guarded.Process.Pid, err)
 }
 
 // probeGuardedWatchesLauncher is the elevated host: arm the guard on the launcher

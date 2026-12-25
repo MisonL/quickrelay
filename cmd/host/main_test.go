@@ -8,6 +8,9 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/MisonL/quickrelay/internal/msg"
 
 	"github.com/MisonL/quickrelay/internal/host"
 )
@@ -356,4 +359,90 @@ func TestElevationArgsCarryResolvedServer(t *testing.T) {
 			t.Fatalf("elevated args = %v, want --server https://relay.baked.example", gotArgs)
 		}
 	})
+}
+
+// TestLauncherPIDArmsTheElevatedWatch pins the wiring between the pid the sudo
+// relaunch carries and the watch that acts on it: the flag has to reach
+// host.LauncherGuard with the production interval, an ordinary run must arm
+// nothing, a quick-exit path must not arm anything (a stray --launcher-pid
+// would otherwise be able to end a run that only prints the server address), and
+// the callback must say why in the host window and end the process. The kill
+// mechanism itself lives in internal/host (TestElevatedHostExitsWhenLauncherDies);
+// nothing here needs sudo.
+func TestLauncherPIDArmsTheElevatedWatch(t *testing.T) {
+	prevElevated, prevEnsure, prevConnect := hostIsElevated, hostEnsureElevated, hostConnect
+	prevGuard, prevExit, prevDefault := hostLauncherGuard, exitProcess, hostDefaultServerURL()
+	t.Cleanup(func() {
+		hostIsElevated, hostEnsureElevated, hostConnect = prevElevated, prevEnsure, prevConnect
+		hostLauncherGuard, exitProcess = prevGuard, prevExit
+		setHostDefaultServerURL(prevDefault)
+	})
+	hostIsElevated = func() bool { return true }
+	hostEnsureElevated = func([]string) (bool, error) { return false, nil }
+	hostConnect = func(context.Context, host.Config) (*host.Conn, error) {
+		return nil, errors.New("host: injected connect failure")
+	}
+	setHostDefaultServerURL("https://relay.example.test")
+
+	var calls, gotPID int
+	var gotInterval time.Duration
+	var onGone func()
+	var stopped bool
+	hostLauncherGuard = func(pid int, interval time.Duration, gone func()) func() {
+		calls++
+		gotPID, gotInterval, onGone = pid, interval, gone
+		return func() { stopped = true }
+	}
+
+	// The elevated child is the one that carries the flag.
+	var errOut bytes.Buffer
+	if code := run([]string{"--launcher-pid", "4242"}, &bytes.Buffer{}, &errOut); code != 1 {
+		t.Fatalf("exit = %d, want 1 from the injected connect failure (stderr=%q)", code, errOut.String())
+	}
+	if calls != 1 {
+		t.Fatalf("LauncherGuard called %d times, want armed exactly once per run", calls)
+	}
+	if gotPID != 4242 || gotInterval != launcherGuardInterval {
+		t.Fatalf("LauncherGuard(%d, %s), want the flag value 4242 and the production interval %s",
+			gotPID, gotInterval, launcherGuardInterval)
+	}
+	if !stopped {
+		t.Fatal("the run returned without stopping the watch: a finished host would leave a poller behind")
+	}
+	// The callback is what runs when the launcher dies. It cannot unwind to main,
+	// so it prints the reason and ends the process.
+	stopped = false
+	exitCode := -1
+	exitProcess = func(code int) { exitCode = code }
+	errOut.Reset()
+	onGone()
+	if exitCode != 1 {
+		t.Fatalf("guard callback exit code = %d, want 1", exitCode)
+	}
+	if line := strings.TrimSpace(errOut.String()); line != msg.HostLauncherGone() {
+		t.Fatalf("guard callback line = %q, want %q", line, msg.HostLauncherGone())
+	}
+
+	// An ordinary run passes no pid and must arm nothing.
+	calls, gotPID = 0, -1
+	if code := run(nil, &bytes.Buffer{}, &errOut); code != 1 {
+		t.Fatalf("plain run exit = %d, want 1 from the injected connect failure", code)
+	}
+	if calls != 1 || gotPID != 0 {
+		t.Fatalf("plain run armed LauncherGuard(%d) after %d calls, want one call with pid 0 (inert)", gotPID, calls)
+	}
+
+	// A quick-exit path never reaches the watch.
+	calls = 0
+	if code, ran := runWithSession([]string{"--print-server", "--launcher-pid", "4242"}, &bytes.Buffer{}, &errOut); code != 0 || ran {
+		t.Fatalf("print-server = (%d, %v), want (0, false)", code, ran)
+	}
+	if calls != 0 {
+		t.Fatalf("print-server armed the watch %d times, want it armed only on the paths that keep running", calls)
+	}
+
+	// A non-numeric value fails loudly instead of quietly disabling the watch.
+	if code := run([]string{"--launcher-pid", "not-a-pid"}, &bytes.Buffer{}, &errOut); code != 2 {
+		t.Fatalf("--launcher-pid not-a-pid exit = %d, want 2", code)
+	}
 }

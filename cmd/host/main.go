@@ -41,6 +41,10 @@ var (
 	hostEnsureElevated = host.EnsureElevated
 	hostConnect        = host.Connect
 	hostLauncherGuard  = host.LauncherGuard
+	// exitProcess ends the process from the guard's callback, which runs while the
+	// session is live and cannot unwind to main. Tests replace it to observe that
+	// path; everywhere else it is os.Exit.
+	exitProcess = os.Exit
 )
 
 // launcherGuardInterval is how often the elevated host checks whether the process
@@ -94,17 +98,6 @@ func runWithSession(args []string, stdout, stderr io.Writer) (int, bool) {
 		return 2, false
 	}
 
-	// The sudo relaunch carries the pid of the process that started it. If that
-	// outer host is killed, the elevated copy would otherwise keep running as
-	// root with nobody left to end it, so it watches the launcher and exits on
-	// its own (item 225 entry 3). An ordinary run passes no value and arms
-	// nothing.
-	stopLauncherGuard := hostLauncherGuard(*launcherPID, launcherGuardInterval, func() {
-		fmt.Fprintln(stderr, msg.HostLauncherGone())
-		os.Exit(1)
-	})
-	defer stopLauncherGuard()
-
 	resolved := strings.TrimSpace(*server)
 	if resolved == "" {
 		resolved = strings.TrimSpace(host.DefaultServerURL)
@@ -121,6 +114,19 @@ func runWithSession(args []string, stdout, stderr io.Writer) (int, bool) {
 		fmt.Fprintln(stderr, msg.HostNoBakedServer())
 		return 2, false
 	}
+
+	// The sudo relaunch carries the pid of the process that started it. If that
+	// outer host is killed, the elevated copy would otherwise keep running as
+	// root with nobody left to end it, so it watches the launcher and exits on
+	// its own (item 225 entry 3, see host.LauncherGuard). An ordinary run passes
+	// no value and arms nothing; the quick-exit paths above (--print-server, a
+	// missing address) never get here, so a stray --launcher-pid cannot end a
+	// run that was only going to print something.
+	stopLauncherGuard := hostLauncherGuard(*launcherPID, launcherGuardInterval, func() {
+		fmt.Fprintln(stderr, msg.HostLauncherGone())
+		exitProcess(1)
+	})
+	defer stopLauncherGuard()
 
 	if !hostIsElevated() {
 		fmt.Fprintln(stderr, msg.HostElevationRequested())

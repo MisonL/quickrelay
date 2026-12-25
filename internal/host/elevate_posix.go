@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"os/exec"
+	"strconv"
 	"syscall"
 
 	"github.com/MisonL/quickrelay/internal/msg"
@@ -18,16 +19,21 @@ func IsElevated() bool {
 
 // ElevationArgs builds the sudo relaunch command for the current binary.
 // launcherPID is the pid of the process that is relaunching itself: the elevated
-// child needs it to notice when that launcher dies (item 225 entry 3). It
-// travels as a flag because sudo's default env_reset strips environment
-// variables - the same reason the resolved server address is passed as
-// --server (see cmd/host). The value is a process id this process knows about
+// child needs it to notice when that launcher dies (item 225 entry 3, see
+// LauncherGuard). It travels as a flag because sudo's default env_reset strips
+// environment variables - the same reason the resolved server address is passed
+// as --server (see cmd/host). The value is a process id this process knows about
 // itself, never operator input, and it is not echoed back in any message.
 //
-// This commit does not emit the flag yet; launcher_guard_test.go is the red
-// case for it.
+// The pair goes ahead of the caller's arguments so an explicitly given
+// --launcher-pid further along still wins, the same ordering rule --server
+// follows. A non-positive launcherPID emits nothing: the guard is then unarmed,
+// which is what a host started by hand needs.
 func ElevationArgs(exe string, args []string, launcherPID int) []string {
 	out := []string{"sudo", "-p", msg.HostSudoPrompt(), "--", exe}
+	if launcherPID > 1 {
+		out = append(out, "--launcher-pid", strconv.Itoa(launcherPID))
+	}
 	return append(out, args...)
 }
 
