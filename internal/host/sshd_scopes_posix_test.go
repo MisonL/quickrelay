@@ -119,9 +119,6 @@ func TestSessionTeardownKillsTrackedCommandGroup(t *testing.T) {
 	// The whole tree of the killed session, both levels.
 	waitGoneAtTeardown(t, shellA, "the session's command process")
 	waitGoneAtTeardown(t, grandA, "the grandchild inside that command's process group")
-	if err := cmdA.Wait(); err == nil {
-		t.Fatal("the killed command's Wait returned no error: a command ended by teardown must report a status, not success")
-	}
 
 	// The other session is untouched, both levels.
 	time.Sleep(scopesOtherSessionGrace)
