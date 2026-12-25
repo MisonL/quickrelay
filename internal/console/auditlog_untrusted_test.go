@@ -16,10 +16,13 @@ import (
 // - until the next start load re-establishes the boundary (healTail). Confirmed
 // bytes (the first record here) must stay untouched throughout.
 //
-// Injection uses only existing entry points: shortWriteHook forces the short
-// write, and moving the audit file aside under a directory of the same name
-// makes the path-based os.Truncate rollback fail the way an unwritable target
-// would, while the already-open append fd keeps writing to the moved inode.
+// Injection uses only existing entry points. shortWriteHook forces the short
+// write; making the file read-only afterwards makes the path-based rollback
+// os.Truncate fail (it re-opens the path with write intent: EACCES on unix,
+// ERROR_ACCESS_DENIED on Windows), while the already-open append handle keeps
+// accepting writes because its rights were checked at open time. That also
+// matches the real-world shape of this failure: a permission fix or read-only
+// remount landing between the torn write and its roll-back.
 func TestAuditLogRollbackFailureRefusesFurtherWrites(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "audit.jsonl")
@@ -32,12 +35,8 @@ func TestAuditLogRollbackFailureRefusesFurtherWrites(t *testing.T) {
 		t.Fatalf("confirmed start: %v", err)
 	}
 
-	moved := filepath.Join(dir, "audit.jsonl.moved")
-	if err := os.Rename(path, moved); err != nil {
-		t.Fatalf("rename: %v", err)
-	}
-	if err := os.Mkdir(path, 0o700); err != nil {
-		t.Fatalf("mkdir decoy: %v", err)
+	if err := os.Chmod(path, 0o400); err != nil {
+		t.Fatalf("chmod read-only: %v", err)
 	}
 
 	audit.shortWriteHook = func(raw []byte) (int, error) {
@@ -48,33 +47,31 @@ func TestAuditLogRollbackFailureRefusesFurtherWrites(t *testing.T) {
 	}
 	audit.shortWriteHook = nil
 
-	before, err := os.ReadFile(moved)
+	before, err := os.ReadFile(path)
 	if err != nil {
-		t.Fatalf("read moved: %v", err)
+		t.Fatalf("read after torn write: %v", err)
 	}
+
 	if err := audit.RecordCommandStart("s2", startPayload(t, 2, "echo refused")); err == nil {
 		t.Fatal("the sink accepted a record after the rollback boundary went untrusted")
 	}
 	if err := audit.RecordConsoleEvent("login-accepted"); err == nil {
 		t.Fatal("console events still pass after the boundary went untrusted")
 	}
-	after, err := os.ReadFile(moved)
+	after, err := os.ReadFile(path)
 	if err != nil {
-		t.Fatalf("read moved after: %v", err)
+		t.Fatalf("read after refusals: %v", err)
 	}
 	if !bytes.Equal(before, after) {
 		t.Fatalf("further writes landed past the untrusted boundary:\nbefore=%q\nafter=%q", before, after)
 	}
-	audit.Close()
 
 	// The refusal is per-process: the next open re-scans the file, heals the
 	// torn tail (which belongs to an unacknowledged record), and writes flow
 	// again. The confirmed first record survives intact.
-	if err := os.Remove(path); err != nil {
-		t.Fatalf("remove decoy dir: %v", err)
-	}
-	if err := os.Rename(moved, path); err != nil {
-		t.Fatalf("restore: %v", err)
+	audit.Close()
+	if err := os.Chmod(path, 0o600); err != nil {
+		t.Fatalf("restore permissions: %v", err)
 	}
 	reopened, err := OpenAuditLog(path, nil)
 	if err != nil {
