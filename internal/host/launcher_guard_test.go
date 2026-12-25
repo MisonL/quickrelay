@@ -562,6 +562,12 @@ func TestElevationArgsCarriesLauncherPID(t *testing.T) {
 // pid that is about to die would make it quit on its own. Our own value has to be
 // the only one on the command line, whatever the caller passed and in whatever
 // spelling.
+//
+// The negative entry is not about a usable pid (the child would refuse it anyway); it
+// is about the strip. Go's flag package gives a non-bool flag the next argument as its
+// value whether or not that argument starts with a dash, so a caller that typed
+// `--launcher-pid -5` created one flag whose value is -5, and dropping only the name
+// turns the leftover into an orphan token that fails the child's flag parsing.
 func TestElevationArgsOverridesCallerLauncherPID(t *testing.T) {
 	const ours = 4242
 	args := ElevationArgs("/opt/qr/host", []string{
@@ -570,6 +576,7 @@ func TestElevationArgsOverridesCallerLauncherPID(t *testing.T) {
 		"-launcher-pid=7",
 		"--launcher-pid", "9",
 		"--launcher-pid=11",
+		"--launcher-pid", "-5",
 		"--session-ttl", "10m",
 	}, ours)
 
@@ -593,6 +600,22 @@ func TestElevationArgsOverridesCallerLauncherPID(t *testing.T) {
 	if indexArg(args, "--server") < 0 || indexArg(args, "https://relay.test") < 0 ||
 		indexArg(args, "--session-ttl") < 0 || indexArg(args, "10m") < 0 {
 		t.Fatalf("ElevationArgs = %v, want the caller's other arguments preserved", args)
+	}
+	// A stripped flag takes its value with it whatever the value looks like. Go's
+	// flag package reads the next argument as a non-bool flag's value without looking
+	// at it, so for the child `--launcher-pid -5` is one flag, not a flag followed by
+	// another token: leaving that -5 behind hands the elevated host an orphan it
+	// cannot parse (flag error, exit 2) instead of dropping it together with the flag
+	// it belonged to.
+	if orphan := indexArg(args, "-5"); orphan >= 0 {
+		t.Fatalf("ElevationArgs = %v, want the value of a stripped --launcher-pid gone with it: the -5 at index %d reaches the child as an orphan token and fails its flag parsing", args, orphan)
+	}
+	wantPreserved := []string{"--server", "https://relay.test", "--session-ttl", "10m"}
+	if len(args) < len(wantPreserved) {
+		t.Fatalf("ElevationArgs = %v, want the caller's other arguments to survive", args)
+	}
+	if got := strings.Join(args[len(args)-len(wantPreserved):], " "); got != strings.Join(wantPreserved, " ") {
+		t.Fatalf("ElevationArgs tail = %q, want %q: only the launcher-pid flags and their values may be dropped, and everything else keeps its order", got, strings.Join(wantPreserved, " "))
 	}
 	// A value we cannot vouch for hands the child nothing, rather than whatever the
 	// caller happened to pass.
