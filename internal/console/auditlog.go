@@ -70,6 +70,11 @@ type AuditLog struct {
 	// serialized against each other's fsync.
 	sessionLocks map[string]*sessionGate
 	file         *os.File
+	// path is the audit file the append handle was opened on. Roll-backs and
+	// heals truncate through the path: os.Truncate opens a plain write handle,
+	// while a handle opened with O_APPEND cannot SetEndOfFile on Windows
+	// (ERROR_ACCESS_DENIED, CI-observed). Guarded by writeMu.
+	path string
 	// goodEnd is the file size up to the last complete (newline-terminated)
 	// record. It advances only after a write is proven whole, and a short or
 	// failed write rolls the file back to it, so a torn fragment can never
@@ -145,6 +150,7 @@ func OpenAuditLog(path string, st *relay.Store) (*AuditLog, error) {
 	}
 	a := &AuditLog{
 		file:         f,
+		path:         path,
 		store:        st,
 		now:          time.Now,
 		sessionLocks: make(map[string]*sessionGate),
@@ -384,7 +390,7 @@ scan:
 		}
 		return nil
 	}
-	if terr := a.file.Truncate(good); terr != nil {
+	if terr := a.truncateFile(good); terr != nil {
 		a.logger.Printf("console: audit log tail heal truncate to %d bytes failed: %v", good, terr)
 		return terr
 	}
@@ -548,7 +554,7 @@ func (a *AuditLog) appendToFile(raw []byte, sync bool) error {
 		err = io.ErrShortWrite
 	}
 	if err != nil || n != len(raw) {
-		if terr := a.file.Truncate(a.goodEnd); terr != nil {
+		if terr := a.truncateFile(a.goodEnd); terr != nil {
 			a.logger.Printf("console: audit log rollback after a short write failed: %v", terr)
 		}
 		a.writeMu.Unlock()
@@ -567,6 +573,12 @@ func (a *AuditLog) appendToFile(raw []byte, sync bool) error {
 		return nil
 	}
 	return a.file.Sync()
+}
+
+// truncateFile sets the audit file's size. Path-based (see the path field) and
+// always run under writeMu, so no append is in flight mid-truncate.
+func (a *AuditLog) truncateFile(size int64) error {
+	return os.Truncate(a.path, size)
 }
 
 // writeRecord is the seam through which records reach the file. Production
