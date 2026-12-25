@@ -840,6 +840,9 @@ const invalidFileResultReason = "状态非法，按未知结算"
 // identity (review R-3). A host-reported status outside the
 // completed/failed/unknown whitelist is normalized to unknown with the fixed
 // reason first, so dedup and the byte-count rule see only in-enum values.
+// Every unknown - whitelisted or normalized - is written without bytes,
+// sha256 or sha256_skipped: an unverified outcome has no verified content to
+// describe, and the uniform shape keeps replayed frames deduping (review R-4).
 func (a *AuditLog) RecordFileResult(sessionID string, payload json.RawMessage) error {
 	var rec struct {
 		ID            uint64 `json:"id"`
@@ -862,10 +865,14 @@ func (a *AuditLog) RecordFileResult(sessionID string, payload json.RawMessage) e
 	default:
 		rec.Status = "unknown"
 		rec.Reason = invalidFileResultReason
-		// An unknown result carries neither a byte count nor a checksum (the
-		// same shape as an interrupted transfer's unknown), so a replayed
-		// illegal frame dedups against the normalized record instead of
-		// conflicting with the values the normalization discarded.
+	}
+	if rec.Status == "unknown" {
+		// The unknown shape is uniform at the write entry, host-reported or
+		// normalized: an outcome nobody verified carries no byte count and no
+		// checksum (the same shape every settled-unknown producer writes -
+		// close sweep, late-ack settle, interrupted transfer), and clearing
+		// here keeps replayed frames deduping against the stored record
+		// instead of conflicting with values the shape excludes (R-4).
 		rec.Bytes = 0
 		rec.SHA256 = ""
 		rec.SHA256Skipped = ""
