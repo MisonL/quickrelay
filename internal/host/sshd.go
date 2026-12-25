@@ -549,8 +549,14 @@ func (s *sshService) killActive() {
 		killProcessTree(cmd)
 	}
 	// Commands that finished earlier in the session can still have processes
-	// running under their reclaimed-but-open scope. Session teardown is their
-	// deadline: nothing a session started outlives it.
+	// running. Whether teardown reaches them is platform-specific: on Windows the
+	// command's job handle was kept open by detach precisely for this, so
+	// releaseAll terminates those leftovers now (nothing a session started outlives
+	// it there, apart from the CreateProcess-to-join window documented in
+	// docs/known-limitations.md). On POSIX commandScopes is empty - a finished
+	// command is no longer in procs, so the group kill above never names it and its
+	// same-group leftovers outlive the session; that gap is registered in
+	// docs/known-limitations.md rather than closed here.
 	s.scopes.releaseAll()
 }
 
