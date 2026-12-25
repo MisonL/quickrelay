@@ -649,8 +649,10 @@ func commandIdentityProvable(text, sha string) bool {
 // stays refused. A fingerprint built from truncated text with no text_sha256
 // does not prove sameness (commandIdentityProvable, review R-2), so it is
 // refused as a conflict rather than acked idempotently. Once the record has
-// settled, even the identical request is a
-// violation again, because the id's outcome is already closed.
+// settled the id's outcome is closed and every new start is refused; the marker
+// mirrors the file side (review D-3): the identical request is
+// `command-start-replay`, different or unprovable content is
+// `command-start-conflict`.
 func (a *AuditLog) RecordCommandStart(sessionID string, payload json.RawMessage) error {
 	var cmd struct {
 		ID         uint64 `json:"id"`
@@ -667,16 +669,22 @@ func (a *AuditLog) RecordCommandStart(sessionID string, payload json.RawMessage)
 	_, settled := a.results[sessionID][cmd.ID]
 	a.mu.Unlock()
 	if replayed {
+		same := prev == (startFingerprint{text: cmd.Text, sha: cmd.TextSHA256}) && commandIdentityProvable(cmd.Text, cmd.TextSHA256)
 		if settled {
-			// The id's outcome is closed; a new start for it is a replay
-			// violation regardless of content (refusing keeps the settled
-			// record authoritative).
-			if err := a.appendLine(auditLine{Kind: "console", SessionID: sessionID, Event: "command-start-replay"}, false); err != nil {
+			// The id's outcome is closed; a new start for it is refused
+			// regardless (refusing keeps the settled record authoritative).
+			// Content only picks the marker, matching the file side: an
+			// identical request is a replay, different content a conflict.
+			event, message := "command-start-replay", "replayed after settling"
+			if !same {
+				event, message = "command-start-conflict", "carries different content than the recorded request"
+			}
+			if err := a.appendLine(auditLine{Kind: "console", SessionID: sessionID, Event: event}, false); err != nil {
 				return err
 			}
-			return fmt.Errorf("console: command-start id %d replayed after settling", cmd.ID)
+			return fmt.Errorf("console: command-start id %d %s", cmd.ID, message)
 		}
-		if prev == (startFingerprint{text: cmd.Text, sha: cmd.TextSHA256}) && commandIdentityProvable(cmd.Text, cmd.TextSHA256) {
+		if same {
 			// Idempotent retry of the same request: acknowledge without
 			// writing a second line and without clearing the in-flight entry.
 			return nil
