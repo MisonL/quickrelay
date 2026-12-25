@@ -198,35 +198,181 @@ func TestAuditGateWaitsForAckBeforeExecution(t *testing.T) {
 	}
 }
 
-func TestAuditGateNoAckPausesCommands(t *testing.T) {
-	conn, _ := newAuditTestConn()
-	gate := newAuditGate(conn, 40*time.Millisecond)
+// waitForAuditFrames polls the fake relay writer until want frames match pred
+// (or fails after a bounded wait) and returns all frames that matched.
+func waitForAuditFrames(t *testing.T, fc *fakeFC, want int, pred func(auditFrame) bool) []auditFrame {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		var matched []auditFrame
+		for _, f := range fc.snapshot() {
+			if f.Type != proto.FrameCmd {
+				continue
+			}
+			a := decodeAudit(t, f)
+			if pred(a) {
+				matched = append(matched, a)
+			}
+		}
+		if len(matched) >= want {
+			return matched
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("waited for %d frames matching the predicate, saw %d", want, len(matched))
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
 
-	if gate.begin(context.Background(), 1, "touch /tmp/must-not-run") {
+func isResultFor(kind string, id uint64) func(auditFrame) bool {
+	return func(a auditFrame) bool {
+		return a.Kind == kind && a.Phase == "result" && a.ID == id
+	}
+}
+
+// TestAuditGateLateStartAckSettlesAsUnknown pins the item 225/1 contract: a
+// start ack that arrives after the host aborted its begin proves the record is
+// durable on the relay. The ack must still clear the soft pause, and the gate
+// must settle the relay's in-flight record with one unknown result carrying the
+// fixed late-ack reason, so the audit page stops showing the record as running
+// and the per-session pending slot frees without waiting for the close sweep.
+func TestAuditGateLateStartAckSettlesAsUnknown(t *testing.T) {
+	conn, fc := newAuditTestConn()
+	gate := newAuditGate(conn, time.Second)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go gate.RunAcks(ctx)
+
+	if gate.begin(ctx, 1, "touch /tmp/must-not-run") {
 		t.Fatal("begin allowed execution without an ack")
 	}
-	if gate.begin(context.Background(), 2, "echo blocked") {
+	if gate.begin(ctx, 2, "echo blocked") {
 		t.Fatal("gate accepted a second command after the ack timeout")
 	}
 	if !gate.paused {
 		t.Fatal("gate should stay paused after an ack timeout")
 	}
-	if gate.begin(context.Background(), 3, "echo still blocked") {
+	if gate.begin(ctx, 3, "echo still blocked") {
 		t.Fatal("paused gate accepted a new command")
 	}
 
-	// A late ack proves the relay channel recovered and unpauses the gate.
-	gate.Ack(1, "start")
+	// The late start ack proves the relay channel recovered and unpauses the
+	// gate; it also proves the start record landed, so it must settle it.
+	conn.acks <- Ack{Kind: "command", ID: 1, Phase: "start"}
+	settled := waitForAuditFrames(t, fc, 1, isResultFor("command", 1))
+	got := settled[0]
+	if got.Status != "unknown" || got.Reason != "审计确认迟到，操作未执行" {
+		t.Fatalf("late-ack settle frame = %+v, want status unknown with the fixed reason", got)
+	}
+	conn.acks <- Ack{Kind: "command", ID: 1, Phase: "result"}
+
+	// A duplicate ack for the same start must not settle it a second time.
+	conn.acks <- Ack{Kind: "command", ID: 1, Phase: "start"}
+	// An ack for an id the gate never tracked must not settle anything either.
+	conn.acks <- Ack{Kind: "command", ID: 99, Phase: "start"}
+	time.Sleep(100 * time.Millisecond)
+	if n := len(waitForAuditFrames(t, fc, 1, isResultFor("command", 1))); n != 1 {
+		t.Fatalf("late-ack settle frames = %d, want exactly 1", n)
+	}
+	for _, f := range fc.snapshot() {
+		if f.Type == proto.FrameCmd {
+			if a := decodeAudit(t, f); a.ID == 99 {
+				t.Fatalf("gate settled an id it never tracked: %+v", a)
+			}
+		}
+	}
+
+	// The gate resumes for later work once the late ack landed.
 	acked := make(chan struct{})
 	go func() {
-		time.Sleep(10 * time.Millisecond)
-		gate.Ack(4, "start")
+		deadline := time.Now().Add(time.Second)
+		for len(fc.snapshot()) < 3 && time.Now().Before(deadline) {
+			time.Sleep(time.Millisecond)
+		}
+		conn.acks <- Ack{Kind: "command", ID: 4, Phase: "start"}
 		close(acked)
 	}()
-	if !gate.begin(context.Background(), 4, "echo resumed") {
+	if !gate.begin(ctx, 4, "echo resumed") {
 		t.Fatal("gate did not resume after a late ack")
 	}
 	<-acked
+	conn.acks <- Ack{Kind: "command", ID: 4, Phase: "result"}
+}
+
+// TestAuditGateLateFileAckSettlesUnknown covers both file kinds: a content
+// transfer (dir push) and a destructive FileCmd (dir remove). The settle frame
+// carries the start frame's dir/path so the result line reconciles on its own,
+// and it carries no bytes or sha because the transfer never ran.
+func TestAuditGateLateFileAckSettlesUnknown(t *testing.T) {
+	conn, fc := newAuditTestConn()
+	gate := newAuditGate(conn, time.Second)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go gate.RunAcks(ctx)
+
+	if _, err := gate.BeginFile(ctx, "push", "/srv/late.bin"); !errors.Is(err, errAuditUnavailable) {
+		t.Fatalf("BeginFile without ack = %v, want the audit outage sentinel", err)
+	}
+	conn.acks <- Ack{Kind: "file", ID: 1, Phase: "start"}
+	settled := waitForAuditFrames(t, fc, 1, isResultFor("file", 1))
+	got := settled[0]
+	if got.Dir != "push" || got.Path != "/srv/late.bin" || got.Status != "unknown" ||
+		got.Reason != "审计确认迟到，操作未执行" || got.Bytes != 0 || got.SHA256 != "" {
+		t.Fatalf("late file-ack settle frame = %+v", got)
+	}
+	conn.acks <- Ack{Kind: "file", ID: 1, Phase: "result"}
+	gate.mu.Lock()
+	paused := gate.paused
+	gate.mu.Unlock()
+	if paused {
+		t.Fatal("gate stayed paused after the late ack and its settle result")
+	}
+
+	// The FileCmd shape settles the same way, carrying the op in dir.
+	if _, err := gate.BeginFileCmd(ctx, "remove", "/srv/gone", ""); !errors.Is(err, errAuditUnavailable) {
+		t.Fatalf("BeginFileCmd without ack = %v", err)
+	}
+	conn.acks <- Ack{Kind: "file", ID: 2, Phase: "start"}
+	settled = waitForAuditFrames(t, fc, 1, isResultFor("file", 2))
+	if got := settled[0]; got.Dir != "remove" || got.Path != "/srv/gone" || got.Status != "unknown" {
+		t.Fatalf("late FileCmd-ack settle frame = %+v", got)
+	}
+	conn.acks <- Ack{Kind: "file", ID: 2, Phase: "result"}
+}
+
+// TestAuditGateAckedStartDoesNotSettle guards the other side of the contract:
+// a start whose ack was processed normally means the host executes the work,
+// so neither a duplicate start ack nor an ack for an id the gate never saw may
+// write a settle result - the record's outcome must come from the host's own
+// result path only.
+func TestAuditGateAckedStartDoesNotSettle(t *testing.T) {
+	conn, fc := newAuditTestConn()
+	gate := newAuditGate(conn, 5*time.Second)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go gate.RunAcks(ctx)
+
+	done := make(chan bool, 1)
+	go func() { done <- gate.begin(ctx, 7, "echo running") }()
+	waitForAuditFrames(t, fc, 1, func(a auditFrame) bool {
+		return a.Kind == "command" && a.Phase == "start" && a.ID == 7
+	})
+	conn.acks <- Ack{Kind: "command", ID: 7, Phase: "start"}
+	if !<-done {
+		t.Fatal("begin failed although its ack arrived in time")
+	}
+
+	conn.acks <- Ack{Kind: "command", ID: 7, Phase: "start"}
+	conn.acks <- Ack{Kind: "command", ID: 99, Phase: "start"}
+	time.Sleep(150 * time.Millisecond)
+	for _, f := range fc.snapshot() {
+		if f.Type != proto.FrameCmd {
+			continue
+		}
+		if a := decodeAudit(t, f); a.Phase == "result" {
+			t.Fatalf("a duplicate or untracked start ack wrote a settle result: %+v", a)
+		}
+	}
 }
 
 func TestAuditGateWriteFailurePauses(t *testing.T) {
@@ -542,7 +688,7 @@ func TestAuditFileGateWaitsForAck(t *testing.T) {
 		t.Fatalf("BeginFile returned %+v before the relay ack", res)
 	case <-time.After(30 * time.Millisecond):
 	}
-	gate.ack(auditKindFile, start.ID, "start")
+	gate.ack(context.Background(), auditKindFile, start.ID, "start")
 	res := <-begun
 	if res.err != nil || res.id != start.ID {
 		t.Fatalf("BeginFile = %+v after ack, want id %d and no error", res, start.ID)
@@ -570,7 +716,7 @@ func TestAuditFileGateWaitsForAck(t *testing.T) {
 		t.Fatalf("FinishFile returned %v before the relay acked the result", ok)
 	default:
 	}
-	gate.ack(auditKindFile, res.id, "result")
+	gate.ack(context.Background(), auditKindFile, res.id, "result")
 	if ok := <-finished; !ok {
 		t.Fatal("FinishFile reported failure after its ack")
 	}
@@ -650,7 +796,7 @@ func TestAuditBeginWaitsForInFlightResultAck(t *testing.T) {
 		t.Fatalf("start frame sent before the previous result was confirmed: %+v", frames)
 	}
 
-	gate.ack(auditKindCommand, 1, "result")
+	gate.ack(context.Background(), auditKindCommand, 1, "result")
 	deadline := time.Now().Add(time.Second)
 	for len(fc.snapshot()) == 0 && time.Now().Before(deadline) {
 		time.Sleep(time.Millisecond)
@@ -745,7 +891,7 @@ func TestAuditWaitWakesAllWaiters(t *testing.T) {
 		t.Fatalf("start frames sent before the result ack: %+v", frames)
 	}
 
-	gate.ack(auditKindCommand, 1, "result")
+	gate.ack(context.Background(), auditKindCommand, 1, "result")
 	deadline := time.Now().Add(time.Second)
 	for len(fc.snapshot()) < 2 && time.Now().Before(deadline) {
 		time.Sleep(time.Millisecond)
@@ -1021,7 +1167,7 @@ func TestAuditWaitEarlyExitLeavesNoGoroutines(t *testing.T) {
 		t.Fatalf("gate wait goroutines = %d while parked, want 2", got)
 	}
 
-	gate.ack(auditKindCommand, 1, "result")
+	gate.ack(context.Background(), auditKindCommand, 1, "result")
 	deadline = time.Now().Add(time.Second)
 	for len(fc.snapshot()) == 0 && time.Now().Before(deadline) {
 		time.Sleep(time.Millisecond)
@@ -1073,7 +1219,7 @@ func TestAuditFileAckIsNotReleasedByCommandAck(t *testing.T) {
 		t.Fatalf("command ack released a file result wait: %v", ok)
 	case <-time.After(30 * time.Millisecond):
 	}
-	gate.ack(auditKindFile, 1, "result")
+	gate.ack(context.Background(), auditKindFile, 1, "result")
 	if ok := <-finished; !ok {
 		t.Fatal("file result was not acknowledged by its own ack")
 	}
@@ -1165,7 +1311,7 @@ func beginFileWithAck(t *testing.T, gate *auditGate, fc *fakeFC, path string) ui
 		}
 	}
 	start := decodeAudit(t, frames[len(frames)-1])
-	gate.ack(auditKindFile, start.ID, "start")
+	gate.ack(context.Background(), auditKindFile, start.ID, "start")
 	select {
 	case res := <-done:
 		if res.err != nil {
@@ -1217,7 +1363,7 @@ func TestInterruptedTransfersReleaseOpenSlots(t *testing.T) {
 		closed := make(chan error, 1)
 		go func() { closed <- tr.Close() }()
 		waitFileResult(t, fc, id)
-		gate.ack(auditKindFile, id, "result")
+		gate.ack(context.Background(), auditKindFile, id, "result")
 		select {
 		case err := <-closed:
 			if err != nil {
@@ -1324,7 +1470,7 @@ func TestFinishFileReleasesSlotAfterResultRegistered(t *testing.T) {
 		t.Fatal("file start frame was never sent")
 	}
 	started := decodeAudit(t, fc.snapshot()[0])
-	gate.ack(auditKindFile, started.ID, "start")
+	gate.ack(context.Background(), auditKindFile, started.ID, "start")
 	out := <-begun
 	if out.err != nil {
 		t.Fatalf("BeginFile: %v", out.err)
@@ -1352,7 +1498,7 @@ func TestFinishFileReleasesSlotAfterResultRegistered(t *testing.T) {
 	for len(fc.snapshot()) < 2 && time.Now().Before(deadline) {
 		time.Sleep(time.Millisecond)
 	}
-	gate.ack(auditKindFile, out.id, "result")
+	gate.ack(context.Background(), auditKindFile, out.id, "result")
 	select {
 	case ok := <-finished:
 		if !ok {
@@ -1402,7 +1548,7 @@ func beginFileCmdAcked(t *testing.T, gate *auditGate, fc *fakeFC, op, path strin
 		}
 	}
 	start := decodeAudit(t, frames[len(frames)-1])
-	gate.ack(auditKindFile, start.ID, "start")
+	gate.ack(context.Background(), auditKindFile, start.ID, "start")
 	select {
 	case r := <-done:
 		if r.err != nil || r.id == 0 {
@@ -1478,7 +1624,7 @@ func finishFileCmdAcked(t *testing.T, gate *auditGate, fc *fakeFC, id uint64, op
 			t.Fatalf("FinishFileCmd sent no result frame")
 		}
 	}
-	gate.ack(auditKindFile, id, "result")
+	gate.ack(context.Background(), auditKindFile, id, "result")
 	select {
 	case ok := <-done:
 		if !ok {
@@ -1660,7 +1806,7 @@ func TestOversizedAuditFrameFailsOperationOnly(t *testing.T) {
 	go func() { res <- gate.beginKind(context.Background(), auditKindFile, 2, small) }()
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
-		gate.ack(auditKindFile, 2, "start")
+		gate.ack(context.Background(), auditKindFile, 2, "start")
 		select {
 		case err := <-res:
 			if err != nil {
@@ -1747,7 +1893,7 @@ func TestConcurrentStartRefusalsWakeEveryWaiter(t *testing.T) {
 					t.Fatalf("only %d of the two refused begins returned", seen)
 				}
 			}
-			gate.ack(auditKindFile, decoy, "start")
+			gate.ack(context.Background(), auditKindFile, decoy, "start")
 			select {
 			case r := <-done:
 				if r.err != nil {
@@ -1806,8 +1952,8 @@ func TestStartRefusalWakesOwnerAmongOtherWaiters(t *testing.T) {
 			case <-time.After(3 * ackTimeout):
 				t.Fatal("the refused begin timed out instead of waking on its refusal")
 			}
-			gate.ack(auditKindFile, firstDecoy, "start")
-			gate.ack(auditKindFile, secondDecoy, "start")
+			gate.ack(context.Background(), auditKindFile, firstDecoy, "start")
+			gate.ack(context.Background(), auditKindFile, secondDecoy, "start")
 			for i := 0; i < 2; i++ {
 				select {
 				case r := <-done:

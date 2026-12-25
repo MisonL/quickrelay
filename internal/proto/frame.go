@@ -65,6 +65,14 @@ const (
 // refused locally with a readable hint instead of tearing the session down.
 const MaxCommandBytes = 60 << 10
 
+// AuditTruncatedCommandMarker terminates an audit command-start whose text the
+// host cut short to keep the start frame inside the control-frame budget. The
+// marker lives on the protocol layer because both the host that writes it and
+// the console sink that must recognize it read the same audit payload: a
+// truncated text is only a shared prefix, so a sink cannot prove request
+// identity from it alone when text_sha256 is absent (see RecordCommandStart).
+const AuditTruncatedCommandMarker = "\n…（命令过长，已截断；完整内容见 text_sha256）"
+
 // Frame is one wire message. Control frames use Type/JSON; byte-stream frames
 // use Binary with Type reported as FrameData when read.
 type Frame struct {

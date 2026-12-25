@@ -132,6 +132,14 @@ type auditGate struct {
 	pendingResults map[ackKey]chan struct{}
 	paused         bool
 	hardPaused     bool
+	// lateSettle remembers the start frames the host aborted without ever
+	// seeing their ack, keyed by (kind, id), so the late ack that finally
+	// arrives can settle the relay's in-flight record instead of leaving it
+	// running until the session close sweep. lateSettleOrder gives the FIFO
+	// eviction order once maxLateSettle entries accumulate; both are guarded
+	// by mu.
+	lateSettle      map[ackKey][]byte
+	lateSettleOrder []ackKey
 	// resultCleared wakes starts waiting for an in-flight result ack. It is
 	// tied to mu so the check and the wait cannot race with the ack pump.
 	resultCleared *sync.Cond
@@ -142,6 +150,12 @@ type auditGate struct {
 	openTransfers atomic.Int64
 }
 
+// maxLateSettle bounds the aborted-start bookkeeping: a session that loses
+// every ack in a long outage could otherwise grow it without limit. Evicting
+// an entry only degrades that one record to today's behavior (the relay's
+// close sweep settles it at session end).
+const maxLateSettle = 128
+
 func newAuditGate(conn *Conn, timeout time.Duration) *auditGate {
 	if timeout <= 0 {
 		timeout = 10 * time.Second
@@ -151,6 +165,7 @@ func newAuditGate(conn *Conn, timeout time.Duration) *auditGate {
 		timeout:        timeout,
 		pendingStarts:  make(map[ackKey]chan struct{}),
 		pendingResults: make(map[ackKey]chan struct{}),
+		lateSettle:     make(map[ackKey][]byte),
 	}
 	g.resultCleared = sync.NewCond(&g.mu)
 	return g
@@ -183,8 +198,10 @@ func (g *auditGate) startCommand(ctx context.Context, id uint64, command string)
 const maxAuditCommandText = 8 << 10
 
 // truncatedCommandMarker ends a recorded command cut short by
-// maxAuditCommandText, so an audit reader knows the text is incomplete.
-const truncatedCommandMarker = "\n…（命令过长，已截断；完整内容见 text_sha256）"
+// maxAuditCommandText, so an audit reader knows the text is incomplete. The
+// value is shared on the protocol layer because the console sink must recognize
+// the same marker when judging request identity (proto.AuditTruncatedCommandMarker).
+const truncatedCommandMarker = proto.AuditTruncatedCommandMarker
 
 // truncatedPathMarker ends a recorded path/target cut short to keep a file
 // audit frame inside the control-frame budget.
@@ -298,7 +315,7 @@ func (g *auditGate) beginKind(ctx context.Context, kind string, id uint64, paylo
 			g.abortRefused(kind, id)
 			return errAuditRecordTooLarge
 		}
-		g.abort(kind, id)
+		g.abortTracked(kind, id, payload)
 		return errAuditUnavailable
 	}
 
@@ -323,12 +340,12 @@ func (g *auditGate) beginKind(ctx context.Context, kind string, id uint64, paylo
 			g.abortRefused(kind, id)
 			return errAuditRefused
 		case <-ctx.Done():
-			if g.abort(kind, id) {
+			if g.abortTracked(kind, id, payload) {
 				return errAuditUnavailable
 			}
 			return nil
 		case <-timer.C:
-			if g.abort(kind, id) {
+			if g.abortTracked(kind, id, payload) {
 				return errAuditUnavailable
 			}
 			return nil
@@ -447,6 +464,16 @@ func (g *auditGate) signalResultsClearedLocked() {
 // it. It returns true when this call paused the gate or the gate is already
 // hard-paused.
 func (g *auditGate) abort(kind string, id uint64) bool {
+	return g.abortTracked(kind, id, nil)
+}
+
+// abortTracked is abort plus the late-settle bookkeeping: when it removes a
+// live pending start it remembers the start frame (its payload) so a start
+// ack arriving after this abort settles the relay's in-flight record instead
+// of only clearing the soft pause. Callers on the begin path pass the frame
+// they just sent; the plain abort wrapper keeps the legacy no-tracking
+// behavior for tests that drive the gate without a frame.
+func (g *auditGate) abortTracked(kind string, id uint64, payload []byte) bool {
 	g.mu.Lock()
 	key := ackKey{kind, id}
 	if _, pending := g.pendingStarts[key]; !pending {
@@ -455,6 +482,7 @@ func (g *auditGate) abort(kind string, id uint64) bool {
 		return hard
 	}
 	delete(g.pendingStarts, key)
+	g.rememberLateSettleLocked(key, payload)
 	wasPaused := g.paused
 	g.paused = true
 	// Wake result waiters so a paused gate reports the outage instead of
@@ -466,6 +494,38 @@ func (g *auditGate) abort(kind string, id uint64) bool {
 	}
 	return true
 }
+
+// rememberLateSettleLocked records one aborted start for late-ack settling,
+// evicting the oldest entry past the bound (an evicted record degrades to the
+// relay's close-sweep settlement, which is today's behavior). The caller must
+// hold g.mu.
+func (g *auditGate) rememberLateSettleLocked(key ackKey, payload []byte) {
+	if g.lateSettle == nil {
+		g.lateSettle = make(map[ackKey][]byte)
+	}
+	if _, dup := g.lateSettle[key]; dup {
+		return
+	}
+	for len(g.lateSettleOrder) >= maxLateSettle {
+		oldest := g.lateSettleOrder[0]
+		g.lateSettleOrder = g.lateSettleOrder[1:]
+		delete(g.lateSettle, oldest)
+	}
+	// The frame is copied because the caller owns the marshal buffer; the
+	// settle path reads it later, possibly after the begin returns.
+	raw := make([]byte, len(payload))
+	copy(raw, payload)
+	g.lateSettle[key] = raw
+	g.lateSettleOrder = append(g.lateSettleOrder, key)
+}
+
+// lateStartAckReason is the fixed audit reason recorded when a start ack
+// reaches the host after its begin already timed out: the ack proves the
+// relay persisted the start, and the host knows the operation never ran, so
+// the record is settled as an unknown result with this reason. The literal
+// is a kind-2 fixed phrase quoted verbatim by docs/audit.md and docs/i18n.md
+// (not routed through internal/msg).
+const lateStartAckReason = "审计确认迟到，操作未执行"
 
 // abortResult drops a result wait whose session context ended. The session is
 // gone, so there is nothing left to pause; the point is to return promptly so
@@ -503,32 +563,90 @@ func (g *auditGate) notifyPause(reason string) {
 }
 
 // Ack records a relay acknowledgement for a command. A late start ack after
-// a timeout clears the soft pause so the next unit of work can proceed.
+// a timeout clears the soft pause and settles the relay's in-flight record
+// (see ack). Production acknowledgements flow through RunAcks with the
+// session context; Ack is the direct-injection convenience (tests, and any
+// future caller that has no session context to hand).
 func (g *auditGate) Ack(id uint64, phase string) {
-	g.ack(auditKindCommand, id, phase)
+	g.ack(context.Background(), auditKindCommand, id, phase)
 }
 
-// ack records a relay acknowledgement for one kind.
-func (g *auditGate) ack(kind string, id uint64, phase string) {
+// ack records a relay acknowledgement for one kind. A start ack whose pending
+// entry the host already dropped (an ack that timed out) is not only the
+// proof that the channel recovered: it proves the start record is durable on
+// the relay, so the gate must settle that (kind, id) with an unknown result -
+// otherwise the record shows running on the audit page and one slot of the
+// relay's per-session pending cap stays occupied until the close sweep.
+func (g *auditGate) ack(ctx context.Context, kind string, id uint64, phase string) {
 	kind = normalizeKind(kind)
 	key := ackKey{kind, id}
 	g.mu.Lock()
-	defer g.mu.Unlock()
 	if phase == "result" {
 		if ch, ok := g.pendingResults[key]; ok {
 			delete(g.pendingResults, key)
 			close(ch)
 			g.signalResultsClearedLocked()
 		}
+		g.mu.Unlock()
 		return
 	}
+	var settle []byte
 	if ch, ok := g.pendingStarts[key]; ok {
 		delete(g.pendingStarts, key)
 		close(ch)
+	} else if raw, remembered := g.lateSettle[key]; remembered {
+		delete(g.lateSettle, key)
+		g.forgetLateSettleOrderLocked(key)
+		settle = raw
 	}
 	if !g.hardPaused {
 		g.paused = false
 	}
+	g.mu.Unlock()
+	if settle != nil {
+		// The settle send waits for its own result ack, which this very pump
+		// delivers, so it must not run inline on the pump goroutine.
+		go g.settleLateStart(ctx, kind, id, settle)
+	}
+}
+
+// forgetLateSettleOrderLocked drops one key from the FIFO eviction order. The
+// caller must hold g.mu.
+func (g *auditGate) forgetLateSettleOrderLocked(key ackKey) {
+	for i, k := range g.lateSettleOrder {
+		if k == key {
+			g.lateSettleOrder = append(g.lateSettleOrder[:i], g.lateSettleOrder[i+1:]...)
+			return
+		}
+	}
+}
+
+// settleLateStart reports the unknown result that frees the relay's pending
+// record for an aborted start whose ack arrived late. Command frames reuse the
+// interrupted-command result shape; file frames keep the start's dir/path
+// (and FileCmd target) so the result line reconciles on its own, and carry no
+// bytes or sha because the operation never ran.
+func (g *auditGate) settleLateStart(ctx context.Context, kind string, id uint64, startPayload []byte) {
+	frame := auditFrame{
+		Kind:   kind,
+		Phase:  "result",
+		ID:     id,
+		Status: "unknown",
+		Reason: lateStartAckReason,
+	}
+	if kind == auditKindFile {
+		var start auditFrame
+		if err := json.Unmarshal(startPayload, &start); err == nil {
+			frame.Dir, frame.Path, frame.Target = start.Dir, start.Path, start.Target
+		}
+	}
+	payload, err := json.Marshal(frame)
+	if err != nil {
+		// Unreachable for this frame shape; if it ever fires, leave the record
+		// to the relay's close sweep instead of sending a malformed frame.
+		return
+	}
+	g.resultKind(ctx, kind, id, payload)
 }
 
 // RunAcks pumps relay acknowledgements into the gate until ctx ends.
@@ -537,8 +655,8 @@ func (g *auditGate) RunAcks(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
-		case ack := <-g.conn.Acks():
-			g.ack(ack.Kind, ack.ID, ack.Phase)
+		case a := <-g.conn.Acks():
+			g.ack(ctx, a.Kind, a.ID, a.Phase)
 		}
 	}
 }

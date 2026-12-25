@@ -1259,7 +1259,7 @@ func TestFileCommandBlocksUntilStartAcked(t *testing.T) {
 		t.Fatalf("file changed before the start ack: %v", err)
 	}
 
-	gate.ack(auditKindFile, start.ID, "start")
+	gate.ack(context.Background(), auditKindFile, start.ID, "start")
 	afterStart := len(frames)
 	deadline = time.Now().Add(time.Second)
 	for len(fc.snapshot()) <= afterStart && time.Now().Before(deadline) {
@@ -1273,7 +1273,7 @@ func TestFileCommandBlocksUntilStartAcked(t *testing.T) {
 	if result.Phase != "result" || result.Status != "completed" {
 		t.Fatalf("result frame = %+v", result)
 	}
-	gate.ack(auditKindFile, start.ID, "result")
+	gate.ack(context.Background(), auditKindFile, start.ID, "result")
 	select {
 	case err := <-done:
 		if err != nil {
@@ -1724,7 +1724,7 @@ func TestInterruptedTransferReportsUnknownWhileSessionAlive(t *testing.T) {
 	if result.Bytes != 0 || result.SHA256 != "" {
 		t.Fatalf("interrupted result must not claim bytes or a checksum: %+v", result)
 	}
-	gate.ack(auditKindFile, id, "result")
+	gate.ack(context.Background(), auditKindFile, id, "result")
 	select {
 	case err := <-done:
 		if err != nil {
@@ -1954,7 +1954,7 @@ func startAuditAutoAck(t *testing.T, gate *auditGate, fc *fakeFC) func() {
 			for ; pumped < len(frames); pumped++ {
 				var a auditFrame
 				if err := json.Unmarshal(frames[pumped].JSON, &a); err == nil && a.ID != 0 {
-					gate.ack(a.Kind, a.ID, a.Phase)
+					gate.ack(context.Background(), a.Kind, a.ID, a.Phase)
 				}
 			}
 			time.Sleep(time.Millisecond)

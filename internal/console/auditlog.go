@@ -9,10 +9,12 @@ import (
 	"log"
 	"os"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/MisonL/quickrelay/internal/msg"
+	"github.com/MisonL/quickrelay/internal/proto"
 	"github.com/MisonL/quickrelay/internal/relay"
 )
 
@@ -41,6 +43,14 @@ type auditLine struct {
 	TS            string `json:"ts"`
 }
 
+// startFingerprint is the request identity of one command start: the design
+// binds audit identity to the request content, so a repeated start is either
+// an idempotent retry (same fingerprint) or a conflict (different content).
+type startFingerprint struct {
+	text string
+	sha  string
+}
+
 // AuditLog persists session events, console operations and two-phase command
 // records as JSON Lines with fsync-before-ack semantics. It implements
 // relay.AuditSink, the store's session event callback and the console event
@@ -62,15 +72,38 @@ type AuditLog struct {
 	// serialized against each other's fsync.
 	sessionLocks map[string]*sessionGate
 	file         *os.File
-	store        *relay.Store
-	now          func() time.Time
-	commands     map[string]map[uint64]*CmdRecord
-	order        map[string][]uint64
-	starts       map[string]map[uint64]struct{}
-	results      map[string]map[uint64]commandOutcome
-	transfers    map[string]map[uint64]*FileRecord
-	fileOrder    map[string][]uint64
-	sessions     map[string]AuditRecord
+	// path is the audit file the append handle was opened on. Roll-backs and
+	// heals truncate through the path: os.Truncate opens a plain write handle,
+	// while a handle opened with O_APPEND cannot SetEndOfFile on Windows
+	// (ERROR_ACCESS_DENIED, CI-observed). Guarded by writeMu.
+	path string
+	// goodEnd is the file size up to the last complete (newline-terminated)
+	// record. It advances only after a write is proven whole, and a short or
+	// failed write rolls the file back to it, so a torn fragment can never
+	// merge the next record into itself (item 225/7). Guarded by writeMu,
+	// which serializes every append.
+	goodEnd int64
+	// boundaryUntrusted is the sticky state entered when the roll-back after a
+	// short write fails. goodEnd no longer describes where the last complete
+	// record ends, so any later append risks merging into a torn tail and
+	// confirmed records could even be truncated away on the next roll-back.
+	// While set, every append is refused; only the next start load, which
+	// re-scans the file and heals its tail, re-establishes a trustworthy
+	// boundary by returning a fresh AuditLog (item 225/7 follow-up, R-1).
+	// Guarded by writeMu.
+	boundaryUntrusted bool
+	// shortWriteHook replaces the record write when set. Only tests set it, to
+	// inject the torn (short) write an ENOSPC or flaky device would produce.
+	shortWriteHook func(raw []byte) (int, error)
+	store          *relay.Store
+	now            func() time.Time
+	commands       map[string]map[uint64]*CmdRecord
+	order          map[string][]uint64
+	starts         map[string]map[uint64]startFingerprint
+	results        map[string]map[uint64]commandOutcome
+	transfers      map[string]map[uint64]*FileRecord
+	fileOrder      map[string][]uint64
+	sessions       map[string]AuditRecord
 	// closedAt feeds the retention sweep; the store's janitor calls Reclaim.
 	closedAt  map[string]time.Time
 	retention time.Duration
@@ -128,12 +161,13 @@ func OpenAuditLog(path string, st *relay.Store) (*AuditLog, error) {
 	}
 	a := &AuditLog{
 		file:         f,
+		path:         path,
 		store:        st,
 		now:          time.Now,
 		sessionLocks: make(map[string]*sessionGate),
 		commands:     make(map[string]map[uint64]*CmdRecord),
 		order:        make(map[string][]uint64),
-		starts:       make(map[string]map[uint64]struct{}),
+		starts:       make(map[string]map[uint64]startFingerprint),
 		results:      make(map[string]map[uint64]commandOutcome),
 		transfers:    make(map[string]map[uint64]*FileRecord),
 		fileOrder:    make(map[string][]uint64),
@@ -283,37 +317,111 @@ func (a *AuditLog) load(path string) error {
 	}
 	defer rf.Close()
 	reader := bufio.NewReaderSize(rf, 64*1024)
+	var last []byte // unterminated final segment, held back until the heal decides
+	var lastParses bool
 	for {
 		line, overlong, err := readAuditLine(reader, maxAuditLineBytes)
 		if overlong {
 			a.logger.Printf("console: audit log line over %d bytes skipped", maxAuditLineBytes)
 		} else if len(line) > 0 {
-			var parsed auditLine
-			if jsonErr := json.Unmarshal(line, &parsed); jsonErr == nil {
-				a.apply(parsed)
+			if line[len(line)-1] == '\n' {
+				var parsed auditLine
+				if jsonErr := json.Unmarshal(line, &parsed); jsonErr == nil {
+					a.apply(parsed)
+				}
+			} else {
+				// An unterminated final segment is either a complete record
+				// that lost its newline or a torn fragment. Neither is applied
+				// until healTail restores the end-of-file boundary, so a torn
+				// fragment cannot reach the in-memory view it would later
+				// merge with on the next append.
+				last = append([]byte(nil), line...)
+				var parsed auditLine
+				lastParses = json.Unmarshal(line, &parsed) == nil
 			}
 		}
 		if err != nil {
 			if errors.Is(err, io.EOF) {
-				return nil
+				return a.healTail(path, last, lastParses)
 			}
 			return err
 		}
 	}
 }
 
+// healTail restores the append invariant at open time: audit.jsonl must end on
+// a complete (newline-terminated) line. A final record that parses but lost
+// only its newline is terminated in place and kept - a complete JSON object
+// cannot be a strict prefix of the writer's line, so nothing after it was a
+// record byte. Anything else past the last newline is a torn fragment from a
+// short write or a crash mid-append: it was never acknowledged, so it is
+// truncated back to the last complete line and the server log records the heal
+// (item 225/7). goodEnd then marks the exact append boundary the writer trusts.
+func (a *AuditLog) healTail(path string, last []byte, lastParses bool) error {
+	rf, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer rf.Close()
+	st, err := rf.Stat()
+	if err != nil {
+		return err
+	}
+	size := st.Size()
+	good := size
+	const window = 8 << 10
+	buf := make([]byte, window)
+scan:
+	for good > 0 {
+		start := max(int64(0), good-int64(len(buf)))
+		if _, rerr := rf.ReadAt(buf[:good-start], start); rerr != nil && !errors.Is(rerr, io.EOF) {
+			return rerr
+		}
+		for i := good - start - 1; i >= 0; i-- {
+			if buf[i] == '\n' {
+				good = start + int64(i) + 1
+				break scan
+			}
+		}
+		good = start
+	}
+	if good == size {
+		a.goodEnd = size
+		return nil
+	}
+	if lastParses && int64(len(last)) == size-good {
+		if _, werr := a.file.Write([]byte("\n")); werr != nil {
+			return werr
+		}
+		a.goodEnd = size + 1
+		a.logger.Printf("console: audit log's last record lacked its newline; terminated it in place")
+		var parsed auditLine
+		if json.Unmarshal(last, &parsed) == nil {
+			a.apply(parsed)
+		}
+		return nil
+	}
+	if terr := a.truncateFile(good); terr != nil {
+		a.logger.Printf("console: audit log tail heal truncate to %d bytes failed: %v", good, terr)
+		return terr
+	}
+	a.goodEnd = good
+	a.logger.Printf("console: audit log ends with a torn unterminated record; truncated %d bytes back to the last complete line", size-good)
+	return nil
+}
+
 func (a *AuditLog) apply(line auditLine) {
 	switch line.Kind {
 	case "command-start":
 		if a.starts[line.SessionID] == nil {
-			a.starts[line.SessionID] = make(map[uint64]struct{})
+			a.starts[line.SessionID] = make(map[uint64]startFingerprint)
 			a.commands[line.SessionID] = make(map[uint64]*CmdRecord)
 			a.order[line.SessionID] = nil
 		}
 		if _, seen := a.starts[line.SessionID][line.ID]; seen {
 			return
 		}
-		a.starts[line.SessionID][line.ID] = struct{}{}
+		a.starts[line.SessionID][line.ID] = startFingerprint{text: line.Text, sha: line.TextSHA256}
 		rec := &CmdRecord{SessionID: line.SessionID, ID: line.ID, Text: line.Text, Status: "running", At: line.TS}
 		a.commands[line.SessionID][line.ID] = rec
 		a.order[line.SessionID] = append(a.order[line.SessionID], line.ID)
@@ -442,15 +550,42 @@ func (a *AuditLog) appendLine(line auditLine, sync bool) error {
 	return nil
 }
 
-// appendToFile is the single writer: Write runs under writeMu so no two lines
-// can interleave, and the fsync runs after writeMu is released.
+// appendToFile is the single writer: the write runs under writeMu so no two
+// lines can interleave, and the fsync runs after writeMu is released. The
+// write must land whole: a short write (ENOSPC or a device error returning
+// n < len(raw)) leaves a torn fragment whose newline is missing, and the next
+// record would merge onto it - one torn write then loses the record that
+// follows it. Any mismatch rolls the file back to goodEnd (the last complete
+// line's end, maintained under writeMu) before the error is reported, so the
+// append boundary stays whole for the next writer (item 225/7). A roll-back
+// that itself fails leaves the boundary unproven: the sink then enters the
+// sticky boundaryUntrusted state and refuses every later append, because
+// appending past an unknown torn tail would merge records and a follow-up
+// roll-back could truncate confirmed ones. Only the next start load re-scan
+// restores a trustworthy boundary.
 func (a *AuditLog) appendToFile(raw []byte, sync bool) error {
 	a.writeMu.Lock()
-	_, err := a.file.Write(raw)
-	a.writeMu.Unlock()
-	if err != nil {
-		return err
+	if a.boundaryUntrusted {
+		a.writeMu.Unlock()
+		return errBoundaryUntrusted
 	}
+	n, err := a.writeRecord(raw)
+	if err == nil && n != len(raw) {
+		err = io.ErrShortWrite
+	}
+	if err != nil || n != len(raw) {
+		if terr := a.truncateFile(a.goodEnd); terr != nil {
+			a.boundaryUntrusted = true
+			a.logger.Printf("console: audit log rollback after a short write failed: %v; the append boundary is no longer provable, so this process refuses all further audit writes until restart, when the log is re-scanned and its tail healed", terr)
+		}
+		a.writeMu.Unlock()
+		if err != nil {
+			return err
+		}
+		return io.ErrShortWrite
+	}
+	a.goodEnd += int64(n)
+	a.writeMu.Unlock()
 	if !sync {
 		return nil
 	}
@@ -461,14 +596,63 @@ func (a *AuditLog) appendToFile(raw []byte, sync bool) error {
 	return a.file.Sync()
 }
 
+// errBoundaryUntrusted is returned by every append after a failed roll-back:
+// writing past an unproven boundary would merge a record into a torn tail.
+// The refusal ends with the process; the next start load heals the tail and
+// returns a fresh sink with a rescanned boundary.
+var errBoundaryUntrusted = errors.New("console: audit append boundary untrusted after a failed roll-back; writes refused until restart")
+
+// truncateFile sets the audit file's size. Path-based (see the path field) and
+// always run under writeMu, so no append is in flight mid-truncate.
+func (a *AuditLog) truncateFile(size int64) error {
+	return os.Truncate(a.path, size)
+}
+
+// writeRecord is the seam through which records reach the file. Production
+// writes go straight to the fd; shortWriteHook (tests only) replaces the write
+// to inject the torn partial write a full disk would produce.
+func (a *AuditLog) writeRecord(raw []byte) (int, error) {
+	if a.shortWriteHook != nil {
+		return a.shortWriteHook(raw)
+	}
+	return a.file.Write(raw)
+}
+
 func (a *AuditLog) setUnavailable(v bool) {
 	a.mu.Lock()
 	a.unavailable = v
 	a.mu.Unlock()
 }
 
+// commandIdentityProvable reports whether a command-start carries enough to
+// prove it is the same request as one already recorded under the id. The host
+// always sends the full-text text_sha256, so identity is provable whenever that
+// sha is present. It is not provable from a text alone once the host truncated
+// it: the trailing marker means the recorded text is only a shared prefix, and
+// two genuinely different long commands cut to the same prefix would collide. A
+// missing sha plus truncated text therefore never backs an idempotent ack; the
+// repeated start is refused as a conflict instead of silently merging a distinct
+// request into one audit record (review R-2).
+func commandIdentityProvable(text, sha string) bool {
+	if sha != "" {
+		return true
+	}
+	return !strings.HasSuffix(text, proto.AuditTruncatedCommandMarker)
+}
+
 // RecordCommandStart durably appends the start record. A nil return is the
 // precondition for the relay's ack; any error leaves the command unexecuted.
+// A repeated start for an unsettled id is judged by its request fingerprint
+// (text + text_sha256, per the design's content-bound identity): the identical
+// request is an idempotent retry - no second record is written and the
+// in-flight entry is left intact - while different content is a conflict and
+// stays refused. A fingerprint built from truncated text with no text_sha256
+// does not prove sameness (commandIdentityProvable, review R-2), so it is
+// refused as a conflict rather than acked idempotently. Once the record has
+// settled the id's outcome is closed and every new start is refused; the marker
+// mirrors the file side (review D-3): the identical request is
+// `command-start-replay`, different or unprovable content is
+// `command-start-conflict`.
 func (a *AuditLog) RecordCommandStart(sessionID string, payload json.RawMessage) error {
 	var cmd struct {
 		ID         uint64 `json:"id"`
@@ -481,15 +665,34 @@ func (a *AuditLog) RecordCommandStart(sessionID string, payload json.RawMessage)
 	g := a.lockSession(sessionID)
 	defer a.unlockSession(sessionID, g)
 	a.mu.Lock()
-	_, replayed := a.starts[sessionID][cmd.ID]
+	prev, replayed := a.starts[sessionID][cmd.ID]
+	_, settled := a.results[sessionID][cmd.ID]
 	a.mu.Unlock()
 	if replayed {
-		// The host refuses id reuse before execution; a second start for the
-		// same id is a protocol violation, not an idempotent retry.
-		if err := a.appendLine(auditLine{Kind: "console", SessionID: sessionID, Event: "command-start-replay"}, false); err != nil {
+		same := prev == (startFingerprint{text: cmd.Text, sha: cmd.TextSHA256}) && commandIdentityProvable(cmd.Text, cmd.TextSHA256)
+		if settled {
+			// The id's outcome is closed; a new start for it is refused
+			// regardless (refusing keeps the settled record authoritative).
+			// Content only picks the marker, matching the file side: an
+			// identical request is a replay, different content a conflict.
+			event, message := "command-start-replay", "replayed after settling"
+			if !same {
+				event, message = "command-start-conflict", "carries different content than the recorded request"
+			}
+			if err := a.appendLine(auditLine{Kind: "console", SessionID: sessionID, Event: event}, false); err != nil {
+				return err
+			}
+			return fmt.Errorf("console: command-start id %d %s", cmd.ID, message)
+		}
+		if same {
+			// Idempotent retry of the same request: acknowledge without
+			// writing a second line and without clearing the in-flight entry.
+			return nil
+		}
+		if err := a.appendLine(auditLine{Kind: "console", SessionID: sessionID, Event: "command-start-conflict"}, false); err != nil {
 			return err
 		}
-		return fmt.Errorf("console: command-start id %d replayed", cmd.ID)
+		return fmt.Errorf("console: command-start id %d does not provably match the recorded request", cmd.ID)
 	}
 	return a.appendLine(auditLine{
 		Kind:       "command-start",
@@ -580,7 +783,11 @@ func (a *AuditLog) RecordCommandUnknown(sessionID string, commandID uint64) erro
 }
 
 // RecordFileStart durably appends a file start record (content move or
-// destructive file command).
+// destructive file command). The repeated-start rule mirrors
+// RecordCommandStart with the file kind's request fields - dir/path/target:
+// the identical request while the record is still running is an idempotent
+// retry, different content conflicts, and a settled record refuses even the
+// identical replay.
 func (a *AuditLog) RecordFileStart(sessionID string, payload json.RawMessage) error {
 	var rec struct {
 		ID     uint64 `json:"id"`
@@ -594,13 +801,23 @@ func (a *AuditLog) RecordFileStart(sessionID string, payload json.RawMessage) er
 	g := a.lockSession(sessionID)
 	defer a.unlockSession(sessionID, g)
 	a.mu.Lock()
-	_, replayed := a.transfers[sessionID][rec.ID]
+	cur := a.transfers[sessionID][rec.ID]
 	a.mu.Unlock()
-	if replayed {
-		if err := a.appendLine(auditLine{Kind: "console", SessionID: sessionID, Event: "file-start-replay"}, false); err != nil {
+	if cur != nil {
+		same := cur.Dir == rec.Dir && cur.Path == rec.Path && cur.Target == rec.Target
+		if same && cur.Status == "running" {
+			return nil
+		}
+		event := "file-start-replay"
+		message := "replayed"
+		if !same {
+			event = "file-start-conflict"
+			message = "carries different content than the recorded request"
+		}
+		if err := a.appendLine(auditLine{Kind: "console", SessionID: sessionID, Event: event}, false); err != nil {
 			return err
 		}
-		return fmt.Errorf("console: file-start id %d replayed", rec.ID)
+		return fmt.Errorf("console: file-start id %d %s", rec.ID, message)
 	}
 	return a.appendLine(auditLine{
 		Kind:      "file-start",
@@ -612,10 +829,28 @@ func (a *AuditLog) RecordFileStart(sessionID string, payload json.RawMessage) er
 	}, true)
 }
 
+// invalidFileResultReason is the fixed audit reason recorded when a host
+// reports a file result whose status is outside the completed/failed/unknown
+// enum: the record is settled as unknown with this reason instead of letting
+// an arbitrary host string into the status field of audit.jsonl (the sink is
+// the last gate before the file, per the reason-sanitizing rule above). The
+// literal is a kind-2 fixed phrase quoted verbatim by docs/audit.md and
+// docs/i18n.md.
+const invalidFileResultReason = "状态非法，按未知结算"
+
 // RecordFileResult durably appends the deduplicated file result (content move
 // or destructive file command).
 // An identical replay is idempotent; a different outcome for the same id is
-// refused.
+// refused, and the dedup comparison includes the transfer identity (dir/path),
+// not just the outcome fields. When a start is recorded, the persisted result
+// is anchored to the start record's identity: a frame claiming a different
+// dir/path/target is marked file-result-conflict and normalized to the approved
+// identity (review R-3). A host-reported status outside the
+// completed/failed/unknown whitelist is normalized to unknown with the fixed
+// reason first, so dedup and the byte-count rule see only in-enum values.
+// Every unknown - whitelisted or normalized - is written without bytes,
+// sha256 or sha256_skipped: an unverified outcome has no verified content to
+// describe, and the uniform shape keeps replayed frames deduping (review R-4).
 func (a *AuditLog) RecordFileResult(sessionID string, payload json.RawMessage) error {
 	var rec struct {
 		ID            uint64 `json:"id"`
@@ -633,25 +868,54 @@ func (a *AuditLog) RecordFileResult(sessionID string, payload json.RawMessage) e
 	if err := json.Unmarshal(payload, &rec); err != nil {
 		return fmt.Errorf("console: malformed file-result payload: %w", err)
 	}
+	switch rec.Status {
+	case "completed", "failed", "unknown":
+	default:
+		rec.Status = "unknown"
+		rec.Reason = invalidFileResultReason
+	}
+	if rec.Status == "unknown" {
+		// The unknown shape is uniform at the write entry, host-reported or
+		// normalized: an outcome nobody verified carries no byte count and no
+		// checksum (the same shape every settled-unknown producer writes -
+		// close sweep, late-ack settle, interrupted transfer), and clearing
+		// here keeps replayed frames deduping against the stored record
+		// instead of conflicting with values the shape excludes (R-4).
+		rec.Bytes = 0
+		rec.SHA256 = ""
+		rec.SHA256Skipped = ""
+	}
 	// Same sink-side bound as RecordCommandResult: the reason is host text.
 	rec.Reason = relay.SanitizeAuditReason(rec.Reason)
 	g := a.lockSession(sessionID)
 	defer a.unlockSession(sessionID, g)
 	a.mu.Lock()
+	cur := a.transfers[sessionID][rec.ID]
 	settled := false
 	var recorded FileRecord
-	if cur := a.transfers[sessionID][rec.ID]; cur != nil && cur.Status != "running" {
+	if cur != nil && cur.Status != "running" {
 		recorded, settled = *cur, true
 	}
 	a.mu.Unlock()
 	if settled {
-		if recorded.Bytes == rec.Bytes && recorded.SHA256 == rec.SHA256 && recorded.SHA256Skipped == rec.SHA256Skipped && recorded.Status == rec.Status && recorded.Target == rec.Target && recorded.Reason == rec.Reason {
+		if recorded.Dir == rec.Dir && recorded.Path == rec.Path && recorded.Bytes == rec.Bytes && recorded.SHA256 == rec.SHA256 && recorded.SHA256Skipped == rec.SHA256Skipped && recorded.Status == rec.Status && recorded.Target == rec.Target && recorded.Reason == rec.Reason {
 			return a.appendLine(auditLine{Kind: "console", SessionID: sessionID, Event: "file-result-replay"}, false)
 		}
 		if err := a.appendLine(auditLine{Kind: "console", SessionID: sessionID, Event: "file-result-conflict"}, false); err != nil {
 			return err
 		}
 		return fmt.Errorf("console: file-result id %d conflicts with the recorded outcome", rec.ID)
+	}
+	// A recorded start is the identity the user approved and what
+	// reconciliation matches the result against; a result frame claiming a
+	// different dir/path/target must not rewrite it on disk. The persisted
+	// line keeps the start record's identity and a file-result-conflict
+	// marker exposes the disagreement to reconciliation (review R-3).
+	if cur != nil && (cur.Dir != rec.Dir || cur.Path != rec.Path || cur.Target != rec.Target) {
+		if err := a.appendLine(auditLine{Kind: "console", SessionID: sessionID, Event: "file-result-conflict"}, false); err != nil {
+			return err
+		}
+		rec.Dir, rec.Path, rec.Target = cur.Dir, cur.Path, cur.Target
 	}
 	line := auditLine{
 		Kind:          "file-result",
