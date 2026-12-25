@@ -285,9 +285,12 @@ func readProbeFile(t *testing.T, scratch, name string) string {
 // TestElevationArgsCarriesLauncherPID pins the handoff channel: sudo's default
 // env_reset strips environment variables (the resolved server address already has
 // to travel as --server for the same reason), so the launcher pid goes on the
-// command line. It is placed before the caller's arguments so an explicitly given
-// value later in args still wins, and the only new token is a number this process
-// knows about itself.
+// command line. The only new token is a number this process knows about itself.
+//
+// Its position is not the --server rule. --server lets a caller-provided value
+// win because that value is a setting; --launcher-pid is not a setting, so the
+// ordering is asserted only to keep the pair ahead of the caller's arguments and
+// TestElevationArgsOverridesCallerLauncherPID pins who wins.
 func TestElevationArgsCarriesLauncherPID(t *testing.T) {
 	args := ElevationArgs("/opt/quickrelay/host", []string{"--server", "https://relay.test"}, 4242)
 	joined := strings.Join(args, " ")
@@ -304,6 +307,53 @@ func TestElevationArgsCarriesLauncherPID(t *testing.T) {
 	}
 	if got := ElevationArgs("/opt/qr/host", []string{"--server", "https://relay.test"}, 0); indexArg(got, "--launcher-pid") >= 0 {
 		t.Fatalf("ElevationArgs with no launcher pid = %v, want the pair omitted rather than a bogus value", got)
+	}
+}
+
+// TestElevationArgsOverridesCallerLauncherPID pins the trust boundary. Go's flag
+// package keeps the last value it parses, so under the --server ordering an outer
+// host started with --launcher-pid 0 would hand the elevated child a value that
+// disarms the watch (a root host that outlives everything able to reach it), and a
+// pid that is about to die would make it quit on its own. Our own value has to be
+// the only one on the command line, whatever the caller passed and in whatever
+// spelling.
+func TestElevationArgsOverridesCallerLauncherPID(t *testing.T) {
+	const ours = 4242
+	args := ElevationArgs("/opt/qr/host", []string{
+		"--launcher-pid", "0",
+		"--server", "https://relay.test",
+		"-launcher-pid=7",
+		"--launcher-pid", "9",
+		"--launcher-pid=11",
+		"--session-ttl", "10m",
+	}, ours)
+
+	var seen []string
+	for i, a := range args {
+		name := a
+		if eq := strings.Index(a, "="); eq >= 0 {
+			name = a[:eq]
+		}
+		if strings.TrimLeft(name, "-") == "launcher-pid" {
+			seen = append(seen, strings.Join(args[i:min(i+2, len(args))], "="))
+		}
+	}
+	if len(seen) != 1 {
+		t.Fatalf("ElevationArgs = %v, want exactly one launcher-pid token, found %v", args, seen)
+	}
+	if args[indexArg(args, "--launcher-pid")+1] != strconv.Itoa(ours) {
+		t.Fatalf("ElevationArgs = %v, want the elevated child to watch pid %d", args, ours)
+	}
+	// Everything that is not ours still reaches the child, in order.
+	if indexArg(args, "--server") < 0 || indexArg(args, "https://relay.test") < 0 ||
+		indexArg(args, "--session-ttl") < 0 || indexArg(args, "10m") < 0 {
+		t.Fatalf("ElevationArgs = %v, want the caller's other arguments preserved", args)
+	}
+	// A value we cannot vouch for hands the child nothing, rather than whatever the
+	// caller happened to pass.
+	if got := ElevationArgs("/opt/qr/host", []string{"--launcher-pid", "0"}, 0); indexArg(got, "--launcher-pid") >= 0 ||
+		strings.Contains(strings.Join(got, " "), "launcher-pid") {
+		t.Fatalf("ElevationArgs with no usable launcher pid = %v, want the flag dropped entirely", got)
 	}
 }
 
