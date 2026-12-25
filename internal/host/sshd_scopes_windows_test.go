@@ -96,18 +96,22 @@ func scopesAreEmpty(svc *sshService) bool {
 // for the host to exit.
 //
 // The test reproduces that sequence by calling the two halves directly, with teardown
-// between them: sshService.clearActive still deletes under procMu and calls detach after
-// releasing it, and the product has no seam to pause between those two statements, so
-// driving them by hand is the only way to get this interleaving (that missing seam, and
-// why none was added, is recorded in commit cd499dd).
+// between them: the product has no seam to pause between those two statements, so driving
+// them by hand is the only way to obtain this interleaving (that missing seam, and why none
+// was added, is recorded in commit cd499dd).
 //
-// Nothing here claims the lock was widened to cover the handover. The closure is the one
-// inside commandScopes: releaseAll sets dead and takes the list under scopes.mu, detach
-// reads dead under the same mutex, so a handover either lands before the drain (the drain
-// takes it) or after it (the handover releases it on the spot). procMu is not part of that
-// argument - do not read this case as evidence that it is, and do not drop dead or the
-// re-check in releaseAll on that belief: the interleaving below goes red again the moment
-// either of them is removed.
+// Nothing here claims the lock was widened to cover the handover - procMu is not part of the
+// argument. The closure is inside commandScopes: releaseAll sets dead and takes the list
+// under scopes.mu, detach reads dead under the same mutex, so a handover either lands before
+// the drain (the drain takes it) or after it (the handover releases it on the spot).
+//
+// Which claim is measured, and which is not: dropping the dead checks turns this sub-case
+// red (that is what the R1 revert injection exercised). The re-check at the end of
+// releaseAll has no red case of its own; it is what makes "the list is empty when teardown
+// returns" a property of the code rather than a consequence of reading the flag correctly.
+// So read this case as evidence about dead, and not as evidence that procMu covers the
+// handover - a maintainer who reads it the other way will call those two pieces redundant
+// and delete them, and the lost job comes back.
 func TestScopeHandedOverAroundTeardown(t *testing.T) {
 	t.Run("untracked-before-teardown", func(t *testing.T) {
 		scratch := t.TempDir()
