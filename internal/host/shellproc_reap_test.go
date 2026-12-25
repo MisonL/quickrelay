@@ -98,6 +98,32 @@ func startRunningChild(t *testing.T) *exec.Cmd {
 	return cmd
 }
 
+// startExit42ChildManaged is startExit42Child through the product's own start path
+// (startCommand), so the command is inside the platform's reclamation scope and its
+// job or process group can be handed to a session. Readiness is taken from the
+// child's stdout rather than from a fixed sleep: on a loaded runner PowerShell can
+// take longer than any margin, and a kill that lands on a command that has not
+// reached its exit yet proves nothing about the finished-command path.
+func startExit42ChildManaged(t *testing.T) *exec.Cmd {
+	t.Helper()
+	cmd := freshExecCmd(exit42ChildCommand())
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatalf("stdout pipe: %v", err)
+	}
+	if err := startCommand(cmd); err != nil {
+		t.Fatalf("start child through the product's start path: %v", err)
+	}
+	line, err := bufio.NewReader(stdout).ReadString('\n')
+	if err != nil && !strings.Contains(line, "ready") {
+		killProcessTree(cmd)
+		_ = cmd.Wait()
+		t.Fatalf("child never reported readiness: line %q err %v", line, err)
+	}
+	time.Sleep(exit42ReadinessMargin)
+	return cmd
+}
+
 // waitExitError asserts exec.Cmd.Wait saw a real process status: after
 // killProcessTree the caller's Wait must be the first and only reap, so the
 // error carries an *exec.ExitError with a non-nil ProcessState. The pre-fix
