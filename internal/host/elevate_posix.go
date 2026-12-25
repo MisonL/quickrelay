@@ -17,7 +17,16 @@ func IsElevated() bool {
 }
 
 // ElevationArgs builds the sudo relaunch command for the current binary.
-func ElevationArgs(exe string, args []string) []string {
+// launcherPID is the pid of the process that is relaunching itself: the elevated
+// child needs it to notice when that launcher dies (item 225 entry 3). It
+// travels as a flag because sudo's default env_reset strips environment
+// variables - the same reason the resolved server address is passed as
+// --server (see cmd/host). The value is a process id this process knows about
+// itself, never operator input, and it is not echoed back in any message.
+//
+// This commit does not emit the flag yet; launcher_guard_test.go is the red
+// case for it.
+func ElevationArgs(exe string, args []string, launcherPID int) []string {
 	out := []string{"sudo", "-p", msg.HostSudoPrompt(), "--", exe}
 	return append(out, args...)
 }
@@ -36,8 +45,12 @@ func EnsureElevated(args []string) (bool, error) {
 	if err != nil {
 		return false, msg.HostResolveExe(err)
 	}
-	argv := ElevationArgs(exe, args)
+	argv := ElevationArgs(exe, args, os.Getpid())
 	cmd := exec.Command(argv[0], argv[1:]...)
+	// Tie the sudo process itself to this one where the platform can (Linux):
+	// see elevate_proc_linux.go. It does not reach the elevated host two levels
+	// below sudo, which is what LauncherGuard is for.
+	cmd.SysProcAttr = elevateProcAttr()
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr

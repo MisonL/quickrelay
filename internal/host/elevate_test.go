@@ -16,7 +16,7 @@ func TestElevationArgs(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX sudo assertions; Windows uses the UAC manifest")
 	}
-	args := ElevationArgs("/opt/quickrelay/host", []string{"--server", "https://relay.test", "--session-ttl", "10m"})
+	args := ElevationArgs("/opt/quickrelay/host", []string{"--server", "https://relay.test", "--session-ttl", "10m"}, 4242)
 	if len(args) < 5 || args[0] != "sudo" {
 		t.Fatalf("ElevationArgs = %v, want a sudo relaunch", args)
 	}

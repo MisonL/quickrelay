@@ -40,7 +40,16 @@ var (
 	hostIsElevated     = host.IsElevated
 	hostEnsureElevated = host.EnsureElevated
 	hostConnect        = host.Connect
+	hostLauncherGuard  = host.LauncherGuard
 )
+
+// launcherGuardInterval is how often the elevated host checks whether the process
+// that started it is still there. One second is the residue bound the elevated
+// process can add on top of the kernel mechanisms (docs/known-limitations.md,
+// 「强杀与崩溃路径的进程回收」); a slower poll would leave a root-resident host
+// running longer after the user killed the window, a faster one costs a syscall
+// per second for the whole session.
+const launcherGuardInterval = time.Second
 
 // closeNoticeWait bounds how long the final status line waits for the read
 // loop to record the close reason before falling back to the generic line.
@@ -68,6 +77,7 @@ func runWithSession(args []string, stdout, stderr io.Writer) (int, bool) {
 	sessionTTL := fs.Duration("session-ttl", 30*time.Minute, msg.HostFlagSessionTTLUsage())
 	auditTimeout := fs.Duration("audit-timeout", 10*time.Second, msg.HostFlagAuditTimeoutUsage())
 	wakeBudget := fs.Duration("wake-budget", 0, msg.HostFlagWakeBudgetUsage())
+	launcherPID := fs.Int("launcher-pid", 0, msg.HostFlagLauncherPIDUsage())
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0, false
@@ -83,6 +93,17 @@ func runWithSession(args []string, stdout, stderr io.Writer) (int, bool) {
 		fmt.Fprintln(stderr, msg.HostExtraArgs())
 		return 2, false
 	}
+
+	// The sudo relaunch carries the pid of the process that started it. If that
+	// outer host is killed, the elevated copy would otherwise keep running as
+	// root with nobody left to end it, so it watches the launcher and exits on
+	// its own (item 225 entry 3). An ordinary run passes no value and arms
+	// nothing.
+	stopLauncherGuard := hostLauncherGuard(*launcherPID, launcherGuardInterval, func() {
+		fmt.Fprintln(stderr, msg.HostLauncherGone())
+		os.Exit(1)
+	})
+	defer stopLauncherGuard()
 
 	resolved := strings.TrimSpace(*server)
 	if resolved == "" {
