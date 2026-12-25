@@ -160,7 +160,7 @@ func TestKillActiveRunningChildKeepsKillStatus(t *testing.T) {
 		if !exitErr.Exited() {
 			t.Fatalf("killed child state = %q, want a terminated process status (err %v)", exitErr.ProcessState, exitErr)
 		}
-		t.Logf("windows termination exit code after taskkill/Kill: %d", exitCode(exitErr))
+		t.Logf("windows termination exit code after job-terminate/Kill: %d", exitCode(exitErr))
 		return
 	}
 	if exitErr.Exited() {

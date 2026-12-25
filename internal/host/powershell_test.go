@@ -1346,8 +1346,11 @@ func commandSetpgidAttr() *syscall.SysProcAttr {
 }
 
 // killCommandTree kills the test child and, best effort, its descendants,
-// mirroring product killProcessTree (POSIX process group, Windows taskkill /T)
-// without reaping the child: exec.Cmd.Wait stays the only waiter. On POSIX the
+// without reaping the child: exec.Cmd.Wait stays the only waiter. It keeps
+// taskkill /T on Windows on purpose: a test child has no job object of its own
+// (the product's per-command jobs live inside internal/host's start path, which
+// these helpers do not go through), so a pid-addressed tree kill is what a test
+// has available here. On POSIX the
 // group kill needs Setpgid from commandSetpgidAttr; without it - or when
 // taskkill is missing or fails - the direct Kill still runs, a surviving
 // grandchild can hold the pipes only until WaitDelay, and the function still

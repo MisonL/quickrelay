@@ -165,9 +165,10 @@ func startCommand(cmd *exec.Cmd) error {
 // Residual window, and it is narrow: a grandchild forked between the process
 // coming into existence and this call is not in the command's job, so killing
 // that one command can miss it. It is still inside the host job (membership was
-// inherited at creation), so it cannot outlive the host. Measured on the CI
-// runner, the first thing the command does is load powershell.dll, hundreds of
-// microseconds after this call has returned.
+// inherited at creation), so it cannot outlive the host. How wide the window is
+// in practice was not measured: the join runs on the same goroutine immediately
+// after Start returns, while the new process still has to map its own image and
+// load PowerShell before it can fork anything.
 func (j *procJob) join(pid int) error {
 	// PROCESS_SET_QUOTA and PROCESS_TERMINATE are the rights
 	// AssignProcessToJobObject requires. The pid comes straight from a process
@@ -191,6 +192,11 @@ func (j *procJob) terminateAndClose() {
 		// Terminating first and closing second is not redundant: terminate acts
 		// now even if some other handle to the job were still open, and closing
 		// is what releases the object once the command exited on its own.
+		// Errors are dropped here deliberately rather than swallowed for
+		// convenience: this is the kill path, whose contract (killProcessTree)
+		// is to kill without reporting and without waiting, so there is nobody
+		// to hand an error to, and a job whose terminate failed still has its
+		// members terminated by the host-wide job when the host exits.
 		_ = windows.TerminateJobObject(j.handle, jobTerminateExitCode)
 		_ = windows.CloseHandle(j.handle)
 	})
