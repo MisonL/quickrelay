@@ -265,35 +265,68 @@ func takeCommandJob(cmd *exec.Cmd) *procJob {
 }
 
 // commandScopes keeps the jobs of commands that finished on their own while the
-// session still runs, so their leftovers are reclaimed at session teardown
-// rather than never. The zero value is ready to use.
+// session still runs, so their leftovers are reclaimed at session teardown rather
+// than never. The zero value is ready to use.
+//
+// dead marks a session whose teardown has already drained this list. It belongs
+// here rather than coming from sshService because draining and handing over have to
+// be ordered against each other, and this mutex is the only thing the two share: a
+// command that returns while the session is being torn down either gets its job in
+// before the drain (the drain takes it) or after it (the handover sees dead and
+// releases the job on the spot). Without that second half the job would land in a
+// list nobody drains again, and the process it exists to reclaim would wait for the
+// host to exit - the one outcome this layer was added to prevent.
 type commandScopes struct {
 	mu   sync.Mutex
+	dead bool
 	jobs []*procJob
 }
 
-// detach is called when the host stops tracking a command. The job stays open
-// (it may still hold processes the command left behind) and is reclaimed with
-// the rest of the session.
+// detach is called when the host stops tracking a command, which a returning
+// handler does after its Wait - possibly after teardown already ran. The job stays
+// open while the session lives (it may still hold processes the command left
+// behind) and is reclaimed with the rest of the session; after teardown there is no
+// later drain, so it ends here.
 func (s *commandScopes) detach(cmd *exec.Cmd) {
 	job := takeCommandJob(cmd)
 	if job == nil {
 		return
 	}
 	s.mu.Lock()
-	s.jobs = append(s.jobs, job)
+	dead := s.dead
+	if !dead {
+		s.jobs = append(s.jobs, job)
+	}
 	s.mu.Unlock()
+	if dead {
+		job.terminateAndClose()
+	}
 }
 
-// releaseAll ends every job that outlived its tracked command. A process a
-// command left behind must not outlive the session that started it, the same
-// promise the persistent shell already kept.
+// releaseAll ends every job that outlived its tracked command and closes this
+// session against later handovers. A process a command left behind must not
+// outlive the session that started it, the same promise the persistent shell
+// already kept.
 func (s *commandScopes) releaseAll() {
-	s.mu.Lock()
-	jobs := s.jobs
-	s.jobs = nil
-	s.mu.Unlock()
-	for _, job := range jobs {
-		job.terminateAndClose()
+	for {
+		s.mu.Lock()
+		s.dead = true
+		jobs := s.jobs
+		s.jobs = nil
+		s.mu.Unlock()
+		for _, job := range jobs {
+			job.terminateAndClose()
+		}
+		// Re-check rather than trust the first drain. The dead flag above is what
+		// stops a later handover from appending at all (detach releases those jobs
+		// itself), so normally this loop runs once; the second look is what makes the
+		// postcondition - this list is empty when teardown returns - something the code
+		// guarantees instead of something that follows from reading the flag correctly.
+		s.mu.Lock()
+		remaining := len(s.jobs)
+		s.mu.Unlock()
+		if remaining == 0 {
+			return
+		}
 	}
 }

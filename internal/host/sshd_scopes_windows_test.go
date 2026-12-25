@@ -51,11 +51,14 @@ func scopesDetachedCommand(markerFile string, wantExit int) string {
 		" exit " + strconv.Itoa(wantExit)
 }
 
-// startFinishedCommand runs one fresh command through the product's own start and
-// bookkeeping path (startCommand, so it gets its job; trackActive and clearActive,
-// so the job is handed to the session's scopes exactly as a returning handler does)
-// and returns the status its Wait saw plus the pid it left behind.
-func startFinishedCommand(t *testing.T, svc *sshService, scratch, name string, wantExit int) (int, int) {
+// startLeftoverCommand runs one fresh command through the product's own start path
+// (startCommand, so it gets a job) and tracking (trackActive), waits for it to
+// finish on its own, and returns the command, the status its Wait saw and the pid it
+// left behind.
+//
+// It deliberately does not call clearActive: the cases below need to choose when the
+// handover happens relative to teardown, which is the ordering the review flagged.
+func startLeftoverCommand(t *testing.T, svc *sshService, scratch, name string, wantExit int) (*exec.Cmd, int, int) {
 	t.Helper()
 	marker := filepath.Join(scratch, name+".pid")
 	cmd := freshExecCmd(scopesDetachedCommand(marker, wantExit))
@@ -67,8 +70,70 @@ func startFinishedCommand(t *testing.T, svc *sshService, scratch, name string, w
 	t.Cleanup(func() { terminateStrayProcess(leftPID) })
 	// The command returns on its own; the leftover does not.
 	code := exitCode(cmd.Wait())
-	svc.clearActive(cmd)
-	return code, leftPID
+	return cmd, code, leftPID
+}
+
+// scopesAreEmpty reports whether the session kept any job. Teardown must leave none
+// behind, which is the postcondition the drain loop in commandScopes.releaseAll
+// promises.
+func scopesAreEmpty(svc *sshService) bool {
+	svc.scopes.mu.Lock()
+	defer svc.scopes.mu.Unlock()
+	return len(svc.scopes.jobs) == 0
+}
+
+// TestScopeHandedOverAroundTeardown covers the two orderings a returning handler can
+// have with session teardown, and pins that either way the leftover is reclaimed and
+// no job is left in the session's scopes.
+//
+// The interesting one is the sub-case "untracked-before-teardown", which is the
+// interleaving the review flagged: the command's handler has already dropped it from
+// s.procs, teardown then runs (its snapshot no longer contains the command, and the
+// scope drain finds nothing to drain), and only afterwards does the handler hand the
+// job over. That sequence was reachable with the old clearActive, which deleted under
+// procMu, unlocked, and then detached - and it loses the job in a list nobody drains
+// again, so the leftover outlives the session and waits for the host to exit.
+//
+// The test reproduces that sequence by calling the two halves with teardown between
+// them, because the fixed clearActive does both under one lock and cannot be made to
+// stop in the middle from outside; that is the fix, and the sub-case below is what
+// proves the ordering it leaves behind is harmless.
+func TestScopeHandedOverAroundTeardown(t *testing.T) {
+	t.Run("untracked-before-teardown", func(t *testing.T) {
+		scratch := t.TempDir()
+		svc := &sshService{procs: make(map[*exec.Cmd]struct{})}
+		cmd, _, leftPID := startLeftoverCommand(t, svc, scratch, "handover", 0)
+
+		svc.procMu.Lock()
+		delete(svc.procs, cmd)
+		svc.procMu.Unlock()
+
+		svc.killActive()
+		svc.scopes.detach(cmd)
+
+		if !scopesAreEmpty(svc) {
+			t.Fatal("a scope handed over after teardown was kept in a list nobody drains: the session ended with a job still open, so the process inside it runs past the session")
+		}
+		waitGoneAtTeardown(t, leftPID, "the leftover of a scope handed over after teardown")
+	})
+
+	t.Run("clear-after-teardown", func(t *testing.T) {
+		scratch := t.TempDir()
+		svc := &sshService{procs: make(map[*exec.Cmd]struct{})}
+		cmd, _, leftPID := startLeftoverCommand(t, svc, scratch, "late-clear", 0)
+
+		// The real deferred call, arriving after the session was already torn down.
+		// Here teardown still has the command in its snapshot, so the job is taken by
+		// that path; the case holds because it must not also be double-released by the
+		// late handover, and the leftover must still be gone.
+		svc.killActive()
+		svc.clearActive(cmd)
+
+		if !scopesAreEmpty(svc) {
+			t.Fatal("clearActive after teardown left a job in the session's scopes")
+		}
+		waitGoneAtTeardown(t, leftPID, "the leftover of a command cleared after teardown")
+	})
 }
 
 // waitGoneAtTeardown asserts a process the session left behind is ended by
@@ -95,14 +160,17 @@ func TestSessionTeardownReapsDetachedCommandTree(t *testing.T) {
 	t.Cleanup(func() { other.killActive() })
 
 	// A finished command of this session, and the same shape in another session.
-	codeA, leftA := startFinishedCommand(t, svc, scratch, "session-a", 0)
+	cmdA, codeA, leftA := startLeftoverCommand(t, svc, scratch, "session-a", 0)
 	if codeA != 0 {
 		t.Fatalf("the detached command exited %d, want 0 so the leftover is the only thing left to reclaim", codeA)
 	}
-	codeOther, leftOther := startFinishedCommand(t, other, scratch, "session-b", 0)
+	cmdOther, codeOther, leftOther := startLeftoverCommand(t, other, scratch, "session-b", 0)
 	if codeOther != 0 {
 		t.Fatalf("the other session's command exited %d, want 0", codeOther)
 	}
+	// Both handlers return normally, handing their jobs to their own sessions.
+	svc.clearActive(cmdA)
+	other.clearActive(cmdOther)
 	if processGone(leftA) || processGone(leftOther) {
 		t.Fatalf("the leftovers are not running before teardown (a=%d gone=%v, b=%d gone=%v): the probe did not outlive its command, so nothing here would prove reclamation",
 			leftA, processGone(leftA), leftOther, processGone(leftOther))
@@ -119,6 +187,9 @@ func TestSessionTeardownReapsDetachedCommandTree(t *testing.T) {
 	}
 
 	// The leftovers of this session are gone; the other session's is not.
+	if !scopesAreEmpty(svc) {
+		t.Fatal("killActive returned with jobs still kept in this session's scopes: the drain stopped before the list was empty")
+	}
 	waitGoneAtTeardown(t, leftA, "this session's detached leftover")
 	time.Sleep(siblingGrace)
 	if processGone(leftOther) {
