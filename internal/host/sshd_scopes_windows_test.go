@@ -90,14 +90,24 @@ func scopesAreEmpty(svc *sshService) bool {
 // interleaving the review flagged: the command's handler has already dropped it from
 // s.procs, teardown then runs (its snapshot no longer contains the command, and the
 // scope drain finds nothing to drain), and only afterwards does the handler hand the
-// job over. That sequence was reachable with the old clearActive, which deleted under
-// procMu, unlocked, and then detached - and it loses the job in a list nobody drains
-// again, so the leftover outlives the session and waits for the host to exit.
+// job over. That sequence is reachable with clearActive exactly as it is written now - it
+// deletes under procMu, unlocks, and only then detaches - and before the fix it lost the
+// job in a list nobody drains again, so the leftover outlived the session and had to wait
+// for the host to exit.
 //
-// The test reproduces that sequence by calling the two halves with teardown between
-// them, because the fixed clearActive does both under one lock and cannot be made to
-// stop in the middle from outside; that is the fix, and the sub-case below is what
-// proves the ordering it leaves behind is harmless.
+// The test reproduces that sequence by calling the two halves directly, with teardown
+// between them: sshService.clearActive still deletes under procMu and calls detach after
+// releasing it, and the product has no seam to pause between those two statements, so
+// driving them by hand is the only way to get this interleaving (that missing seam, and
+// why none was added, is recorded in commit cd499dd).
+//
+// Nothing here claims the lock was widened to cover the handover. The closure is the one
+// inside commandScopes: releaseAll sets dead and takes the list under scopes.mu, detach
+// reads dead under the same mutex, so a handover either lands before the drain (the drain
+// takes it) or after it (the handover releases it on the spot). procMu is not part of that
+// argument - do not read this case as evidence that it is, and do not drop dead or the
+// re-check in releaseAll on that belief: the interleaving below goes red again the moment
+// either of them is removed.
 func TestScopeHandedOverAroundTeardown(t *testing.T) {
 	t.Run("untracked-before-teardown", func(t *testing.T) {
 		scratch := t.TempDir()
