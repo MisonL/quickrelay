@@ -93,6 +93,10 @@ func runWithSession(args []string, stdout, stderr io.Writer) (int, bool) {
 	// both the stray argument and every flag after it. Reject instead of
 	// running with a silently different configuration; the argument itself is
 	// not echoed.
+	//
+	// This rejection is also load-bearing for the sudo relaunch: host.withoutLauncherPID
+	// drops the inherited --launcher-pid together with the token that follows it, and
+	// it can only do that because no argument here can be a positional in disguise.
 	if fs.NArg() > 0 {
 		fmt.Fprintln(stderr, msg.HostExtraArgs())
 		return 2, false

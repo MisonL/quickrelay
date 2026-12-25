@@ -51,6 +51,19 @@ const launcherPIDFlag = "launcher-pid"
 
 // withoutLauncherPID drops every spelling of the launcher-pid flag from args,
 // including the value that belongs to the space-separated form.
+//
+// The value is consumed unconditionally, because that is what the child's parser does:
+// package flag gives a non-bool flag the next argument as its value without looking at
+// it (parseOne in $GOROOT/src/flag/flag.go), so `--launcher-pid -5` is one flag whose
+// value is -5, not a flag followed by an independent token. Skipping a dash-prefixed
+// value would leave that token behind, and the elevated host would stop on
+// "flag provided but not defined: -5" and exit 2.
+//
+// Taking the following argument on trust is only safe because host takes no positional
+// arguments: cmd/host's runWithSession rejects fs.NArg() > 0 (the block that prints
+// msg.HostExtraArgs) and Go's flag stops parsing at the first positional, so no token
+// after a stripped flag can be a positional argument in disguise. Drop that rejection
+// and this strip has to be reconsidered with it.
 func withoutLauncherPID(args []string) []string {
 	out := make([]string, 0, len(args))
 	for i := 0; i < len(args); i++ {
@@ -63,9 +76,9 @@ func withoutLauncherPID(args []string) []string {
 			out = append(out, a)
 			continue
 		}
-		// The space-separated form consumes the following argument too; the
-		// `=` form carries its own value.
-		if !inlineValue && i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
+		// The space-separated form consumes the following argument whatever it is
+		// (see above); the `=` form carries its own value.
+		if !inlineValue && i+1 < len(args) {
 			i++
 		}
 	}
