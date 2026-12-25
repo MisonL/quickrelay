@@ -255,9 +255,15 @@ func TestLateAuditAckSettlesPendingFileRecord(t *testing.T) {
 	if err := json.Unmarshal([]byte(line), &rec); err != nil {
 		t.Fatalf("settle line is not valid JSON: %v\n%s", err, line)
 	}
-	if rec.Kind != "file-result" || rec.Dir != "push" || rec.Path != remote || rec.Status != "unknown" ||
+	if rec.Kind != "file-result" || rec.Dir != "push" || rec.Status != "unknown" ||
 		rec.Reason != "审计确认迟到，操作未执行" {
 		t.Fatalf("file settle line invalid: %+v", rec)
+	}
+	// The SFTP wire spelling of the remote path is slash-separated and on
+	// Windows carries a leading slash before the drive letter, so compare by
+	// base name instead of the native filepath.Join form.
+	if base := filepath.Base(remote); !strings.HasSuffix(rec.Path, base) {
+		t.Fatalf("file settle line lost the start record's path: want suffix %q, got %q", base, rec.Path)
 	}
 	if rec.Bytes != nil {
 		t.Fatalf("the settle line must not carry a byte count for a transfer that never ran: %s", line)
