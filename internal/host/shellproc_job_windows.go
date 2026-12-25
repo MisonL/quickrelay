@@ -1,0 +1,245 @@
+//go:build windows
+
+package host
+
+import (
+	"fmt"
+	"os/exec"
+	"sync"
+	"unsafe"
+
+	"golang.org/x/sys/windows"
+)
+
+// Windows process reclamation (item 225 entry 3).
+//
+// Before this, killing a command meant `taskkill /F /T <pid>` and a host that
+// was force-killed or crashed left its shells running: docs/known-limitations.md
+// recorded both as boundaries. Two job objects, each created with
+// JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, replace that:
+//
+//   - one host-wide job the host puts itself into before the first command
+//     starts. A process inherits its parent's job chain at creation, so every
+//     command (and everything below it) is a member from the first instruction
+//     it runs; when the host dies, the OS closes its handle table and the kernel
+//     terminates everything still in the job. Nothing the host started can
+//     outlive it, and that holds for a crash, SIGKILL and power loss alike,
+//     which is the path that needs no cooperation from the dying process.
+//   - one job per command, so the kill paths stay scoped to the command they
+//     were asked to stop. This is why the host does not get by with a single
+//     job: TerminateJobObject takes the whole job, so a shared job would end
+//     every command of every session (and the sibling-survival case
+//     TestKillProcessTreeReapsOneCommandTreeOnly pins exactly that).
+//
+// Neither path addresses a process by pid, which also closes the pid-reuse
+// window the old taskkill branch left open (see killProcessTree).
+
+// jobTerminateExitCode is the status TerminateJobObject gives the processes it
+// ends. 1 is what Go's os.Process.Kill already produced (TerminateProcess is
+// called with 1), so the Windows termination convention the audit and
+// known-limitations docs pin does not move.
+const jobTerminateExitCode = 1
+
+// procJob is one command's reclamation scope.
+type procJob struct {
+	handle windows.Handle
+	// once guards the terminate-and-close so a command that is both killed and
+	// cleared cannot close the handle twice: a recycled handle number would be
+	// somebody else's object.
+	once sync.Once
+}
+
+// commandJobs maps a started command to its job. The command is the key the
+// platform-neutral kill and clear paths already have in hand, so the
+// killProcessTree signature (and with it item 209's single-reaper contract)
+// stays as it is.
+var commandJobs = struct {
+	mu sync.Mutex
+	m  map[*exec.Cmd]*procJob
+}{m: make(map[*exec.Cmd]*procJob)}
+
+// hostJobState holds the host-wide job. Its handle is deliberately never closed:
+// the kill-on-close limit is the mechanism, and the OS drops the handle when the
+// process ends, which is precisely when the reclamation must happen.
+var hostJobState struct {
+	once   sync.Once
+	handle windows.Handle
+	err    error
+}
+
+// newKillOnCloseJob creates a job object that terminates its members when its
+// last handle closes.
+func newKillOnCloseJob(label string) (windows.Handle, error) {
+	handle, err := windows.CreateJobObject(nil, nil)
+	if err != nil {
+		return 0, fmt.Errorf("host: create %s job object: %w", label, err)
+	}
+	var limits windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+	// Only KILL_ON_JOB_CLOSE is set: no memory, time, affinity or UI limits, so
+	// the command behaves exactly as it did outside the job apart from being
+	// reclaimable. Breakaway is not allowed either, which is what stops a
+	// command from opting out of reclamation.
+	limits.BasicLimitInformation.LimitFlags = windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+	_, err = windows.SetInformationJobObject(handle, windows.JobObjectExtendedLimitInformation,
+		uintptr(unsafe.Pointer(&limits)), uint32(unsafe.Sizeof(limits)))
+	if err != nil {
+		// An empty job: closing it cannot terminate any process.
+		_ = windows.CloseHandle(handle)
+		return 0, fmt.Errorf("host: set kill-on-close limit on %s job object: %w", label, err)
+	}
+	return handle, nil
+}
+
+// ensureHostJob joins the host process itself to the host-wide job, once per
+// process.
+func ensureHostJob() error {
+	hostJobState.once.Do(func() {
+		handle, err := newKillOnCloseJob("host")
+		if err != nil {
+			hostJobState.err = err
+			return
+		}
+		self, err := windows.GetCurrentProcess()
+		if err != nil {
+			_ = windows.CloseHandle(handle)
+			hostJobState.err = fmt.Errorf("host: open own process: %w", err)
+			return
+		}
+		// Windows 8 and later let a process join an extra job as long as that
+		// job is empty, which it is: a host started inside somebody else's job
+		// (service controller, CI runner) still gets its own reclamation scope.
+		if err := windows.AssignProcessToJobObject(handle, self); err != nil {
+			_ = windows.CloseHandle(handle)
+			hostJobState.err = fmt.Errorf("host: join own job object: %w", err)
+			return
+		}
+		hostJobState.handle = handle
+	})
+	return hostJobState.err
+}
+
+// startCommand starts cmd inside its own kill-on-close job.
+//
+// The contract: nil means the process is running and inside the job; an error
+// means no process is left running. There is deliberately no "started but
+// unmanaged" outcome - the point of this file is that the host never keeps a
+// process it cannot reclaim, and the old `taskkill /F /T` branch is gone with
+// it, so a command outside a job could only ever be killed at its own process.
+// When the process was created but could not be joined, it is killed and reaped
+// here; that stays the one and only Wait for that exec.Cmd, because every
+// caller returns on the error without waiting.
+func startCommand(cmd *exec.Cmd) error {
+	if err := ensureHostJob(); err != nil {
+		return err
+	}
+	handle, err := newKillOnCloseJob("command")
+	if err != nil {
+		return err
+	}
+	job := &procJob{handle: handle}
+	if err := cmd.Start(); err != nil {
+		// Go's Start closed the parent ends of the caller's pipes, and nothing
+		// entered this job, so closing it cannot terminate a process.
+		job.terminateAndClose()
+		return err
+	}
+	if err := job.join(cmd.Process.Pid); err != nil {
+		job.terminateAndClose()
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		return fmt.Errorf("host: assign command to job object: %w", err)
+	}
+	commandJobs.mu.Lock()
+	commandJobs.m[cmd] = job
+	commandJobs.mu.Unlock()
+	return nil
+}
+
+// join puts the process pid names into the job.
+//
+// The job is attached after CreateProcess returned rather than at creation with
+// PROC_THREAD_ATTRIBUTE_JOB_LIST, because the path is not reachable from
+// os/exec: package syscall builds its own two-attribute list (parent process and
+// handle list) inside StartProcess and exposes no slot for a third (see
+// syscall/exec_windows.go), and os/exec.Cmd only takes a syscall.SysProcAttr.
+// Residual window, and it is narrow: a grandchild forked between the process
+// coming into existence and this call is not in the command's job, so killing
+// that one command can miss it. It is still inside the host job (membership was
+// inherited at creation), so it cannot outlive the host. Measured on the CI
+// runner, the first thing the command does is load powershell.dll, hundreds of
+// microseconds after this call has returned.
+func (j *procJob) join(pid int) error {
+	// PROCESS_SET_QUOTA and PROCESS_TERMINATE are the rights
+	// AssignProcessToJobObject requires. The pid comes straight from a process
+	// this call created and Go still holds a handle to, so it cannot have been
+	// recycled yet.
+	process, err := windows.OpenProcess(windows.PROCESS_SET_QUOTA|windows.PROCESS_TERMINATE, false, uint32(pid))
+	if err != nil {
+		return fmt.Errorf("host: open command process %d: %w", pid, err)
+	}
+	defer windows.CloseHandle(process)
+	if err := windows.AssignProcessToJobObject(j.handle, process); err != nil {
+		return fmt.Errorf("host: assign command process %d to job object: %w", pid, err)
+	}
+	return nil
+}
+
+// terminateAndClose ends every process in the job and releases the handle. Safe
+// to call twice and safe to call concurrently with itself.
+func (j *procJob) terminateAndClose() {
+	j.once.Do(func() {
+		// Terminating first and closing second is not redundant: terminate acts
+		// now even if some other handle to the job were still open, and closing
+		// is what releases the object once the command exited on its own.
+		_ = windows.TerminateJobObject(j.handle, jobTerminateExitCode)
+		_ = windows.CloseHandle(j.handle)
+	})
+}
+
+// takeCommandJob removes and returns the job registered for cmd (nil when the
+// command never got one, which is the case on the paths where startCommand
+// failed).
+func takeCommandJob(cmd *exec.Cmd) *procJob {
+	if cmd == nil {
+		return nil
+	}
+	commandJobs.mu.Lock()
+	defer commandJobs.mu.Unlock()
+	job := commandJobs.m[cmd]
+	delete(commandJobs.m, cmd)
+	return job
+}
+
+// commandScopes keeps the jobs of commands that finished on their own while the
+// session still runs, so their leftovers are reclaimed at session teardown
+// rather than never. The zero value is ready to use.
+type commandScopes struct {
+	mu   sync.Mutex
+	jobs []*procJob
+}
+
+// detach is called when the host stops tracking a command. The job stays open
+// (it may still hold processes the command left behind) and is reclaimed with
+// the rest of the session.
+func (s *commandScopes) detach(cmd *exec.Cmd) {
+	job := takeCommandJob(cmd)
+	if job == nil {
+		return
+	}
+	s.mu.Lock()
+	s.jobs = append(s.jobs, job)
+	s.mu.Unlock()
+}
+
+// releaseAll ends every job that outlived its tracked command. A process a
+// command left behind must not outlive the session that started it, the same
+// promise the persistent shell already kept.
+func (s *commandScopes) releaseAll() {
+	s.mu.Lock()
+	jobs := s.jobs
+	s.jobs = nil
+	s.mu.Unlock()
+	for _, job := range jobs {
+		job.terminateAndClose()
+	}
+}

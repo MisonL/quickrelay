@@ -265,6 +265,10 @@ type sshService struct {
 	procMu sync.Mutex
 	procs  map[*exec.Cmd]struct{}
 	dead   bool
+	// scopes keeps the reclamation handles of commands that ended on their own
+	// while the session was still live, so what they left behind is reclaimed at
+	// session teardown (Windows job objects; a no-op elsewhere).
+	scopes commandScopes
 
 	reqMu       sync.Mutex
 	highWater   uint64
@@ -523,6 +527,10 @@ func (s *sshService) clearActive(cmd *exec.Cmd) {
 	s.procMu.Lock()
 	delete(s.procs, cmd)
 	s.procMu.Unlock()
+	// The command is no longer tracked, but what it started may still be
+	// running: hand its reclamation scope to the session instead of dropping it,
+	// so a leftover is reclaimed at teardown rather than left behind forever.
+	s.scopes.detach(cmd)
 }
 
 // killActive atomically forbids new tracked processes and kills every process
@@ -540,6 +548,10 @@ func (s *sshService) killActive() {
 	for _, cmd := range procs {
 		killProcessTree(cmd)
 	}
+	// Commands that finished earlier in the session can still have processes
+	// running under their reclaimed-but-open scope. Session teardown is their
+	// deadline: nothing a session started outlives it.
+	s.scopes.releaseAll()
 }
 
 func (s *sshService) isDead() bool {
@@ -1097,7 +1109,12 @@ func (s *sshService) runFresh(req shellRequest, enc *jsonLineWriter, readDone <-
 	// returning, so the deferred release always runs after the process is
 	// reaped.
 	releaseCP := consoleCodePages.acquire()
-	if err := cmd.Start(); err != nil {
+	if err := startCommand(cmd); err != nil {
+		// The reclamation scope is set up around the start, so a failure can
+		// land after os/exec created these pipes and before any Wait would have
+		// closed their parent ends.
+		_ = stdout.Close()
+		_ = stderr.Close()
 		releaseCP()
 		_ = enc.encode(shellResponse{ID: req.ID, Done: true, Exit: 127, Error: err.Error()})
 		return 127, false
