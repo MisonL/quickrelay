@@ -162,13 +162,25 @@ func startCommand(cmd *exec.Cmd) error {
 // os/exec: package syscall builds its own two-attribute list (parent process and
 // handle list) inside StartProcess and exposes no slot for a third (see
 // syscall/exec_windows.go), and os/exec.Cmd only takes a syscall.SysProcAttr.
-// Residual window, and it is narrow: a grandchild forked between the process
-// coming into existence and this call is not in the command's job, so killing
-// that one command can miss it. It is still inside the host job (membership was
-// inherited at creation), so it cannot outlive the host. How wide the window is
-// in practice was not measured: the join runs on the same goroutine immediately
-// after Start returns, while the new process still has to map its own image and
-// load PowerShell before it can fork anything.
+// Residual window, and what falls into it concretely: a grandchild forked between
+// the process coming into existence and this call belongs to the host job (that
+// membership was inherited at creation) but not to the command's own job, so
+// neither reclamation path that works at command scope reaches it - not the
+// mid-session kill (killProcessTree terminates this command's job) and not session
+// teardown (commandScopes.releaseAll terminates the same handles). Windows has no
+// parent-death signal either, so the command exiting does not take it down: the one
+// thing that ends it is the host process ending, when the host job's last handle
+// closes and KILL_ON_JOB_CLOSE fires. The escape is therefore bounded by the host's
+// lifetime, not by the session's.
+//
+// How wide the window is was not measured, and a measurement would not describe
+// this implementation: pinning it needs a join that is deliberately delayed (which
+// is not the code that ships) plus a fork loop in the child, and the count that
+// comes out is a scheduling artifact of that rig. What can be said from the shape
+// of the code is weaker but firm - the join runs on the same goroutine right after
+// Start returns, while the new process still has to map its image and load
+// PowerShell before it can fork at all, so a real command reaching a fork inside
+// those microseconds is not a path this project exercises.
 func (j *procJob) join(pid int) error {
 	// PROCESS_SET_QUOTA and PROCESS_TERMINATE are the rights
 	// AssignProcessToJobObject requires. The pid comes straight from a process
