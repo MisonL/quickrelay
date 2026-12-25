@@ -41,6 +41,14 @@ type auditLine struct {
 	TS            string `json:"ts"`
 }
 
+// startFingerprint is the request identity of one command start: the design
+// binds audit identity to the request content, so a repeated start is either
+// an idempotent retry (same fingerprint) or a conflict (different content).
+type startFingerprint struct {
+	text string
+	sha  string
+}
+
 // AuditLog persists session events, console operations and two-phase command
 // records as JSON Lines with fsync-before-ack semantics. It implements
 // relay.AuditSink, the store's session event callback and the console event
@@ -66,7 +74,7 @@ type AuditLog struct {
 	now          func() time.Time
 	commands     map[string]map[uint64]*CmdRecord
 	order        map[string][]uint64
-	starts       map[string]map[uint64]struct{}
+	starts       map[string]map[uint64]startFingerprint
 	results      map[string]map[uint64]commandOutcome
 	transfers    map[string]map[uint64]*FileRecord
 	fileOrder    map[string][]uint64
@@ -133,7 +141,7 @@ func OpenAuditLog(path string, st *relay.Store) (*AuditLog, error) {
 		sessionLocks: make(map[string]*sessionGate),
 		commands:     make(map[string]map[uint64]*CmdRecord),
 		order:        make(map[string][]uint64),
-		starts:       make(map[string]map[uint64]struct{}),
+		starts:       make(map[string]map[uint64]startFingerprint),
 		results:      make(map[string]map[uint64]commandOutcome),
 		transfers:    make(map[string]map[uint64]*FileRecord),
 		fileOrder:    make(map[string][]uint64),
@@ -306,14 +314,14 @@ func (a *AuditLog) apply(line auditLine) {
 	switch line.Kind {
 	case "command-start":
 		if a.starts[line.SessionID] == nil {
-			a.starts[line.SessionID] = make(map[uint64]struct{})
+			a.starts[line.SessionID] = make(map[uint64]startFingerprint)
 			a.commands[line.SessionID] = make(map[uint64]*CmdRecord)
 			a.order[line.SessionID] = nil
 		}
 		if _, seen := a.starts[line.SessionID][line.ID]; seen {
 			return
 		}
-		a.starts[line.SessionID][line.ID] = struct{}{}
+		a.starts[line.SessionID][line.ID] = startFingerprint{text: line.Text, sha: line.TextSHA256}
 		rec := &CmdRecord{SessionID: line.SessionID, ID: line.ID, Text: line.Text, Status: "running", At: line.TS}
 		a.commands[line.SessionID][line.ID] = rec
 		a.order[line.SessionID] = append(a.order[line.SessionID], line.ID)
@@ -469,6 +477,12 @@ func (a *AuditLog) setUnavailable(v bool) {
 
 // RecordCommandStart durably appends the start record. A nil return is the
 // precondition for the relay's ack; any error leaves the command unexecuted.
+// A repeated start for an unsettled id is judged by its request fingerprint
+// (text + text_sha256, per the design's content-bound identity): the identical
+// request is an idempotent retry - no second record is written and the
+// in-flight entry is left intact - while different content is a conflict and
+// stays refused. Once the record has settled, even the identical request is a
+// violation again, because the id's outcome is already closed.
 func (a *AuditLog) RecordCommandStart(sessionID string, payload json.RawMessage) error {
 	var cmd struct {
 		ID         uint64 `json:"id"`
@@ -481,15 +495,28 @@ func (a *AuditLog) RecordCommandStart(sessionID string, payload json.RawMessage)
 	g := a.lockSession(sessionID)
 	defer a.unlockSession(sessionID, g)
 	a.mu.Lock()
-	_, replayed := a.starts[sessionID][cmd.ID]
+	prev, replayed := a.starts[sessionID][cmd.ID]
+	_, settled := a.results[sessionID][cmd.ID]
 	a.mu.Unlock()
 	if replayed {
-		// The host refuses id reuse before execution; a second start for the
-		// same id is a protocol violation, not an idempotent retry.
-		if err := a.appendLine(auditLine{Kind: "console", SessionID: sessionID, Event: "command-start-replay"}, false); err != nil {
+		if settled {
+			// The id's outcome is closed; a new start for it is a replay
+			// violation regardless of content (refusing keeps the settled
+			// record authoritative).
+			if err := a.appendLine(auditLine{Kind: "console", SessionID: sessionID, Event: "command-start-replay"}, false); err != nil {
+				return err
+			}
+			return fmt.Errorf("console: command-start id %d replayed after settling", cmd.ID)
+		}
+		if prev == (startFingerprint{text: cmd.Text, sha: cmd.TextSHA256}) {
+			// Idempotent retry of the same request: acknowledge without
+			// writing a second line and without clearing the in-flight entry.
+			return nil
+		}
+		if err := a.appendLine(auditLine{Kind: "console", SessionID: sessionID, Event: "command-start-conflict"}, false); err != nil {
 			return err
 		}
-		return fmt.Errorf("console: command-start id %d replayed", cmd.ID)
+		return fmt.Errorf("console: command-start id %d carries different content than the recorded request", cmd.ID)
 	}
 	return a.appendLine(auditLine{
 		Kind:       "command-start",
@@ -580,7 +607,11 @@ func (a *AuditLog) RecordCommandUnknown(sessionID string, commandID uint64) erro
 }
 
 // RecordFileStart durably appends a file start record (content move or
-// destructive file command).
+// destructive file command). The repeated-start rule mirrors
+// RecordCommandStart with the file kind's request fields - dir/path/target:
+// the identical request while the record is still running is an idempotent
+// retry, different content conflicts, and a settled record refuses even the
+// identical replay.
 func (a *AuditLog) RecordFileStart(sessionID string, payload json.RawMessage) error {
 	var rec struct {
 		ID     uint64 `json:"id"`
@@ -594,13 +625,23 @@ func (a *AuditLog) RecordFileStart(sessionID string, payload json.RawMessage) er
 	g := a.lockSession(sessionID)
 	defer a.unlockSession(sessionID, g)
 	a.mu.Lock()
-	_, replayed := a.transfers[sessionID][rec.ID]
+	cur := a.transfers[sessionID][rec.ID]
 	a.mu.Unlock()
-	if replayed {
-		if err := a.appendLine(auditLine{Kind: "console", SessionID: sessionID, Event: "file-start-replay"}, false); err != nil {
+	if cur != nil {
+		same := cur.Dir == rec.Dir && cur.Path == rec.Path && cur.Target == rec.Target
+		if same && cur.Status == "running" {
+			return nil
+		}
+		event := "file-start-replay"
+		message := "replayed"
+		if !same {
+			event = "file-start-conflict"
+			message = "carries different content than the recorded request"
+		}
+		if err := a.appendLine(auditLine{Kind: "console", SessionID: sessionID, Event: event}, false); err != nil {
 			return err
 		}
-		return fmt.Errorf("console: file-start id %d replayed", rec.ID)
+		return fmt.Errorf("console: file-start id %d %s", rec.ID, message)
 	}
 	return a.appendLine(auditLine{
 		Kind:      "file-start",
