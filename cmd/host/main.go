@@ -40,7 +40,20 @@ var (
 	hostIsElevated     = host.IsElevated
 	hostEnsureElevated = host.EnsureElevated
 	hostConnect        = host.Connect
+	hostLauncherGuard  = host.LauncherGuard
+	// exitProcess ends the process from the guard's callback, which runs while the
+	// session is live and cannot unwind to main. Tests replace it to observe that
+	// path; everywhere else it is os.Exit.
+	exitProcess = os.Exit
 )
+
+// launcherGuardInterval is how often the elevated host checks whether the process
+// that started it is still there. One second is the residue bound the elevated
+// process can add on top of the kernel mechanisms (docs/known-limitations.md,
+// 「强杀与崩溃路径的进程回收」); a slower poll would leave a root-resident host
+// running longer after the user killed the window, a faster one costs a syscall
+// per second for the whole session.
+const launcherGuardInterval = time.Second
 
 // closeNoticeWait bounds how long the final status line waits for the read
 // loop to record the close reason before falling back to the generic line.
@@ -68,6 +81,7 @@ func runWithSession(args []string, stdout, stderr io.Writer) (int, bool) {
 	sessionTTL := fs.Duration("session-ttl", 30*time.Minute, msg.HostFlagSessionTTLUsage())
 	auditTimeout := fs.Duration("audit-timeout", 10*time.Second, msg.HostFlagAuditTimeoutUsage())
 	wakeBudget := fs.Duration("wake-budget", 0, msg.HostFlagWakeBudgetUsage())
+	launcherPID := fs.Int("launcher-pid", 0, msg.HostFlagLauncherPIDUsage())
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0, false
@@ -79,6 +93,10 @@ func runWithSession(args []string, stdout, stderr io.Writer) (int, bool) {
 	// both the stray argument and every flag after it. Reject instead of
 	// running with a silently different configuration; the argument itself is
 	// not echoed.
+	//
+	// This rejection is also load-bearing for the sudo relaunch: host.withoutLauncherPID
+	// drops the inherited --launcher-pid together with the token that follows it, and
+	// it can only do that because no argument here can be a positional in disguise.
 	if fs.NArg() > 0 {
 		fmt.Fprintln(stderr, msg.HostExtraArgs())
 		return 2, false
@@ -100,6 +118,19 @@ func runWithSession(args []string, stdout, stderr io.Writer) (int, bool) {
 		fmt.Fprintln(stderr, msg.HostNoBakedServer())
 		return 2, false
 	}
+
+	// The sudo relaunch carries the pid of the process that started it. If that
+	// outer host is killed, the elevated copy would otherwise keep running as
+	// root with nobody left to end it, so it watches the launcher and exits on
+	// its own (item 225 entry 3, see host.LauncherGuard). An ordinary run passes
+	// no value and arms nothing; the quick-exit paths above (--print-server, a
+	// missing address) never get here, so a stray --launcher-pid cannot end a
+	// run that was only going to print something.
+	stopLauncherGuard := hostLauncherGuard(*launcherPID, launcherGuardInterval, func() {
+		fmt.Fprintln(stderr, msg.HostLauncherGone())
+		exitProcess(1)
+	})
+	defer stopLauncherGuard()
 
 	if !hostIsElevated() {
 		fmt.Fprintln(stderr, msg.HostElevationRequested())

@@ -40,7 +40,14 @@ func startPersistentShell() (*persistentShell, error) {
 	// this console, and the child cannot put it back when it is killed or
 	// runs `exit N`; the host restores it once the child is gone.
 	releaseCP := consoleCodePages.acquire()
-	if err := cmd.Start(); err != nil {
+	if err := startCommand(cmd); err != nil {
+		// startCommand either never created the process or already reaped it, so
+		// nothing is left to wait for; the parent ends of the pipes still have
+		// to go, because the failure can happen after os/exec created them and
+		// before any Wait would have closed them.
+		_ = stdin.Close()
+		_ = stdout.Close()
+		_ = stderr.Close()
 		releaseCP()
 		return nil, fmt.Errorf("host: start powershell: %w", err)
 	}
@@ -78,26 +85,32 @@ func wrapShellCommand(command, uuid string, seq uint64) string {
 	return psWrapCommand(command, sentinelPrefix+uuid+"_"+seqStr+"__")
 }
 
-// killProcessTree kills the PowerShell process and its own child processes. It
-// does NOT reap: the caller owns the one and only exec.Cmd.Wait for the cmd
-// (directly or through reapCommand). A Process.Wait here released the process
-// handle early, so that caller's Wait came back with an error instead of an
-// *exec.ExitError and a nil ProcessState, and the exit status of a host-killed
-// command was lost (runFresh degraded it to exit code 1). The Windows error
-// shape is inferred from Go's os/exec_windows.go (second wait returns
-// syscall.EINVAL after statusReleased); it was not measured on a Windows
-// machine - the macOS equivalent is "wait: no child processes".
+// killProcessTree kills the PowerShell process and every process inside the
+// command's job object. It does NOT reap: the caller owns the one and only
+// exec.Cmd.Wait for the cmd (directly or through reapCommand). A Process.Wait
+// here released the process handle early, so that caller's Wait came back with
+// an error instead of an *exec.ExitError and a nil ProcessState, and the exit
+// status of a host-killed command was lost (runFresh degraded it to exit code
+// 1). The Windows error shape is inferred from Go's os/exec_windows.go (second
+// wait returns syscall.EINVAL after statusReleased); it was not measured on a
+// Windows machine - the macOS equivalent is "wait: no child processes".
 //
-// Known boundary (pre-existing, same shape as the POSIX group kill): taskkill
-// addresses the process by pid unconditionally, so if the process was already
-// reaped and its pid reused the /T kill would reach an unrelated tree.
-// cmd.Process.Kill is guarded by Go's done flag once the Process is released;
-// taskkill is not. Left for a follow-up.
+// The tree comes from TerminateJobObject over the command's own job, which
+// replaces the old `taskkill /F /T <pid>`. That command addressed the process by
+// pid unconditionally, so a process that had already been reaped and whose pid
+// was recycled handed the /T kill to an unrelated tree - the boundary that used
+// to be documented here, and which item 225 entry 3 closes by no longer naming a
+// pid at all (a job handle refers to the object, not to a slot in the pid space).
+// It also needed taskkill.exe to exist. cmd.Process.Kill stays for the direct
+// process: Go guards it with the Process done flag, and it covers a command that
+// never got as far as a job (startCommand fails the command in that case, so
+// this is a belt rather than a fallback).
 func killProcessTree(cmd *exec.Cmd) {
 	if cmd == nil || cmd.Process == nil {
 		return
 	}
-	pid := strconv.Itoa(cmd.Process.Pid)
-	_ = exec.Command("taskkill", "/F", "/T", "/PID", pid).Run()
+	if job := takeCommandJob(cmd); job != nil {
+		job.terminateAndClose()
+	}
 	_ = cmd.Process.Kill()
 }

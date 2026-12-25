@@ -74,8 +74,8 @@ func TestWindowsChildPIDCommandApostrophePath(t *testing.T) {
 
 // TestWindowsDisconnectKillsProcessTree covers the Windows kill path end to
 // end: after the agent drops the session, both the PowerShell command process
-// and the child process it started must be gone (killProcessTree runs
-// taskkill /F /T). The POSIX test skips on Windows and the previous Windows
+// and the child process it started must be gone (killProcessTree terminates the
+// command's job object, item 225 entry 3). The POSIX test skips on Windows and the previous Windows
 // processGone returned true unconditionally, so this behavior had no automated
 // check at all; the Windows CI job runs it.
 func TestWindowsDisconnectKillsProcessTree(t *testing.T) {

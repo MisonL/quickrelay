@@ -78,6 +78,21 @@ func HostFlagWakeBudgetUsage() string {
 	return "初始注册退避重试的总预算（0 表示使用内置默认 90s）"
 }
 
+// HostFlagLauncherPIDUsage documents --launcher-pid. The flag is an internal
+// handoff (the sudo relaunch adds it), but Go's flag package advertises every
+// registered flag, so it needs user-readable wording and must say it is not meant
+// to be set by hand.
+func HostFlagLauncherPIDUsage() string {
+	return "内部使用：提权重执行自动传入的启动进程 PID，该进程结束后本程序随即退出（请勿手动设置）"
+}
+
+// HostLauncherGone is the final line when the process that started this elevated
+// host died while the elevated copy was still running: the leftover would be a
+// root-resident process with nobody left to end it.
+func HostLauncherGone() string {
+	return "host: 启动本程序的进程已结束，提权进程随之退出。"
+}
+
 // HostPauseHint asks the user to keep the Windows console readable.
 func HostPauseHint() string {
 	return "\n按回车键关闭窗口…"

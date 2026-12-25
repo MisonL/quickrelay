@@ -57,7 +57,7 @@ func shellFallbackNotice() string {
 func startPersistentShell() (*persistentShell, error) {
 	shell, _ := shellPath()
 	cmd := exec.Command(shell)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.SysProcAttr = shellProcAttr()
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, fmt.Errorf("host: shell stdin: %w", err)
@@ -71,7 +71,10 @@ func startPersistentShell() (*persistentShell, error) {
 		return nil, fmt.Errorf("host: shell stderr: %w", err)
 	}
 	releaseCP := consoleCodePages.acquire()
-	if err := cmd.Start(); err != nil {
+	if err := startCommand(cmd); err != nil {
+		_ = stdin.Close()
+		_ = stdout.Close()
+		_ = stderr.Close()
 		releaseCP()
 		return nil, fmt.Errorf("host: start shell: %w", err)
 	}
@@ -99,7 +102,7 @@ func startPersistentShell() (*persistentShell, error) {
 func freshExecCmd(command string) *exec.Cmd {
 	shell, _ := shellPath()
 	cmd := exec.Command(shell, "-c", command)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.SysProcAttr = shellProcAttr()
 	return cmd
 }
 
@@ -144,7 +147,15 @@ func shellSingleQuote(s string) string {
 // SIGKILL would hit it. Process.Kill is safe on a released Process (Go's done
 // flag skips the syscall); the raw group kill is not. A ProcessState shortcut
 // is not a correct narrowing either: a shell that exited on its own can still
-// leave grandchildren alive in its group. Left for a follow-up.
+// leave grandchildren alive in its group. Left for a follow-up - Windows closed
+// its equivalent boundary in item 225 entry 3 by reclaiming through a job handle
+// instead of a pid, and POSIX has no job object to do that with.
+//
+// What item 225 entry 3 did change here is the host-killed path, and only on
+// Linux: shellProcAttr arms Pdeathsig, so a host that is force-killed or crashes
+// takes the command's own process with it instead of orphaning it. On macOS
+// there is no such arm, so an orphaned shell keeps running there by design and
+// is written up in docs/known-limitations.md.
 func killProcessTree(cmd *exec.Cmd) {
 	if cmd == nil || cmd.Process == nil {
 		return

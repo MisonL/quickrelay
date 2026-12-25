@@ -98,6 +98,32 @@ func startRunningChild(t *testing.T) *exec.Cmd {
 	return cmd
 }
 
+// startExit42ChildManaged is startExit42Child through the product's own start path
+// (startCommand), so the command is inside the platform's reclamation scope and its
+// job or process group can be handed to a session. Readiness is taken from the
+// child's stdout rather than from a fixed sleep: on a loaded runner PowerShell can
+// take longer than any margin, and a kill that lands on a command that has not
+// reached its exit yet proves nothing about the finished-command path.
+func startExit42ChildManaged(t *testing.T) *exec.Cmd {
+	t.Helper()
+	cmd := freshExecCmd(exit42ChildCommand())
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatalf("stdout pipe: %v", err)
+	}
+	if err := startCommand(cmd); err != nil {
+		t.Fatalf("start child through the product's start path: %v", err)
+	}
+	line, err := bufio.NewReader(stdout).ReadString('\n')
+	if err != nil && !strings.Contains(line, "ready") {
+		killProcessTree(cmd)
+		_ = cmd.Wait()
+		t.Fatalf("child never reported readiness: line %q err %v", line, err)
+	}
+	time.Sleep(exit42ReadinessMargin)
+	return cmd
+}
+
 // waitExitError asserts exec.Cmd.Wait saw a real process status: after
 // killProcessTree the caller's Wait must be the first and only reap, so the
 // error carries an *exec.ExitError with a non-nil ProcessState. The pre-fix
@@ -131,11 +157,19 @@ func TestKillActiveAfterNaturalExitKeepsRealCode(t *testing.T) {
 // TestKillActiveRunningChildKeepsKillStatus covers the command that is killed
 // mid-run: the child is alive when killActive runs, and the caller's cmd.Wait
 // must see the kill itself. On POSIX that is a signal death (no exit code:
-// exitCode() reports -1, and the double reap wrongly reported 1). On Windows
-// an externally terminated process carries a termination status rather than a
-// POSIX signal, so the pinned facts there are the *exec.ExitError (real
-// ProcessState) and that the process is reported as finished; the numeric
-// code is the platform's termination convention (logged, not asserted).
+// exitCode() reports -1, and the double reap wrongly reported 1). On Windows an
+// externally terminated process carries a termination status rather than a POSIX
+// signal, and the documented convention of 1 (docs/known-limitations.md) is
+// asserted numerically: what runFresh hands the agent and what the audit口径
+// relies on.
+//
+// Which kill produces that 1 here matters, and the R1 mutation run settled it. The
+// command is started with cmd.Start, not startCommand, so it never got a job object:
+// the status this case pins comes from killProcessTree's fallback cmd.Process.Kill(),
+// which TerminateProcess ends with 1. jobTerminateExitCode is not observable from this
+// case at all - changing it from 1 to 2 on the mutation branch left this case green. The
+// job path's own status is pinned by TestJobTerminateReportsDocumentedExitCode, which
+// terminates the command's job without the fallback Kill.
 //
 // The liveness pair matters most on Windows, where the termination code is
 // the same 1 a command's own `exit 1` produces: without processGone on both
@@ -160,7 +194,15 @@ func TestKillActiveRunningChildKeepsKillStatus(t *testing.T) {
 		if !exitErr.Exited() {
 			t.Fatalf("killed child state = %q, want a terminated process status (err %v)", exitErr.ProcessState, exitErr)
 		}
-		t.Logf("windows termination exit code after taskkill/Kill: %d", exitCode(exitErr))
+		// The literal 1, not jobTerminateExitCode: see the header. What this case
+		// guards is that killing a running command reports a terminated status of 1
+		// rather than degrading to a signal death or to exitCode()'s fallback, and
+		// that the probe really was killed rather than having exited on its own -
+		// the processGone pair above is what tells those apart.
+		if got := exitCode(exitErr); got != 1 {
+			t.Fatalf("windows termination exit code after killActive = %d, want the documented 1: a different value changes what runFresh reports for a command the session tore down", got)
+		}
+		t.Logf("windows termination exit code after killActive: %d", exitCode(exitErr))
 		return
 	}
 	if exitErr.Exited() {
@@ -200,13 +242,18 @@ func waitTracked(t *testing.T, svc *sshService) int {
 // with aborted=false - readDone stays open, killActive is teardown, not a
 // peer-side Ctrl-C - and encode that -1 in the Done frame the agent reads.
 //
-// Windows is skipped: a process killed there reports the platform termination
-// status (value 1 per TerminateProcess, logged by the test above),
-// indistinguishable from a command's own exit 1; the POSIX -1 is the
-// agent-facing value this test pins.
+// This case is POSIX-only: the -1 it asserts is the value exitCode derives from a
+// POSIX signal death, and a Windows process killed there reports the platform
+// termination status instead (1, indistinguishable from a command's own `exit 1`), so
+// the skip is not a hole in the Windows coverage. The Windows half of that same claim is
+// pinned by two cases: TestKillActiveRunningChildKeepsKillStatus asserts the numeric 1
+// for a command killActive ends, and TestJobTerminateReportsDocumentedExitCode pins the
+// status the job-object kill leaves on the process - the path runFresh actually starts its
+// commands through. What is not asserted end to end on Windows is the Done frame, because
+// the -1 it would carry is a POSIX number; the exit code underneath it is pinned.
 func TestRunFreshKilledByKillActiveReportsSignalDeath(t *testing.T) {
 	if runtime.GOOS == "windows" {
-		t.Skip("POSIX -1 signal-death assertion; the Windows kill status is a termination code logged by TestKillActiveRunningChildKeepsKillStatus")
+		t.Skip("POSIX-only case: it asserts the -1 that exitCode gives for a POSIX signal death; the Windows kill status is asserted by TestKillActiveRunningChildKeepsKillStatus and the job termination code by TestJobTerminateReportsDocumentedExitCode")
 	}
 	svc := &sshService{ctx: context.Background(), procs: make(map[*exec.Cmd]struct{})}
 	var out bytes.Buffer
