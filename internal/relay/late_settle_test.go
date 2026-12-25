@@ -231,21 +231,35 @@ func TestLateAuditAckSettlesPendingCommandRecord(t *testing.T) {
 func TestLateAuditAckSettlesPendingFileRecord(t *testing.T) {
 	chain := newLateAckChain(t)
 
-	local := filepath.Join(t.TempDir(), "payload.txt")
+	dir := t.TempDir()
+	local := filepath.Join(dir, "payload.txt")
 	if err := os.WriteFile(local, []byte("late-ack"), 0o600); err != nil {
 		t.Fatalf("write local: %v", err)
 	}
-	if err := chain.agent.Push(local, "/remote/late.bin", false); err == nil {
+	remote := filepath.Join(dir, "late.bin")
+	if err := chain.agent.Push(local, remote, false); err == nil {
 		t.Fatal("push succeeded although the audit start was never acked in time")
 	}
 	chain.releaseSink()
 
 	line := chain.settleLine("file")
-	if !strings.Contains(line, `"status":"unknown"`) || !strings.Contains(line, `"dir":"push"`) ||
-		!strings.Contains(line, `"path":"/remote/late.bin"`) {
-		t.Fatalf("file settle line invalid: %s", line)
+	var rec struct {
+		Kind   string `json:"kind"`
+		ID     uint64 `json:"id"`
+		Dir    string `json:"dir"`
+		Path   string `json:"path"`
+		Bytes  *int64 `json:"bytes"`
+		Status string `json:"status"`
+		Reason string `json:"reason"`
 	}
-	if strings.Contains(line, `"bytes":`) {
+	if err := json.Unmarshal([]byte(line), &rec); err != nil {
+		t.Fatalf("settle line is not valid JSON: %v\n%s", err, line)
+	}
+	if rec.Kind != "file-result" || rec.Dir != "push" || rec.Path != remote || rec.Status != "unknown" ||
+		rec.Reason != "审计确认迟到，操作未执行" {
+		t.Fatalf("file settle line invalid: %+v", rec)
+	}
+	if rec.Bytes != nil {
 		t.Fatalf("the settle line must not carry a byte count for a transfer that never ran: %s", line)
 	}
 	if n, err := auditLineCount(chain.auditPath, `"kind":"file-start"`); err != nil || n != 1 {

@@ -50,6 +50,7 @@
 - 下载页隐藏隐藏文件、标注校验文件并显示可读大小；`/dl/` 路径穿越检查在根处理器兜底（控制台内仍保留纵深检查）(#1、#13)。
 - 控制台登录失败来源表加上限（2048）并空闲收割；无审计 sink 时显式拒绝审计帧而不是静默 ack；会话事件按 registered → approved → closed 顺序落盘；`REPL` 请求 ID 去重窗口有界，stdin 读取协程可停；不可重试的注册拒绝立即报错 (#33)。
 - host 会话拆除杀掉的 fresh 一次性命令此前在 agent 收到的响应里退出码统一压成 1：`killProcessTree` 自己回收了 pid，调用方的 `exec.Cmd.Wait` 只能拿到「已回收」错误、读不到真实状态（macOS 实测 `wait: no child processes`），杀到时已完成的命令真实退出码丢失、运行中被杀的信号死亡也报 1，且 `killActive` 会在不可中断的子进程上同步等待、违背其「不等待进程」的约定；改为 `killProcessTree` 只杀进程树（语义不变：POSIX 进程组 SIGKILL、Windows `taskkill /F /T`），回收唯一落在调用方的 `exec.Cmd.Wait`；审计侧不受影响（会话拆除击杀的命令本就不落 completed result，由 relay 关闭清扫记 unknown），退出码口径见 [known-limitations.md](docs/known-limitations.md)「命令执行没有命令级超时」(item 209、#50)。
+- 迟到的审计确认不再让在途记录悬空：host 的 start 确认在 `--audit-timeout` 内没等到时会拒绝本次命令 / 传输 / 破坏性文件操作，此前若这条确认随后迟到，relay 已落盘的 start 记录只能等会话关闭清扫才补 `unknown`，期间审计页挂 running 且占住每会话 64 条在途审计记录之一，满额后新 start 全部被拒；现在 host 把迟到的 start 确认当作记录已落盘的证据，当场为该 (kind, id) 回报 `status: unknown`、`reason: 审计确认迟到，操作未执行` 的结果结清在途记录（命令与文件两种 kind、传输与 FileCmd 同口径），迟到的确认同时按原语义解除审计软暂停；已正常确认并执行的命令不受重复确认帧影响 (#51、item 225)。
 
 ### Security
 

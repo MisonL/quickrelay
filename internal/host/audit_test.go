@@ -688,7 +688,7 @@ func TestAuditFileGateWaitsForAck(t *testing.T) {
 		t.Fatalf("BeginFile returned %+v before the relay ack", res)
 	case <-time.After(30 * time.Millisecond):
 	}
-	gate.ack(auditKindFile, start.ID, "start")
+	gate.ack(context.Background(), auditKindFile, start.ID, "start")
 	res := <-begun
 	if res.err != nil || res.id != start.ID {
 		t.Fatalf("BeginFile = %+v after ack, want id %d and no error", res, start.ID)
@@ -716,7 +716,7 @@ func TestAuditFileGateWaitsForAck(t *testing.T) {
 		t.Fatalf("FinishFile returned %v before the relay acked the result", ok)
 	default:
 	}
-	gate.ack(auditKindFile, res.id, "result")
+	gate.ack(context.Background(), auditKindFile, res.id, "result")
 	if ok := <-finished; !ok {
 		t.Fatal("FinishFile reported failure after its ack")
 	}
@@ -796,7 +796,7 @@ func TestAuditBeginWaitsForInFlightResultAck(t *testing.T) {
 		t.Fatalf("start frame sent before the previous result was confirmed: %+v", frames)
 	}
 
-	gate.ack(auditKindCommand, 1, "result")
+	gate.ack(context.Background(), auditKindCommand, 1, "result")
 	deadline := time.Now().Add(time.Second)
 	for len(fc.snapshot()) == 0 && time.Now().Before(deadline) {
 		time.Sleep(time.Millisecond)
@@ -891,7 +891,7 @@ func TestAuditWaitWakesAllWaiters(t *testing.T) {
 		t.Fatalf("start frames sent before the result ack: %+v", frames)
 	}
 
-	gate.ack(auditKindCommand, 1, "result")
+	gate.ack(context.Background(), auditKindCommand, 1, "result")
 	deadline := time.Now().Add(time.Second)
 	for len(fc.snapshot()) < 2 && time.Now().Before(deadline) {
 		time.Sleep(time.Millisecond)
@@ -1167,7 +1167,7 @@ func TestAuditWaitEarlyExitLeavesNoGoroutines(t *testing.T) {
 		t.Fatalf("gate wait goroutines = %d while parked, want 2", got)
 	}
 
-	gate.ack(auditKindCommand, 1, "result")
+	gate.ack(context.Background(), auditKindCommand, 1, "result")
 	deadline = time.Now().Add(time.Second)
 	for len(fc.snapshot()) == 0 && time.Now().Before(deadline) {
 		time.Sleep(time.Millisecond)
@@ -1219,7 +1219,7 @@ func TestAuditFileAckIsNotReleasedByCommandAck(t *testing.T) {
 		t.Fatalf("command ack released a file result wait: %v", ok)
 	case <-time.After(30 * time.Millisecond):
 	}
-	gate.ack(auditKindFile, 1, "result")
+	gate.ack(context.Background(), auditKindFile, 1, "result")
 	if ok := <-finished; !ok {
 		t.Fatal("file result was not acknowledged by its own ack")
 	}
@@ -1311,7 +1311,7 @@ func beginFileWithAck(t *testing.T, gate *auditGate, fc *fakeFC, path string) ui
 		}
 	}
 	start := decodeAudit(t, frames[len(frames)-1])
-	gate.ack(auditKindFile, start.ID, "start")
+	gate.ack(context.Background(), auditKindFile, start.ID, "start")
 	select {
 	case res := <-done:
 		if res.err != nil {
@@ -1363,7 +1363,7 @@ func TestInterruptedTransfersReleaseOpenSlots(t *testing.T) {
 		closed := make(chan error, 1)
 		go func() { closed <- tr.Close() }()
 		waitFileResult(t, fc, id)
-		gate.ack(auditKindFile, id, "result")
+		gate.ack(context.Background(), auditKindFile, id, "result")
 		select {
 		case err := <-closed:
 			if err != nil {
@@ -1470,7 +1470,7 @@ func TestFinishFileReleasesSlotAfterResultRegistered(t *testing.T) {
 		t.Fatal("file start frame was never sent")
 	}
 	started := decodeAudit(t, fc.snapshot()[0])
-	gate.ack(auditKindFile, started.ID, "start")
+	gate.ack(context.Background(), auditKindFile, started.ID, "start")
 	out := <-begun
 	if out.err != nil {
 		t.Fatalf("BeginFile: %v", out.err)
@@ -1498,7 +1498,7 @@ func TestFinishFileReleasesSlotAfterResultRegistered(t *testing.T) {
 	for len(fc.snapshot()) < 2 && time.Now().Before(deadline) {
 		time.Sleep(time.Millisecond)
 	}
-	gate.ack(auditKindFile, out.id, "result")
+	gate.ack(context.Background(), auditKindFile, out.id, "result")
 	select {
 	case ok := <-finished:
 		if !ok {
@@ -1548,7 +1548,7 @@ func beginFileCmdAcked(t *testing.T, gate *auditGate, fc *fakeFC, op, path strin
 		}
 	}
 	start := decodeAudit(t, frames[len(frames)-1])
-	gate.ack(auditKindFile, start.ID, "start")
+	gate.ack(context.Background(), auditKindFile, start.ID, "start")
 	select {
 	case r := <-done:
 		if r.err != nil || r.id == 0 {
@@ -1624,7 +1624,7 @@ func finishFileCmdAcked(t *testing.T, gate *auditGate, fc *fakeFC, id uint64, op
 			t.Fatalf("FinishFileCmd sent no result frame")
 		}
 	}
-	gate.ack(auditKindFile, id, "result")
+	gate.ack(context.Background(), auditKindFile, id, "result")
 	select {
 	case ok := <-done:
 		if !ok {
@@ -1806,7 +1806,7 @@ func TestOversizedAuditFrameFailsOperationOnly(t *testing.T) {
 	go func() { res <- gate.beginKind(context.Background(), auditKindFile, 2, small) }()
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
-		gate.ack(auditKindFile, 2, "start")
+		gate.ack(context.Background(), auditKindFile, 2, "start")
 		select {
 		case err := <-res:
 			if err != nil {
@@ -1893,7 +1893,7 @@ func TestConcurrentStartRefusalsWakeEveryWaiter(t *testing.T) {
 					t.Fatalf("only %d of the two refused begins returned", seen)
 				}
 			}
-			gate.ack(auditKindFile, decoy, "start")
+			gate.ack(context.Background(), auditKindFile, decoy, "start")
 			select {
 			case r := <-done:
 				if r.err != nil {
@@ -1952,8 +1952,8 @@ func TestStartRefusalWakesOwnerAmongOtherWaiters(t *testing.T) {
 			case <-time.After(3 * ackTimeout):
 				t.Fatal("the refused begin timed out instead of waking on its refusal")
 			}
-			gate.ack(auditKindFile, firstDecoy, "start")
-			gate.ack(auditKindFile, secondDecoy, "start")
+			gate.ack(context.Background(), auditKindFile, firstDecoy, "start")
+			gate.ack(context.Background(), auditKindFile, secondDecoy, "start")
 			for i := 0; i < 2; i++ {
 				select {
 				case r := <-done:
