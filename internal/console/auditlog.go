@@ -70,15 +70,24 @@ type AuditLog struct {
 	// serialized against each other's fsync.
 	sessionLocks map[string]*sessionGate
 	file         *os.File
-	store        *relay.Store
-	now          func() time.Time
-	commands     map[string]map[uint64]*CmdRecord
-	order        map[string][]uint64
-	starts       map[string]map[uint64]startFingerprint
-	results      map[string]map[uint64]commandOutcome
-	transfers    map[string]map[uint64]*FileRecord
-	fileOrder    map[string][]uint64
-	sessions     map[string]AuditRecord
+	// goodEnd is the file size up to the last complete (newline-terminated)
+	// record. It advances only after a write is proven whole, and a short or
+	// failed write rolls the file back to it, so a torn fragment can never
+	// merge the next record into itself (item 225/7). Guarded by writeMu,
+	// which serializes every append.
+	goodEnd int64
+	// shortWriteHook replaces the record write when set. Only tests set it, to
+	// inject the torn (short) write an ENOSPC or flaky device would produce.
+	shortWriteHook func(raw []byte) (int, error)
+	store          *relay.Store
+	now            func() time.Time
+	commands       map[string]map[uint64]*CmdRecord
+	order          map[string][]uint64
+	starts         map[string]map[uint64]startFingerprint
+	results        map[string]map[uint64]commandOutcome
+	transfers      map[string]map[uint64]*FileRecord
+	fileOrder      map[string][]uint64
+	sessions       map[string]AuditRecord
 	// closedAt feeds the retention sweep; the store's janitor calls Reclaim.
 	closedAt  map[string]time.Time
 	retention time.Duration
@@ -291,23 +300,97 @@ func (a *AuditLog) load(path string) error {
 	}
 	defer rf.Close()
 	reader := bufio.NewReaderSize(rf, 64*1024)
+	var last []byte // unterminated final segment, held back until the heal decides
+	var lastParses bool
 	for {
 		line, overlong, err := readAuditLine(reader, maxAuditLineBytes)
 		if overlong {
 			a.logger.Printf("console: audit log line over %d bytes skipped", maxAuditLineBytes)
 		} else if len(line) > 0 {
-			var parsed auditLine
-			if jsonErr := json.Unmarshal(line, &parsed); jsonErr == nil {
-				a.apply(parsed)
+			if line[len(line)-1] == '\n' {
+				var parsed auditLine
+				if jsonErr := json.Unmarshal(line, &parsed); jsonErr == nil {
+					a.apply(parsed)
+				}
+			} else {
+				// An unterminated final segment is either a complete record
+				// that lost its newline or a torn fragment. Neither is applied
+				// until healTail restores the end-of-file boundary, so a torn
+				// fragment cannot reach the in-memory view it would later
+				// merge with on the next append.
+				last = append([]byte(nil), line...)
+				var parsed auditLine
+				lastParses = json.Unmarshal(line, &parsed) == nil
 			}
 		}
 		if err != nil {
 			if errors.Is(err, io.EOF) {
-				return nil
+				return a.healTail(path, last, lastParses)
 			}
 			return err
 		}
 	}
+}
+
+// healTail restores the append invariant at open time: audit.jsonl must end on
+// a complete (newline-terminated) line. A final record that parses but lost
+// only its newline is terminated in place and kept - a complete JSON object
+// cannot be a strict prefix of the writer's line, so nothing after it was a
+// record byte. Anything else past the last newline is a torn fragment from a
+// short write or a crash mid-append: it was never acknowledged, so it is
+// truncated back to the last complete line and the server log records the heal
+// (item 225/7). goodEnd then marks the exact append boundary the writer trusts.
+func (a *AuditLog) healTail(path string, last []byte, lastParses bool) error {
+	rf, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer rf.Close()
+	st, err := rf.Stat()
+	if err != nil {
+		return err
+	}
+	size := st.Size()
+	good := size
+	const window = 8 << 10
+	buf := make([]byte, window)
+scan:
+	for good > 0 {
+		start := max(int64(0), good-int64(len(buf)))
+		if _, rerr := rf.ReadAt(buf[:good-start], start); rerr != nil && !errors.Is(rerr, io.EOF) {
+			return rerr
+		}
+		for i := good - start - 1; i >= 0; i-- {
+			if buf[i] == '\n' {
+				good = start + int64(i) + 1
+				break scan
+			}
+		}
+		good = start
+	}
+	if good == size {
+		a.goodEnd = size
+		return nil
+	}
+	if lastParses && int64(len(last)) == size-good {
+		if _, werr := a.file.Write([]byte("\n")); werr != nil {
+			return werr
+		}
+		a.goodEnd = size + 1
+		a.logger.Printf("console: audit log's last record lacked its newline; terminated it in place")
+		var parsed auditLine
+		if json.Unmarshal(last, &parsed) == nil {
+			a.apply(parsed)
+		}
+		return nil
+	}
+	if terr := a.file.Truncate(good); terr != nil {
+		a.logger.Printf("console: audit log tail heal truncate to %d bytes failed: %v", good, terr)
+		return terr
+	}
+	a.goodEnd = good
+	a.logger.Printf("console: audit log ends with a torn unterminated record; truncated %d bytes back to the last complete line", size-good)
+	return nil
 }
 
 func (a *AuditLog) apply(line auditLine) {
@@ -450,15 +533,32 @@ func (a *AuditLog) appendLine(line auditLine, sync bool) error {
 	return nil
 }
 
-// appendToFile is the single writer: Write runs under writeMu so no two lines
-// can interleave, and the fsync runs after writeMu is released.
+// appendToFile is the single writer: the write runs under writeMu so no two
+// lines can interleave, and the fsync runs after writeMu is released. The
+// write must land whole: a short write (ENOSPC or a device error returning
+// n < len(raw)) leaves a torn fragment whose newline is missing, and the next
+// record would merge onto it - one torn write then loses the record that
+// follows it. Any mismatch rolls the file back to goodEnd (the last complete
+// line's end, maintained under writeMu) before the error is reported, so the
+// append boundary stays whole for the next writer (item 225/7).
 func (a *AuditLog) appendToFile(raw []byte, sync bool) error {
 	a.writeMu.Lock()
-	_, err := a.file.Write(raw)
-	a.writeMu.Unlock()
-	if err != nil {
-		return err
+	n, err := a.writeRecord(raw)
+	if err == nil && n != len(raw) {
+		err = io.ErrShortWrite
 	}
+	if err != nil || n != len(raw) {
+		if terr := a.file.Truncate(a.goodEnd); terr != nil {
+			a.logger.Printf("console: audit log rollback after a short write failed: %v", terr)
+		}
+		a.writeMu.Unlock()
+		if err != nil {
+			return err
+		}
+		return io.ErrShortWrite
+	}
+	a.goodEnd += int64(n)
+	a.writeMu.Unlock()
 	if !sync {
 		return nil
 	}
@@ -467,6 +567,16 @@ func (a *AuditLog) appendToFile(raw []byte, sync bool) error {
 		return nil
 	}
 	return a.file.Sync()
+}
+
+// writeRecord is the seam through which records reach the file. Production
+// writes go straight to the fd; shortWriteHook (tests only) replaces the write
+// to inject the torn partial write a full disk would produce.
+func (a *AuditLog) writeRecord(raw []byte) (int, error) {
+	if a.shortWriteHook != nil {
+		return a.shortWriteHook(raw)
+	}
+	return a.file.Write(raw)
 }
 
 func (a *AuditLog) setUnavailable(v bool) {

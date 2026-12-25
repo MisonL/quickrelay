@@ -53,7 +53,7 @@
 - 迟到的审计确认不再让在途记录悬空：host 的 start 确认在 `--audit-timeout` 内没等到时会拒绝本次命令 / 传输 / 破坏性文件操作，此前若这条确认随后迟到，relay 已落盘的 start 记录只能等会话关闭清扫才补 `unknown`，期间审计页挂 running 且占住每会话 64 条在途审计记录之一，满额后新 start 全部被拒；现在 host 把迟到的 start 确认当作记录已落盘的证据，当场为该 (kind, id) 回报 `status: unknown`、`reason: 审计确认迟到，操作未执行` 的结果结清在途记录（命令与文件两种 kind、传输与 FileCmd 同口径），迟到的确认同时按原语义解除审计软暂停；已正常确认并执行的命令不受重复确认帧影响 (#51、item 225)。
 - 重复 start 的判定与设计承诺对齐：同一 (kind, id) 的重复 start 此前一律按协议 violation 拒绝（含确认丢失后的同请求重试）；现按请求内容指纹判定——命令取 `text`+`text_sha256`、文件取 `dir`/`path`/`target`，同指纹且未结算时幂等回 ack、不写第二行、不清除在途记录，异指纹写 `command-start-conflict`/`file-start-conflict` 并拒绝（不覆盖已记录请求），记录结算后的同指纹重放仍按 `*-start-replay` 拒绝 (#51、item 225)。
 - 文件 result 的 `status` 增加白名单收口：host 上报的 `status` 此前原样落盘，异常或被改过的 host 可把任意字符串写进 `audit.jsonl` 的状态字段；console 落盘入口现按 `completed`/`failed`/`unknown` 白名单归一，白名单外（乱值、空串、大小写不符）一律记 `status: unknown` 并写固定 reason「状态非法，按未知结算」、不带 `bytes`/`sha256`，页面渲染与转义不变 (#51、item 225)。
-
+- 审计文件短写防护：追加记录此前不校验写入字节数、失败后也不回退偏移，满盘（ENOSPC）等短写会把半条无换行的记录留在文件尾部，下一条记录被并进同一行、重启加载时连带吞掉那条合法记录（压「写盘失败不丢已确认记录」的验收）；现在单写者锁内维护已知好偏移，短写或出错即回截到上一条完整记录边界再报错，加载器并对缺行尾换行的文件末段自愈（可解析的补回收尾换行保留，不可解析的按未确认残缺回截），服务端日志各记一条 (#51、item 225、R4-F1)。
 ### Security
 
 - 依赖升级到无已知可达漏洞的版本（`golang.org/x/crypto`、`pkg/sftp`、`coder/websocket`、`golang.org/x/sys`），修复 pkg/sftp 数据竞争与 x/crypto/ssh KEX 无界内存等问题，并在 CI 增加 `govulncheck ./...` 与 `-race` (#10)。
