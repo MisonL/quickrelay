@@ -833,9 +833,13 @@ const invalidFileResultReason = "状态非法，按未知结算"
 // RecordFileResult durably appends the deduplicated file result (content move
 // or destructive file command).
 // An identical replay is idempotent; a different outcome for the same id is
-// refused. A host-reported status outside the completed/failed/unknown
-// whitelist is normalized to unknown with the fixed reason first, so dedup and
-// the byte-count rule see only in-enum values.
+// refused, and the dedup comparison includes the transfer identity (dir/path),
+// not just the outcome fields. When a start is recorded, the persisted result
+// is anchored to the start record's identity: a frame claiming a different
+// dir/path/target is marked file-result-conflict and normalized to the approved
+// identity (review R-3). A host-reported status outside the
+// completed/failed/unknown whitelist is normalized to unknown with the fixed
+// reason first, so dedup and the byte-count rule see only in-enum values.
 func (a *AuditLog) RecordFileResult(sessionID string, payload json.RawMessage) error {
 	var rec struct {
 		ID            uint64 `json:"id"`
@@ -871,20 +875,32 @@ func (a *AuditLog) RecordFileResult(sessionID string, payload json.RawMessage) e
 	g := a.lockSession(sessionID)
 	defer a.unlockSession(sessionID, g)
 	a.mu.Lock()
+	cur := a.transfers[sessionID][rec.ID]
 	settled := false
 	var recorded FileRecord
-	if cur := a.transfers[sessionID][rec.ID]; cur != nil && cur.Status != "running" {
+	if cur != nil && cur.Status != "running" {
 		recorded, settled = *cur, true
 	}
 	a.mu.Unlock()
 	if settled {
-		if recorded.Bytes == rec.Bytes && recorded.SHA256 == rec.SHA256 && recorded.SHA256Skipped == rec.SHA256Skipped && recorded.Status == rec.Status && recorded.Target == rec.Target && recorded.Reason == rec.Reason {
+		if recorded.Dir == rec.Dir && recorded.Path == rec.Path && recorded.Bytes == rec.Bytes && recorded.SHA256 == rec.SHA256 && recorded.SHA256Skipped == rec.SHA256Skipped && recorded.Status == rec.Status && recorded.Target == rec.Target && recorded.Reason == rec.Reason {
 			return a.appendLine(auditLine{Kind: "console", SessionID: sessionID, Event: "file-result-replay"}, false)
 		}
 		if err := a.appendLine(auditLine{Kind: "console", SessionID: sessionID, Event: "file-result-conflict"}, false); err != nil {
 			return err
 		}
 		return fmt.Errorf("console: file-result id %d conflicts with the recorded outcome", rec.ID)
+	}
+	// A recorded start is the identity the user approved and what
+	// reconciliation matches the result against; a result frame claiming a
+	// different dir/path/target must not rewrite it on disk. The persisted
+	// line keeps the start record's identity and a file-result-conflict
+	// marker exposes the disagreement to reconciliation (review R-3).
+	if cur != nil && (cur.Dir != rec.Dir || cur.Path != rec.Path || cur.Target != rec.Target) {
+		if err := a.appendLine(auditLine{Kind: "console", SessionID: sessionID, Event: "file-result-conflict"}, false); err != nil {
+			return err
+		}
+		rec.Dir, rec.Path, rec.Target = cur.Dir, cur.Path, cur.Target
 	}
 	line := auditLine{
 		Kind:          "file-result",
