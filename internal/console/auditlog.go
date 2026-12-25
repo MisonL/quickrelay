@@ -81,6 +81,15 @@ type AuditLog struct {
 	// merge the next record into itself (item 225/7). Guarded by writeMu,
 	// which serializes every append.
 	goodEnd int64
+	// boundaryUntrusted is the sticky state entered when the roll-back after a
+	// short write fails. goodEnd no longer describes where the last complete
+	// record ends, so any later append risks merging into a torn tail and
+	// confirmed records could even be truncated away on the next roll-back.
+	// While set, every append is refused; only the next start load, which
+	// re-scans the file and heals its tail, re-establishes a trustworthy
+	// boundary by returning a fresh AuditLog (item 225/7 follow-up, R-1).
+	// Guarded by writeMu.
+	boundaryUntrusted bool
 	// shortWriteHook replaces the record write when set. Only tests set it, to
 	// inject the torn (short) write an ENOSPC or flaky device would produce.
 	shortWriteHook func(raw []byte) (int, error)
@@ -546,16 +555,26 @@ func (a *AuditLog) appendLine(line auditLine, sync bool) error {
 // record would merge onto it - one torn write then loses the record that
 // follows it. Any mismatch rolls the file back to goodEnd (the last complete
 // line's end, maintained under writeMu) before the error is reported, so the
-// append boundary stays whole for the next writer (item 225/7).
+// append boundary stays whole for the next writer (item 225/7). A roll-back
+// that itself fails leaves the boundary unproven: the sink then enters the
+// sticky boundaryUntrusted state and refuses every later append, because
+// appending past an unknown torn tail would merge records and a follow-up
+// roll-back could truncate confirmed ones. Only the next start load re-scan
+// restores a trustworthy boundary.
 func (a *AuditLog) appendToFile(raw []byte, sync bool) error {
 	a.writeMu.Lock()
+	if a.boundaryUntrusted {
+		a.writeMu.Unlock()
+		return errBoundaryUntrusted
+	}
 	n, err := a.writeRecord(raw)
 	if err == nil && n != len(raw) {
 		err = io.ErrShortWrite
 	}
 	if err != nil || n != len(raw) {
 		if terr := a.truncateFile(a.goodEnd); terr != nil {
-			a.logger.Printf("console: audit log rollback after a short write failed: %v", terr)
+			a.boundaryUntrusted = true
+			a.logger.Printf("console: audit log rollback after a short write failed: %v; the append boundary is no longer provable, so this process refuses all further audit writes until restart, when the log is re-scanned and its tail healed", terr)
 		}
 		a.writeMu.Unlock()
 		if err != nil {
@@ -574,6 +593,12 @@ func (a *AuditLog) appendToFile(raw []byte, sync bool) error {
 	}
 	return a.file.Sync()
 }
+
+// errBoundaryUntrusted is returned by every append after a failed roll-back:
+// writing past an unproven boundary would merge a record into a torn tail.
+// The refusal ends with the process; the next start load heals the tail and
+// returns a fresh sink with a rescanned boundary.
+var errBoundaryUntrusted = errors.New("console: audit append boundary untrusted after a failed roll-back; writes refused until restart")
 
 // truncateFile sets the audit file's size. Path-based (see the path field) and
 // always run under writeMu, so no append is in flight mid-truncate.
