@@ -72,6 +72,45 @@ func TestJoinTreatsAlreadyExitedCommandAsJoined(t *testing.T) {
 	}
 }
 
+// TestJobTerminateReportsDocumentedExitCode pins the status the job-object kill leaves
+// behind. docs/known-limitations.md promises 1 for a command the session tore down, and
+// that promise is the whole reason jobTerminateExitCode was chosen to match Go's
+// os.Process.Kill - but a case that goes through killProcessTree cannot show it: the
+// fallback cmd.Process.Kill() ends the process with 1 by itself, so the assertion would
+// stay green whatever the constant says. This case therefore takes the command's job out
+// of the map and terminates it on its own, which is exactly what session teardown does to
+// a scope whose command already returned (commandScopes.releaseAll), and reads the status
+// the caller's Wait reports.
+//
+// The value is compared against the literal 1 rather than against jobTerminateExitCode on
+// purpose: reading the constant here would make the case a restatement of the code.
+func TestJobTerminateReportsDocumentedExitCode(t *testing.T) {
+	cmd := freshExecCmd(runningChildCommand())
+	if err := startCommand(cmd); err != nil {
+		t.Fatalf("start the command through the product path: %v", err)
+	}
+	pid := cmd.Process.Pid
+	t.Cleanup(func() { terminateStrayProcess(pid) })
+	if processGone(pid) {
+		t.Fatalf("command pid %d is not running before the job terminate: a command that never ran cannot carry a termination status", pid)
+	}
+	job := takeCommandJob(cmd)
+	if job == nil {
+		t.Fatal("startCommand registered no job for the running command: with no job there is nothing here to pin the termination status of")
+	}
+	job.terminateAndClose()
+	exitErr := waitExitError(t, cmd)
+	if !exitErr.Exited() {
+		t.Fatalf("command pid %d after the job terminate = %q, want a terminated process status (err %v)", pid, exitErr.ProcessState, exitErr)
+	}
+	if got := exitCode(exitErr); got != 1 {
+		t.Fatalf("exit code after TerminateJobObject = %d, want the documented 1: a different value changes what runFresh and the audit report for a command the session tore down (docs/known-limitations.md)", got)
+	}
+	if !processGone(pid) {
+		t.Fatalf("command pid %d still alive after its job was terminated", pid)
+	}
+}
+
 // TestKillProcessTreeReapsOneCommandTreeOnly kills one command of a session that
 // is running two, and asserts the victim's whole tree is gone while the sibling
 // command and the host process are untouched.
