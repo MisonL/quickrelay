@@ -36,6 +36,42 @@ const siblingGrace = 2 * time.Second
 // killWaitBudget bounds the cleanup wait for the abandoned handler goroutines.
 const killWaitBudget = 20 * time.Second
 
+// TestJoinTreatsAlreadyExitedCommandAsJoined pins the outcome of a join that arrives
+// too late. The command is attached to its job after CreateProcess returned, so a
+// command that finished in that window is gone by the time join runs; the job then
+// has nothing to hold, and the old answer was an error. startCommand propagates that
+// error verbatim, so the caller reported a command that had run successfully as a
+// start failure (runFresh: exit 127 with error text) and killed a process that had
+// already exited on its own.
+//
+// The case drives join directly because the window it reproduces cannot be hit
+// reliably through startCommand from the outside: join runs on the same goroutine
+// microseconds after Start, so reaching it with a finished process would mean racing
+// the child against the parent rather than testing anything. startCommand's handling
+// of the join result is one line below this call and is covered by reading it.
+func TestJoinTreatsAlreadyExitedCommandAsJoined(t *testing.T) {
+	cmd := freshExecCmd("exit 0")
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start the command: %v", err)
+	}
+	pid := cmd.Process.Pid
+	// Wait is the product's own reaper here, so the process is finished and
+	// collected before join is asked about it.
+	if err := cmd.Wait(); err != nil {
+		t.Fatalf("the command meant to exit with 0 did not: %v", err)
+	}
+	handle, err := newKillOnCloseJob("test-join")
+	if err != nil {
+		t.Fatalf("create the test job: %v", err)
+	}
+	job := &procJob{handle: handle}
+	t.Cleanup(job.terminateAndClose)
+
+	if err := job.join(pid); err != nil {
+		t.Fatalf("join(%d) after the process exited = %v, want nil: a command that already finished has nothing left to join, and reporting an error here makes startCommand turn a successful command into a failed start", pid, err)
+	}
+}
+
 // TestKillProcessTreeReapsOneCommandTreeOnly kills one command of a session that
 // is running two, and asserts the victim's whole tree is gone while the sibling
 // command and the host process are untouched.

@@ -3,6 +3,7 @@
 package host
 
 import (
+	"errors"
 	"fmt"
 	"os/exec"
 	"sync"
@@ -39,6 +40,11 @@ import (
 // called with 1), so the Windows termination convention the audit and
 // known-limitations docs pin does not move.
 const jobTerminateExitCode = 1
+
+// stillActiveExitCode (STILL_ACTIVE) is what GetExitCodeProcess reports for a process
+// that is still running; any other value is the code it exited with. package syscall
+// and x/sys/windows do not export it.
+const stillActiveExitCode = 259
 
 // procJob is one command's reclamation scope.
 type procJob struct {
@@ -120,14 +126,15 @@ func ensureHostJob() error {
 
 // startCommand starts cmd inside its own kill-on-close job.
 //
-// The contract: nil means the process is running and inside the job; an error
-// means no process is left running. There is deliberately no "started but
-// unmanaged" outcome - the point of this file is that the host never keeps a
-// process it cannot reclaim, and the old `taskkill /F /T` branch is gone with
-// it, so a command outside a job could only ever be killed at its own process.
-// When the process was created but could not be joined, it is killed and reaped
-// here; that stays the one and only Wait for that exec.Cmd, because every
-// caller returns on the error without waiting.
+// The contract: nil means the process is running and inside the job, or had already
+// exited before it could be joined (nothing left for this job to reclaim); an error
+// means no process is left running. There is deliberately no "started but unmanaged"
+// outcome for a process that is still alive - the point of this file is that the host
+// never keeps a process it cannot reclaim, and the old `taskkill /F /T` branch is gone
+// with it, so a command outside a job could only ever be killed at its own process.
+// When a live process could not be joined, it is killed and reaped here; that stays
+// the one and only Wait for that exec.Cmd, because every caller returns on the error
+// without waiting.
 func startCommand(cmd *exec.Cmd) error {
 	if err := ensureHostJob(); err != nil {
 		return err
@@ -181,20 +188,49 @@ func startCommand(cmd *exec.Cmd) error {
 // Start returns, while the new process still has to map its image and load
 // PowerShell before it can fork at all, so a real command reaching a fork inside
 // those microseconds is not a path this project exercises.
+// A join that finds the process already gone is not a failure. See the note above
+// for why that state exists and what it leaves reclaimed.
 func (j *procJob) join(pid int) error {
 	// PROCESS_SET_QUOTA and PROCESS_TERMINATE are the rights
-	// AssignProcessToJobObject requires. The pid comes straight from a process
-	// this call created and Go still holds a handle to, so it cannot have been
-	// recycled yet.
-	process, err := windows.OpenProcess(windows.PROCESS_SET_QUOTA|windows.PROCESS_TERMINATE, false, uint32(pid))
+	// AssignProcessToJobObject requires; PROCESS_QUERY_LIMITED_INFORMATION is asked
+	// for so a failed assign can be told apart from an already-finished command.
+	// The pid comes straight from a process this call created and Go still holds a
+	// handle to, so it cannot have been recycled yet.
+	process, err := windows.OpenProcess(windows.PROCESS_SET_QUOTA|windows.PROCESS_TERMINATE|windows.PROCESS_QUERY_LIMITED_INFORMATION, false, uint32(pid))
 	if err != nil {
+		// ERROR_INVALID_PARAMETER is what a pid that no longer names a process
+		// reports: the command ran and finished in the window between CreateProcess
+		// and here, so there is nothing left to join.
+		if errors.Is(err, windows.ERROR_INVALID_PARAMETER) {
+			return nil
+		}
 		return fmt.Errorf("host: open command process %d: %w", pid, err)
 	}
 	defer windows.CloseHandle(process)
 	if err := windows.AssignProcessToJobObject(j.handle, process); err != nil {
+		if !processRunning(process) {
+			// The command exited before it could be assigned. Reporting an error
+			// here would turn a command that ran successfully into a start failure
+			// (runFresh answers 127 with error text), which is the wrong direction:
+			// what has to be reclaimed is a running process, and there is none.
+			return nil
+		}
 		return fmt.Errorf("host: assign command process %d to job object: %w", pid, err)
 	}
 	return nil
+}
+
+// processRunning reports whether the process behind this handle is still running. A
+// process that has exited reports its real exit code rather than STILL_ACTIVE, whether
+// or not anybody has collected it yet. A failed query is reported as running so the
+// caller keeps its fail-closed path: guessing "gone" would let an unmanaged process
+// through, which is the outcome this file exists to prevent.
+func processRunning(process windows.Handle) bool {
+	var code uint32
+	if err := windows.GetExitCodeProcess(process, &code); err != nil {
+		return true
+	}
+	return code == stillActiveExitCode
 }
 
 // terminateAndClose ends every process in the job and releases the handle. Safe
