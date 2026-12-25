@@ -50,12 +50,30 @@ const (
 	qrLauncherProbeScratchEnv = "QUICKRELAY_TEST_LAUNCHER_SCRATCH"
 	// qrLauncherProbeLauncherEnv carries the pid the guarded process must watch.
 	qrLauncherProbeLauncherEnv = "QUICKRELAY_TEST_LAUNCHER_PID"
+	// qrGuardedReportPPID asks the elevated probe to record its parent again after
+	// a delay, so the case can prove a re-parenting actually happened.
+	qrGuardedReportPPID = "QUICKRELAY_TEST_LAUNCHER_REPORT_PPID"
 
-	probeFileShimPID    = "shim.pid"
-	probeFileGuardedPID = "guarded.pid"
-	probeFileGuardFired = "guard-fired"
-	probeFileShimLog    = "shim.log"
-	probeFileGuardedLog = "guarded.log"
+	probeFileShimPID           = "shim.pid"
+	probeFileOuterLog          = "outer.log"
+	probeFileOuterArmed        = "outer-armed"
+	probeFileKillNow           = "kill-now"
+	probeFileGuardedPPIDBefore = "guarded.ppid-before"
+	probeFileGuardedPPIDAfter  = "guarded.ppid-after"
+	probeFileGuardedPID        = "guarded.pid"
+	probeFileGuardFired        = "guard-fired"
+	probeFileShimLog           = "shim.log"
+	probeFileGuardedLog        = "guarded.log"
+)
+
+// reparentObserveDelay is how long the elevated probe waits before recording its
+// parent again, and reparentHoldWindow how long the parent test then waits before
+// it is allowed to end the launcher. Both are multiples of guardedPollInterval, so
+// "still alive after being re-parented" is a statement about the rule rather than
+// about a race that had no time to run.
+const (
+	reparentObserveDelay = 200 * time.Millisecond
+	reparentHoldWindow   = 3 * time.Second
 )
 
 // guardedPollInterval is the guard's poll interval inside the probe. Production
@@ -85,20 +103,8 @@ const launcherProbeBudget = 150 * time.Second
 // elevated host and asserts the elevated copy goes away on its own, through the
 // guard rather than by accident.
 func TestElevatedHostExitsWhenLauncherDies(t *testing.T) {
-	switch mode := os.Getenv(qrLauncherProbeModeEnv); mode {
-	case "launcher":
-		probeLauncherKillsItself(t, mustProbeScratch(t))
-		t.Fatalf("launcher probe returned instead of killing itself")
-	case "shim":
-		probeShimSurvivesLauncher(t, mustProbeScratch(t))
+	if launcherProbeRole(t) {
 		return
-	case "guarded":
-		probeGuardedWatchesLauncher(t, mustProbeScratch(t))
-		return
-	case "":
-		// Not a probe role: run the parent checks below.
-	default:
-		t.Fatalf("unknown %s mode %q", qrLauncherProbeModeEnv, mode)
 	}
 	scratch := t.TempDir()
 
@@ -142,6 +148,163 @@ func waitGuardedGone(t *testing.T, pid int) {
 			t.Fatalf("the elevated process %d outlived the host that started it via sudo by more than %s: sudo's own parent-death arm stops at the sudo process, so without the launcher watch the privileged copy keeps running as root", pid, guardExitBound)
 		}
 		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+// launcherProbeRole runs whichever probe role the environment names and reports
+// whether this process is a probe at all. Every probe child is started with
+// -test.run pointing at the case that launched it, so the role table has to be
+// reachable from each of them rather than living inside one case.
+func launcherProbeRole(t *testing.T) bool {
+	mode := os.Getenv(qrLauncherProbeModeEnv)
+	if mode == "" {
+		return false
+	}
+	scratch := mustProbeScratch(t)
+	switch mode {
+	case "launcher":
+		probeLauncherKillsItself(t, scratch)
+		t.Fatalf("launcher probe returned instead of killing itself")
+	case "shim":
+		probeShimSurvivesLauncher(t, scratch)
+	case "guarded":
+		probeGuardedWatchesLauncher(t, scratch, os.Getenv(qrGuardedReportPPID) == "true")
+	case "reparent-outer":
+		probeOuterWaitsForSignal(t, scratch)
+		t.Fatalf("reparent launcher probe returned instead of killing itself")
+	case "reparent-monitor":
+		probeMonitorExitsAtOnce(t, scratch)
+	default:
+		t.Fatalf("unknown %s mode %q", qrLauncherProbeModeEnv, mode)
+	}
+	return true
+}
+
+// TestElevatedHostSurvivesReparenting pins the guard's one false-fire risk: the
+// elevated process can be re-parented without the launcher dying. sudo's monitor
+// can go away on its own, and a host that runs under a subreaper is adopted the
+// moment its supervisor exits, while the process the user started is still sitting
+// there. Ending the elevated host on that evidence would kill a working host, so
+// the rule is that only the launcher's own disappearance ends it.
+//
+// The re-parenting here is real rather than simulated: the monitor stand-in starts
+// the elevated probe and exits at once, so the probe is adopted by init while the
+// launcher lives on. The case first asserts the probe survived that change with the
+// launcher alive and no guard fired, then kills the launcher and asserts the probe
+// goes with it.
+//
+// Against a guard that treats a parent change as death, the case fails at the
+// survival check: the elevated probe is gone before the launcher ever died.
+func TestElevatedHostSurvivesReparenting(t *testing.T) {
+	if launcherProbeRole(t) {
+		return
+	}
+	scratch := t.TempDir()
+
+	outer := exec.Command(os.Args[0], "-test.run=^TestElevatedHostSurvivesReparenting$", "-test.count=1", "-test.v")
+	outer.Env = append(os.Environ(),
+		qrLauncherProbeModeEnv+"=reparent-outer",
+		qrLauncherProbeScratchEnv+"="+scratch)
+	outer.Stdout = probeLog(t, scratch, probeFileOuterLog)
+	outer.Stderr = outer.Stdout
+	if err := outer.Start(); err != nil {
+		t.Fatalf("start the launcher probe: %v", err)
+	}
+	outerPID := outer.Process.Pid
+	// Whatever happened below, the chain must not outlive the test: asking the
+	// launcher to die is the polite end, the signal is the fallback.
+	t.Cleanup(func() {
+		_ = os.WriteFile(filepath.Join(scratch, probeFileKillNow), []byte("now\n"), 0o600)
+		terminateStrayProcess(outerPID)
+	})
+
+	guardedPID := readProbePID(t, scratch, probeFileGuardedPID)
+	ppidBefore := readProbeInt(t, scratch, probeFileGuardedPPIDBefore)
+	t.Cleanup(func() { terminateStrayProcess(guardedPID) })
+	waitProbeFile(t, scratch, probeFileOuterArmed)
+
+	// The monitor exits as soon as the chain is up, so the elevated process is
+	// adopted elsewhere while the launcher lives. Hold long enough for several poll
+	// intervals to have run, then ask what the guard did with that.
+	time.Sleep(reparentHoldWindow)
+	fired := probeFileExists(filepath.Join(scratch, probeFileGuardFired))
+	if processGone(guardedPID) {
+		if fired {
+			t.Fatalf("the guard ended the elevated host %d after it was re-parented away from %d while the launcher %d was still alive: a parent change is not evidence that the launcher died, and acting on it kills a working host",
+				guardedPID, ppidBefore, outerPID)
+		}
+		t.Fatalf("the re-parented elevated host %d died within %s without the guard firing", guardedPID, reparentHoldWindow)
+	}
+	if fired {
+		t.Fatalf("the guard fired while the launcher was still alive")
+	}
+	// Surviving proves the scenario was the intended one: the parent really moved.
+	ppidAfter := readProbeInt(t, scratch, probeFileGuardedPPIDAfter)
+	if ppidBefore == ppidAfter {
+		t.Fatalf("the elevated probe %d kept parent %d across the monitor's exit: nothing was re-parented, so this case proved nothing about the guard's reaction",
+			guardedPID, ppidBefore)
+	}
+
+	// Now take the launcher away for real, and reap it the way the user's shell
+	// would: an unreaped zombie still answers signal 0, so the guard is only
+	// expected to act once the process is actually gone.
+	if err := os.WriteFile(filepath.Join(scratch, probeFileKillNow), []byte("now\n"), 0o600); err != nil {
+		t.Fatalf("ask the launcher to die: %v", err)
+	}
+	reaped := make(chan error, 1)
+	go func() { reaped <- outer.Wait() }()
+	select {
+	case <-reaped:
+	case <-time.After(probeStartTimeout):
+		t.Fatalf("the launcher probe %d did not end after the kill signal", outerPID)
+	}
+
+	waitGuardedGone(t, guardedPID)
+	if _, err := os.Stat(filepath.Join(scratch, probeFileGuardFired)); err != nil {
+		t.Fatalf("the elevated host %d exited but the launcher guard never wrote %s: it died for some other reason (guarded log:\n%s)",
+			guardedPID, probeFileGuardFired, truncForLog(readProbeFile(t, scratch, probeFileGuardedLog)))
+	}
+}
+
+// waitProbeFile waits for a probe role to publish a marker.
+func waitProbeFile(t *testing.T, scratch, name string) {
+	t.Helper()
+	deadline := time.Now().Add(probeStartTimeout)
+	path := filepath.Join(scratch, name)
+	for {
+		if _, err := os.Stat(path); err == nil {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("probe file %s never appeared within %s (outer log:\n%s)", name, probeStartTimeout,
+				truncForLog(readProbeFile(t, scratch, probeFileOuterLog)))
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// readProbeInt reads a number a probe published, including pid 1 (init adopts a
+// re-parented process, so the value the parent test is looking for can legitimately
+// be the smallest pid there is).
+func readProbeInt(t *testing.T, scratch, name string) int {
+	t.Helper()
+	deadline := time.Now().Add(probeStartTimeout)
+	var lastErr error
+	for {
+		if raw, err := os.ReadFile(filepath.Join(scratch, name)); err == nil {
+			value, convErr := strconv.Atoi(strings.TrimSpace(string(raw)))
+			if convErr == nil && value >= 1 {
+				return value
+			}
+			lastErr = convErr
+		} else {
+			lastErr = err
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("probe file %s never carried a usable value (last error %v) (outer log:\n%s)", name, lastErr,
+				truncForLog(readProbeFile(t, scratch, probeFileOuterLog)))
+		}
+		time.Sleep(50 * time.Millisecond)
 	}
 }
 
@@ -198,16 +361,7 @@ func probeLauncherKillsItself(t *testing.T, scratch string) {
 // process and then stays alive until that process ends, so the guarded process is
 // never reparented while the launcher's death is being noticed.
 func probeShimSurvivesLauncher(t *testing.T, scratch string) {
-	guarded := exec.Command(os.Args[0], "-test.run=^TestElevatedHostExitsWhenLauncherDies$", "-test.count=1")
-	guarded.Env = append(os.Environ(),
-		qrLauncherProbeModeEnv+"=guarded",
-		qrLauncherProbeScratchEnv+"="+scratch,
-		qrLauncherProbeLauncherEnv+"="+os.Getenv(qrLauncherProbeLauncherEnv))
-	guarded.Stdout = probeLog(t, scratch, probeFileGuardedLog)
-	guarded.Stderr = guarded.Stdout
-	if err := guarded.Start(); err != nil {
-		t.Fatalf("start the elevated probe: %v", err)
-	}
+	guarded := startGuardedProbe(t, scratch, "TestElevatedHostExitsWhenLauncherDies", false)
 	// The reap is the monitor's job, not the parent test's: the guarded pid is two
 	// levels down and unreachable from there. guardedSelfTimeout in the guarded
 	// process bounds this wait when the guard is missing.
@@ -218,9 +372,24 @@ func probeShimSurvivesLauncher(t *testing.T, scratch string) {
 // probeGuardedWatchesLauncher is the elevated host: arm the guard on the launcher
 // pid and then stay alive forever, so the only way it can end inside the
 // assertion window is the guard firing.
-func probeGuardedWatchesLauncher(t *testing.T, scratch string) {
+func probeGuardedWatchesLauncher(t *testing.T, scratch string, reportParent bool) {
 	if err := os.WriteFile(filepath.Join(scratch, probeFileGuardedPID), []byte(strconv.Itoa(os.Getpid())+"\n"), 0o600); err != nil {
 		t.Fatalf("write elevated pid: %v", err)
+	}
+	if reportParent {
+		// Let the case see that this process really was re-parented while it
+		// watched. The "after" file is rewritten on a ticker rather than once: the
+		// monitor's own exit takes an unpredictable moment (a race-instrumented
+		// binary is slower to leave), and a single snapshot could easily be taken
+		// while its parent was still there, which the case would then read as "never
+		// re-parented".
+		writeProbeText(scratch, probeFileGuardedPPIDBefore, os.Getppid())
+		go func() {
+			for tick := time.NewTicker(reparentObserveDelay); ; {
+				<-tick.C
+				writeProbeText(scratch, probeFileGuardedPPIDAfter, os.Getppid())
+			}
+		}()
 	}
 	launcherPID, err := strconv.Atoi(os.Getenv(qrLauncherProbeLauncherEnv))
 	if err != nil || launcherPID <= 1 {
@@ -236,6 +405,75 @@ func probeGuardedWatchesLauncher(t *testing.T, scratch string) {
 	fmt.Println("GUARD_NEVER_FIRED")
 	_ = os.Stdout.Sync()
 	os.Exit(3)
+}
+
+// startGuardedProbe launches the elevated-side probe under the named case, armed
+// with the launcher pid this process was handed.
+func startGuardedProbe(t *testing.T, scratch, testName string, reportParent bool) *exec.Cmd {
+	t.Helper()
+	guarded := exec.Command(os.Args[0], "-test.run=^"+testName+"$", "-test.count=1")
+	guarded.Env = append(os.Environ(),
+		qrLauncherProbeModeEnv+"=guarded",
+		qrLauncherProbeScratchEnv+"="+scratch,
+		qrLauncherProbeLauncherEnv+"="+os.Getenv(qrLauncherProbeLauncherEnv),
+		qrGuardedReportPPID+"="+strconv.FormatBool(reportParent))
+	guarded.Stdout = probeLog(t, scratch, probeFileGuardedLog)
+	guarded.Stderr = guarded.Stdout
+	if err := guarded.Start(); err != nil {
+		t.Fatalf("start the elevated probe: %v", err)
+	}
+	return guarded
+}
+
+// probeOuterWaitsForSignal stands in for an outer host that stays alive: it builds
+// the chain, reports that it did, and only takes the uncatchable signal when the
+// parent test asks. Everything the case is about happens while this process runs.
+func probeOuterWaitsForSignal(t *testing.T, scratch string) {
+	monitor := exec.Command(os.Args[0], "-test.run=^TestElevatedHostSurvivesReparenting$", "-test.count=1")
+	monitor.Env = append(os.Environ(),
+		qrLauncherProbeModeEnv+"=reparent-monitor",
+		qrLauncherProbeScratchEnv+"="+scratch,
+		qrLauncherProbeLauncherEnv+"="+strconv.Itoa(os.Getpid()))
+	monitor.Stdout = probeLog(t, scratch, probeFileOuterLog)
+	monitor.Stderr = monitor.Stdout
+	if err := monitor.Start(); err != nil {
+		t.Fatalf("start the monitor stand-in: %v", err)
+	}
+	// The chain is up once the elevated process published its pid.
+	readProbePID(t, scratch, probeFileGuardedPID)
+	if err := os.WriteFile(filepath.Join(scratch, probeFileOuterArmed), []byte("armed\n"), 0o600); err != nil {
+		t.Fatalf("write the armed marker: %v", err)
+	}
+	deadline := time.Now().Add(guardedSelfTimeout)
+	for time.Now().Before(deadline) {
+		if probeFileExists(filepath.Join(scratch, probeFileKillNow)) {
+			_ = syscall.Kill(os.Getpid(), syscall.SIGKILL)
+			time.Sleep(10 * time.Second)
+			t.Fatalf("SIGKILL did not end the launcher process")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatalf("the parent never asked the launcher to die")
+}
+
+// probeMonitorExitsAtOnce is sudo's monitor going away while the launcher lives,
+// which is what re-parents the elevated process: returning ends this process, so the
+// guarded child is adopted elsewhere rather than by the launcher.
+//
+// It waits for the elevated probe to record its parent first. The probe needs a
+// moment to start, and a monitor that vanished immediately would leave it adopted
+// before it could observe the change, turning the case into a check of nothing.
+func probeMonitorExitsAtOnce(t *testing.T, scratch string) {
+	guarded := startGuardedProbe(t, scratch, "TestElevatedHostSurvivesReparenting", true)
+	waitProbeFile(t, scratch, probeFileGuardedPPIDBefore)
+	fmt.Printf("monitor: elevated probe %d recorded parent %d, monitor exits now\n", guarded.Process.Pid, os.Getpid())
+	_ = os.Stdout.Sync()
+}
+
+// probeFileExists reports whether a probe marker file is there yet.
+func probeFileExists(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
 }
 
 // probeLog opens one probe role's log file inside the parent's scratch dir so a
@@ -270,6 +508,13 @@ func readProbePID(t *testing.T, scratch, name string) int {
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
+}
+
+// writeProbeText publishes one probe observation. A failure is dropped on purpose:
+// the writer can be a goroutine with no *testing.T, and the parent test reads the
+// file back and says what is missing.
+func writeProbeText(scratch, name string, value int) {
+	_ = os.WriteFile(filepath.Join(scratch, name), []byte(strconv.Itoa(value)+"\n"), 0o600)
 }
 
 // readProbeFile returns a probe log's text for a failure message.

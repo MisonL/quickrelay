@@ -28,16 +28,21 @@ import (
 //     is neither signalled by this arm nor reparented by it, and whether the monitor
 //     cleans up after sudo is sudo's behaviour rather than anything this repo
 //     verifies.
-//   - the parent check below ends this process when its own parent dies, which
-//     covers a relaunch without an intermediate and a sudo that tears its monitor
-//     down on the way out. Being reparented while the launcher still lives would
-//     end the host early, but that state means the supervisor above this process is
-//     already gone; the poll alone would miss it.
-//   - the launcher pid poll is the only arm that reaches the shape above with the
-//     monitor still alive, so it is the mechanism, not a belt. Its residue bound
-//     is one interval (cmd/host uses one second). It can only under-react, never
+//   - the launcher pid poll is the mechanism, not a belt: it is the only arm that
+//     reaches the shape above with the monitor still alive. Its residue bound is one
+//     interval (cmd/host uses one second), and it can only under-react, never
 //     false-fire: a pid reads alive whether it names the launcher, a zombie the
 //     launcher has not been reaped into yet, or a recycled unrelated process.
+//
+// A change of *parent* is deliberately not a trigger. This process's parent is
+// sudo's monitor rather than the launcher, so the monitor going away - on its own,
+// or by way of a subreaper adopting this process - re-parents the elevated host
+// while the launcher is still sitting there. Ending the host on that evidence would
+// kill a working host, and it buys nothing: the launcher's disappearance is watched
+// directly. The parent is not consulted at all, and
+// TestElevatedHostSurvivesReparenting pins both halves: a re-parenting with the
+// launcher alive leaves the elevated host running, and killing the launcher still
+// ends it.
 //
 // Residual risk of the poll, written up in docs/known-limitations.md rather than
 // claimed away: it asks "does this pid still name a process", not "is it still the
@@ -53,7 +58,6 @@ func LauncherGuard(launcherPID int, interval time.Duration, onGone func()) (stop
 	if interval <= 0 {
 		interval = time.Second
 	}
-	initialPPID := os.Getppid()
 	stopCh := make(chan struct{})
 	var fire sync.Once
 	go func() {
@@ -64,7 +68,7 @@ func LauncherGuard(launcherPID int, interval time.Duration, onGone func()) (stop
 			case <-stopCh:
 				return
 			case <-ticker.C:
-				if launcherGone(launcherPID, initialPPID) {
+				if launcherGone(launcherPID) {
 					fire.Do(onGone)
 					return
 				}
@@ -77,18 +81,12 @@ func LauncherGuard(launcherPID int, interval time.Duration, onGone func()) (stop
 	}
 }
 
-// launcherGone reports whether the launcher is no longer there, either because
-// this process was reparented (its own parent died) or because the recorded
-// launcher pid stopped naming a process.
-func launcherGone(launcherPID, initialPPID int) bool {
-	if os.Getppid() != initialPPID {
-		return true
-	}
-	err := syscall.Kill(launcherPID, 0)
-	if err == nil {
-		return false
-	}
+// launcherGone reports whether the recorded launcher pid stopped naming a process.
+// It is the guard's only condition, on purpose: what a parent change could have told
+// us is either that same fact or no evidence about the launcher at all.
+func launcherGone(launcherPID int) bool {
 	// EPERM means the process exists but belongs to somebody else: still alive.
 	// Anything else (ESRCH in particular) is taken as gone.
-	return !errors.Is(err, syscall.EPERM)
+	err := syscall.Kill(launcherPID, 0)
+	return err != nil && !errors.Is(err, syscall.EPERM)
 }
