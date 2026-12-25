@@ -98,6 +98,16 @@ func newKillOnCloseJob(label string) (windows.Handle, error) {
 
 // ensureHostJob joins the host process itself to the host-wide job, once per
 // process.
+//
+// The sync.Once also caches the first failure, which is the point of the wording in
+// docs/known-limitations.md ("强杀与崩溃路径的进程回收", Windows 段末): if the job cannot be
+// created or the host cannot join it, every later command fails the same way (startCommand
+// asks here first and returns the error), and the only recovery is restarting the host
+// process. Retrying per command was deliberately not added: nothing in this path changes
+// state that a later call could succeed against (the limits are set on a handle this
+// process would have to obtain again), so a retry only repeats a call the OS already refused
+// while making "which command failed and why" harder to read. The fail-closed choice itself
+// stays: a command never runs unmanaged.
 func ensureHostJob() error {
 	hostJobState.once.Do(func() {
 		handle, err := newKillOnCloseJob("host")
