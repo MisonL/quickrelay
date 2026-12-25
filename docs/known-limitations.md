@@ -20,7 +20,7 @@ relay 的会话状态保存在单进程内存里，只支持单副本部署。
 
 ## 持久 shell 的后台任务输出归属
 
-持久 shell 中以后台方式（`&`）启动的进程，其 stdout 会归到之后执行的命令；stderr 只在命令执行期间归当前命令，空闲期到达会被丢弃。后台任务建议用 `--fresh`（连接级 `agent connect --fresh` 或 JSON 请求 `"fresh":true`）或把输出重定向到文件。平台边界不同：Windows 上 `--fresh` 命令启动的进程树随**会话结束**被 Job Object 终止（host 退出更不用等），所以后台任务只在本次会话内可靠存活；POSIX 上它既不受会话结束约束，也不受 host 退出约束（孙进程不继承 `Pdeathsig`），口径见「强杀与崩溃路径的进程回收」。
+持久 shell 中以后台方式（`&`）启动的进程，其 stdout 会归到之后执行的命令；stderr 只在命令执行期间归当前命令，空闲期到达会被丢弃。后台任务建议用 `--fresh`（连接级 `agent connect --fresh` 或 JSON 请求 `"fresh":true`）或把输出重定向到文件。平台边界要说准：`--fresh` 起的那条命令在**两个平台上都受会话结束约束**——`runFresh` 把它记进受跟踪集合（`sshService.trackActive`，`defer sshService.clearActive`），会话拆除时 `killActive` 对它走 `killProcessTree`；Windows 按该命令 Job 调 `TerminateJobObject`，POSIX 对它所在的进程组发 SIGKILL（POSIX 两侧的平台属性函数 `shellProcAttr` 都带 `Setpgid: true`，见 `internal/host/shellproc_attr_linux.go` 与 `internal/host/shellproc_attr_other_unix.go`；组击杀在 `internal/host/shellproc_posix.go` 的 `killProcessTree`），同组后代一并被杀。所以「后台任务只在本次会话内可靠存活」两端都成立，不是一端成立一端不成立。两端敞开的不是同一块：Windows 上 Job 内一切进程都跑不掉（不授予 breakaway，`CREATE_BREAKAWAY_FROM_JOB` 会直接创建失败），POSIX 上自己 `setsid` 或改进程组、从而脱离该组的后代收不到那一发 SIGKILL，会活过会话；host 被强杀或崩溃时 POSIX 完全没有会话拆除这一步（Linux 的 `Pdeathsig` 只点名直接子进程、孙进程残留，macOS 连这一项都没有）。口径见「强杀与崩溃路径的进程回收」。
 
 ## 同路径写句柄互斥（写闸门）
 

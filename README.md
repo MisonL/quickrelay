@@ -89,7 +89,7 @@ flowchart LR
 
 - relay 会话状态保存在单进程内存里，只支持单副本部署；免费 PaaS 的休眠/缩容会中断隧道，需要常驻实例。
 - 审计是单文件 JSONL 追加、无轮转、启动时全量加载，长期运行需外部归档，载入时超限与坏行跳过；传输的本地 I/O 卡在不会返回的内核系统调用里时 unknown 回报延后，占住每会话 64 条在途文件记录之一，会话结束由 relay 关闭清扫兜底。
-- 持久 shell 中后台方式（`&`）启动的进程 stdout 会归到之后执行的命令；后台任务建议用 `--fresh` 或把输出重定向到文件，但 Windows 上 `--fresh` 启动的进程树随会话结束被 Job Object 终止，后台任务只在本会话内可靠存活（POSIX 不受此约束）。
+- 持久 shell 中后台方式（`&`）启动的进程 stdout 会归到之后执行的命令；后台任务建议用 `--fresh` 或把输出重定向到文件，但 `--fresh` 的进程树两端都随会话结束被回收（Windows 走 Job Object，POSIX 走进程组 SIGKILL），后台任务只在本会话内可靠存活；POSIX 上自行脱离该进程组的后代能活过会话，host 被强杀时的残留按平台分列（见「强杀与崩溃路径的进程回收」）。
 - 同路径写句柄互斥（写闸门）：同一时刻只允许一个写句柄，冲突立即失败不排队，锁在传输自校验结束后归还；Windows 短文件名可归一、硬链接不能，SFTP 通道或会话结束即归还写锁，只读 `pull` 与破坏性操作不参与锁。
 - Windows 持久 PowerShell 中命令以 `exit N` 结束会结束整个 PowerShell 进程，后续命令在新进程执行；退出码判定边界（原生 stderr 并流、`$Error` 滚动缓冲、`-ErrorVariable` 捕获）见 [`docs/known-limitations.md`](docs/known-limitations.md)。
 - Windows fresh 一次性 PowerShell 经 `-EncodedCommand` 传框架脚本、命令文本走 stdin，不受 32767 命令行上限，错误记录以纯文本写 stderr 避免 CLIXML（细节见 docs）。
