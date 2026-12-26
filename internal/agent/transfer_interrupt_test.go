@@ -192,6 +192,85 @@ func TestTerminateStopsBlockedTransfer(t *testing.T) {
 	}
 }
 
+// TestRelayCloseMidTransferStillReports pins the session-ends-without-terminate
+// shapes (the relay ending the session reaches the agent through
+// recordControlClose, the same site the bye echo uses): a wedged pull must
+// still get its failure line, and Run must not report ErrTerminated. The
+// transfer error mapping ranks terminated above the channel error, and
+// terminated is only ever set by Terminate, so none of this ends up swallowed
+// here - whichever side of the interrupt-flag race the close lands on, dispatch
+// writes the pull response.
+func TestRelayCloseMidTransferStillReports(t *testing.T) {
+	rig := startChain(t)
+	sess := connectChain(t, rig)
+	fifo := sinkFIFO(t)
+	releaseFIFO(t, fifo)
+	dst := filepath.Join(t.TempDir(), "pulled.bin")
+	out := &syncBuffer{}
+	pr, pw := io.Pipe()
+	runErr := make(chan error, 1)
+	go func() { runErr <- sess.Run(pr, out) }()
+	t.Cleanup(func() { _ = pw.Close() })
+
+	go func() { _, _ = io.WriteString(pw, "pull "+fifo+" "+dst+"\n") }()
+	waitTransferWedged(t, sess, dst)
+
+	if err := rig.store.Close(hostSessionID(t, rig), "operator-end"); err != nil {
+		t.Fatalf("relay Close: %v", err)
+	}
+	select {
+	case err := <-runErr:
+		if errors.Is(err, ErrTerminated) {
+			t.Fatalf("relay close (no termination) reported ErrTerminated: %v", err)
+		}
+		var closed *SessionClosedError
+		if !errors.As(err, &closed) {
+			t.Fatalf("Run after relay close = %v, want SessionClosedError", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatalf("relay close did not end the wedged transfer:\n%s", out.String())
+	}
+	if !strings.Contains(out.String(), `"op":"pull"`) {
+		t.Fatalf("relay close mid-transfer swallowed the pull failure line:\n%s", out.String())
+	}
+}
+
+// TestTransportDeathMidTransferStillReports pins the disconnect shape: with no
+// writer on the FIFO the pull is wedged when the transport itself dies
+// (Session.streams closed, as after a relay restart or network loss). The
+// in-flight request fails on the dead transport; nothing set terminated, so
+// the failure line must come through - with its exact wording left to whoever
+// wins the interrupt-flag race, which this test deliberately does not pin.
+func TestTransportDeathMidTransferStillReports(t *testing.T) {
+	rig := startChain(t)
+	sess := connectChain(t, rig)
+	fifo := sinkFIFO(t)
+	releaseFIFO(t, fifo)
+	dst := filepath.Join(t.TempDir(), "pulled.bin")
+	out := &syncBuffer{}
+	pr, pw := io.Pipe()
+	runErr := make(chan error, 1)
+	go func() { runErr <- sess.Run(pr, out) }()
+	t.Cleanup(func() { _ = pw.Close() })
+
+	go func() { _, _ = io.WriteString(pw, "pull "+fifo+" "+dst+"\n") }()
+	waitTransferWedged(t, sess, dst)
+
+	sess.streams.Close()
+
+	if !strings.Contains(waitForOutput(t, out, `"op":"pull"`, 10*time.Second), `"error"`) {
+		t.Fatalf("transport death produced no pull error line:\n%s", out.String())
+	}
+	select {
+	case err := <-runErr:
+		if errors.Is(err, ErrTerminated) {
+			t.Fatalf("transport death (no termination) reported ErrTerminated: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatalf("Run did not return after the transport died:\n%s", out.String())
+	}
+}
+
 // waitTransferWedged blocks until the session is observably inside a transfer
 // that cannot complete, so a termination afterwards lands on a wedged transfer
 // instead of racing the REPL's read of the input line.

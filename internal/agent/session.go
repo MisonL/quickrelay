@@ -844,17 +844,27 @@ func (s *Session) endTransfer() bool {
 
 // transfer runs one push or pull with the interrupt plumbing: an interrupt
 // during the transfer aborts it, and SIGTERM reports the termination instead.
+// Termination outranks the raw channel error and does not wait for the
+// interrupt flag: the teardown triggered by Terminate's own bye can fail the
+// in-flight request ("connection lost") before interruptTransfer marks the
+// transfer interrupted, and returning that error unstyled makes dispatch write
+// a failure line for a termination the operator asked for. Only Terminate
+// sets the terminated flag, so a session that ends another way - relay close,
+// transport death, user interrupt - still reports ErrInterrupted or the
+// underlying error unchanged.
 func (s *Session) transfer(op func(*sftp.Client) error) error {
 	p, err := s.beginTransfer()
 	if err == nil {
 		err = op(p)
 	}
 	interrupted := s.endTransfer()
-	if interrupted && err != nil {
+	if err != nil {
 		if s.terminated.Load() {
 			return ErrTerminated
 		}
-		return ErrInterrupted
+		if interrupted {
+			return ErrInterrupted
+		}
 	}
 	return err
 }
