@@ -699,8 +699,23 @@ func TestBuildScriptLockAnchoredAtHome(t *testing.T) {
 	if code != 43 {
 		t.Fatalf("run with TMPDIR=%s: exit %d, want 43 from the stub go build\n%s", drifted, code, combined)
 	}
-	if locks := lockFilesUnder(t, sb.buildLockDir()); len(locks) == 0 {
+	locks := lockFilesUnder(t, sb.buildLockDir())
+	if len(locks) == 0 {
 		t.Fatalf("build.sh took no lock under the HOME anchor %s while TMPDIR was %s:\n%s", sb.buildLockDir(), drifted, combined)
+	}
+	// The anchor is only private if the mode build.sh asked for is the mode that
+	// ended up on disk: umask may narrow it, which is fine, but a directory that
+	// group or other users can write lets someone swap the lock file underneath a
+	// running build (round 4 C2).
+	if dirInfo, err := os.Stat(sb.buildLockDir()); err != nil {
+		t.Fatalf("stat the lock dir build.sh created: %v", err)
+	} else if mode := dirInfo.Mode().Perm(); mode&^0o700 != 0 {
+		t.Fatalf("lock dir %s has mode %04o, want 0700 or stricter", sb.buildLockDir(), mode)
+	}
+	if fileInfo, err := os.Stat(locks[0]); err != nil {
+		t.Fatalf("stat the lock file build.sh created: %v", err)
+	} else if mode := fileInfo.Mode().Perm(); mode&^0o600 != 0 {
+		t.Fatalf("lock file %s has mode %04o, want 0600 or stricter", locks[0], mode)
 	}
 	if locks := lockFilesUnder(t, drifted); len(locks) != 0 {
 		t.Fatalf("build.sh followed TMPDIR into %v; the worktree lock must not move with it", locks)
@@ -926,6 +941,77 @@ func TestBuildScriptRefusesSymlinkedLockPath(t *testing.T) {
 				t.Fatalf("%s: %s is now %s, want symlink=%v after the refusal",
 					tc.name, cache, cacheInfo.Mode(), tc.wantCacheSymlink)
 			}
+		})
+	}
+}
+
+// TestBuildScriptRefusesInsecurePreexistingLockDir pins what build.sh accepts as
+// an already existing lock directory (round 4 C2). os.makedirs with exist_ok=True
+// leaves an existing directory's owner and mode alone, so the 0700 the script
+// asks for only describes a directory it created itself. A lock directory that
+// group or other users can write is not usable: whoever holds that write bit can
+// move the lock file (or the whole directory) to another inode while a build is
+// running, and two builds then flock two different files while each believes it
+// owns the worktree lock. build.sh must refuse the wide directory and leave it
+// exactly as it found it, and a private or merely world-readable one must still
+// work.
+//
+// The owner half of this check has no case here: planting a directory owned by
+// another uid needs privileges the test does not have, so it stays a
+// documented-but-untested branch (docs/build.md).
+func TestBuildScriptRefusesInsecurePreexistingLockDir(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		mode       os.FileMode
+		wantReason string // empty means build.sh has to accept this directory
+	}{
+		{name: "world writable", mode: 0o777, wantReason: "同组或其他用户可以写入"},
+		{name: "group writable", mode: 0o775, wantReason: "同组或其他用户可以写入"},
+		{name: "other writable only", mode: 0o702, wantReason: "同组或其他用户可以写入"},
+		{name: "private mode is accepted", mode: 0o700},
+		{name: "world readable but not writable is accepted", mode: 0o755},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sb := newBuildScriptSandbox(t)
+			lockDir := sb.buildLockDir()
+			if err := os.MkdirAll(lockDir, 0o755); err != nil {
+				t.Fatalf("mkdir the pre-existing lock dir: %v", err)
+			}
+			// Chmod after MkdirAll: the process umask would otherwise silently
+			// narrow the mode this case is about.
+			if err := os.Chmod(lockDir, tc.mode); err != nil {
+				t.Fatalf("chmod %04o: %v", tc.mode, err)
+			}
+			combined, code := sb.run("OUT=dist-mode")
+			if tc.wantReason == "" {
+				if code != 43 {
+					t.Fatalf("lock dir mode %04o: exit %d, want 43 from the stub go build\n%s", tc.mode, code, combined)
+				}
+				if locks := lockFilesUnder(t, lockDir); len(locks) == 0 {
+					t.Fatalf("lock dir mode %04o was accepted but no lock landed in it:\n%s", tc.mode, combined)
+				}
+				if info, err := os.Stat(lockDir); err != nil {
+					t.Fatalf("stat the accepted lock dir: %v", err)
+				} else if got := info.Mode().Perm(); got != tc.mode {
+					t.Fatalf("accepted lock dir mode changed to %04o, want the pre-existing %04o", got, tc.mode)
+				}
+				return
+			}
+			if code != 1 {
+				t.Fatalf("lock dir mode %04o: exit %d, want 1 from the anchor refusal\n%s", tc.mode, code, combined)
+			}
+			assertExactlyOneRefusalLine(t, combined, "build.sh: 并发锁锚点不可用：", tc.wantReason)
+			if strings.Contains(combined, "stub go build reached") {
+				t.Fatalf("lock dir mode %04o reached the build phase:\n%s", tc.mode, combined)
+			}
+			// Refusing is not the same as repairing: the directory the user planted
+			// must be untouched, mode included, and no lock written anywhere.
+			if info, err := os.Stat(lockDir); err != nil {
+				t.Fatalf("stat the refused lock dir: %v", err)
+			} else if got := info.Mode().Perm(); got != tc.mode {
+				t.Fatalf("refused lock dir mode changed to %04o, want the planted %04o (build.sh must not chmod behind the user)", got, tc.mode)
+			}
+			assertNoLockAnywhereUnder(t, sb.root)
 		})
 	}
 }

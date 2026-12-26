@@ -192,6 +192,7 @@ prepare_lock_path() {
   python3 - "$SCRIPT_PATH" <<'PY'
 import hashlib
 import os
+import stat
 import sys
 
 def refuse(reason):
@@ -229,9 +230,29 @@ for part in (".cache", "quickrelay-build"):
     if os.path.islink(step):
         refuse(f"{step} 是符号链接，锁目录必须完全建在 HOME 之内；要把锁放到别的卷，请把 HOME 指向那个卷上的真实目录，或把这一级换回 HOME 下的真实目录")
 try:
+    existed_before = os.path.lexists(lock_dir)
     os.makedirs(lock_dir, mode=0o700, exist_ok=True)
 except OSError as exc:
     refuse(f"无法创建锁目录 {lock_dir}（{exc.strerror or exc}）")
+# makedirs does not apply a mode to a directory that was already there, so the
+# 0700 above only holds for a directory this run created. A lock directory that
+# somebody else can write to is not usable: its owner can swap the lock file (or
+# the directory) underneath us, and two builds then flock two different inodes
+# while believing they hold the same lock. Check what is really in place.
+try:
+    dir_info = os.lstat(lock_dir)
+except OSError as exc:
+    refuse(f"无法检查锁目录 {lock_dir}（{exc.strerror or exc}）")
+geteuid = getattr(os, "geteuid", None)
+if geteuid is not None and dir_info.st_uid != geteuid():
+    refuse(f"锁目录 {lock_dir} 的属主是 uid {dir_info.st_uid}，不是当前用户（uid {geteuid()}）；请改用自己拥有的 HOME，或删除该目录让脚本重建")
+mode = stat.S_IMODE(dir_info.st_mode)
+if mode & 0o022:
+    refuse(f"锁目录 {lock_dir} 的权限是 {oct(mode)}，同组或其他用户可以写入；请先 chmod 700 {lock_dir}（或删掉它让脚本重建）再重跑")
+if not existed_before and mode & ~0o700:
+    # umask can only narrow what makedirs asks for, so a wider mode here means the
+    # directory this run made is not the private one it promised to make.
+    refuse(f"新建的锁目录 {lock_dir} 权限是 {oct(mode)}，比承诺的 0700 更宽；请删掉该目录后重跑")
 resolved_lock_dir = os.path.realpath(lock_dir)
 if resolved_lock_dir != lock_dir:
     # Belt and braces for a link swapped in after the sweep above. The claim is
