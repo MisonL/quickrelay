@@ -14,6 +14,14 @@
 # /、$HOME、仓库根、.git 或仓库外路径一律拒绝；仓库内已存在的目录只接受
 # 专用产物目录名（dist*、out*、artifacts*、release*）且其中不得含 git
 # 跟踪的文件。尚不存在的路径直接新建，不需要名称检查。
+#
+# 并发锁：同一工作区的构建串行执行，锁文件在
+# $HOME/.cache/quickrelay-build/quickrelay-build-<uid>-<仓库真实路径摘要>.lock。
+# HOME 是 build.sh 的硬前置：必须是已存在的绝对路径目录，解析后不得落在工作区
+# 之内，其 .cache 与 .cache/quickrelay-build 也不得是符号链接；不满足时报
+# 「并发锁锚点不可用」并以非 0 退出，既不退回临时目录，也不在无锁状态下构建。
+# 锁按 HOME 定位：同一用户、同一 HOME 下争同一把锁，HOME 被改写成别的目录时
+# 锁也跟着换。
 # 示例：
 #   OUT=dist ./build.sh --server-url https://relay.example.com --deploytag demo
 set -euo pipefail
@@ -117,7 +125,10 @@ fi
 # drift the way TMPDIR does: while the lock path was derived from the temp dir,
 # two runs of one worktree with different TMPDIR values resolved to two
 # different lock files and did not exclude each other at all, which is the
-# collision this lock exists to prevent. prepare_lock_path below is the only
+# collision this lock exists to prevent. The same stability has a boundary worth
+# stating exactly: the anchor is one per user and per HOME, so runs contend for one
+# lock while they share a HOME, and a run whose HOME points somewhere else moves
+# the lock with it. prepare_lock_path below is the only
 # place that computes the path, so the lock the re-exec acquires and the lock the
 # inherited descriptor is proved against are the same file by construction.
 # An unusable anchor stops the build with the reason instead of moving the lock
@@ -141,6 +152,20 @@ fi
 # prepare_lock_path is the single source of the lock path. It validates the
 # anchor, creates the (private) lock directory, and prints the path; it never
 # picks a different place when HOME cannot be used.
+#
+# The anchor only means something if the path it produces really is under HOME:
+#   - HOME must be absolute. A relative HOME is resolved against the caller's
+#     working directory, so the anchor would move with every invocation and, with
+#     the script's own cd above, would land the lock inside the worktree.
+#   - HOME must not resolve into the worktree. The lock exists to sit outside the
+#     tree it protects; an anchor inside it also means a build of a checkout can
+#     delete or block another checkout's files.
+#   - No component of the lock directory may be a symlink, and the created
+#     directory must still resolve to itself. Otherwise a planted link moves the
+#     lock outside HOME while the computed path still reads as HOME, and the
+#     run serializes on a file nobody is sharing.
+# fcntl is probed before anything is created: on a Python without it (Git Bash)
+# the run must stop without leaving a half-made lock directory behind.
 prepare_lock_path() {
   python3 - "$SCRIPT_PATH" <<'PY'
 import hashlib
@@ -151,22 +176,42 @@ def refuse(reason):
     print(f"build.sh: 并发锁锚点不可用：{reason}；不退回临时目录、也不在无锁状态下继续构建", file=sys.stderr)
     sys.exit(1)
 
+try:
+    import fcntl
+except ImportError:
+    print("build.sh: 并发锁需要 POSIX 环境下的 python3（fcntl 不可用；Windows Git Bash 的 Python 没有 fcntl）", file=sys.stderr)
+    sys.exit(2)
+
 raw_home = os.environ.get("HOME", "")
 if not raw_home:
     refuse("HOME 未设置或为空")
+if not os.path.isabs(raw_home):
+    refuse(f"HOME（{raw_home}）不是绝对路径，锚点会随调用目录漂移")
 home = os.path.realpath(raw_home)
 if home == os.sep:
     refuse(f"HOME（{raw_home}）解析到文件系统根目录")
 if not os.path.isdir(home):
     refuse(f"HOME（{raw_home}）不是已存在的目录")
+
+script = os.path.realpath(sys.argv[1])
+root = os.path.dirname(script)
+if home == root or home.startswith(root + os.sep):
+    refuse(f"HOME（{raw_home}）解析到工作区（{root}）之内")
+
 lock_dir = os.path.join(home, ".cache", "quickrelay-build")
+step = home
+for part in (".cache", "quickrelay-build"):
+    step = os.path.join(step, part)
+    if os.path.islink(step):
+        refuse(f"{step} 是符号链接，锁目录必须完全建在 HOME 之内")
 try:
     os.makedirs(lock_dir, mode=0o700, exist_ok=True)
 except OSError as exc:
     refuse(f"无法创建锁目录 {lock_dir}（{exc.strerror or exc}）")
+resolved_lock_dir = os.path.realpath(lock_dir)
+if resolved_lock_dir != lock_dir:
+    refuse(f"锁目录 {lock_dir} 实际解析到 {resolved_lock_dir}，已离开 HOME（{home}）")
 
-script = os.path.realpath(sys.argv[1])
-root = os.path.dirname(script)
 uid = getattr(os, "getuid", lambda: 0)()
 digest = hashlib.sha256(root.encode("utf-8", "surrogateescape")).hexdigest()[:16]
 print(os.path.join(lock_dir, f"quickrelay-build-{uid}-{digest}.lock"))
@@ -182,16 +227,54 @@ try:
 except ImportError:
     print("build.sh: 并发锁需要 POSIX 环境下的 python3（fcntl 不可用；Windows Git Bash 的 Python 没有 fcntl）", file=sys.stderr)
     sys.exit(2)
+import errno
 import os
+import stat
 
 script = os.path.realpath(sys.argv[1])
 lock_path = sys.argv[2]
 script_args = sys.argv[3:]
-try:
-    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
-except OSError as exc:
-    print(f"build.sh: 无法打开并发锁文件 {lock_path}（{exc.strerror or exc}）；不无锁构建，直接失败", file=sys.stderr)
+
+
+def refuse_open(detail):
+    print(f"build.sh: 无法打开并发锁文件 {lock_path}（{detail}）；不无锁构建，直接失败", file=sys.stderr)
     sys.exit(1)
+
+
+# prepare_lock_path already refused a symlinked lock directory. The file itself
+# still has to be refused: following a link planted at the lock path would put the
+# lock wherever that link points, which is the same escape one level deeper.
+nofollow = getattr(os, "O_NOFOLLOW", None)
+if nofollow is None:
+    try:
+        seen = os.lstat(lock_path)
+    except FileNotFoundError:
+        seen = None
+    except OSError as exc:
+        refuse_open(exc.strerror or exc)
+    if seen is not None and stat.S_ISLNK(seen.st_mode):
+        refuse_open("该路径是符号链接")
+try:
+    flags = os.O_CREAT | os.O_RDWR
+    if nofollow is not None:
+        flags |= nofollow
+    fd = os.open(lock_path, flags, 0o600)
+except OSError as exc:
+    if exc.errno == errno.ELOOP:
+        refuse_open("该路径是符号链接")
+    refuse_open(exc.strerror or exc)
+if nofollow is None:
+    # No O_NOFOLLOW on this platform: confirm the descriptor really owns the file
+    # at this path and not something a link resolved to.
+    opened = os.fstat(fd)
+    try:
+        now = os.lstat(lock_path)
+    except OSError as exc:
+        os.close(fd)
+        refuse_open(exc.strerror or exc)
+    if stat.S_ISLNK(now.st_mode) or (opened.st_dev, opened.st_ino) != (now.st_dev, now.st_ino):
+        os.close(fd)
+        refuse_open("打开的文件与该路径不是同一个 inode（疑似符号链接）")
 try:
     fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
 except BlockingIOError:
@@ -209,8 +292,10 @@ PY
 }
 
 # Taken once here and handed to both users below, so the acquisition and the
-# inherited-descriptor proof cannot drift apart.
-LOCK_PATH="$(prepare_lock_path)" || exit 1
+# inherited-descriptor proof cannot drift apart. The exit status is passed
+# through as-is: the missing-fcntl refusal has its own code (2), and flattening
+# it to 1 here would hide which POSIX prerequisite failed.
+LOCK_PATH="$(prepare_lock_path)" || exit $?
 
 if [ -n "${_QUICKRELAY_BUILD_LOCK_FD:-}" ]; then
   if python3 - "$LOCK_PATH" "${_QUICKRELAY_BUILD_LOCK_FD:-}" <<'PY'
@@ -226,7 +311,10 @@ lock_path = sys.argv[1]
 try:
     fd = int(sys.argv[2])
     held = os.fstat(fd)
-    current = os.stat(lock_path)
+    # lstat, not stat: the proof must be about this exact path. A lock file that
+    # was swapped for a link pointing elsewhere fails here instead of being
+    # accepted because the link target happens to match the inherited descriptor.
+    current = os.lstat(lock_path)
 except (ValueError, OSError, OverflowError):
     sys.exit(1)
 if (held.st_dev, held.st_ino) != (current.st_dev, current.st_ino):
@@ -239,7 +327,13 @@ except OSError:
     sys.exit(1)
 # A fresh descriptor for the same path must conflict: someone (this fd) holds
 # the exclusive lock. Taking it instead means the inherited fd owns nothing.
-probe = os.open(lock_path, os.O_RDWR)
+probe_flags = os.O_RDWR | (getattr(os, "O_NOFOLLOW", 0))
+try:
+    probe = os.open(lock_path, probe_flags)
+except OSError:
+    # Cannot prove out against this path, so the inherited value is discarded and
+    # the normal locking path runs; it refuses a symlinked lock file explicitly.
+    sys.exit(1)
 try:
     try:
         fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)

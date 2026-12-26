@@ -1,6 +1,9 @@
 package quickrelay_test
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -199,17 +202,44 @@ func lockFilesUnder(t *testing.T, dir string) []string {
 	return files
 }
 
+// buildScriptLockFileName is the lock file build.sh derives for the worktree at
+// repo: the uid, then the first 16 hex characters of sha256 over the worktree's
+// real path. Tests need the exact name when they plant something at the lock
+// file itself rather than at the directory holding it.
+func buildScriptLockFileName(t *testing.T, repo string) string {
+	t.Helper()
+	root, err := filepath.EvalSymlinks(repo)
+	if err != nil {
+		t.Fatalf("resolve %s: %v", repo, err)
+	}
+	sum := sha256.Sum256([]byte(root))
+	return fmt.Sprintf("quickrelay-build-%d-%s.lock", os.Getuid(), hex.EncodeToString(sum[:])[:16])
+}
+
 // assertNoLockAnywhereUnder walks dir and fails on any worktree lock file, which
 // is how a silent fallback to some other location gets caught rather than only
 // the location the test happened to think of.
 func assertNoLockAnywhereUnder(t *testing.T, dir string) {
 	t.Helper()
+	assertNoLockWrittenUnder(t, dir)
+}
+
+// assertNoLockWrittenUnder is assertNoLockAnywhereUnder with the listed paths
+// excluded, for a lock-shaped fixture the test planted itself: a symlink left in
+// place because build.sh correctly refused to follow it is not a lock build.sh
+// wrote.
+func assertNoLockWrittenUnder(t *testing.T, dir string, except ...string) {
+	t.Helper()
+	skip := make(map[string]bool, len(except))
+	for _, path := range except {
+		skip[path] = true
+	}
 	var found []string
 	err := filepath.WalkDir(dir, func(path string, entry fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
-		if !entry.IsDir() && strings.HasPrefix(entry.Name(), "quickrelay-build-") && strings.HasSuffix(entry.Name(), ".lock") {
+		if !entry.IsDir() && !skip[path] && strings.HasPrefix(entry.Name(), "quickrelay-build-") && strings.HasSuffix(entry.Name(), ".lock") {
 			found = append(found, path)
 		}
 		return nil
@@ -219,6 +249,33 @@ func assertNoLockAnywhereUnder(t *testing.T, dir string) {
 	}
 	if len(found) != 0 {
 		t.Fatalf("build.sh wrote a lock file somewhere unexpected: %v", found)
+	}
+}
+
+// assertNothingWrittenUnder fails if dir holds anything at all. Where a lock
+// could be redirected by a symlink, the escaped file does not always carry the
+// worktree lock name, so the link target itself has to stay untouched.
+func assertNothingWrittenUnder(t *testing.T, dir string) {
+	t.Helper()
+	var found []string
+	err := filepath.WalkDir(dir, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if path != dir {
+			rel, relErr := filepath.Rel(dir, path)
+			if relErr != nil {
+				return relErr
+			}
+			found = append(found, rel)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walk %s: %v", dir, err)
+	}
+	if len(found) != 0 {
+		t.Fatalf("build.sh wrote through the symlink into %s: %v", dir, found)
 	}
 }
 
@@ -562,9 +619,10 @@ func TestBuildScriptSerializesConcurrentRuns(t *testing.T) {
 	if len(locks) != 1 {
 		t.Fatalf("build.sh created %d lock files for one worktree in %s, want exactly 1: %v", len(locks), sb.buildLockDir(), locks)
 	}
-	if _, err := os.Stat(filepath.Join(sb.repo, ".build.lock")); !os.IsNotExist(err) {
-		t.Fatalf("build.sh left a lock file inside the worktree: %v", err)
-	}
+	// Walk the worktree instead of stat'ing one invented filename: the lock is
+	// named after the repo digest, and a name build.sh never uses would make
+	// this check pass no matter where the lock went.
+	assertNoLockAnywhereUnder(t, sb.repo)
 }
 
 // TestBuildScriptLockAnchoredAtHome pins where the lock lives without needing
@@ -588,9 +646,9 @@ func TestBuildScriptLockAnchoredAtHome(t *testing.T) {
 	if locks := lockFilesUnder(t, sb.tmpDir); len(locks) != 0 {
 		t.Fatalf("build.sh locked inside the sandbox default TMPDIR: %v", locks)
 	}
-	if _, err := os.Stat(filepath.Join(sb.repo, ".build.lock")); !os.IsNotExist(err) {
-		t.Fatalf("build.sh left a lock file inside the worktree: %v", err)
-	}
+	// Same reason as above: walk the worktree for any lock file instead of
+	// stat'ing a name build.sh never writes.
+	assertNoLockAnywhereUnder(t, sb.repo)
 }
 
 // TestBuildScriptFailsWhenLockAnchorUnusable pins what happens when the anchor
@@ -599,27 +657,60 @@ func TestBuildScriptLockAnchoredAtHome(t *testing.T) {
 // would break the promise build.sh makes about never running unlocked, so an
 // unusable anchor has to end the run before it reaches go build, and it has to
 // leave a lock file nowhere in the sandbox.
+//
+// The anchor has to be a location the whole per-user rule can stand on, so the
+// cases cover a HOME that is not absolute and a HOME that sits inside the
+// worktree (item 225 entry 5 review, P3): a relative HOME would be resolved
+// against whatever directory build.sh happens to run from, which moves the
+// anchor per invocation and puts it back inside the worktree it must not touch.
 func TestBuildScriptFailsWhenLockAnchorUnusable(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		home func(sb *buildScriptSandbox) string
+		// wantReason is the part of the refusal that names this specific cause,
+		// so a run that refuses for an unrelated reason cannot pass either.
+		wantReason string
 	}{
-		{name: "HOME empty", home: func(*buildScriptSandbox) string { return "" }},
+		{name: "HOME empty", home: func(*buildScriptSandbox) string { return "" }, wantReason: "未设置或为空"},
 		{name: "HOME missing", home: func(sb *buildScriptSandbox) string {
 			return filepath.Join(sb.root, "no-such-home")
-		}},
+		}, wantReason: "不是已存在的目录"},
 		{name: "HOME is a file", home: func(sb *buildScriptSandbox) string {
 			file := filepath.Join(sb.root, "home-is-a-file")
 			if err := os.WriteFile(file, []byte("not a directory\n"), 0o644); err != nil {
 				sb.t.Fatalf("write %s: %v", file, err)
 			}
 			return file
-		}},
+		}, wantReason: "不是已存在的目录"},
+		{name: "HOME relative", home: func(*buildScriptSandbox) string { return "." }, wantReason: "不是绝对路径"},
+		{name: "HOME inside the worktree", home: func(sb *buildScriptSandbox) string {
+			dir := filepath.Join(sb.repo, "home-inside-worktree")
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				sb.t.Fatalf("mkdir %s: %v", dir, err)
+			}
+			return dir
+		}, wantReason: "工作区"},
+		{name: "HOME is the filesystem root", home: func(*buildScriptSandbox) string { return "/" }, wantReason: "文件系统根目录"},
+		{name: "HOME is read-only", home: func(sb *buildScriptSandbox) string {
+			if os.Geteuid() == 0 {
+				sb.t.Skip("running as root: a 0500 home is still writable")
+			}
+			if err := os.Chmod(sb.home, 0o500); err != nil {
+				sb.t.Fatalf("chmod home 0500: %v", err)
+			}
+			// t.TempDir removal needs the directory writable again.
+			sb.t.Cleanup(func() { os.Chmod(sb.home, 0o755) })
+			return sb.home
+		}, wantReason: "无法创建锁目录"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			sb := newBuildScriptSandbox(t)
 			home := tc.home(sb)
 			combined, code := sb.run("OUT=dist", "HOME="+home)
+			// No fallback: not in the sandbox temp dir, not in the worktree,
+			// not anywhere else under the sandbox root. Checked before the exit
+			// code so a run that silently moved the lock reports where it moved it.
+			assertNoLockAnywhereUnder(t, sb.root)
 			if code == 0 {
 				t.Fatalf("HOME=%q: build.sh exited 0, want a refusal\n%s", home, combined)
 			}
@@ -629,11 +720,140 @@ func TestBuildScriptFailsWhenLockAnchorUnusable(t *testing.T) {
 			if !strings.Contains(combined, "并发锁锚点不可用") {
 				t.Fatalf("HOME=%q: output does not name the lock anchor as the cause\n%s", home, combined)
 			}
-			// No fallback: not in the sandbox temp dir, not in the worktree,
-			// not anywhere else under the sandbox root.
-			assertNoLockAnywhereUnder(t, sb.root)
+			if !strings.Contains(combined, tc.wantReason) {
+				t.Fatalf("HOME=%q: output does not name this case (%s)\n%s", home, tc.wantReason, combined)
+			}
 		})
 	}
+}
+
+// TestBuildScriptRefusesSymlinkedLockPath pins that the lock anchor cannot be
+// redirected out of HOME by a symlink planted before the run (item 225 entry 5
+// review, P2). realpath() on HOME alone is not enough: $HOME/.cache,
+// $HOME/.cache/quickrelay-build, or the lock file itself may already be a link
+// pointing somewhere else, and following it would put the "stable per-user
+// anchor" wherever an attacker or a stale dotfiles setup chose, while the
+// resolved path still looked like it was inside HOME. build.sh has to refuse
+// non-zero, name the link, and leave no lock outside HOME.
+func TestBuildScriptRefusesSymlinkedLockPath(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// link plants the symlink and returns the directory the link points at,
+		// plus the link path itself so the walk below can exclude a fixture the
+		// test planted rather than a file build.sh wrote.
+		link func(sb *buildScriptSandbox) (outside, planted string)
+	}{
+		{
+			// The lock directory itself: makedirs(exist_ok=True) accepts a
+			// pre-existing symlink, and os.open then writes through it.
+			name: "lock dir is a symlink",
+			link: func(sb *buildScriptSandbox) (string, string) {
+				outside := sb.scratchDir("outside")
+				if err := os.MkdirAll(filepath.Join(sb.home, ".cache"), 0o755); err != nil {
+					sb.t.Fatalf("mkdir .cache: %v", err)
+				}
+				if err := os.Symlink(outside, sb.buildLockDir()); err != nil {
+					sb.t.Fatalf("symlink lock dir: %v", err)
+				}
+				return outside, sb.buildLockDir()
+			},
+		},
+		{
+			// A parent component: the whole cache tree moves, so the lock dir
+			// does not even exist as a real directory under HOME.
+			name: "cache parent is a symlink",
+			link: func(sb *buildScriptSandbox) (string, string) {
+				outside := sb.scratchDir("outside")
+				if err := os.Symlink(outside, filepath.Join(sb.home, ".cache")); err != nil {
+					sb.t.Fatalf("symlink .cache: %v", err)
+				}
+				return outside, filepath.Join(sb.home, ".cache")
+			},
+		},
+		{
+			// Only the lock file: the directory is real, so the directory check
+			// passes and the escape happens at open() time.
+			name: "lock file is a symlink",
+			link: func(sb *buildScriptSandbox) (string, string) {
+				outside := sb.scratchDir("outside")
+				if err := os.MkdirAll(sb.buildLockDir(), 0o700); err != nil {
+					sb.t.Fatalf("mkdir lock dir: %v", err)
+				}
+				link := filepath.Join(sb.buildLockDir(), buildScriptLockFileName(t, sb.repo))
+				if err := os.Symlink(filepath.Join(outside, "redirected.lock"), link); err != nil {
+					sb.t.Fatalf("symlink lock file: %v", err)
+				}
+				return outside, link
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Skip before planting anything: creating a symlink needs privileges
+			// on Windows, where this script is not exercised at all.
+			buildScriptNeedsBash(t)
+			sb := newBuildScriptSandbox(t)
+			outside, planted := tc.link(sb)
+			combined, code := sb.run("OUT=dist")
+			// Checked first so the failure names the escaped file instead of only
+			// the exit code the run happened to return. The link target has to stay
+			// empty: a lock redirected through a symlink does not always carry the
+			// worktree lock name.
+			assertNothingWrittenUnder(t, outside)
+			if code == 0 {
+				t.Fatalf("%s: build.sh exited 0, want a refusal\n%s", tc.name, combined)
+			}
+			if code == 43 {
+				t.Fatalf("%s: the run reached the stub go build through a symlinked lock path\n%s", tc.name, combined)
+			}
+			if !strings.Contains(combined, "符号链接") {
+				t.Fatalf("%s: output does not name the symlink as the cause\n%s", tc.name, combined)
+			}
+			// Refuse, do not relocate and do not "repair": the planted link stays
+			// where it was, nothing is written under HOME's lock tree, and no lock
+			// file of build.sh's own appears anywhere in the sandbox.
+			assertNoLockWrittenUnder(t, sb.root, planted)
+		})
+	}
+}
+
+// TestBuildScriptFcntlUnavailableCreatesNoLockDir pins the probe order when the
+// POSIX locking module is missing (item 225 entry 5 review, P3). Windows Git
+// Bash python3 has no fcntl, so this is the normal path there: the script must
+// say so and stop, and it must not have created $HOME/.cache/quickrelay-build
+// on the way out. A lock directory that appears next to a failed lock is a
+// leftover the user did not ask for, and it makes the next run look like it had
+// a working anchor.
+//
+// The missing module is simulated with a fcntl.py on PYTHONPATH that raises
+// ImportError at import time. That is a stand-in for Git Bash's Python, not a
+// run on Windows: this test proves build.sh checks fcntl before it touches the
+// filesystem, and nothing more.
+func TestBuildScriptFcntlUnavailableCreatesNoLockDir(t *testing.T) {
+	sb := newBuildScriptSandbox(t)
+	buildScriptNeedsBash(t)
+	fake := sb.scratchDir("fake-pythonpath")
+	if err := os.WriteFile(filepath.Join(fake, "fcntl.py"),
+		[]byte("raise ImportError('fcntl is unavailable (simulated by build_script_test.go)')\n"), 0o644); err != nil {
+		t.Fatalf("write fake fcntl module: %v", err)
+	}
+	combined, code := sb.run("OUT=dist", "PYTHONPATH="+fake)
+	// Exit code 2 and this exact wording already carry the fcntl message; the
+	// test pins them so the probe cannot be moved to a new message or code.
+	if code != 2 {
+		t.Fatalf("fcntl unavailable: exit %d, want 2 from the existing fcntl refusal\n%s", code, combined)
+	}
+	if !strings.Contains(combined, "并发锁需要 POSIX 环境下的 python3") {
+		t.Fatalf("fcntl unavailable: output does not carry the existing fcntl message\n%s", combined)
+	}
+	if _, err := os.Stat(sb.buildLockDir()); !os.IsNotExist(err) {
+		t.Fatalf("fcntl unavailable: build.sh created the lock directory %s before reporting the missing module (stat err %v)\n%s",
+			sb.buildLockDir(), err, combined)
+	}
+	if _, err := os.Stat(filepath.Join(sb.home, ".cache")); !os.IsNotExist(err) {
+		t.Fatalf("fcntl unavailable: build.sh created %s before reporting the missing module (stat err %v)",
+			filepath.Join(sb.home, ".cache"), err)
+	}
+	assertNoLockAnywhereUnder(t, sb.root)
 }
 
 // TestBuildScriptIgnoresSpoofedLockEnv pins that the serialization cannot be
@@ -737,6 +957,13 @@ func TestBuildScriptRelativeInvocationAndHelp(t *testing.T) {
 			combined := string(res.Combined())
 			if !strings.Contains(combined, "用法:") || !strings.Contains(combined, "交叉编译全部 QuickRelay 产物") {
 				t.Fatalf("relative --help %q did not print the usage header:\n%s", tc.arg, combined)
+			}
+			// The lock anchor is a prerequisite of every run, so it belongs where
+			// the other prerequisites are documented instead of only in the
+			// comments and docs (item 225 entry 5 review, P3).
+			if !strings.Contains(combined, "并发锁") || !strings.Contains(combined, "绝对路径") {
+				t.Fatalf("relative --help %q does not document the concurrency lock and its HOME prerequisite:\n%s",
+					tc.arg, combined)
 			}
 		})
 	}
