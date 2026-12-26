@@ -46,7 +46,7 @@ flowchart LR
 
 ### 审计
 
-审计文件是 `<data-dir>/audit.jsonl`（默认 `data/audit.jsonl`），每行一个 JSON 对象，按 `kind` 区分：`session`、`command-start`、`command-result`、`file-start`、`file-result`、`console`；`command-start` / `file-start` 写盘并 fsync 成功后才回 ack，未确认前 host 不执行命令、不传输文件、不改文件系统。逐字段口径（`reason` 清洗与固定文案、sha256 未计算原因与 256 MiB 上限、路径截断标记、短传判定、写闸门不记审计、旧日志兼容、不审计的请求、审计页各列）见 [`docs/audit.md`](docs/audit.md)。
+审计文件是 `<data-dir>/audit.jsonl`（默认 `data/audit.jsonl`），每行一个 JSON 对象，按 `kind` 区分：`session`、`command-start`、`command-result`、`file-start`、`file-result`、`console`；`command-start` / `file-start` 写盘并 fsync 成功后才回 ack，未确认前 host 不执行命令、不开启受审计的传输或破坏性文件操作（唯一的预检例外在 agent 侧：`push` 在闸门之前还会探测目标是否存在、按需创建远端父目录，见「已知限制」与 [`docs/known-limitations.md`](docs/known-limitations.md)）。逐字段口径（`reason` 清洗与固定文案、sha256 未计算原因与 256 MiB 上限、路径截断标记、短传判定、写闸门不记审计、旧日志兼容、不审计的请求、审计页各列）见 [`docs/audit.md`](docs/audit.md)。
 
 > [!WARNING]
 > 命令全文、远端路径、改名/链接的 `target` 与文件失败原因按设计明文写入 `<data-dir>/audit.jsonl`，`data/` 需按敏感数据目录保护和备份。配对码不写入审计，token 与远程链接不写入审计，服务端日志只记 SHA-256 前 8 字节指纹。
