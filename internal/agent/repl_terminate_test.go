@@ -120,9 +120,9 @@ const probeLine = "not-a-real-command"
 // the same line (with or without a space in front of it), trailing bytes that
 // cannot open a value, a rewritten error text or other declared field, and a
 // key outside response's own fields. Trailing space, tab, and carriage
-// return (\r) are deliberately outside that coverage: each decodes as
-// io.EOF and passes. The boundary of "one record" is the newline writeResponse
-// appends, and the two line checks above already own it, so a byte-level
+// return (\r) pass this check: the second Decode reports io.EOF for them,
+// while any other trailing byte fails it. The boundary of "one record" is the
+// newline writeResponse appends, and the two line checks above own that, so the
 // "nothing whatsoever may follow" claim would restate that same boundary in a
 // weaker place without catching any extra defect. Two named refusals carry
 // their own mechanism: undeclared keys need DisallowUnknownFields because plain
