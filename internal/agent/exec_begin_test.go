@@ -465,19 +465,41 @@ func TestInterruptWhileTheShellOpensIsReturnedByValue(t *testing.T) {
 		close(release)
 		waitReturned(t, done, "dispatch")
 
-		lines := shellOutputLines(out)
-		if len(lines) != 1 {
-			t.Fatalf("the interrupted exec round wrote %d response lines, want exactly one answer line: %v", len(lines), lines)
+		// Byte-level forensics instead of shellOutputLines: that helper drops
+		// empty elements, so an answer line padded with a blank line still
+		// counted as "one line" (3b387655 review, F3-1). The round must emit
+		// exactly one JSON record followed by one newline - no blank line
+		// before it, after it, or in place of it. json.Unmarshal over the
+		// whole buffer would reject trailing text on the same line, but only
+		// this split-level check names the offending empty line, which is
+		// what a regression that adds one needs to be reported as.
+		raw := out.Bytes()
+		records := bytes.Split(raw, []byte("\n"))
+		if len(records[len(records)-1]) != 0 {
+			t.Fatalf("the interrupted round's output does not end with a newline: %q", raw)
+		}
+		records = records[:len(records)-1]
+		if len(records) != 1 {
+			empties := 0
+			for _, rec := range records {
+				if len(bytes.TrimSpace(rec)) == 0 {
+					empties++
+				}
+			}
+			t.Fatalf("the interrupted round wrote %d line(s) where exactly one JSON record is allowed (%d empty), raw output %q", len(records), empties, raw)
+		}
+		if len(bytes.TrimSpace(records[0])) == 0 {
+			t.Fatalf("the interrupted round wrote only an empty line, want the answer record: %q", raw)
 		}
 		var resp response
-		if err := json.Unmarshal([]byte(lines[0]), &resp); err != nil {
-			t.Fatalf("the interrupted round wrote a line that is not an exec response: %q (%v)", lines[0], err)
+		if err := json.Unmarshal(records[0], &resp); err != nil {
+			t.Fatalf("the interrupted round wrote a line that is not an exec response: %q (%v)", records[0], err)
 		}
 		// The error text must name the interruption: under a deleted branch
 		// the command still runs and a transport-error line of the same count
 		// arrives, and only this check tells the two apart.
 		if resp.ID != 3 || !resp.Done || resp.Error != msg.ReplInterruptedCmd() {
-			t.Fatalf("the interrupted round answered %s, want id=3, done=true, error %q", lines[0], msg.ReplInterruptedCmd())
+			t.Fatalf("the interrupted round answered %s, want id=3, done=true, error %q", records[0], msg.ReplInterruptedCmd())
 		}
 		waitShellClosed(t, shell)
 	})
