@@ -2491,9 +2491,12 @@ func TestRegisteredAdvertisesFileAuditCapability(t *testing.T) {
 		t.Fatalf("registered capabilities = %v, want %q (hosts refuse the file family without it)",
 			reg.Capabilities, proto.CapabilityFileAudit)
 	}
-	// The handshake stays otherwise intact: code + session_id are present.
+	// The handshake stays otherwise intact: code + session_id are present. The
+	// failure line names the missing fields only - registeredPayload carries the
+	// pairing code, so the payload must never be formatted into a log.
 	if reg.Code == "" || reg.SessionID == "" {
-		t.Fatalf("registered lost its payload fields alongside the new one: %+v", reg)
+		t.Fatalf("registered lost its payload fields alongside the new one: codeMissing=%v sessionIDMissing=%v",
+			reg.Code == "", reg.SessionID == "")
 	}
 }
 

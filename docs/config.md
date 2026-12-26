@@ -24,7 +24,7 @@
 
 ### `--heartbeat-timeout` / `QUICKRELAY_HEARTBEAT_TIMEOUT`
 
-单次心跳的 ping 写与等待 pong 各自的上限；写失败或等不到 pong 时以 `heartbeat-timeout` 关闭该对端，写入会话关闭原因并通知另一侧。只对 hello 里声明 `capabilities:["pong"]` 的新对端等待 pong；未声明的旧 host/agent 保持「ping 写成功即存活」的旧语义。ping/pong 与 32 KiB 流帧共用单写队列，极慢链路（约 <3–5 KB/s 或严重拥塞）可能 10s 内发不出或回不来而误关活跃会话，需按链路调大这两个值
+单次心跳的 ping 写与等待 pong 各自的上限；写失败或等不到 pong 时以 `heartbeat-timeout` 关闭该对端，写入会话关闭原因并通知另一侧。只对 hello 的 `capabilities` 列表包含 `pong` 的新对端等待 pong（host 的列表还含 `file-audit`，agent 的只有 `pong`）；列表里没有 `pong` 的旧 host/agent 保持「ping 写成功即存活」的旧语义。ping/pong 与 32 KiB 流帧共用单写队列，极慢链路（约 <3–5 KB/s 或严重拥塞）可能 10s 内发不出或回不来而误关活跃会话，需按链路调大这两个值
 
 ### `--trusted-proxy-header` / `QUICKRELAY_TRUSTED_PROXY_HEADER`
 

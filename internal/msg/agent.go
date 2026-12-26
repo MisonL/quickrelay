@@ -3,7 +3,8 @@ package msg
 import "fmt"
 
 // Agent-side copy: what the operator sees in the agent terminal, plus the
-// refusal lines the host produces for the agent's REPL. Agent errors keep
+// refusal lines the host produces for the agent's REPL and its SFTP transfers
+// (the only reader of those is the operator terminal). Agent errors keep
 // their "agent: " prefix inside the text; cmd/agent's agentError dedups it.
 
 // HostCmdReplayConflict refuses a reused command id with different content.
@@ -39,6 +40,18 @@ func HostCmdWriteShell(err error) string {
 // HostCmdNotExecuted appends the refusal outcome to the audit reason.
 func HostCmdNotExecuted(reason string) string {
 	return reason + "，命令未执行"
+}
+
+// HostFileAuditUnsupported refuses a file-family operation before it starts
+// when the relay's registered frame did not declare the file audit capability
+// (proto.CapabilityFileAudit). The probe proves only that the peer did not
+// declare it, so the copy must not assert the server is old or cannot audit
+// files: a relay may route kind:"file" frames and simply not advertise them.
+// It names the action (upgrade the server and reconnect) and the scope
+// (commands keep working) instead of letting the operation stall into the
+// generic audit-outage pause.
+func HostFileAuditUnsupported() string {
+	return "服务端未声明文件审计能力，文件操作已被拒绝；请升级服务端并重新连接（命令操作不受影响）"
 }
 
 // AgentInvalidLink rejects a value that is not a QuickRelay link.

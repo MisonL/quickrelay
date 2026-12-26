@@ -22,9 +22,9 @@ begin 在 `--audit-timeout` 内没等到确认而拒绝的命令/传输，host �
 
 传输的 unknown 结果在句柄清理时回报，传输的本地 I/O 卡在不会返回的内核系统调用里（打开无写端的 FIFO、挂死的 NFS/SMB 等）时，句柄清理与该 unknown 回报会一直延后到系统调用返回，期间该传输占住 relay 每会话 64 条在途文件记录之一，累计满后该会话的文件操作被拒；会话结束由 relay 的关闭清扫兜底补记 unknown。
 
-## 旧 relay 下的文件审计协商
+## relay 未声明 file-audit 能力时的文件操作拒绝
 
-新 host 接旧 relay（不带 `file-audit` 能力的 server 二进制）时，文件操作（push / pull 与删除、改名等破坏性文件命令）在发起前就被 host 明确拒绝并提示先升级服务端，命令操作不受影响。判定来自握手：新 relay 在注册确认帧里回显自身 `capabilities`，旧 relay 的那一帧没有这个字段，host 据此把整条连接判为「不理解文件审计帧族」，因此既不会发出会被旧 relay 记成空文本命令的 `kind:"file"` 帧，也不会因等不到带 kind 的确认而把会话软暂停成「审计通道不可用」——混跑表现为一次可见的拒绝，而不是静默把审计写错。同一连接内判定不变，relay 升级后 host 重连即恢复文件操作。反向兼容：旧 host 的 hello 不声明该能力，新 relay 不据此拒绝服务或关闭会话，文件帧照旧按 `kind` 路由记录；新 relay 注册确认帧里多出的 `capabilities` 字段对旧 host 无害（旧 host 按固定结构体读取该帧、忽略未知字段）。完整口径见 [`docs/deploy-lan.md`](deploy-lan.md#升级顺序)「升级顺序」。
+relay 在注册确认帧（`registered`）里没有声明 `file-audit` 能力时，新 host 一律拒绝文件操作族：拒绝落在打开传输文件或执行纳入审计的破坏性文件命令之前，提示升级服务端并重新连接，命令操作不受影响。未声明有两种形态，行为不同但 host 分不出：比 kind 路由更早的版本会把每个 `FrameCmd` 都当命令记录（一条 `kind:"file"` 的 start 落成为空文本的命令行），ack 也不带 kind，host 的文件 begin 等不到确认会把会话软暂停成「审计通道不可用」；已按 kind 正确路由记账、但同样不回显该能力的版本（#55 之前的 main 即此类）能正常记账文件审计，新 host 仍会拒绝它——握手给不出区分依据，host 宁可不赌对面会不会写错审计。两类都在 relay 升级后恢复，且当前 host 不自动重连：会话是单次连接，要重新运行 host 让它重连后才恢复文件操作。残余副作用要写明：agent 侧 push 在 host 的审计闸门之前还会先探测目标是否存在、并按需创建远端父目录（`internal/agent/transfer.go` 的 `Stat` 与 `MkdirAll`，而 `Mkdir` 不在受审计的破坏性文件操作集合里），所以一次被拒的 push 可能已在宿主留下一个空目录或做过一次只读探测；pull 的拒绝落在打开源文件那一步，没有这类副作用。两种情况都不会有字节写进目标文件，也不会留下被误记成「已审计且成功」的记录。反向兼容：旧 host 的 hello 不声明该能力，新 relay 不据此拒绝服务或关闭会话，文件帧照旧按 `kind` 路由记录；新 relay 注册确认帧里多出的 `capabilities` 字段对旧 host 无害（旧 host 按固定结构体读取该帧、忽略未知字段）。完整口径见 [`docs/deploy-lan.md`](deploy-lan.md#升级顺序)「升级顺序」。
 
 ## 持久 shell 的后台任务输出归属
 

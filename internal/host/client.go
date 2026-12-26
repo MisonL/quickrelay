@@ -179,12 +179,14 @@ type Conn struct {
 	auditSeen chan string
 
 	// fileAuditOK records whether the relay's registered frame declared
-	// proto.CapabilityFileAudit. Only a relay that declares it understands
-	// kind:"file" audit frames and kind-bearing acks; against any other relay
-	// the host refuses file operations before sending (see the audit gate),
-	// because the relay would mis-record the frame as a command and the
-	// missing-kind ack would stall the begin into the audit-outage pause.
-	// Set once at handshake; read by the file-audit gate.
+	// proto.CapabilityFileAudit. Only a relay that declares it is known to
+	// understand kind:"file" audit frames and kind-bearing acks; against any
+	// other relay the host refuses file operations before sending (see the
+	// audit gate), because a relay from before kind routing would mis-record
+	// the frame as a command and the missing-kind ack would stall the begin
+	// into the audit-outage pause. A relay that routes file frames without
+	// advertising them is refused the same way: the handshake cannot tell them
+	// apart. Set once at handshake; read by the file-audit gate.
 	fileAuditOK bool
 
 	mu        sync.Mutex
@@ -237,11 +239,11 @@ type registeredPayload struct {
 	Code      string `json:"code"`
 	SessionID string `json:"session_id"`
 	// Capabilities is the relay's own advertisement, echoed back in the
-	// frame that completes the host's registration. A relay that predates
+	// frame that completes the host's registration. A relay that does not send
 	// this field decodes to an empty list here, which is exactly what the
-	// host's file-audit probe needs: no capabilities means no
-	// proto.CapabilityFileAudit, so the host refuses the file family before
-	// it can send a frame the relay would mis-record.
+	// host's file-audit probe needs: no declaration means no
+	// proto.CapabilityFileAudit, so the host refuses the file family before it
+	// can send a frame that an unprepared relay would mis-record.
 	Capabilities []string `json:"capabilities,omitempty"`
 }
 
@@ -800,12 +802,12 @@ func (c *Conn) AuditFailed() bool {
 }
 
 // SupportsFileAudit reports whether the relay declared proto.CapabilityFileAudit
-// in its registered frame, i.e. whether it routes kind:"file" audit frames and
-// acks them with the kind. It is fixed by the handshake. A false result means
-// the peer predates the file audit family: the audit gate refuses push/pull and
-// destructive file commands before sending rather than letting the relay
-// mis-record the frame and stall the begin into the audit-outage pause. The
-// command family is unaffected either way.
+// in its registered frame, i.e. whether it is known to route kind:"file" audit
+// frames and ack them with the kind. It is fixed by the handshake. A false
+// result means the peer did not declare the file audit family: the audit gate
+// refuses push/pull and destructive file commands before sending rather than
+// letting an unprepared relay mis-record the frame and stall the begin into the
+// audit-outage pause. The command family is unaffected either way.
 func (c *Conn) SupportsFileAudit() bool { return c.fileAuditOK }
 
 // Close tears down the relay connection.

@@ -133,15 +133,6 @@ func HostAuditPausedStart() string {
 	return "审计确认失败，已暂停接受新命令与文件传输"
 }
 
-// HostFileAuditUnsupported refuses a file-family operation before it starts
-// when the handshake proved the relay predates the file audit frame family
-// (proto.CapabilityFileAudit). It names the action (upgrade the server) and
-// the scope (commands keep working) instead of letting the operation stall
-// into the generic audit-outage pause.
-func HostFileAuditUnsupported() string {
-	return "服务端版本过旧，不支持文件传输审计；文件操作已被拒绝，请先升级服务端（命令操作不受影响）"
-}
-
 // HostShellFallback explains an ignored SHELL override.
 func HostShellFallback(rejected string) string {
 	return fmt.Sprintf("忽略不支持的 SHELL=%s（会话哨兵依赖 POSIX shell 的 fd 9 重定向，csh/tcsh 等不适用），改用 /bin/sh", rejected)

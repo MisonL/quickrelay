@@ -60,7 +60,38 @@ func (r *legacyRelay) auditFrames() []legacyAuditFrame {
 	return out
 }
 
-func startLegacyRelay(t *testing.T) (*legacyRelay, *httptest.Server) {
+// relayDoubleOpts configures the handshake the host probes. sendCapsField
+// decides whether the registered frame carries the capabilities key at all: a
+// relay from before that key sends no key, which is the case the host must
+// treat as "not declared". caps is only read when the field is present, so an
+// explicit []string{proto.CapabilityPong} models a relay that declares other
+// capabilities but not this one. kindAcks selects modern kind-bearing
+// acknowledgements. sendSecond/secondCaps make the double push a second
+// registered frame after the handshake, to pin that the decision is made once.
+type relayDoubleOpts struct {
+	caps          []string
+	sendCapsField bool
+	kindAcks      bool
+	secondCaps    []string
+	sendSecond    bool
+}
+
+func (o relayDoubleOpts) registeredJSON() []byte {
+	payload := map[string]any{"code": "ABC-1234", "session_id": "double-session"}
+	if o.sendCapsField {
+		caps := o.caps
+		if caps == nil {
+			caps = []string{}
+		}
+		payload["capabilities"] = caps
+	}
+	raw, _ := json.Marshal(payload)
+	return raw
+}
+
+// startCapRelay runs the shared relay double: it records every FrameCmd and
+// answers with either an old (kind-less) or a modern (kind-bearing) ack.
+func startCapRelay(t *testing.T, opts relayDoubleOpts) (*legacyRelay, *httptest.Server) {
 	t.Helper()
 	rel := &legacyRelay{}
 	mux := http.NewServeMux()
@@ -71,16 +102,22 @@ func startLegacyRelay(t *testing.T) (*legacyRelay, *httptest.Server) {
 		}
 		fc := proto.NewFrameConn(ws)
 		ctx := context.Background()
-		// Read the hello frame (payload not validated: the old relay never
-		// looks at capabilities either).
+		// Read the hello frame (payload not validated: the relay's own reply is
+		// what the host probes, and the host's declaration gates nothing today).
 		if _, err := fc.ReadFrame(ctx); err != nil {
 			return
 		}
-		// Registered exactly like the pre-file-audit relay: no capabilities
-		// field at all.
-		reg, _ := json.Marshal(map[string]string{"code": "ABC-1234", "session_id": "legacy-session"})
-		if err := fc.WriteFrame(ctx, proto.Frame{Type: proto.FrameRegistered, JSON: reg}); err != nil {
+		if err := fc.WriteFrame(ctx, proto.Frame{Type: proto.FrameRegistered, JSON: opts.registeredJSON()}); err != nil {
 			return
+		}
+		if opts.sendSecond {
+			second := relayDoubleOpts{caps: opts.secondCaps, sendCapsField: true}
+			if opts.secondCaps == nil {
+				second = relayDoubleOpts{sendCapsField: false}
+			}
+			if err := fc.WriteFrame(ctx, proto.Frame{Type: proto.FrameRegistered, JSON: second.registeredJSON()}); err != nil {
+				return
+			}
 		}
 		for {
 			f, err := fc.ReadFrame(ctx)
@@ -97,9 +134,18 @@ func startLegacyRelay(t *testing.T) (*legacyRelay, *httptest.Server) {
 			rel.mu.Lock()
 			rel.frames = append(rel.frames, f)
 			rel.mu.Unlock()
-			// Old ack: {id, phase}, never a kind.
-			ack, _ := json.Marshal(map[string]any{"id": rec.ID, "phase": rec.Phase})
-			if err := fc.WriteFrame(ctx, proto.Frame{Type: proto.FrameAck, JSON: ack}); err != nil {
+			ack := map[string]any{"id": rec.ID, "phase": rec.Phase}
+			if opts.kindAcks {
+				// Modern ack: carries the kind so the host matches it to the
+				// right (kind, id) waiter.
+				kind := rec.Kind
+				if kind == "" {
+					kind = "command"
+				}
+				ack["kind"] = kind
+			}
+			raw, _ := json.Marshal(ack)
+			if err := fc.WriteFrame(ctx, proto.Frame{Type: proto.FrameAck, JSON: raw}); err != nil {
 				return
 			}
 		}
@@ -107,6 +153,12 @@ func startLegacyRelay(t *testing.T) (*legacyRelay, *httptest.Server) {
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
 	return rel, srv
+}
+
+func startLegacyRelay(t *testing.T) (*legacyRelay, *httptest.Server) {
+	t.Helper()
+	// Pre-file-audit relay: no capabilities field, no kind in the acks.
+	return startCapRelay(t, relayDoubleOpts{})
 }
 
 func legacyConn(t *testing.T) (*Conn, *legacyRelay, *auditGate) {
@@ -161,7 +213,8 @@ func TestFileFamilyRefusedAgainstLegacyRelay(t *testing.T) {
 	// mis-record it as a command with empty text.
 	for _, rec := range rel.auditFrames() {
 		if rec.Kind == "file" {
-			t.Errorf("a file audit frame reached the legacy relay: %+v", rec)
+			t.Errorf("a file audit frame reached the legacy relay (kind %q phase %q id %d)",
+				rec.Kind, rec.Phase, rec.ID)
 		}
 	}
 
@@ -247,7 +300,8 @@ func TestFileFamilyWorksWhenRelayAdvertises(t *testing.T) {
 		}
 	}
 	if !sawStart {
-		t.Fatalf("file start frame not sent to the advertising relay: %+v", rel.auditFrames())
+		t.Fatalf("no file start frame for id %d reached the advertising relay (%d audit frames recorded)",
+			id, len(rel.auditFrames()))
 	}
 	gate.mu.Lock()
 	pausedNow := gate.paused
@@ -357,61 +411,14 @@ func TestConnectReadsFileAuditFromRealRelay(t *testing.T) {
 	}
 }
 
-// advertisingRelay is a relay double whose registered frame echoes
+// startAdvertisingRelay is a relay double whose registered frame echoes
 // proto.CapabilityFileAudit and whose acks carry the kind, matching a
-// post-file-audit relay. It acks file and command records into their own
-// (kind, id) space.
+// post-file-audit relay.
 func startAdvertisingRelay(t *testing.T) (*legacyRelay, *httptest.Server) {
 	t.Helper()
-	rel := &legacyRelay{}
-	mux := http.NewServeMux()
-	mux.HandleFunc("/ws/host", func(w http.ResponseWriter, req *http.Request) {
-		ws, err := websocket.Accept(w, req, &websocket.AcceptOptions{InsecureSkipVerify: true})
-		if err != nil {
-			return
-		}
-		fc := proto.NewFrameConn(ws)
-		ctx := context.Background()
-		if _, err := fc.ReadFrame(ctx); err != nil {
-			return
-		}
-		reg, _ := json.Marshal(map[string]any{
-			"code": "ABC-1234", "session_id": "modern-session",
-			"capabilities": []string{proto.CapabilityFileAudit},
-		})
-		if err := fc.WriteFrame(ctx, proto.Frame{Type: proto.FrameRegistered, JSON: reg}); err != nil {
-			return
-		}
-		for {
-			f, err := fc.ReadFrame(ctx)
-			if err != nil {
-				return
-			}
-			if f.Type != proto.FrameCmd {
-				continue
-			}
-			var rec legacyAuditFrame
-			if err := json.Unmarshal(f.JSON, &rec); err != nil {
-				continue
-			}
-			rel.mu.Lock()
-			rel.frames = append(rel.frames, f)
-			rel.mu.Unlock()
-			// Modern ack: carries the kind so the host matches it to the
-			// right (kind, id) waiter.
-			kind := rec.Kind
-			if kind == "" {
-				kind = "command"
-			}
-			ack, _ := json.Marshal(map[string]any{"kind": kind, "id": rec.ID, "phase": rec.Phase})
-			if err := fc.WriteFrame(ctx, proto.Frame{Type: proto.FrameAck, JSON: ack}); err != nil {
-				return
-			}
-		}
+	return startCapRelay(t, relayDoubleOpts{
+		caps: []string{proto.CapabilityFileAudit}, sendCapsField: true, kindAcks: true,
 	})
-	srv := httptest.NewServer(mux)
-	t.Cleanup(srv.Close)
-	return rel, srv
 }
 
 // TestOldHostToleratesNewRegisteredField proves the compatibility claim for
@@ -439,7 +446,9 @@ func TestOldHostToleratesNewRegisteredField(t *testing.T) {
 		t.Fatalf("old host decode of the new registered payload failed: %v", err)
 	}
 	if old.Code != "ABC-1234" || old.SessionID != "modern-session" {
-		t.Fatalf("old host lost fields: %+v", old)
+		// Never format the decoded payload: it holds the pairing code.
+		t.Fatalf("old host lost fields: codeMissing=%v sessionIDMissing=%v",
+			old.Code == "", old.SessionID == "")
 	}
 }
 
@@ -528,5 +537,225 @@ func TestLegacyHelloHostCompletesFileAuditWithRealRelay(t *testing.T) {
 	}
 	if conn.AuditFailed() {
 		t.Fatal("a completed file audit must not flag the audit channel failed")
+	}
+}
+
+// capConn connects to a configured relay double and returns the live session,
+// the frame recorder and a gate whose ack pump is running.
+func capConn(t *testing.T, opts relayDoubleOpts, timeout time.Duration) (*Conn, *legacyRelay, *auditGate) {
+	t.Helper()
+	rel, srv := startCapRelay(t, opts)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	conn, err := Connect(ctx, Config{ServerURL: srv.URL, WakeBudget: 5 * time.Second})
+	if err != nil {
+		t.Fatalf("connect to relay double: %v", err)
+	}
+	t.Cleanup(conn.Close)
+	gate := newAuditGate(conn, timeout)
+	pumpCtx, pumpCancel := context.WithCancel(context.Background())
+	t.Cleanup(pumpCancel)
+	go gate.RunAcks(pumpCtx)
+	return conn, rel, gate
+}
+
+// waitForFileStart blocks until the double has recorded a file start frame for
+// id, so a permitted begin is proven on the wire and not just in the return
+// value.
+func waitForFileStart(t *testing.T, rel *legacyRelay, id uint64, timeout time.Duration) bool {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		for _, rec := range rel.auditFrames() {
+			if rec.Kind == "file" && rec.Phase == "start" && rec.ID == id {
+				return true
+			}
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	return false
+}
+
+// TestFileFamilyRefusedWhenCapabilityMissingFromList pins the membership rule
+// behind the decision (review D1-1): the probe asks whether file-audit is in
+// the list. A relay that declares other capabilities only (pong), or an empty
+// list, has not declared file auditing, and an "any capability means modern"
+// shortcut would wrongly let the file family through. That shortcut is the
+// mutation this case is the guard for.
+func TestFileFamilyRefusedWhenCapabilityMissingFromList(t *testing.T) {
+	for _, caps := range [][]string{{proto.CapabilityPong}, {}} {
+		conn, rel, gate := capConn(t, relayDoubleOpts{
+			caps: caps, sendCapsField: true, kindAcks: true,
+		}, 200*time.Millisecond)
+		if conn.SupportsFileAudit() {
+			t.Fatalf("capabilities %v declared no file-audit, host must treat the relay as undeclared", caps)
+		}
+		if _, err := gate.BeginFile(context.Background(), "push", "/srv/undeclared.bin"); !errors.Is(err, errFileAuditUnsupportedRelay) {
+			t.Errorf("BeginFile against capabilities %v = %v, want errFileAuditUnsupportedRelay", caps, err)
+		}
+		if _, err := gate.BeginFileCmd(context.Background(), "remove", "/srv/undeclared", ""); !errors.Is(err, errFileAuditUnsupportedRelay) {
+			t.Errorf("BeginFileCmd against capabilities %v = %v, want errFileAuditUnsupportedRelay", caps, err)
+		}
+		for _, rec := range rel.auditFrames() {
+			if rec.Kind == "file" {
+				t.Errorf("a file audit frame reached a relay that never declared the capability (kind %q phase %q id %d)",
+					rec.Kind, rec.Phase, rec.ID)
+			}
+		}
+	}
+}
+
+// TestFileFamilyAllowedForAnyCapabilityOrder pins that the probe is a search and
+// not a prefix test (review D1-2): a multi-capability list grants file auditing
+// whichever position file-audit sits at. "Look only at the first entry" is the
+// mutation this case is the guard for.
+func TestFileFamilyAllowedForAnyCapabilityOrder(t *testing.T) {
+	for _, caps := range [][]string{
+		{proto.CapabilityPong, proto.CapabilityFileAudit},
+		{proto.CapabilityFileAudit, proto.CapabilityPong},
+	} {
+		conn, rel, gate := capConn(t, relayDoubleOpts{
+			caps: caps, sendCapsField: true, kindAcks: true,
+		}, time.Second)
+		if !conn.SupportsFileAudit() {
+			t.Fatalf("capabilities %v include file-audit, the relay must be treated as capable", caps)
+		}
+		ctx := context.Background()
+		id, err := gate.BeginFile(ctx, "push", "/srv/ordered.bin")
+		if err != nil {
+			t.Fatalf("BeginFile against capabilities %v: %v", caps, err)
+		}
+		if !waitForFileStart(t, rel, id, time.Second) {
+			t.Fatalf("capabilities %v: no file start frame for id %d reached the relay", caps, id)
+		}
+		if !gate.FinishFile(ctx, id, "push", "/srv/ordered.bin", 4, "beef", "", "completed", "") {
+			t.Fatalf("capabilities %v: FinishFile was not acknowledged", caps)
+		}
+	}
+}
+
+// TestFileAuditDecisionIsMadeOncePerConnection pins the sentence in
+// docs/known-limitations.md that the decision does not change inside one
+// connection (review D1-3). The handshake reads exactly one registered frame
+// and Conn.readLoop has no FrameRegistered case, so a second registered frame
+// cannot move the probe in either direction. "Re-decide on every registered" is
+// the mutation this case is the guard for.
+func TestFileAuditDecisionIsMadeOncePerConnection(t *testing.T) {
+	t.Run("modern then undeclared", func(t *testing.T) {
+		conn, rel, gate := capConn(t, relayDoubleOpts{
+			caps: []string{proto.CapabilityFileAudit}, sendCapsField: true, kindAcks: true,
+			sendSecond: true, secondCaps: []string{proto.CapabilityPong},
+		}, time.Second)
+		ctx := context.Background()
+		id, err := gate.BeginFile(ctx, "pull", "/srv/stays-open.bin")
+		if err != nil {
+			t.Fatalf("a second registered frame must not revoke the handshake decision: %v", err)
+		}
+		if !waitForFileStart(t, rel, id, time.Second) {
+			t.Fatal("the permitted file start never reached the relay")
+		}
+		if !conn.SupportsFileAudit() {
+			t.Fatal("the probe must stay granted for this connection")
+		}
+	})
+	t.Run("undeclared then modern", func(t *testing.T) {
+		conn, rel, gate := capConn(t, relayDoubleOpts{
+			sendCapsField: false, kindAcks: true,
+			sendSecond: true, secondCaps: []string{proto.CapabilityFileAudit},
+		}, 200*time.Millisecond)
+		if _, err := gate.BeginFile(context.Background(), "pull", "/srv/stays-closed.bin"); !errors.Is(err, errFileAuditUnsupportedRelay) {
+			t.Errorf("BeginFile = %v, want the refusal to stay for this connection", err)
+		}
+		for _, rec := range rel.auditFrames() {
+			if rec.Kind == "file" {
+				t.Errorf("a later registered frame must not unlock the file family mid-connection (phase %q id %d)",
+					rec.Phase, rec.ID)
+			}
+		}
+		if conn.SupportsFileAudit() {
+			t.Fatal("the probe must stay ungranted for this connection")
+		}
+	})
+}
+
+// TestLegacyRefusalTouchesNoGateState pins the "no half record, no leak" claim
+// for both gate entries (review D2): the refusal returns before the transfer
+// slot is taken and before a file id is consumed, so neither counter moves.
+func TestLegacyRefusalTouchesNoGateState(t *testing.T) {
+	conn, _, gate := legacyConn(t)
+	if conn.SupportsFileAudit() {
+		t.Fatal("this case needs a relay that never declared the capability")
+	}
+	ctx := context.Background()
+	seqBefore := gate.fileSeq.Load()
+	slotsBefore := gate.openTransfers.Load()
+
+	id, err := gate.BeginFile(ctx, "push", "/srv/state.bin")
+	if !errors.Is(err, errFileAuditUnsupportedRelay) {
+		t.Fatalf("BeginFile = %v, want errFileAuditUnsupportedRelay", err)
+	}
+	if id != 0 {
+		t.Errorf("refused BeginFile returned id %d, want 0", id)
+	}
+	cmdID, err := gate.BeginFileCmd(ctx, "rename", "/srv/old", "/srv/new")
+	if !errors.Is(err, errFileAuditUnsupportedRelay) {
+		t.Fatalf("BeginFileCmd = %v, want errFileAuditUnsupportedRelay", err)
+	}
+	if cmdID != 0 {
+		t.Errorf("refused BeginFileCmd returned id %d, want 0", cmdID)
+	}
+	if got := gate.fileSeq.Load(); got != seqBefore {
+		t.Errorf("fileSeq moved from %d to %d, a refused file family must not consume ids", seqBefore, got)
+	}
+	if got := gate.openTransfers.Load(); got != slotsBefore {
+		t.Errorf("openTransfers moved from %d to %d, a refused file family must not hold slots", slotsBefore, got)
+	}
+}
+
+// TestLegacyRefusalPrecedesSlotAdmission pins the order inside both entries
+// (review D2): the negotiation refusal is returned before the open-transfer
+// admission, so a saturated session still learns the real reason (the relay
+// never declared the capability) instead of a concurrency-limit error. Moving
+// the probe after acquireTransferSlot is the mutation this case guards.
+func TestLegacyRefusalPrecedesSlotAdmission(t *testing.T) {
+	_, _, gate := legacyConn(t)
+	gate.openTransfers.Store(MaxOpenFileTransfers)
+	ctx := context.Background()
+	if _, err := gate.BeginFile(ctx, "push", "/srv/saturated.bin"); !errors.Is(err, errFileAuditUnsupportedRelay) {
+		t.Errorf("BeginFile with the slot pool full = %v, want the not-declared refusal, not a concurrency error", err)
+	}
+	if _, err := gate.BeginFileCmd(ctx, "remove", "/srv/saturated", ""); !errors.Is(err, errFileAuditUnsupportedRelay) {
+		t.Errorf("BeginFileCmd with the slot pool full = %v, want the not-declared refusal", err)
+	}
+	if got := gate.openTransfers.Load(); got != MaxOpenFileTransfers {
+		t.Errorf("openTransfers = %d, want the refusal to leave the saturated count untouched", got)
+	}
+}
+
+// TestLegacyRefusalCopyNamesUndeclaredCapability pins the operator-facing text
+// (review B1). The probe only proves the relay did not declare the capability;
+// a relay can route kind:"file" frames correctly and simply not advertise it
+// (baseline 82b15dd does exactly that). So the copy must not assert the server
+// is old or that it lacks file auditing - that sends the operator the wrong way.
+func TestLegacyRefusalCopyNamesUndeclaredCapability(t *testing.T) {
+	_, _, gate := legacyConn(t)
+	_, err := gate.BeginFile(context.Background(), "push", "/srv/copy.bin")
+	if err == nil {
+		t.Fatal("BeginFile against an undeclared relay must be refused")
+	}
+	text := err.Error()
+	if !strings.Contains(text, "未声明") {
+		t.Errorf("refusal text %q must say the capability was not declared", text)
+	}
+	if !strings.Contains(text, "命令操作不受影响") {
+		t.Errorf("refusal text %q must keep the scope note that commands are unaffected", text)
+	}
+	for _, assertion := range []string{"版本过旧", "不支持"} {
+		if strings.Contains(text, assertion) {
+			t.Errorf("refusal text %q asserts server capability %q; the handshake only proves it was not declared", text, assertion)
+		}
+	}
+	if n := len([]rune(text)); n > 60 {
+		t.Errorf("refusal text is %d runes, other host copy stays under 60", n)
 	}
 }
