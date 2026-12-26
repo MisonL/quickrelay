@@ -818,10 +818,13 @@ func TestBuildScriptRefusesSymlinkedLockPath(t *testing.T) {
 		// wantPrefix/wantReason pin which refusal branch fired, and wantAdvice
 		// pins that the anchor refusal tells the user what to do about it (R3-10):
 		// someone who deliberately symlinked ~/.cache onto a large volume is
-		// refused outright, so the message has to carry the way out.
+		// refused outright, so the message has to carry the way out. Each entry is
+		// a whole clause rather than a word shared by several clauses, so dropping
+		// either half of the remedy fails the case instead of matching the other
+		// half (round 4 D3).
 		wantPrefix string
 		wantReason string
-		wantAdvice string
+		wantAdvice []string
 		// wantCacheSymlink is what $HOME/.cache itself has to still be afterwards:
 		// the second case plants the link there, the others build under a real one.
 		wantCacheSymlink bool
@@ -829,10 +832,13 @@ func TestBuildScriptRefusesSymlinkedLockPath(t *testing.T) {
 		{
 			// The lock directory itself: makedirs(exist_ok=True) accepts a
 			// pre-existing symlink, and os.open then writes through it.
-			name:             "lock dir is a symlink",
-			wantPrefix:       "build.sh: 并发锁锚点不可用：",
-			wantReason:       "是符号链接",
-			wantAdvice:       "真实目录",
+			name:       "lock dir is a symlink",
+			wantPrefix: "build.sh: 并发锁锚点不可用：",
+			wantReason: "是符号链接",
+			wantAdvice: []string{
+				"请把 HOME 指向那个卷上的真实目录",
+				"或把这一级换回 HOME 下的真实目录",
+			},
 			wantCacheSymlink: false,
 			link: func(sb *buildScriptSandbox) (string, string, string) {
 				outside := sb.scratchDir("outside")
@@ -848,10 +854,13 @@ func TestBuildScriptRefusesSymlinkedLockPath(t *testing.T) {
 		{
 			// A parent component: the whole cache tree moves, so the lock dir
 			// does not even exist as a real directory under HOME.
-			name:             "cache parent is a symlink",
-			wantPrefix:       "build.sh: 并发锁锚点不可用：",
-			wantReason:       "是符号链接",
-			wantAdvice:       "真实目录",
+			name:       "cache parent is a symlink",
+			wantPrefix: "build.sh: 并发锁锚点不可用：",
+			wantReason: "是符号链接",
+			wantAdvice: []string{
+				"请把 HOME 指向那个卷上的真实目录",
+				"或把这一级换回 HOME 下的真实目录",
+			},
 			wantCacheSymlink: true,
 			link: func(sb *buildScriptSandbox) (string, string, string) {
 				outside := sb.scratchDir("outside")
@@ -901,8 +910,10 @@ func TestBuildScriptRefusesSymlinkedLockPath(t *testing.T) {
 				t.Fatalf("%s: exit %d, want 1 from the symlink refusal\n%s", tc.name, code, combined)
 			}
 			assertExactlyOneRefusalLine(t, combined, tc.wantPrefix, tc.wantReason)
-			if tc.wantAdvice != "" && !strings.Contains(combined, tc.wantAdvice) {
-				t.Fatalf("%s: the refusal forbids the symlink but gives no way out (%s):\n%s", tc.name, tc.wantAdvice, combined)
+			for _, advice := range tc.wantAdvice {
+				if !strings.Contains(combined, advice) {
+					t.Fatalf("%s: the refusal forbids the symlink but does not carry this remedy (%s):\n%s", tc.name, advice, combined)
+				}
 			}
 			// Refuse, do not relocate and do not "repair": nothing is written under
 			// HOME's lock tree and no lock file of build.sh's own appears anywhere
