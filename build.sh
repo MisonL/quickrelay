@@ -59,6 +59,11 @@ if ! command -v python3 >/dev/null 2>&1; then
   echo "build.sh: 需要 python3（用于 OUT 路径校验、版本资源与 manifest 校验）" >&2
   exit 1
 fi
+# The embedded python prints Chinese for every refusal below it, and a Windows
+# console outside a UTF-8 code page turns that into \uXXXX escapes: the encoding
+# has to be fixed before the first python3 call, because the OUT check, the HOME
+# check and the lock refusal all run earlier than the build phase.
+export PYTHONIOENCODING=utf-8
 
 # OUT comes from the environment, so it is resolved and validated before the
 # rm -rf below: it must stay inside this repository and may not be the repo
@@ -166,6 +171,14 @@ fi
 #     run serializes on a file nobody is sharing.
 # fcntl is probed before anything is created: on a Python without it (Git Bash)
 # the run must stop without leaving a half-made lock directory behind.
+#
+# One definition of the missing-fcntl refusal. The python blocks below run in
+# separate processes and cannot share a constant, so the text lives here and is
+# exported: a second literal would be a second place to update, and the wording is
+# registered verbatim in docs/i18n.md.
+LOCK_FCTL_MSG="build.sh: 并发锁需要 POSIX 环境下的 python3（fcntl 不可用；Windows Git Bash 的 Python 没有 fcntl）"
+export LOCK_FCTL_MSG
+
 prepare_lock_path() {
   python3 - "$SCRIPT_PATH" <<'PY'
 import hashlib
@@ -179,7 +192,9 @@ def refuse(reason):
 try:
     import fcntl
 except ImportError:
-    print("build.sh: 并发锁需要 POSIX 环境下的 python3（fcntl 不可用；Windows Git Bash 的 Python 没有 fcntl）", file=sys.stderr)
+    # Probed before anything is created, so a python3 without fcntl (Git Bash)
+    # stops here instead of leaving a half-made lock directory behind.
+    print(os.environ["LOCK_FCTL_MSG"], file=sys.stderr)
     sys.exit(2)
 
 raw_home = os.environ.get("HOME", "")
@@ -203,14 +218,17 @@ step = home
 for part in (".cache", "quickrelay-build"):
     step = os.path.join(step, part)
     if os.path.islink(step):
-        refuse(f"{step} 是符号链接，锁目录必须完全建在 HOME 之内")
+        refuse(f"{step} 是符号链接，锁目录必须完全建在 HOME 之内；要把锁放到别的卷，请把 HOME 指向那个卷上的真实目录，或把这一级换回 HOME 下的真实目录")
 try:
     os.makedirs(lock_dir, mode=0o700, exist_ok=True)
 except OSError as exc:
     refuse(f"无法创建锁目录 {lock_dir}（{exc.strerror or exc}）")
 resolved_lock_dir = os.path.realpath(lock_dir)
 if resolved_lock_dir != lock_dir:
-    refuse(f"锁目录 {lock_dir} 实际解析到 {resolved_lock_dir}，已离开 HOME（{home}）")
+    # Belt and braces for a link swapped in after the sweep above. The claim is
+    # only what this condition proves: the path no longer resolves to itself. home
+    # was realpath'd already, so nothing here shows the lock left HOME.
+    refuse(f"锁目录 {lock_dir} 实际解析到 {resolved_lock_dir}，与预期路径不一致")
 
 uid = getattr(os, "getuid", lambda: 0)()
 digest = hashlib.sha256(root.encode("utf-8", "surrogateescape")).hexdigest()[:16]
@@ -220,15 +238,19 @@ PY
 
 acquire_lock_and_reexec() {
   exec python3 - "$SCRIPT_PATH" "$LOCK_PATH" "${ORIGINAL_ARGS[@]+"${ORIGINAL_ARGS[@]}"}" <<'PY'
+import os
 import sys
 
 try:
     import fcntl
 except ImportError:
-    print("build.sh: 并发锁需要 POSIX 环境下的 python3（fcntl 不可用；Windows Git Bash 的 Python 没有 fcntl）", file=sys.stderr)
+    # Defensive only: prepare_lock_path already imported fcntl in this same
+    # python3 before this function could be reached. Kept so an interpreter that
+    # changes under the re-exec still fails with the shared refusal text instead
+    # of an ImportError traceback.
+    print(os.environ["LOCK_FCTL_MSG"], file=sys.stderr)
     sys.exit(2)
 import errno
-import os
 import stat
 
 script = os.path.realpath(sys.argv[1])
@@ -305,6 +327,11 @@ import sys
 try:
     import fcntl
 except ImportError:
+    # Silent on purpose, and this is not a refusal: a non-zero exit from this
+    # block means "the inherited value is not proved", so the script discards it
+    # and runs the normal locking path below, which prints LOCK_FCTL_MSG once if
+    # fcntl really is missing. Unreachable in practice: prepare_lock_path imported
+    # fcntl in this same interpreter first.
     sys.exit(2)
 
 lock_path = sys.argv[1]
@@ -361,8 +388,6 @@ fi
 
 export CGO_ENABLED=0
 export GOFLAGS=-mod=readonly
-# 内嵌的 python 会打印中文；Windows 管道默认 ANSI 代码页，统一按 UTF-8 输出。
-export PYTHONIOENCODING=utf-8
 export PATH="$(go env GOPATH)/bin:$PATH"
 
 GOVERSIONINFO_VERSION=v1.4.0
