@@ -284,7 +284,7 @@ func assertNothingWrittenUnder(t *testing.T, dir string) {
 // naming this case. Plain containment is weaker than it looks: a traceback that
 // quotes the message, a warning printed next to it, or a refusal for a different
 // reason would all pass, which is how an assertion stops having teeth (item 225
-// entry 5 review round 3, R3-5).
+// entry 5, review of b7d9083fd2902d240149b8f3c32a2d197224a40a R3-5).
 func assertExactlyOneRefusalLine(t *testing.T, combined, wantPrefix, wantReason string) {
 	t.Helper()
 	var lines []string
@@ -470,7 +470,7 @@ func TestBuildScriptRefusesExistingNonArtifactOut(t *testing.T) {
 	t.Run("existing plain file under an artifact name", func(t *testing.T) {
 		// The name allowlist only inspects the last path segment, so a hand-planted
 		// plain file named dist passed every OUT check and the rm -rf deleted it
-		// before mkdir -p put a directory in its place (review of e1c8f56, C1). A file build.sh
+		// before mkdir -p put a directory in its place (review of e1c8f565f85919787b3a311c885c3301360c4ce9, C1). A file build.sh
 		// did not create is not its to reclaim, artifact-named or not.
 		sb := newBuildScriptSandbox(t)
 		victim := filepath.Join(sb.repo, "dist")
@@ -488,7 +488,7 @@ func TestBuildScriptRefusesExistingNonArtifactOut(t *testing.T) {
 		// The advice has to stop at redirecting OUT. Telling the user to delete the
 		// file would be build.sh recommending they destroy something it never read:
 		// the refusal's own point is that reclaiming it is not the script's call
-		// (review of 76b49ad, P3-6). Whole clauses, so dropping either half fails here.
+		// (review of 76b49ad6f63243d4bf86d890466f163b22aa2a47, P3-6). Whole clauses, so dropping either half fails here.
 		for _, wantAdvice := range []string{"请把 OUT 改指向一个目录", "删不删请自己确认"} {
 			if !strings.Contains(combined, wantAdvice) {
 				t.Fatalf("the OUT refusal does not carry this advice (%s):\n%s", wantAdvice, combined)
@@ -718,7 +718,7 @@ func TestBuildScriptLockAnchoredAtHome(t *testing.T) {
 	// The anchor is only private if the mode build.sh asked for is the mode that
 	// ended up on disk: umask may narrow it, which is fine, but a directory that
 	// group or other users can write lets someone swap the lock file underneath a
-	// running build (review of e1c8f56, C2).
+	// running build (review of e1c8f565f85919787b3a311c885c3301360c4ce9, C2).
 	if dirInfo, err := os.Stat(sb.buildLockDir()); err != nil {
 		t.Fatalf("stat the lock dir build.sh created: %v", err)
 	} else if mode := dirInfo.Mode().Perm(); mode&^0o700 != 0 {
@@ -747,7 +747,7 @@ func TestBuildScriptLockAnchoredAtHome(t *testing.T) {
 // just made it: verified directly with `env HOME=<missing> /usr/bin/python3
 // -c 'print(1)'`, which leaves that directory behind. Anchor cases run against it
 // explicitly instead of depending on whichever python3 happens to lead the ambient
-// PATH (review of 76b49ad, P1).
+// PATH (review of 76b49ad6f63243d4bf86d890466f163b22aa2a47, P1).
 func buildScriptCLTInterpreter() (string, bool) {
 	clt := filepath.Join(string(filepath.Separator), "usr", "bin", "python3")
 	st, err := os.Stat(clt)
@@ -757,21 +757,38 @@ func buildScriptCLTInterpreter() (string, bool) {
 	return clt, true
 }
 
-// assertInterpreterResolved checks that a forced PATH really selects the
-// interpreter the variant claims. Without it the case could quietly fall back to
-// the ambient python3 and pass while covering nothing new.
-func assertInterpreterResolved(t *testing.T, sb *buildScriptSandbox, path, want string) {
+// python3UnderPath reports which python3 bash resolves under exactly this PATH
+// value. It runs through testproc like every other subprocess in this file, so a
+// lookup that hangs fails the case instead of the suite.
+func python3UnderPath(t *testing.T, dir, path string) string {
 	t.Helper()
 	bash := buildScriptNeedsBash(t)
-	cmd := exec.Command(bash, "-c", "command -v python3")
-	cmd.Dir = sb.repo
-	cmd.Env = []string{"PATH=" + path}
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("resolve python3 under the forced PATH: %v: %s", err, out)
+	res := testproc.Run(t, testproc.Options{
+		Budget: buildScriptBudget,
+		Dir:    dir,
+		Env:    []string{"PATH=" + path},
+	}, bash, "-c", "command -v python3")
+	if res.ExitCode() != 0 {
+		t.Fatalf("resolve python3 under PATH=%q: exit %d: %s",
+			path, res.ExitCode(), strings.TrimSpace(string(res.Combined())))
 	}
-	if got := strings.TrimSpace(string(out)); got != filepath.Clean(want) {
-		t.Fatalf("the forced PATH resolved python3 to %q, want %q", got, filepath.Clean(want))
+	got := strings.TrimSpace(string(res.Combined()))
+	if !filepath.IsAbs(got) || filepath.Base(got) != "python3" {
+		t.Fatalf("PATH=%q resolved python3 to %q, want an absolute python3", path, got)
+	}
+	return filepath.Clean(got)
+}
+
+// assertInterpreterResolved checks that the PATH a run actually gets selects the
+// interpreter the variant claims. Without it a case could quietly fall back to the
+// ambient python3 and pass while covering nothing new. The default variant is
+// checked the same way as the forced one, so "both interpreter resolutions" cannot
+// degrade into the same hit twice without saying so
+// (review of 0ea148b9414164d64463141fafd14f1463109a0b, T6).
+func assertInterpreterResolved(t *testing.T, sb *buildScriptSandbox, path, want string) {
+	t.Helper()
+	if got := python3UnderPath(t, sb.repo, path); got != filepath.Clean(want) {
+		t.Fatalf("PATH=%q resolved python3 to %q, want %q", path, got, filepath.Clean(want))
 	}
 }
 
@@ -798,7 +815,7 @@ func treePaths(t *testing.T, root string) map[string]bool {
 // the lock directory, so a run that refuses after writing into the worktree has
 // already broken the promise - which is how an interpreter that builds $HOME on
 // startup shows up: with HOME relative, python3 drops Library/Caches/com.apple.python
-// inside the repository before any check runs (review of 76b49ad, P1).
+// inside the repository before any check runs (review of 76b49ad6f63243d4bf86d890466f163b22aa2a47, P1).
 func assertNoNewPathsUnder(t *testing.T, before map[string]bool, root string) {
 	t.Helper()
 	var added []string
@@ -887,6 +904,31 @@ func TestBuildScriptHomeGuardPrecedesFirstPythonCall(t *testing.T) {
 // against whatever directory build.sh happens to run from, which moves the
 // anchor per invocation and puts it back inside the worktree it must not touch.
 func TestBuildScriptFailsWhenLockAnchorUnusable(t *testing.T) {
+	// Both variants are resolved up front so the subtest names can carry the
+	// interpreter each one really hits. On a host where the ambient PATH already
+	// leads to /usr/bin/python3 - which includes CI's ubuntu runner - the two
+	// variants are the same interpreter, and the names say "same interpreter"
+	// instead of implying two distinct hits
+	// (review of 0ea148b9414164d64463141fafd14f1463109a0b, T6).
+	clt, haveCLT := buildScriptCLTInterpreter()
+	sandboxHit := python3UnderPath(t, t.TempDir(), os.Getenv("PATH"))
+	type anchorVariant struct {
+		label     string
+		forcedCLT bool
+		wantHit   string
+	}
+	variants := []anchorVariant{{label: "sandbox PATH -> " + sandboxHit, wantHit: sandboxHit}}
+	switch {
+	case !haveCLT:
+		variants = append(variants, anchorVariant{
+			label: "CLT python3 first -> absent", forcedCLT: true, wantHit: sandboxHit})
+	case filepath.Clean(clt) == sandboxHit:
+		variants = append(variants, anchorVariant{
+			label: "CLT python3 first -> same " + filepath.Clean(clt), forcedCLT: true, wantHit: filepath.Clean(clt)})
+	default:
+		variants = append(variants, anchorVariant{
+			label: "CLT python3 first -> " + filepath.Clean(clt), forcedCLT: true, wantHit: filepath.Clean(clt)})
+	}
 	for _, tc := range []struct {
 		name string
 		home func(sb *buildScriptSandbox) string
@@ -900,7 +942,7 @@ func TestBuildScriptFailsWhenLockAnchorUnusable(t *testing.T) {
 		}, wantReason: "不是已存在的目录"},
 		// A directory bash cannot enter still satisfies `[ -d ]`, so resolving it
 		// has to fail loudly instead of letting the run continue on a path the
-		// script never actually saw (review of 76b49ad, P1 guard).
+		// script never actually saw (review of 76b49ad6f63243d4bf86d890466f163b22aa2a47, P1 guard).
 		{name: "HOME cannot be entered", home: func(sb *buildScriptSandbox) string {
 			if os.Geteuid() == 0 {
 				sb.t.Skip("running as root: mode 0000 does not block traversal")
@@ -950,21 +992,24 @@ func TestBuildScriptFailsWhenLockAnchorUnusable(t *testing.T) {
 		// Every anchor case runs under both interpreter resolutions: a refusal that
 		// only holds while a Homebrew/python.org build is first on PATH is not the
 		// guarantee the anchor claims to make.
-		for _, interpreter := range []string{"sandbox PATH", "CLT python3 first"} {
-			t.Run(tc.name+" ("+interpreter+")", func(t *testing.T) {
+		for _, variant := range variants {
+			t.Run(tc.name+" ("+variant.label+")", func(t *testing.T) {
 				sb := newBuildScriptSandbox(t)
 				home := tc.home(sb)
 				env := []string{"OUT=dist", "HOME=" + home}
-				if interpreter == "CLT python3 first" {
-					clt, ok := buildScriptCLTInterpreter()
-					if !ok {
+				// The PATH commandEnv hands a run: stub dir first, then the ambient
+				// PATH. The stub dir holds go and goversioninfo only, so it cannot
+				// shadow python3 - and if it ever does, the read-back below reports it.
+				runPath := sb.stubPath + string(os.PathListSeparator) + os.Getenv("PATH")
+				if variant.forcedCLT {
+					if !haveCLT {
 						t.Skip("no regular /usr/bin/python3 on this host")
 					}
-					forced := sb.stubPath + string(os.PathListSeparator) + filepath.Dir(clt) +
+					runPath = sb.stubPath + string(os.PathListSeparator) + filepath.Dir(clt) +
 						string(os.PathListSeparator) + os.Getenv("PATH")
-					assertInterpreterResolved(t, sb, forced, clt)
-					env = append(env, "PATH="+forced)
+					env = append(env, "PATH="+runPath)
 				}
+				assertInterpreterResolved(t, sb, runPath, variant.wantHit)
 				before := treePaths(t, sb.repo)
 				combined, code := sb.run(env...)
 				// No fallback: not in the sandbox temp dir, not in the worktree,
@@ -981,7 +1026,7 @@ func TestBuildScriptFailsWhenLockAnchorUnusable(t *testing.T) {
 				// A run that refuses has to refuse before it touches anything: if the
 				// interpreter it calls first can create HOME (and, with a relative HOME,
 				// a cache tree inside the worktree), the refusal arrived too late to be
-				// the guard it claims to be (review of 76b49ad, P1).
+				// the guard it claims to be (review of 76b49ad6f63243d4bf86d890466f163b22aa2a47, P1).
 				assertNoNewPathsUnder(t, before, sb.repo)
 			})
 		}
@@ -1010,7 +1055,7 @@ func TestBuildScriptRefusesSymlinkedLockPath(t *testing.T) {
 		// refused outright, so the message has to carry the way out. Each entry is
 		// a whole clause rather than a word shared by several clauses, so dropping
 		// either half of the remedy fails the case instead of matching the other
-		// half (round 4 D3).
+		// half (review of e1c8f565f85919787b3a311c885c3301360c4ce9 D3).
 		wantPrefix string
 		wantReason string
 		wantAdvice []string
@@ -1146,7 +1191,7 @@ func TestBuildScriptRefusesSymlinkedLockPath(t *testing.T) {
 }
 
 // TestBuildScriptRefusesInsecurePreexistingLockDir pins what build.sh accepts as
-// an already existing lock directory (review of e1c8f56, C2). os.makedirs with exist_ok=True
+// an already existing lock directory (review of e1c8f565f85919787b3a311c885c3301360c4ce9, C2). os.makedirs with exist_ok=True
 // leaves an existing directory's owner and mode alone, so the 0700 the script
 // asks for only describes a directory it created itself. A lock directory that
 // group or other users can write is not usable: whoever holds that write bit can
@@ -1156,9 +1201,14 @@ func TestBuildScriptRefusesSymlinkedLockPath(t *testing.T) {
 // exactly as it found it, and a private or merely world-readable one must still
 // work.
 //
-// The owner half of this check has no case here: planting a directory owned by
-// another uid needs privileges the test does not have, so it stays a
-// documented-but-untested branch (docs/build.md).
+// This case covers the writable-bit half of the pre-existing-directory check. The
+// owner half is a case of its own: TestBuildScriptRefusesLockDirOwnedByAnotherUser
+// drives the real comparison through the script's own sitecustomize channel by
+// replacing os.geteuid, so that refuse path is exercised end to end (review of
+// 76b49ad6f63243d4bf86d890466f163b22aa2a47, P3-7). What no case here can produce is the world state of a
+// directory that really belongs to another uid - chown to a foreign uid is
+// root-only - and that limit is registered in docs/known-limitations.md, section
+// 「构建锁的 `HOME` 锚点可被同权限进程搬迁」, not in docs/build.md.
 func TestBuildScriptRefusesInsecurePreexistingLockDir(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
@@ -1217,10 +1267,11 @@ func TestBuildScriptRefusesInsecurePreexistingLockDir(t *testing.T) {
 }
 
 // TestBuildScriptRefusesLockDirOwnedByAnotherUser drives the ownership branch of the
-// lock-directory check (review of e1c8f56, C2), which until now only had code-path evidence.
+// lock-directory check (review of e1c8f565f85919787b3a311c885c3301360c4ce9, C2), which until now only had code-path evidence.
 // Planting a directory that really belongs to another uid needs privileges this host
 // does not have - chown to a foreign uid is root-only - so the mismatch is produced
-// through the same sitecustomize channel round 4 used to make fcntl disappear: the
+// through the same sitecustomize channel the missing-fcntl case has used since the
+// review of 5bee8efbd34bd6a1a109034f6929b4a824791819: the
 // hook replaces os.geteuid, so the uid the script compares against is not the
 // directory's owner.
 //
@@ -1231,7 +1282,7 @@ func TestBuildScriptRefusesInsecurePreexistingLockDir(t *testing.T) {
 // chmod'd) and the wording. It does not cover a directory that truly belongs to
 // somebody else, and this repo does not claim that it does: the shape is unreachable
 // on an unprivileged host, which is why it stays a registered gap in
-// docs/known-limitations.md rather than being written off as tested (review of 76b49ad, P3-7).
+// docs/known-limitations.md rather than being written off as tested (review of 76b49ad6f63243d4bf86d890466f163b22aa2a47, P3-7).
 func TestBuildScriptRefusesLockDirOwnedByAnotherUser(t *testing.T) {
 	sb := newBuildScriptSandbox(t)
 	bash := buildScriptNeedsBash(t)
@@ -1278,6 +1329,105 @@ func TestBuildScriptRefusesLockDirOwnedByAnotherUser(t *testing.T) {
 		t.Fatalf("refused lock directory mode changed to %04o, want 0700", mode)
 	}
 	assertNoLockAnywhereUnder(t, sb.root)
+}
+
+// TestBuildScriptRefusesUnstatableLockDir drives the anchor branch that sits between
+// creating the lock directory and judging it: build.sh lstats that directory to read
+// its owner and mode, and when the lstat fails it must refuse with the 「无法检查锁目
+// 录 …」 reason rather than carry on with a directory it has not looked at (review of
+// 0ea148b9414164d64463141fafd14f1463109a0b, T5).
+//
+// The channel is the one this file already uses for fcntl and geteuid: inside
+// prepare_lock_path, os.lstat is called on the lock directory exactly once, and
+// os.path.islink and os.path.lexists swallow OSError, so a hook that raises only for
+// an existing path ending in quickrelay-build lands on this branch and nowhere else.
+// The marker file is what keeps the case honest: a run in which the hook never took
+// effect would otherwise pass on some unrelated failure and read as coverage.
+func TestBuildScriptRefusesUnstatableLockDir(t *testing.T) {
+	sb := newBuildScriptSandbox(t)
+	bash := buildScriptNeedsBash(t)
+	fake := sb.scratchDir("sitecustomize-lstat")
+	mark := filepath.Join(sb.tmpDir, "lstat-raised.mark")
+	hook := `import errno, os
+
+_real = os.lstat
+
+
+def _hook(path, *args, **kwargs):
+    if not args and not kwargs and str(path).endswith("quickrelay-build"):
+        try:
+            _real(path)
+        except OSError:
+            pass
+        else:
+            with open(os.environ["QR7_LSTAT_MARK"], "a") as fh:
+                fh.write("raised\n")
+            raise PermissionError(errno.EACCES, "simulated lstat failure")
+    return _real(path, *args, **kwargs)
+
+
+os.lstat = _hook
+`
+	if err := os.WriteFile(filepath.Join(fake, "sitecustomize.py"), []byte(hook), 0o644); err != nil {
+		t.Fatalf("write lstat sitecustomize: %v", err)
+	}
+	if err := os.WriteFile(mark, nil, 0o644); err != nil {
+		t.Fatalf("create the lstat marker: %v", err)
+	}
+	// Precondition, in the same interpreter, environment and working directory the
+	// run will get: lstat on an existing quickrelay-build directory has to raise.
+	probeDir := filepath.Join(sb.scratchDir("lstat-probe"), "quickrelay-build")
+	if err := os.MkdirAll(probeDir, 0o700); err != nil {
+		t.Fatalf("mkdir %s: %v", probeDir, err)
+	}
+	probe := testproc.Run(t, testproc.Options{
+		Budget: buildScriptBudget,
+		Dir:    sb.repo,
+		Env:    sb.commandEnv("PYTHONPATH="+fake, "QR7_LSTAT_MARK="+mark),
+	}, bash, "-c", `python3 -c 'import os,sys
+try:
+    os.lstat(sys.argv[1])
+except PermissionError:
+    print("raised")
+else:
+    print("unraised")' "$0"`, probeDir)
+	if out := strings.TrimSpace(string(probe.Combined())); probe.ExitCode() != 0 || out != "raised" {
+		t.Fatalf("the os.lstat hook did not take effect for the python3 this run uses (exit %d, output %q), so the case below would assert nothing",
+			probe.ExitCode(), out)
+	}
+	// Start the run's evidence fresh so a non-empty marker can only mean this run
+	// reached the branch.
+	if err := os.WriteFile(mark, nil, 0o644); err != nil {
+		t.Fatalf("reset the lstat marker: %v", err)
+	}
+
+	combined, code := sb.run("OUT=dist", "PYTHONPATH="+fake, "QR7_LSTAT_MARK="+mark)
+	if code != 1 {
+		t.Fatalf("lock directory that cannot be inspected: exit %d, want 1 from the anchor refusal\n%s", code, combined)
+	}
+	assertExactlyOneRefusalLine(t, combined, "build.sh: 并发锁锚点不可用：", "无法检查锁目录")
+	dir := sb.buildLockDir()
+	if !strings.Contains(combined, dir) {
+		t.Fatalf("the refusal does not name the directory it could not inspect:\n%s", combined)
+	}
+	written, err := os.ReadFile(mark)
+	if err != nil {
+		t.Fatalf("read the lstat marker: %v", err)
+	}
+	if len(strings.TrimSpace(string(written))) == 0 {
+		t.Fatalf("the run refused without the lstat hook ever firing, so this case did not exercise the branch it names:\n%s", combined)
+	}
+	// Refusing must not have taken a lock, and must not have tidied up a directory it
+	// did not create this run: makedirs happened before the failed inspection, so the
+	// directory is there and build.sh leaves it exactly as it found it.
+	assertNoLockAnywhereUnder(t, sb.root)
+	info, err := os.Stat(dir)
+	if err != nil {
+		t.Fatalf("stat the lock directory: %v", err)
+	}
+	if mode := info.Mode().Perm(); mode != 0o700 {
+		t.Fatalf("lock directory mode changed to %04o by the refused run, want 0700", mode)
+	}
 }
 
 // TestBuildScriptFcntlUnavailableCreatesNoLockDir pins the probe order when the
@@ -1340,8 +1490,8 @@ func TestBuildScriptFcntlUnavailableCreatesNoLockDir(t *testing.T) {
 	// the second one - the defensive copy in the re-exec block, unreachable while the
 	// same interpreter already imported the module - is covered here and not by
 	// behaviour. Saying so out loud, because a doc claiming a behavioural case pinned
-	// the single source would be reading more into this test than it does (round 4
-	// D2).
+	// the single source would be reading more into this test than it does (review of
+	// e1c8f565f85919787b3a311c885c3301360c4ce9 D2).
 	src, err := os.ReadFile("build.sh")
 	if err != nil {
 		t.Fatalf("read build.sh: %v", err)
@@ -1365,8 +1515,8 @@ func TestBuildScriptFcntlUnavailableCreatesNoLockDir(t *testing.T) {
 // symlink is caught there, and the cross-process version of that window is covered by
 // the chain-walk cases - so the divergence itself is introduced through the
 // sitecustomize channel the script's own python3 loads. That makes this a check that
-// the branch works and is reached, not a reproduced race, and the docs say so (round 4
-// D4). Short-circuiting the comparison makes it fail, which is what the earlier
+// the branch works and is reached, not a reproduced race, and the docs say so
+// (review of e1c8f565f85919787b3a311c885c3301360c4ce9 D4). Short-circuiting the comparison makes it fail, which is what the earlier
 // "no case can reach this branch" note was standing in for.
 func TestBuildScriptRefusesWhenLockDirResolvesElsewhere(t *testing.T) {
 	sb := newBuildScriptSandbox(t)
@@ -1434,7 +1584,7 @@ func assertAnsiCodePageInEffect(t *testing.T, sb *buildScriptSandbox, env []stri
 
 // TestBuildScriptLockRefusalsStayReadableUnderAnsiCodepage pins that build.sh
 // forces UTF-8 on the embedded python before its first python3 call, not only in
-// the build phase (item 225 entry 5 review round 3, R3-1). A Windows console
+// the build phase (item 225 entry 5, review of b7d9083fd2902d240149b8f3c32a2d197224a40a R3-1). A Windows console
 // outside a UTF-8 code page is the case that matters: with PYTHONIOENCODING left
 // at the ANSI default, every refusal printed before the export line came out as
 // "并发..." backslash escapes, so the text docs/i18n.md registers was
@@ -1698,7 +1848,7 @@ func chainRefusalComponent(t *testing.T, combined string) string {
 // the user can act on. The walk builds its labels by joining components one at a
 // time, and starting the label empty yields ".cache" - which does not say whose
 // cache directory was refused, and reads like a relative path in a message telling
-// the user to go fix it (review of 76b49ad, P3-4).
+// the user to go fix it (review of 76b49ad6f63243d4bf86d890466f163b22aa2a47, P3-4).
 func assertChainRefusalNamesPath(t *testing.T, combined, homeBase, wantSuffix string) {
 	t.Helper()
 	comp := chainRefusalComponent(t, combined)
@@ -1718,7 +1868,7 @@ func assertChainRefusalNamesPath(t *testing.T, combined, homeBase, wantSuffix st
 // the resolved path, and a separate python3 process does the opening afterwards. An
 // open that only refuses a link at the final component follows a parent swapped in
 // between the two, so the lock file is created outside HOME and the run reports a
-// lock it does not hold where it says it holds one (review of e1c8f56, C3).
+// lock it does not hold where it says it holds one (review of e1c8f565f85919787b3a311c885c3301360c4ce9, C3).
 func TestBuildScriptRefusesLockDirChainSwappedBeforeAcquire(t *testing.T) {
 	sb := newBuildScriptSandbox(t)
 	bash := buildScriptNeedsBash(t)
@@ -1761,7 +1911,7 @@ func TestBuildScriptRefusesLockDirChainSwappedBeforeAcquire(t *testing.T) {
 // lock, and the chain moves before the run that has to prove it. The proof has to
 // be about the path as it is when the proof runs, not about the string handed to
 // it, or a moved lock keeps proving out and the run skips locking while believing it
-// owns the worktree (review of e1c8f56, C3).
+// owns the worktree (review of e1c8f565f85919787b3a311c885c3301360c4ce9, C3).
 func TestBuildScriptRefusesInheritedFdAfterLockDirMovedOutOfHome(t *testing.T) {
 	sb := newBuildScriptSandbox(t)
 	bash := buildScriptNeedsBash(t)
@@ -1913,10 +2063,11 @@ func TestBuildScriptRelativeInvocationAndHelp(t *testing.T) {
 					tc.arg, combined)
 			}
 			// Each of these is a judgement build.sh actually makes now, so the header
-			// has to say it: OUT must be a directory (review of e1c8f56, C1), a pre-existing lock
-			// directory is checked for owner and writable bits (review of e1c8f56, C2), the lock is
-			// taken by opening the chain one component at a time refusing links (round 4
-			// C3), and HOME is judged by bash before the first python3 call (review of 76b49ad, P1).
+			// has to say it: OUT must be a directory (review of e1c8f565f85919787b3a311c885c3301360c4ce9, C1), a pre-existing lock
+			// directory is checked for owner and writable bits (review of e1c8f565f85919787b3a311c885c3301360c4ce9, C2), the lock is
+			// taken by opening the chain one component at a time refusing links (review of
+			// e1c8f565f85919787b3a311c885c3301360c4ce9 C3), and HOME is judged by bash before the first python3 call
+			// (review of 76b49ad6f63243d4bf86d890466f163b22aa2a47, P1).
 			// Whole clauses, not keywords, so dropping one line fails here.
 			for _, want := range []string{
 				"已存在的 OUT 必须是目录",
