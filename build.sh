@@ -11,17 +11,26 @@
 # --deploytag 追加到每个产物文件名，便于部署钉住具体构建。
 #
 # OUT 覆盖输出目录（默认 dist）。删除任何东西之前先解析并校验：空值、
-# /、$HOME、仓库根、.git 或仓库外路径一律拒绝；仓库内已存在的目录只接受
-# 专用产物目录名（dist*、out*、artifacts*、release*）且其中不得含 git
-# 跟踪的文件。尚不存在的路径直接新建，不需要名称检查。
+# /、$HOME、仓库根、.git 或仓库外路径一律拒绝；已存在的 OUT 必须是目录，
+# 指向普通文件时直接拒绝（不删那个文件，也不建同名目录）；仓库内已存在的
+# 目录只接受专用产物目录名（dist*、out*、artifacts*、release*）且其中不得
+# 含 git 跟踪的文件。尚不存在的路径直接新建，不需要名称检查。
 #
 # 并发锁：同一工作区的构建串行执行，锁文件在
 # $HOME/.cache/quickrelay-build/quickrelay-build-<uid>-<仓库真实路径摘要>.lock。
-# HOME 是 build.sh 的硬前置：必须是已存在的绝对路径目录，解析后不得落在工作区
-# 之内，其 .cache 与 .cache/quickrelay-build 也不得是符号链接；不满足时报
-# 「并发锁锚点不可用」并以非 0 退出，既不退回临时目录，也不在无锁状态下构建。
+# HOME 是 build.sh 的硬前置，并由 bash 在任何 python3 调用之前判定：必须是
+# 非空的绝对路径、是已存在且进得去的目录，解析后不得是文件系统根目录、不得
+# 落在工作区之内。（解释器不能当这个证人：Apple 命令行工具里的 python3 会在
+# 启动时把缺失的 HOME 建出来，先问它就是自己造证据。）
+# 锁目录链上任一已存在组件不得是符号链接。已存在的锁目录还要求属主是当前用户，
+# 且不带同组或其他用户的可写位（makedirs 不会改写已存在目录的权限）；新建出来的
+# 目录不得宽于 0700。加锁时沿链逐级以拒绝符号链接的方式打开目录，锁文件只在那
+# 个目录里创建，链上某一级在加锁时不是可打开的目录同样拒绝。
+# 任一条不满足就报「并发锁锚点不可用」或「无法打开并发锁文件」并以非 0 退出，
+# 既不退回临时目录，也不在无锁状态下构建。
 # 锁按 HOME 定位：同一用户、同一 HOME 下争同一把锁，HOME 被改写成别的目录时
-# 锁也跟着换。
+# 锁也跟着换；能改写 HOME 内容的进程仍可能把锁搬到别处，见
+# docs/known-limitations.md。
 # 示例：
 #   OUT=dist ./build.sh --server-url https://relay.example.com --deploytag demo
 set -euo pipefail
@@ -70,6 +79,41 @@ export PYTHONIOENCODING=utf-8
 # root, HOME, the filesystem root or the .git directory (symlinks are resolved
 # first, so a link inside the repo cannot smuggle OUT out of the tree).
 REPO_ROOT="$(pwd -P)"
+
+# The anchor refusal wording lives here once, exported for the python blocks: the
+# bash pre-check below and every python refuse() call read the same two variables,
+# so a reworded prefix cannot land on one side only (same rule as LOCK_FCTL_MSG).
+export LOCK_ANCHOR_PREFIX='build.sh: 并发锁锚点不可用：'
+export LOCK_ANCHOR_SUFFIX='；不退回临时目录、也不在无锁状态下继续构建'
+refuse_anchor() {
+  printf '%s%s%s\n' "$LOCK_ANCHOR_PREFIX" "$1" "$LOCK_ANCHOR_SUFFIX" >&2
+  exit 1
+}
+
+# Every HOME condition bash can judge is judged here, before the first python3 call,
+# because the interpreter is not a neutral witness: Apple's CommandLineTools python3
+# creates $HOME/Library/Caches/com.apple.python while it starts up (verified with
+# `env HOME=<missing> /usr/bin/python3 -c 'print(1)'`, which leaves that tree behind),
+# so asking an interpreter "does HOME exist?" can be answered yes by the interpreter
+# that just made it - and with a relative HOME that tree lands inside the worktree.
+# Judged in bash, the anchor check also stops depending on which python3 happens to
+# lead PATH, and on Git Bash it now runs ahead of the fcntl probe.
+[ -n "${HOME:-}" ] || refuse_anchor "HOME 未设置或为空"
+case "$HOME" in
+  /*) ;;
+  *) refuse_anchor "HOME（${HOME}）不是绝对路径，锚点会随调用目录漂移" ;;
+esac
+[ -d "$HOME" ] || refuse_anchor "HOME（${HOME}）不是已存在的目录"
+HOME_ABS="$(cd "$HOME" 2>/dev/null && pwd -P)" || HOME_ABS=""
+if [ -z "$HOME_ABS" ]; then
+  refuse_anchor "无法解析 HOME（${HOME}）的真实路径；这个目录存在但进不去，请恢复它的可进入权限，或把 HOME 指向一个可用的目录"
+fi
+[ "$HOME_ABS" != "/" ] || refuse_anchor "HOME（${HOME}）解析到文件系统根目录"
+case "$HOME_ABS" in
+  "$REPO_ROOT"|"$REPO_ROOT"/*)
+    refuse_anchor "HOME（${HOME}）解析到工作区（${REPO_ROOT}）之内" ;;
+esac
+
 refuse_out() {
   echo "build.sh: 拒绝 OUT=${OUT}：$1" >&2
   exit 1
@@ -83,7 +127,6 @@ repo = os.environ["REPO"]
 print(os.path.realpath(os.path.join(repo, raw)))
 PY
 }
-HOME_ABS="$(python3 -c 'import os; print(os.path.realpath(os.path.expanduser("~")))')"
 [ -n "$OUT" ] || refuse_out "OUT 不能为空"
 OUT_ABS="$(resolve_out_dir "$OUT" "$REPO_ROOT")"
 [ "$OUT_ABS" != "$HOME_ABS" ] || refuse_out "解析到主目录（${HOME_ABS}）"
@@ -109,7 +152,7 @@ OUT="$OUT_ABS"
 # link pointing outside the tree or at the repo root is refused there.)
 if [ -e "$OUT" ]; then
   if [ ! -d "$OUT" ]; then
-    refuse_out "${OUT} 已存在但不是目录；不会删掉这个文件再建同名目录，请把 OUT 指向一个目录或删除该文件"
+    refuse_out "${OUT} 已存在但不是目录；不会删掉这个文件再建同名目录，请把 OUT 改指向一个目录；这个文件里有什么脚本没有读过，删不删请自己确认"
   fi
   case "${OUT##*/}" in
     dist | dist-* | out | out-* | artifacts | artifacts-* | release | release-*) ;;
@@ -195,8 +238,11 @@ import os
 import stat
 import sys
 
+_ANCHOR_PREFIX = os.environ["LOCK_ANCHOR_PREFIX"]
+_ANCHOR_SUFFIX = os.environ["LOCK_ANCHOR_SUFFIX"]
+
 def refuse(reason):
-    print(f"build.sh: 并发锁锚点不可用：{reason}；不退回临时目录、也不在无锁状态下继续构建", file=sys.stderr)
+    print(_ANCHOR_PREFIX + reason + _ANCHOR_SUFFIX, file=sys.stderr)
     sys.exit(1)
 
 try:
@@ -207,21 +253,15 @@ except ImportError:
     print(os.environ["LOCK_FCTL_MSG"], file=sys.stderr)
     sys.exit(2)
 
-raw_home = os.environ.get("HOME", "")
-if not raw_home:
-    refuse("HOME 未设置或为空")
-if not os.path.isabs(raw_home):
-    refuse(f"HOME（{raw_home}）不是绝对路径，锚点会随调用目录漂移")
-home = os.path.realpath(raw_home)
-if home == os.sep:
-    refuse(f"HOME（{raw_home}）解析到文件系统根目录")
-if not os.path.isdir(home):
-    refuse(f"HOME（{raw_home}）不是已存在的目录")
+# The HOME shape - set, absolute, existing, entering it, not the filesystem root,
+# not inside the worktree - is judged in bash above, before this interpreter runs at
+# all: an interpreter that creates $HOME on startup cannot be the witness that HOME
+# was missing. What is left here is only what needs python: the chain under HOME and
+# the directory this run is about to make.
+home = os.path.realpath(os.environ["HOME"])
 
 script = os.path.realpath(sys.argv[1])
 root = os.path.dirname(script)
-if home == root or home.startswith(root + os.sep):
-    refuse(f"HOME（{raw_home}）解析到工作区（{root}）之内")
 
 lock_dir = os.path.join(home, ".cache", "quickrelay-build")
 step = home
@@ -313,7 +353,10 @@ def open_verified_dir(path):
     # returns is the directory the components really resolve to, so the lock file
     # can only be created inside it.
     fd = os.open("/", os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
-    walked = ""
+    # Start the label at the root so a refused component reads as the path it is:
+    # joining onto "" would drop the leading slash and print ".cache" for
+    # /Users/me/.cache (review of 76b49ad, P3-4).
+    walked = os.sep
     try:
         for part in path.split(os.sep):
             if not part:
@@ -436,9 +479,12 @@ def open_verified_dir(path):
     # The inherited descriptor only proves something about an inode; it says nothing
     # about whether the path still reaches that inode through directories build.sh
     # would accept, and a component can be swapped after prepare_lock_path looked
-    # (item 225 entry 5 review round 4, C3).
+    # (item 225 entry 5, review of 76b49ad (C3)).
     fd = os.open("/", os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
-    walked = ""
+    # Start the label at the root so a refused component reads as the path it is:
+    # joining onto "" would drop the leading slash and print ".cache" for
+    # /Users/me/.cache (review of 76b49ad, P3-4).
+    walked = os.sep
     try:
         for part in path.split(os.sep):
             if not part:
