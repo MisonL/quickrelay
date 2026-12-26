@@ -646,6 +646,10 @@ func TestFileAuditDecisionIsMadeOncePerConnection(t *testing.T) {
 			caps: []string{proto.CapabilityFileAudit}, sendCapsField: true, kindAcks: true,
 			sendSecond: true, secondCaps: []string{proto.CapabilityPong},
 		}, time.Second)
+		// Settle first so readLoop has consumed the queued second registered
+		// frame: without it a "re-decide on every registered" mutation could
+		// slip past this assertion by timing rather than by semantics.
+		time.Sleep(150 * time.Millisecond)
 		ctx := context.Background()
 		id, err := gate.BeginFile(ctx, "pull", "/srv/stays-open.bin")
 		if err != nil {
@@ -663,6 +667,7 @@ func TestFileAuditDecisionIsMadeOncePerConnection(t *testing.T) {
 			sendCapsField: false, kindAcks: true,
 			sendSecond: true, secondCaps: []string{proto.CapabilityFileAudit},
 		}, 200*time.Millisecond)
+		time.Sleep(150 * time.Millisecond)
 		if _, err := gate.BeginFile(context.Background(), "pull", "/srv/stays-closed.bin"); !errors.Is(err, errFileAuditUnsupportedRelay) {
 			t.Errorf("BeginFile = %v, want the refusal to stay for this connection", err)
 		}
