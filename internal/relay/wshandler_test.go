@@ -1178,7 +1178,11 @@ func TestRegistrationBucketCollapsesForwardedAddressesByDefault(t *testing.T) {
 	f := readFrame(t, last)
 	var cp closePayload
 	if f.Type != proto.FrameClose || json.Unmarshal(f.JSON, &cp) != nil || cp.Reason != "rate-limited" {
-		t.Fatalf("fresh forwarded address got %q/%s after the shared bucket drained, want close/rate-limited", f.Type, f.JSON)
+		// Print the decoded reason, never the raw frame: when the bucket lets a
+		// registration through, the frame here is the registered reply, whose
+		// body carries the pairing code.
+		t.Fatalf("fresh forwarded address got type=%q reason=%q after the shared bucket drained, want close/rate-limited",
+			f.Type, cp.Reason)
 	}
 }
 
