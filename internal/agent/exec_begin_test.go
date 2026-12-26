@@ -217,6 +217,9 @@ func TestRefusedExecLeavesNothingForInterruptToMark(t *testing.T) {
 	}
 }
 
+// openShellFailure is the injected error the failing shell-open hook returns.
+var openShellFailure = errors.New("injected shell-open failure")
+
 // TestTerminateWhileTheShellOpens covers the one window beginExec leaves after
 // the initial check: the signal lands while the shell is opening. Terminate
 // stores its flag first and interrupts afterwards, so with an open in flight
@@ -226,31 +229,72 @@ func TestRefusedExecLeavesNothingForInterruptToMark(t *testing.T) {
 // outrank the interrupt here - the same precedence execWithID's read loop gives
 // it. Ctrl-C marks only the interrupt and keeps its answer line
 // (TestInterruptWhileTheShellOpensIsNotSwallowed pins that half).
+//
+// The window is pinned on both sides of the open: when the open succeeds and
+// when the open itself fails. On the failure side the open's error used to
+// escape to repl.go's general exec error branch, which wrote a response line
+// and set the session error during what SIGTERM declared to be a silent normal
+// end. Nothing of this command had started there either - no command byte
+// reached the host - so the termination outranks that error too (round 5 P2;
+// the CHANGELOG entry states why this is a different class from the failures
+// PR #54's mapping keeps). Every wait below is bounded, the way item 202
+// requires: a seam that stops firing must fail the case by name, not park the
+// package until the go-test timeout.
 func TestTerminateWhileTheShellOpens(t *testing.T) {
 	// openBarrier returns a session whose shell open parks on release until the
-	// test lets it finish, so Terminate lands inside the opening window.
-	openBarrier := func() (*Session, chan struct{}, chan struct{}) {
+	// test lets it finish, so Terminate lands inside the opening window. With
+	// fail, the parked open comes back with the open's own error instead of a
+	// live shell.
+	openBarrier := func(fail bool) (*Session, chan struct{}, chan struct{}) {
 		entered := make(chan struct{})
 		release := make(chan struct{})
 		sess := &Session{ended: make(chan struct{})}
 		sess.openShellFn = func() (shellCloser, io.WriteCloser, *bufio.Reader, error) {
 			close(entered)
 			<-release
+			if fail {
+				return nil, nil, nil, openShellFailure
+			}
 			return &recordingShell{closed: make(chan struct{})}, nopWriteCloser{}, bufio.NewReader(strings.NewReader("")), nil
 		}
 		return sess, entered, release
 	}
 
+	// waitEntered bounds the wait for the hook to fire. If beginExec ever stops
+	// calling openShellFn this receive would otherwise block the agent package
+	// into the go-test timeout instead of failing the case.
+	waitEntered := func(t *testing.T, entered <-chan struct{}) {
+		t.Helper()
+		select {
+		case <-entered:
+		case <-time.After(3 * time.Second):
+			t.Fatal("the shell-open hook was never reached (beginExec did not call openShellFn)")
+		}
+	}
+	// waitReturned bounds the wait for the released open to hand control back
+	// and the operation on it to finish, naming which goroutine stayed behind.
+	waitReturned := func(t *testing.T, done <-chan struct{}, who string) {
+		t.Helper()
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("%s never returned after the shell open was released", who)
+		}
+	}
+
 	t.Run("beginExec reports the termination", func(t *testing.T) {
-		sess, entered, release := openBarrier()
+		sess, entered, release := openBarrier(false)
 		done := make(chan error, 1)
+		errDone := make(chan struct{})
 		go func() {
 			_, _, err := sess.beginExec()
 			done <- err
+			close(errDone)
 		}()
-		<-entered
+		waitEntered(t, entered)
 		sess.Terminate()
 		close(release)
+		waitReturned(t, errDone, "beginExec")
 
 		err := <-done
 		if !errors.Is(err, ErrTerminated) {
@@ -259,20 +303,63 @@ func TestTerminateWhileTheShellOpens(t *testing.T) {
 	})
 
 	t.Run("dispatch writes no response line", func(t *testing.T) {
-		sess, entered, release := openBarrier()
+		sess, entered, release := openBarrier(false)
 		out := &bytes.Buffer{}
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
 			sess.dispatch(Request{ID: 1, Op: "exec", Cmd: "echo during-open"}, out)
 		}()
-		<-entered
+		waitEntered(t, entered)
 		sess.Terminate()
 		close(release)
-		<-done
+		waitReturned(t, done, "dispatch")
 
 		if lines := shellOutputLines(out); len(lines) != 0 {
 			t.Fatalf("Terminate during the shell open wrote an exec response line, want none: %v", lines)
+		}
+	})
+
+	// The failure side of the same window: the open parks, Terminate lands, and
+	// the released open comes back with the open's own error. Termination was
+	// recorded before this command could take its shell, so the command never
+	// started - there is no host-side result to report - and it closes as
+	// terminated instead of surfacing the open failure.
+	t.Run("beginExec reports the termination when the open fails", func(t *testing.T) {
+		sess, entered, release := openBarrier(true)
+		done := make(chan error, 1)
+		errDone := make(chan struct{})
+		go func() {
+			_, _, err := sess.beginExec()
+			done <- err
+			close(errDone)
+		}()
+		waitEntered(t, entered)
+		sess.Terminate()
+		close(release)
+		waitReturned(t, errDone, "beginExec")
+
+		err := <-done
+		if !errors.Is(err, ErrTerminated) {
+			t.Fatalf("beginExec with Terminate landing during a shell open that then failed = %v, want ErrTerminated (no command byte was written, so the open failure is not a started command's own result to report)", err)
+		}
+	})
+
+	t.Run("dispatch writes no response line when the open fails", func(t *testing.T) {
+		sess, entered, release := openBarrier(true)
+		out := &bytes.Buffer{}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			sess.dispatch(Request{ID: 2, Op: "exec", Cmd: "echo during-failed-open"}, out)
+		}()
+		waitEntered(t, entered)
+		sess.Terminate()
+		close(release)
+		waitReturned(t, done, "dispatch")
+
+		if lines := shellOutputLines(out); len(lines) != 0 {
+			t.Fatalf("Terminate with a failed shell open wrote an exec response line, want none: %v", lines)
 		}
 	})
 }

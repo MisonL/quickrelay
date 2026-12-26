@@ -647,17 +647,24 @@ func (s *Session) beginExec() (io.WriteCloser, *bufio.Reader, error) {
 	closing := s.closing.Load() || s.terminated.Load()
 	s.opening = false
 	switch {
+	case closing:
+		// The termination outranks everything the open left behind. Terminate
+		// marks both flags, so an interrupt seen here is the termination's own
+		// and answering it with "interrupted" would write the response line the
+		// SIGTERM contract forbids. An open that failed outright belongs to the
+		// same case: no command byte had been written, so this command never
+		// started and its open error is not a started command's own result to
+		// report. Ctrl-C marks only the interrupt, so it still reports
+		// ErrInterrupted below.
+		s.shellMu.Unlock()
+		if shell != nil {
+			// The open failed, there is nothing to drop.
+			go func() { _ = shell.Close() }()
+		}
+		return nil, nil, ErrTerminated
 	case err != nil:
 		s.shellMu.Unlock()
 		return nil, nil, err
-	case closing:
-		// The termination outranks the interrupt: Terminate marks both, and a
-		// command answered with "interrupted" here would get the interrupt
-		// response line the SIGTERM contract forbids. Ctrl-C marks only the
-		// interrupt, so it still reports ErrInterrupted below.
-		s.shellMu.Unlock()
-		go func() { _ = shell.Close() }()
-		return nil, nil, ErrTerminated
 	case interrupted:
 		// A Ctrl-C landed while the shell was opening: drop it and
 		// report the interrupt instead of running the command.

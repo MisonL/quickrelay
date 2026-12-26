@@ -71,9 +71,11 @@ func assertSubsystemNotHalfStarted(t *testing.T, sess *Session) {
 // before the error it expects, and reports them with t.Errorf so a later t.Fatalf
 // cannot hide them. A refusal can be rewritten to look like the wanted
 // ErrTerminated by the error mapping in transfer() without ever un-starting the
-// request: PR #54 turns every failed transfer under the termination flag into
-// ErrTerminated. The side-effect checks are then the only ones that still see
-// the request that was sent, so they must run.
+// request: a request sent onto the channel the teardown is closing fails as
+// teardown debris, and that class is rewritten to the termination under any
+// shape of PR #54's narrowing (see the #57 entry in CHANGELOG.md; the combined
+// re-check on the #54 head is still open). The side-effect checks are then the
+// only ones that still see the request that was sent, so they must run.
 func TestTerminateBeforeTransferStarts(t *testing.T) {
 	// The subsystem still answers, so on the unfixed branch the download runs to
 	// completion and writes the local file after the session was terminated.
