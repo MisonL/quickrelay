@@ -209,7 +209,13 @@ func TestFileFamilyRefusedAgainstLegacyRelay(t *testing.T) {
 		t.Errorf("BeginFileCmd error = %q, want the upgrade hint", err)
 	}
 
-	// 3. No kind:"file" frame may reach the relay at all: the old relay would
+	// 3. Order the sample with one command round-trip before reading the frame
+	// list: the double records a frame before it acks, so an acknowledged
+	// barrier proves any file frame the refusals leaked is already recorded (a
+	// bare snapshot right after BeginFile can miss it - the recorder runs on the
+	// double's goroutine, not the test's).
+	ackBarrier(t, rel, gate, 9101)
+	// No kind:"file" frame may reach the relay at all: the old relay would
 	// mis-record it as a command with empty text.
 	for _, rec := range rel.auditFrames() {
 		if rec.Kind == "file" {
@@ -576,6 +582,76 @@ func waitForFileStart(t *testing.T, rel *legacyRelay, id uint64, timeout time.Du
 	return false
 }
 
+// ackBarrier runs one command start+result round-trip on the same connection and
+// is the ordering proof used instead of a settle delay. The double records a
+// frame before it acknowledges it, and both sides process the stream in order,
+// so an acknowledged barrier means: (a) every frame the host wrote earlier is
+// already in rel.auditFrames(), and (b) Conn.readLoop has already visited every
+// frame that arrived before the ack - including a queued second registered
+// frame. The helper asserts its own precondition (the barrier frame is recorded
+// by the time its ack lands) so that ordering is a checked fact rather than a
+// comment about the fixture.
+func ackBarrier(t *testing.T, rel *legacyRelay, gate *auditGate, id uint64) {
+	t.Helper()
+	ctx := context.Background()
+	if !gate.begin(ctx, id, "ack barrier") {
+		t.Fatalf("barrier command %d begin was not acknowledged", id)
+	}
+	if !gate.result(ctx, id, 0) {
+		t.Fatalf("barrier command %d result was not acknowledged", id)
+	}
+	starts, results := 0, 0
+	for _, rec := range rel.auditFrames() {
+		if rec.ID != id {
+			continue
+		}
+		switch rec.Phase {
+		case "start":
+			starts++
+		case "result":
+			results++
+		}
+	}
+	if starts != 1 || results != 1 {
+		t.Fatalf("barrier command %d recorded start=%d result=%d when its acks arrived, want 1/1: "+
+			"the double must record a frame before acking it, otherwise a frame list sampled after this "+
+			"call proves nothing about what reached the relay", id, starts, results)
+	}
+}
+
+// decisionStabilityWindow bounds how long a test keeps re-asserting the verdict
+// the handshake produced. The pinned promise is that nothing re-decides for the
+// rest of the connection, so one sample cannot disprove a verdict a mutation
+// defers behind a timer; the window re-samples instead. The bound is chosen to
+// exceed the deferred-flip delay used as the guard's mutation (250ms,
+// /tmp/qr55-r3-post-flip-slow.out) with margin: a mutation that defers longer
+// than this window is out of reach for any wall-clock test.
+const decisionStabilityWindow = 700 * time.Millisecond
+
+// assertDecisionStable re-checks the probe across decisionStabilityWindow and,
+// when granted, keeps the file family usable; when refused, it re-issues
+// BeginFile and requires the negotiation sentinel. A refused attempt touches no
+// gate state, so looping on it is free.
+func assertDecisionStable(t *testing.T, conn *Conn, gate *auditGate, want bool) {
+	t.Helper()
+	deadline := time.Now().Add(decisionStabilityWindow)
+	for {
+		if conn.SupportsFileAudit() != want {
+			t.Fatalf("the probe moved to %v mid-connection, want it to stay %v for the whole connection",
+				conn.SupportsFileAudit(), want)
+		}
+		if !want {
+			if _, err := gate.BeginFile(context.Background(), "pull", "/srv/stability.bin"); !errors.Is(err, errFileAuditUnsupportedRelay) {
+				t.Fatalf("BeginFile during the stability window = %v, want errFileAuditUnsupportedRelay all the way", err)
+			}
+		}
+		if !time.Now().Before(deadline) {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
 // TestFileFamilyRefusedWhenCapabilityMissingFromList pins the membership rule
 // behind the decision (review D1-1): the probe asks whether file-audit is in
 // the list. A relay that declares other capabilities only (pong), or an empty
@@ -596,6 +672,10 @@ func TestFileFamilyRefusedWhenCapabilityMissingFromList(t *testing.T) {
 		if _, err := gate.BeginFileCmd(context.Background(), "remove", "/srv/undeclared", ""); !errors.Is(err, errFileAuditUnsupportedRelay) {
 			t.Errorf("BeginFileCmd against capabilities %v = %v, want errFileAuditUnsupportedRelay", caps, err)
 		}
+		// Sample only after a round-trip: the frame list is written by the
+		// double's goroutine, so an acked barrier is what turns "no file frame
+		// reached the relay" into a checked fact rather than a race.
+		ackBarrier(t, rel, gate, 9102)
 		for _, rec := range rel.auditFrames() {
 			if rec.Kind == "file" {
 				t.Errorf("a file audit frame reached a relay that never declared the capability (kind %q phase %q id %d)",
@@ -639,18 +719,20 @@ func TestFileFamilyAllowedForAnyCapabilityOrder(t *testing.T) {
 // connection (review D1-3). The handshake reads exactly one registered frame
 // and Conn.readLoop has no FrameRegistered case, so a second registered frame
 // cannot move the probe in either direction. "Re-decide on every registered" is
-// the mutation this case is the guard for.
+// the mutation this case is the guard for, both immediately and deferred behind a
+// timer: ordering comes from an acked command round-trip (ackBarrier) and the
+// verdict is re-asserted across decisionStabilityWindow.
 func TestFileAuditDecisionIsMadeOncePerConnection(t *testing.T) {
 	t.Run("modern then undeclared", func(t *testing.T) {
 		conn, rel, gate := capConn(t, relayDoubleOpts{
 			caps: []string{proto.CapabilityFileAudit}, sendCapsField: true, kindAcks: true,
 			sendSecond: true, secondCaps: []string{proto.CapabilityPong},
 		}, time.Second)
-		// Settle first so readLoop has consumed the queued second registered
-		// frame: without it a "re-decide on every registered" mutation could
-		// slip past this assertion by timing rather than by semantics.
-		time.Sleep(150 * time.Millisecond)
 		ctx := context.Background()
+		// The barrier replaces a settle delay: its ack travels in the same stream
+		// behind the queued second registered frame, so readLoop has already
+		// visited that frame when the ack is delivered.
+		ackBarrier(t, rel, gate, 9103)
 		id, err := gate.BeginFile(ctx, "pull", "/srv/stays-open.bin")
 		if err != nil {
 			t.Fatalf("a second registered frame must not revoke the handshake decision: %v", err)
@@ -658,19 +740,23 @@ func TestFileAuditDecisionIsMadeOncePerConnection(t *testing.T) {
 		if !waitForFileStart(t, rel, id, time.Second) {
 			t.Fatal("the permitted file start never reached the relay")
 		}
-		if !conn.SupportsFileAudit() {
-			t.Fatal("the probe must stay granted for this connection")
-		}
+		// Re-assert across a window instead of sampling once, so a re-decision
+		// that a mutation defers behind a timer cannot land unseen.
+		assertDecisionStable(t, conn, gate, true)
 	})
 	t.Run("undeclared then modern", func(t *testing.T) {
 		conn, rel, gate := capConn(t, relayDoubleOpts{
 			sendCapsField: false, kindAcks: true,
 			sendSecond: true, secondCaps: []string{proto.CapabilityFileAudit},
 		}, 200*time.Millisecond)
-		time.Sleep(150 * time.Millisecond)
+		ackBarrier(t, rel, gate, 9104)
 		if _, err := gate.BeginFile(context.Background(), "pull", "/srv/stays-closed.bin"); !errors.Is(err, errFileAuditUnsupportedRelay) {
 			t.Errorf("BeginFile = %v, want the refusal to stay for this connection", err)
 		}
+		assertDecisionStable(t, conn, gate, false)
+		// Sample after the barrier and after the window: a mutation that grants
+		// the family late has by then had every chance to put its frame on the
+		// wire, so a clean list here is ordered, not lucky.
 		for _, rec := range rel.auditFrames() {
 			if rec.Kind == "file" {
 				t.Errorf("a later registered frame must not unlock the file family mid-connection (phase %q id %d)",
