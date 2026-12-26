@@ -652,10 +652,19 @@ func ackBarrier(t *testing.T, rel *legacyRelay, gate *auditGate, id uint64) {
 // rest of the connection, so a single sample cannot disprove a verdict that is
 // applied later; the window re-samples instead. The bound must exceed whatever
 // deferral a re-decision could hide behind - the review's deferred-flip mutation
-// used 250ms, and this window is roughly 3x that. A deferral longer than the
-// window is out of reach for any wall-clock test, which is why the production
-// guarantee rests on readLoop having no FrameRegistered case at all, not on this
-// window.
+// used 250ms, and this window is roughly 3x that.
+//
+// Accepted coverage boundary, spelled out so the window is not read as a
+// stronger claim than it makes: it proves "no re-decision observed for 700ms,
+// at the loop's 5ms sampling granularity" and nothing more. Two things fall
+// outside it - a re-decision deferred past the window (no wall-clock window can
+// cover "the rest of the connection"), and a transient flip shorter than the
+// sampling interval, which can land and unwind between two consecutive
+// samples. The once-per-connection invariant itself is a code-path property:
+// Conn.fileAuditOK is decided exactly once in Connect from the single
+// registered frame, and readLoop has no FrameRegistered case that could
+// re-decide it. The tests exercise the observable side; the guarantee lives in
+// those two facts, not in this window.
 const decisionStabilityWindow = 700 * time.Millisecond
 
 // assertDecisionStable re-samples the probe across decisionStabilityWindow and
@@ -664,6 +673,11 @@ const decisionStabilityWindow = 700 * time.Millisecond
 // refused attempt touches no gate state, so looping on it is free. In the
 // granted case it only re-samples: keeping the family open is the job of the
 // surrounding assertions, not of this helper.
+//
+// Its coverage is the window at its sampling granularity, so a drift that
+// starts and ends between two consecutive 5ms samples is not reported here;
+// see decisionStabilityWindow for why the invariant itself is a code-path
+// property rather than something this loop establishes.
 func assertDecisionStable(t *testing.T, conn *Conn, gate *auditGate, want bool) {
 	t.Helper()
 	deadline := time.Now().Add(decisionStabilityWindow)
@@ -753,7 +767,11 @@ func TestFileFamilyAllowedForAnyCapabilityOrder(t *testing.T) {
 // cannot move the probe in either direction. "Re-decide on every registered" is
 // the mutation this case is the guard for, both immediately and deferred behind a
 // timer: ordering comes from an acked command round-trip (ackBarrier) and the
-// verdict is re-asserted across decisionStabilityWindow.
+// verdict is re-asserted across decisionStabilityWindow. That re-assertion is a
+// bounded check - within the window, at 5ms sampling granularity (see
+// decisionStabilityWindow); the "once per connection" half of the promise is
+// held by Connect deciding the probe once and readLoop never revisiting
+// registered.
 func TestFileAuditDecisionIsMadeOncePerConnection(t *testing.T) {
 	t.Run("modern then undeclared", func(t *testing.T) {
 		conn, rel, gate := capConn(t, relayDoubleOpts{
