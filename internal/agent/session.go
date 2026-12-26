@@ -601,20 +601,30 @@ func (s *Session) execWithID(id uint64, command string, fresh bool, out io.Write
 // An interrupt that lands while the shell is opening is recorded, and the
 // opened shell is dropped instead of being handed to a command nobody is
 // waiting for. The same shape the SFTP subsystem already uses.
+//
+// Termination outranks a command that has not started, so the check runs before
+// the cached shell is handed out and not only on the branch that opens a new
+// one. A termination that arrived while nothing was in flight marked nothing:
+// interruptExec returns as soon as it finds executing and opening both clear.
+// A command started after that would be written into the shell the exit path
+// is keeping for teardown, run on the host, and stream a completion the REPL
+// then reports - while SIGTERM is declared to end the session without an error
+// line. Refusing here leaves nothing half-set: the executing flag was never
+// raised, and the cached shell stays installed for Close to drop.
 func (s *Session) beginExec() (io.WriteCloser, *bufio.Reader, error) {
 	s.shellOpenMu.Lock()
 	defer s.shellOpenMu.Unlock()
 	s.shellMu.Lock()
+	if s.terminated.Load() || s.closing.Load() {
+		s.shellMu.Unlock()
+		return nil, nil, ErrTerminated
+	}
 	if s.shell != nil {
 		s.executing = true
 		s.interrupted = false
 		in, reader := s.in, s.reader
 		s.shellMu.Unlock()
 		return in, reader, nil
-	}
-	if s.terminated.Load() || s.closing.Load() {
-		s.shellMu.Unlock()
-		return nil, nil, ErrTerminated
 	}
 	s.opening = true
 	s.interrupted = false

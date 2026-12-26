@@ -66,6 +66,14 @@ func assertSubsystemNotHalfStarted(t *testing.T, sess *Session) {
 // here are a request sent after the operator asked to stop, and its failure
 // reported as a transfer error instead of the normal end SIGTERM is declared to
 // be (no extra error line, exit code 0).
+//
+// Each subtest checks the side effects - requests on the wire, files on disk -
+// before the error it expects, and reports them with t.Errorf so a later t.Fatalf
+// cannot hide them. A refusal can be rewritten to look like the wanted
+// ErrTerminated by the error mapping in transfer() without ever un-starting the
+// request: PR #54 turns every failed transfer under the termination flag into
+// ErrTerminated. The side-effect checks are then the only ones that still see
+// the request that was sent, so they must run.
 func TestTerminateBeforeTransferStarts(t *testing.T) {
 	// The subsystem still answers, so on the unfixed branch the download runs to
 	// completion and writes the local file after the session was terminated.
@@ -76,14 +84,14 @@ func TestTerminateBeforeTransferStarts(t *testing.T) {
 
 		err := sess.Pull("/data/file.bin", dst, true)
 
-		if !errors.Is(err, ErrTerminated) {
-			t.Fatalf("pull started after Terminate = %v, want ErrTerminated", err)
-		}
 		if reqs := wire.snapshot(); len(reqs) != 0 {
 			t.Errorf("pull sent requests to the host after Terminate: %+v", reqs)
 		}
 		if _, statErr := os.Stat(dst); statErr == nil {
 			t.Errorf("pull wrote a local file after Terminate")
+		}
+		if !errors.Is(err, ErrTerminated) {
+			t.Fatalf("pull started after Terminate = %v, want ErrTerminated", err)
 		}
 		assertSubsystemNotHalfStarted(t, sess)
 	})
@@ -97,11 +105,11 @@ func TestTerminateBeforeTransferStarts(t *testing.T) {
 
 		err := sess.Pull("/data/gone.bin", dst, true)
 
-		if !errors.Is(err, ErrTerminated) {
-			t.Fatalf("pull started after Terminate = %v, want ErrTerminated", err)
-		}
 		if reqs := wire.snapshot(); len(reqs) != 0 {
 			t.Errorf("pull sent requests to the host after Terminate: %+v", reqs)
+		}
+		if !errors.Is(err, ErrTerminated) {
+			t.Fatalf("pull started after Terminate = %v, want ErrTerminated", err)
 		}
 		assertSubsystemNotHalfStarted(t, sess)
 	})
@@ -114,14 +122,14 @@ func TestTerminateBeforeTransferStarts(t *testing.T) {
 
 		err := sess.Push(local, "/upload.bin", true)
 
-		if !errors.Is(err, ErrTerminated) {
-			t.Fatalf("push started after Terminate = %v, want ErrTerminated", err)
-		}
 		if reqs := wire.snapshot(); len(reqs) != 0 {
 			t.Errorf("push sent requests to the host after Terminate: %+v", reqs)
 		}
 		if fs.createdAny() {
 			t.Errorf("push created a directory on the host after Terminate")
+		}
+		if !errors.Is(err, ErrTerminated) {
+			t.Fatalf("push started after Terminate = %v, want ErrTerminated", err)
 		}
 		assertSubsystemNotHalfStarted(t, sess)
 	})
@@ -143,11 +151,11 @@ func TestTerminateBeforeTransferStarts(t *testing.T) {
 		dst := filepath.Join(t.TempDir(), "pulled.bin")
 		err := sess.Pull("/data/gone.bin", dst, true)
 
-		if !errors.Is(err, ErrTerminated) {
-			t.Fatalf("pull started after Close = %v, want ErrTerminated", err)
-		}
 		if reqs := wire.snapshot(); len(reqs) != 0 {
 			t.Errorf("pull sent requests to the host after Close: %+v", reqs)
+		}
+		if !errors.Is(err, ErrTerminated) {
+			t.Fatalf("pull started after Close = %v, want ErrTerminated", err)
 		}
 		assertSubsystemNotHalfStarted(t, sess)
 	})
@@ -228,6 +236,39 @@ func TestTransferKeepsOwnFailureUnderLateTerminate(t *testing.T) {
 	if !errors.Is(err, ownFailure) {
 		t.Fatalf("failure of a finished transfer under a late terminate = %v, want the request's own failure %v", err, ownFailure)
 	}
+}
+
+// TestRefusedTransferLeavesNothingForInterruptToMark pins where the check sits,
+// not just that it exists: the refusal happens before the in-flight flag is
+// raised. transfer() is beginTransfer, the operation, and endTransfer in that
+// order, and the control goroutine can press Interrupt between any two of them.
+// An interrupt landing after the refusal must therefore still find the session
+// idle. If the check ran after transferring was raised, the refusal would leave
+// the flag up, and that interrupt would mark a transfer that never started, drop
+// the cached subsystem Close still owns, and hand the next transfer a re-open
+// for no reason - the same half-started state this fix set out to remove.
+//
+// Running the three steps here in that order reproduces the interleaving
+// deterministically, without a hook in the product code: the interrupt arrives
+// exactly where a second goroutine can place it in the real call sequence.
+func TestRefusedTransferLeavesNothingForInterruptToMark(t *testing.T) {
+	sess, _, _ := terminatedCachedSubsystem(t, "/")
+
+	p, err := sess.beginTransfer()
+	if !errors.Is(err, ErrTerminated) {
+		t.Fatalf("beginTransfer after Terminate = %v, want ErrTerminated", err)
+	}
+	if p != nil {
+		t.Fatalf("refused transfer was handed a subsystem to run on: %p", p)
+	}
+	// transfer() calls endTransfer whether the operation ran or not; this is
+	// the interrupt that lands between the refusal and that cleanup.
+	sess.Interrupt()
+	was := sess.endTransfer()
+	if was {
+		t.Fatalf("an interrupt after the refusal marked a transfer that never started")
+	}
+	assertSubsystemNotHalfStarted(t, sess)
 }
 
 // transferResponseLines describes every push or pull response line written to out

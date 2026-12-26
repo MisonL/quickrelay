@@ -520,8 +520,6 @@ func (f *transferMemoryFS) Filewrite(r *sftp.Request) (io.WriterAt, error) {
 	return file, nil
 }
 
-// createdAny reports whether any directory beyond the root and its seed was
-// created by a Mkdir.
 // Fileread serves a read-open. An unknown path reports os.ErrNotExist, the way
 // the host answers a pull of a file that is not there, so a test can tell "the
 // transfer was attempted and failed" apart from "the transfer was refused".
@@ -550,6 +548,8 @@ func (f *transferMemoryFS) seedFile(p string, data []byte) {
 	f.files[key] = &transferMemoryFile{data: append([]byte(nil), data...)}
 }
 
+// createdAny reports whether any directory beyond the root and its seed was
+// created by a Mkdir.
 func (f *transferMemoryFS) createdAny() bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()

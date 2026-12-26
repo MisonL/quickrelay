@@ -124,6 +124,47 @@ func TestSessionErrorExitsOne(t *testing.T) {
 	}
 }
 
+// TestTerminatedSessionExitsZero pins the exit half of the SIGTERM contract: a
+// session that ended by termination is a normal end - exit 0, no error line. It
+// shares run()'s branch with the session-error case above (exit 1, one stderr
+// line), and that branch is the whole difference between SIGTERM ending quietly
+// and every terminated session printing "agent: …" and exiting 1; no other test
+// drives run() through it. agentRunSession is a seam in main.go, so the stub
+// keeps the real connect chain (relay stub, approved token, serving host) in
+// play and the assertion covers run()'s mapping, not a fake session.
+func TestTerminatedSessionExitsZero(t *testing.T) {
+	old := agentRunSession
+	agentRunSession = func(*agent.Session, io.Reader, io.Writer) error { return agent.ErrTerminated }
+	t.Cleanup(func() { agentRunSession = old })
+
+	srv, st := startRelayStub(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+
+	hostConn, err := host.Connect(ctx, host.Config{ServerURL: srv.URL, WakeBudget: 3 * time.Second})
+	if err != nil {
+		t.Fatalf("host.Connect: %v", err)
+	}
+	t.Cleanup(hostConn.Close)
+	sess, _ := st.Get(hostConn.SessionID())
+	token, err := st.Approve(hostConn.SessionID(), sess.Code)
+	if err != nil {
+		t.Fatalf("Approve: %v", err)
+	}
+	go func() {
+		_ = host.Serve(ctx, hostConn, host.Options{SFTP: host.SFTPSubsystem, AuditTimeout: 2 * time.Second})
+	}()
+
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"connect", srv.URL + "/#token=" + token}, &bytes.Buffer{}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("exit code = %d, want 0 (stderr_len=%d)", code, stderr.Len())
+	}
+	if stderr.Len() != 0 {
+		t.Fatalf("terminated session wrote a failure line, want none (stderr_len=%d)", stderr.Len())
+	}
+}
+
 // TestConnectRejectedTokenShowsNextStep covers P2-3's agent side: a refused
 // link prints a Chinese next-step hint and no doubled "agent: agent:" prefix.
 func TestConnectRejectedTokenShowsNextStep(t *testing.T) {
