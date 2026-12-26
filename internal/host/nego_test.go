@@ -591,14 +591,16 @@ func waitForFileStart(t *testing.T, rel *legacyRelay, id uint64, timeout time.Du
 }
 
 // ackBarrier runs one command start+result round-trip on the same connection and
-// is the ordering proof used instead of a settle delay. The double records a
-// frame before it acknowledges it, and both sides process the stream in order,
-// so an acknowledged barrier means: (a) every frame the host wrote earlier is
-// already in rel.auditFrames(), and (b) Conn.readLoop has already visited every
-// frame that arrived before the ack - including a queued second registered
-// frame. The helper asserts its own precondition (the barrier frame is recorded
-// by the time its ack lands) so that ordering is a checked fact rather than a
-// comment about the fixture.
+// then waits until the double has recorded both of those frames. It replaces a
+// settle delay as the ordering proof: the double appends on its single reader
+// goroutine in the order it reads the stream, so once the barrier's own frames are
+// in the list, every frame the host wrote before them is in the list too. That is
+// what turns a rel.auditFrames() sample taken after this call into a checked fact
+// instead of a race against the recorder goroutine. The wait is bounded by a
+// deadline (a frame that never gets recorded is a fixture bug, not a slow
+// machine), and the helper asserts the barrier pair was recorded in stream order:
+// the ordering property the proof leans on is checked here rather than asserted in
+// a comment about the fixture.
 func ackBarrier(t *testing.T, rel *legacyRelay, gate *auditGate, id uint64) {
 	t.Helper()
 	ctx := context.Background()
@@ -608,32 +610,49 @@ func ackBarrier(t *testing.T, rel *legacyRelay, gate *auditGate, id uint64) {
 	if !gate.result(ctx, id, 0) {
 		t.Fatalf("barrier command %d result was not acknowledged", id)
 	}
-	starts, results := 0, 0
-	for _, rec := range rel.auditFrames() {
-		if rec.ID != id {
-			continue
+	deadline := time.Now().Add(2 * time.Second)
+	startIdx, resultIdx := -1, -1
+	for time.Now().Before(deadline) {
+		startIdx, resultIdx = -1, -1
+		for i, rec := range rel.auditFrames() {
+			if rec.ID != id {
+				continue
+			}
+			switch rec.Phase {
+			case "start":
+				if startIdx < 0 {
+					startIdx = i
+				}
+			case "result":
+				if resultIdx < 0 {
+					resultIdx = i
+				}
+			}
 		}
-		switch rec.Phase {
-		case "start":
-			starts++
-		case "result":
-			results++
+		if startIdx >= 0 && resultIdx >= 0 {
+			break
 		}
+		time.Sleep(time.Millisecond)
 	}
-	if starts != 1 || results != 1 {
-		t.Fatalf("barrier command %d recorded start=%d result=%d when its acks arrived, want 1/1: "+
-			"the double must record a frame before acking it, otherwise a frame list sampled after this "+
-			"call proves nothing about what reached the relay", id, starts, results)
+	if startIdx < 0 || resultIdx < 0 {
+		t.Fatalf("barrier command %d still not fully recorded 2s after its acks (start index %d, result index %d): "+
+			"the frame list sampled after this barrier proves nothing", id, startIdx, resultIdx)
+	}
+	if startIdx > resultIdx {
+		t.Fatalf("the double recorded barrier command %d out of stream order (start at index %d, result at %d): "+
+			"the barrier is only an ordering proof if records are appended in read order", id, startIdx, resultIdx)
 	}
 }
 
 // decisionStabilityWindow bounds how long a test keeps re-asserting the verdict
 // the handshake produced. The pinned promise is that nothing re-decides for the
-// rest of the connection, so one sample cannot disprove a verdict a mutation
-// defers behind a timer; the window re-samples instead. The bound is chosen to
-// exceed the deferred-flip delay used as the guard's mutation (250ms,
-// /tmp/qr55-r3-post-flip-slow.out) with margin: a mutation that defers longer
-// than this window is out of reach for any wall-clock test.
+// rest of the connection, so a single sample cannot disprove a verdict that is
+// applied later; the window re-samples instead. The bound must exceed whatever
+// deferral a re-decision could hide behind - the review's deferred-flip mutation
+// used 250ms, and this window is roughly 3x that. A deferral longer than the
+// window is out of reach for any wall-clock test, which is why the production
+// guarantee rests on readLoop having no FrameRegistered case at all, not on this
+// window.
 const decisionStabilityWindow = 700 * time.Millisecond
 
 // assertDecisionStable re-checks the probe across decisionStabilityWindow and,
