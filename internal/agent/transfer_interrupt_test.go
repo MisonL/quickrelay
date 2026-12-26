@@ -172,11 +172,15 @@ func TestTerminateStopsBlockedTransfer(t *testing.T) {
 
 	go func() { _, _ = io.WriteString(pw, "pull "+fifo+" "+dst+"\n") }()
 
-	waitTransferWedged(t, sess, dst)
+	// One shared 10 s budget covers both test-side waits: the wedge-point poll
+	// below and the watchdog for Run after Terminate. Terminate's own
+	// synchronous path is bounded product-side instead (sendBye carries a 2 s
+	// context deadline); it does not draw from this budget.
+	deadline := time.Now().Add(10 * time.Second)
+	waitTransferWedged(t, sess, dst, deadline)
 	// One Terminate is enough now that the wedge is established first: the old
 	// loop retried every 50 ms only to cover the case where the call landed
-	// before the transfer existed. The 10 s bound stays as a watchdog for a
-	// termination that genuinely fails to unblock the transfer.
+	// before the transfer existed.
 	sess.Terminate()
 
 	select {
@@ -187,7 +191,7 @@ func TestTerminateStopsBlockedTransfer(t *testing.T) {
 		if strings.Contains(out.String(), `"op":"pull"`) {
 			t.Fatalf("SIGTERM wrote a failure line for the transfer:\n%s", out.String())
 		}
-	case <-time.After(10 * time.Second):
+	case <-time.After(time.Until(deadline)):
 		t.Fatalf("Terminate did not stop the blocked transfer:\n%s", out.String())
 	}
 }
@@ -213,7 +217,8 @@ func TestRelayCloseMidTransferStillReports(t *testing.T) {
 	t.Cleanup(func() { _ = pw.Close() })
 
 	go func() { _, _ = io.WriteString(pw, "pull "+fifo+" "+dst+"\n") }()
-	waitTransferWedged(t, sess, dst)
+	deadline := time.Now().Add(10 * time.Second)
+	waitTransferWedged(t, sess, dst, deadline)
 
 	if err := rig.store.Close(hostSessionID(t, rig), "operator-end"); err != nil {
 		t.Fatalf("relay Close: %v", err)
@@ -227,7 +232,7 @@ func TestRelayCloseMidTransferStillReports(t *testing.T) {
 		if !errors.As(err, &closed) {
 			t.Fatalf("Run after relay close = %v, want SessionClosedError", err)
 		}
-	case <-time.After(10 * time.Second):
+	case <-time.After(time.Until(deadline)):
 		t.Fatalf("relay close did not end the wedged transfer:\n%s", out.String())
 	}
 	if !strings.Contains(out.String(), `"op":"pull"`) {
@@ -254,11 +259,12 @@ func TestTransportDeathMidTransferStillReports(t *testing.T) {
 	t.Cleanup(func() { _ = pw.Close() })
 
 	go func() { _, _ = io.WriteString(pw, "pull "+fifo+" "+dst+"\n") }()
-	waitTransferWedged(t, sess, dst)
+	deadline := time.Now().Add(10 * time.Second)
+	waitTransferWedged(t, sess, dst, deadline)
 
 	sess.streams.Close()
 
-	if !strings.Contains(waitForOutput(t, out, `"op":"pull"`, 10*time.Second), `"error"`) {
+	if !strings.Contains(waitForOutput(t, out, `"op":"pull"`, time.Until(deadline)), `"error"`) {
 		t.Fatalf("transport death produced no pull error line:\n%s", out.String())
 	}
 	select {
@@ -266,45 +272,62 @@ func TestTransportDeathMidTransferStillReports(t *testing.T) {
 		if errors.Is(err, ErrTerminated) {
 			t.Fatalf("transport death (no termination) reported ErrTerminated: %v", err)
 		}
-	case <-time.After(10 * time.Second):
+	case <-time.After(time.Until(deadline)):
 		t.Fatalf("Run did not return after the transport died:\n%s", out.String())
 	}
 }
 
-// waitTransferWedged blocks until the session is observably inside a transfer
-// that cannot complete, so a termination afterwards lands on a wedged transfer
-// instead of racing the REPL's read of the input line.
+// waitTransferWedged blocks until the session observably sits inside a
+// transfer that only this test's next move can end, so a termination
+// afterwards lands on a wedged transfer instead of racing the REPL's read of
+// the input line.
 //
-// Three facts are read under one sftpMu section. Session.transferring is set by
-// beginTransfer, which the pull reaches only after Run has taken the line. A
-// non-nil Session.sftp means the subsystem is installed - Connect opens one up
-// front, and on the re-open path beginTransfer stores it only after
-// openSFTP returned - so the observation excludes the window where
-// beginTransfer itself is still waiting on the subsystem open, the one place
-// the pull could park before it holds a client. And PullWithOptions issues the
-// remote open as its first call before touching the local filesystem, so a
-// still-missing dst pins the wedge to that open once the pull is past
-// beginTransfer; the only remaining slack is the unblocked path between the
-// two, where a termination closes the installed subsystem and the open fails
-// on a closed client, which transfer still maps to ErrTerminated. With no
-// writer on the FIFO the host stays inside open(2); nothing interrupts the
-// transfer before this test calls Terminate (the chain is live and the rig's
-// session/token TTLs are a minute), so once the state is observed it holds
-// until the termination.
-func waitTransferWedged(t *testing.T, sess *Session, dst string) {
+// The observation is exactly four facts, and the claim stops there: the pull
+// line has been dispatched and its transfer started (Session.transferring is
+// set only by beginTransfer, which the pull reaches after Run takes the
+// line), the subsystem client is installed (Session.sftp is non-nil), and no
+// local artifact exists yet. The two session fields are read under one sftpMu
+// section; the artifact check runs after the unlock. Nothing here identifies
+// where inside the transfer the pull is parked: PullWithOptions issues the
+// remote open as its first call before touching the local filesystem, and on
+// the host side each transfer first passes the two-phase audit handshake and
+// the subsystem-context cancellation check (SFTPSubsystem in
+// internal/host/sftp.go), so "request not on the wire yet" and "waiting on
+// the remote open" satisfy the very same observation. The installed-client
+// check keeps this comment honest with the state machine - it is a
+// consistency guardrail, not the timing teeth of the cases.
+//
+// What makes the state a wedge is the fixture, not the observation: with no
+// writer on the FIFO the transfer cannot complete on its own, and nothing in
+// these tests interrupts it before the next move (the chain is live and the
+// rig's session/token TTLs are a minute), so once observed it persists.
+//
+// deadline is shared with the caller's post-action waits, and the budget is
+// spent honestly: the timeout is judged before the success condition, and the
+// lock is taken with TryLock polling instead of a blocking Lock, so a held
+// sftpMu cannot stretch the case past the deadline (a blocking wait would
+// simply sleep through it and still pass).
+func waitTransferWedged(t *testing.T, sess *Session, dst string, deadline time.Time) {
 	t.Helper()
-	deadline := time.Now().Add(10 * time.Second)
+	var (
+		inFlight  bool
+		installed bool
+		statErr   error
+	)
 	for {
-		sess.sftpMu.Lock()
-		inFlight := sess.transferring
-		subsystemInstalled := sess.sftp != nil
-		sess.sftpMu.Unlock()
-		_, statErr := os.Stat(dst)
-		if inFlight && subsystemInstalled && errors.Is(statErr, os.ErrNotExist) {
-			return
+		if !time.Now().Before(deadline) {
+			t.Fatalf("pull never reached the wedged transfer state within the shared deadline: in flight %v, subsystem installed %v, stat %s = %v", inFlight, installed, dst, statErr)
 		}
-		if time.Now().After(deadline) {
-			t.Fatalf("pull never reached the wedged transfer state: in flight %v, subsystem installed %v, stat %s = %v", inFlight, subsystemInstalled, dst, statErr)
+		if !sess.sftpMu.TryLock() {
+			time.Sleep(time.Millisecond)
+			continue
+		}
+		inFlight = sess.transferring
+		installed = sess.sftp != nil
+		sess.sftpMu.Unlock()
+		_, statErr = os.Stat(dst)
+		if inFlight && installed && errors.Is(statErr, os.ErrNotExist) {
+			return
 		}
 		time.Sleep(time.Millisecond)
 	}
