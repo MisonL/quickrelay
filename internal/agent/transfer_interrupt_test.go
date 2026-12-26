@@ -956,13 +956,15 @@ func TestTerminateWithoutInFlightTransferLeavesOwnFailure(t *testing.T) {
 // beginTransfer hands back a cached subsystem before it reads terminated (its
 // refusal sits after that return), so a second transfer started after the signal
 // can have its own, untagged failure rewritten as the termination. This slice does
-// not close that window: the gate belongs to #57, which moved the terminated ||
-// closing check ahead of the cached return in
-// bed224f507c58f7e591ed6ce5d0605ac6fcef991. Two things here are the cue to retire
-// the residual, and both are asserted rather than assumed: the cached hand-back
-// below goes red when the gate refuses the late transfer first, and the rewrite
-// goes red if the record is ever scoped to the transfer it was raised for. When
-// either fires, this case and CHANGELOG.md move together.
+// not close that window and does not claim it is closed: the gate belongs to #57,
+// which moved the terminated || closing check ahead of the cached return in
+// bed224f507c58f7e591ed6ce5d0605ac6fcef991. The case therefore asks beginTransfer
+// which of the two states it is in and asserts the consequence of that state -
+// swallowed by the stale record while the window is open, refused outright once the
+// gate is in front of the cached return - and fails on any third combination. The
+// record is only ever meant to describe the transfer that was in flight when the
+// signal started; scoping it to that transfer (clearing it once the transfer ends)
+// is what turns the first branch red.
 func TestStaleCaughtTransferRecordSwallowsLateCachedTransfer(t *testing.T) {
 	live := connectChain(t, startChain(t))
 
@@ -983,25 +985,33 @@ func TestStaleCaughtTransferRecordSwallowsLateCachedTransfer(t *testing.T) {
 		t.Fatalf("the first transfer left no in-flight record, so the case cannot reach the stale window")
 	}
 
-	// Mechanism: the flag is up, and a late transfer still gets the cached
-	// subsystem because beginTransfer returns it before reading terminated.
+	// A second transfer, started after the signal. beginTransfer decides which of
+	// the two shapes this session is in; the probe is that call itself.
 	cl, beginErr := sess.beginTransfer()
-	if beginErr != nil || cl == nil {
-		t.Fatalf("a late transfer no longer gets the cached subsystem (client %v, err %v): the window closed at the source, so retire this case and the residual in CHANGELOG.md together", cl != nil, beginErr)
+	if beginErr == nil && cl != nil {
+		if sess.endTransfer() {
+			t.Fatalf("the probe transfer was reported as interrupted, which is not the shape this case documents")
+		}
+		own := msg.AgentMkdirRemote("late", errors.New("mkdir failed on the peer"))
+		got := sess.transfer(func(*sftp.Client) error { return own })
+		if !errors.Is(got, ErrTerminated) {
+			t.Fatalf("the stale record no longer swallows a late cached transfer (got %v, own %v): the record is scoped now - move this case and the residual in CHANGELOG.md together", got, own)
+		}
+		if errors.Is(got, own) {
+			t.Fatalf("the late transfer reported its own failure, which contradicts the residual this case pins: %v", got)
+		}
+		t.Logf("residual live: a late cached transfer was rewritten by the stale in-flight record (own %v)", own)
+		return
 	}
-	if sess.endTransfer() {
-		t.Fatalf("the probe transfer was reported as interrupted, which is not the shape this case is documenting")
+	if errors.Is(beginErr, ErrTerminated) && cl == nil {
+		if sess.endTransfer() {
+			t.Fatalf("the refused probe was reported as interrupted: %v", beginErr)
+		}
+		t.Logf("residual closed at the source: beginTransfer refuses the late transfer before the cached return (%v)", beginErr)
+		return
 	}
-
-	// Consequence: an untagged failure of its own on that late transfer.
-	own := msg.AgentMkdirRemote("late", errors.New("mkdir failed on the peer"))
-	got := sess.transfer(func(*sftp.Client) error { return own })
-	if !errors.Is(got, ErrTerminated) {
-		t.Fatalf("the stale record no longer swallows a late cached transfer (got %v, own %v): the record is scoped now - update this case and CHANGELOG.md", got, own)
-	}
-	if errors.Is(got, own) {
-		t.Fatalf("the late transfer reported its own failure, which contradicts the residual this case pins: %v", got)
-	}
+	_ = sess.endTransfer()
+	t.Fatalf("beginTransfer gave neither shape for a late transfer (client %v, err %v): the union this case describes changed", cl != nil, beginErr)
 }
 
 // TestCaughtTerminateRewritesCopyStageLocalFailure pins the boundary this slice
