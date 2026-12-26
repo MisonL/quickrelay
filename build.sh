@@ -293,25 +293,73 @@ def refuse_open(detail):
     sys.exit(1)
 
 
-# prepare_lock_path already refused a symlinked lock directory. The file itself
+nofollow = getattr(os, "O_NOFOLLOW", None)
+
+
+class LockChainError(OSError):
+    # Which component could not be opened, and why.
+    def __init__(self, step, cause):
+        super().__init__(cause.errno, cause.strerror, step)
+        self.step = step
+
+
+def open_verified_dir(path):
+    # Open `path` from the root, one component at a time, refusing a symlink on
+    # each. Walking (rather than opening the whole string with O_NOFOLLOW, which
+    # only guards the last component) is what closes the window between
+    # prepare_lock_path's checks and this open: whoever can rewrite HOME can
+    # replace a component in between, and following that link would put the lock
+    # in a directory the other process created and can empty. The descriptor this
+    # returns is the directory the components really resolve to, so the lock file
+    # can only be created inside it.
+    fd = os.open("/", os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    walked = ""
+    try:
+        for part in path.split(os.sep):
+            if not part:
+                continue
+            walked = os.path.join(walked, part)
+            try:
+                step_fd = os.open(part, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | (nofollow or 0), dir_fd=fd)
+            except OSError as exc:
+                raise LockChainError(walked, exc) from None
+            os.close(fd)
+            fd = step_fd
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+# prepare_lock_path already refused a symlinked lock directory, and the file itself
 # still has to be refused: following a link planted at the lock path would put the
 # lock wherever that link points, which is the same escape one level deeper.
-nofollow = getattr(os, "O_NOFOLLOW", None)
+lock_dir = os.path.dirname(lock_path)
+lock_name = os.path.basename(lock_path)
+try:
+    dir_fd = open_verified_dir(lock_dir)
+except LockChainError as exc:
+    refuse_open(f"锁目录链上的 {exc.step} 在加锁时不是可打开的目录（{exc.strerror or exc}）")
+except OSError as exc:
+    refuse_open(exc.strerror or exc)
 if nofollow is None:
     try:
-        seen = os.lstat(lock_path)
+        seen = os.lstat(lock_name, dir_fd=dir_fd)
     except FileNotFoundError:
         seen = None
     except OSError as exc:
+        os.close(dir_fd)
         refuse_open(exc.strerror or exc)
     if seen is not None and stat.S_ISLNK(seen.st_mode):
+        os.close(dir_fd)
         refuse_open("该路径是符号链接")
 try:
     flags = os.O_CREAT | os.O_RDWR
     if nofollow is not None:
         flags |= nofollow
-    fd = os.open(lock_path, flags, 0o600)
+    fd = os.open(lock_name, flags, 0o600, dir_fd=dir_fd)
 except OSError as exc:
+    os.close(dir_fd)
     if exc.errno == errno.ELOOP:
         refuse_open("该路径是符号链接")
     refuse_open(exc.strerror or exc)
@@ -320,12 +368,14 @@ if nofollow is None:
     # at this path and not something a link resolved to.
     opened = os.fstat(fd)
     try:
-        now = os.lstat(lock_path)
+        now = os.lstat(lock_name, dir_fd=dir_fd)
     except OSError as exc:
         os.close(fd)
+        os.close(dir_fd)
         refuse_open(exc.strerror or exc)
     if stat.S_ISLNK(now.st_mode) or (opened.st_dev, opened.st_ino) != (now.st_dev, now.st_ino):
         os.close(fd)
+        os.close(dir_fd)
         refuse_open("打开的文件与该路径不是同一个 inode（疑似符号链接）")
 try:
     fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -337,6 +387,10 @@ os.write(fd, f"{os.getpid()}\n".encode())
 # The lock lives on this open file description: keep it inheritable so it stays
 # held through the re-exec'd script and every child until the process exits.
 os.set_inheritable(fd, True)
+# The verified directory descriptor is held until the lock is taken, then dropped:
+# from here the lock is tied to the file descriptor, not to the path, so swapping a
+# component afterwards cannot move it.
+os.close(dir_fd)
 env = dict(os.environ)
 env["_QUICKRELAY_BUILD_LOCK_FD"] = str(fd)
 os.execvpe("bash", ["bash", script, *script_args], env)
@@ -365,41 +419,86 @@ except ImportError:
     sys.exit(2)
 
 lock_path = sys.argv[1]
+nofollow = getattr(os, "O_NOFOLLOW", None)
+
+
+class LockChainError(OSError):
+    # Same shape as in acquire_lock_and_reexec: the two blocks run in separate
+    # processes, so the walk is defined twice on purpose and both copies have to
+    # move together.
+    def __init__(self, step, cause):
+        super().__init__(cause.errno, cause.strerror, step)
+        self.step = step
+
+
+def open_verified_dir(path):
+    # Re-open the chain from the root without following a symlink in any component.
+    # The inherited descriptor only proves something about an inode; it says nothing
+    # about whether the path still reaches that inode through directories build.sh
+    # would accept, and a component can be swapped after prepare_lock_path looked
+    # (item 225 entry 5 review round 4, C3).
+    fd = os.open("/", os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    walked = ""
+    try:
+        for part in path.split(os.sep):
+            if not part:
+                continue
+            walked = os.path.join(walked, part)
+            try:
+                step_fd = os.open(part, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | (nofollow or 0), dir_fd=fd)
+            except OSError as exc:
+                raise LockChainError(walked, exc) from None
+            os.close(fd)
+            fd = step_fd
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
 try:
     fd = int(sys.argv[2])
     held = os.fstat(fd)
-    # lstat, not stat: the proof must be about this exact path. A lock file that
-    # was swapped for a link pointing elsewhere fails here instead of being
-    # accepted because the link target happens to match the inherited descriptor.
-    current = os.lstat(lock_path)
+    dir_fd = open_verified_dir(os.path.dirname(lock_path))
 except (ValueError, OSError, OverflowError):
     sys.exit(1)
-if (held.st_dev, held.st_ino) != (current.st_dev, current.st_ino):
-    sys.exit(1)
-# Re-locking the same open file description succeeds for the holder and fails
-# for a bystander that merely points at the lock file.
+lock_name = os.path.basename(lock_path)
 try:
-    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-except OSError:
-    sys.exit(1)
-# A fresh descriptor for the same path must conflict: someone (this fd) holds
-# the exclusive lock. Taking it instead means the inherited fd owns nothing.
-probe_flags = os.O_RDWR | (getattr(os, "O_NOFOLLOW", 0))
-try:
-    probe = os.open(lock_path, probe_flags)
-except OSError:
-    # Cannot prove out against this path, so the inherited value is discarded and
-    # the normal locking path runs; it refuses a symlinked lock file explicitly.
-    sys.exit(1)
-try:
+    # lstat through that descriptor, not stat on the string this process was handed:
+    # the proof must be about this exact path right now. A lock file swapped for a
+    # link, or a chain component swapped for one, fails here instead of being
+    # accepted because the target happens to match the inherited descriptor.
     try:
-        fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        sys.exit(0)
-    fcntl.flock(probe, fcntl.LOCK_UN)
-    sys.exit(1)
+        current = os.lstat(lock_name, dir_fd=dir_fd)
+    except OSError:
+        sys.exit(1)
+    if (held.st_dev, held.st_ino) != (current.st_dev, current.st_ino):
+        sys.exit(1)
+    # Re-locking the same open file description succeeds for the holder and fails
+    # for a bystander that merely points at the lock file.
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        sys.exit(1)
+    # A fresh descriptor for the same path must conflict: someone (this fd) holds
+    # the exclusive lock. Taking it instead means the inherited fd owns nothing.
+    try:
+        probe = os.open(lock_name, os.O_RDWR | (nofollow or 0), dir_fd=dir_fd)
+    except OSError:
+        # Cannot prove out against this path, so the inherited value is discarded and
+        # the normal locking path runs; it refuses a symlinked lock file explicitly.
+        sys.exit(1)
+    try:
+        try:
+            fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            sys.exit(0)
+        fcntl.flock(probe, fcntl.LOCK_UN)
+        sys.exit(1)
+    finally:
+        os.close(probe)
 finally:
-    os.close(probe)
+    os.close(dir_fd)
 PY
   then
     :

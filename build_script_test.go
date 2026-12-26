@@ -1262,28 +1262,219 @@ func TestBuildScriptRejectsInheritedFdWithSymlinkedLockPath(t *testing.T) {
 	assertNoLockWrittenUnder(t, sb.root, link)
 }
 
+// moveCacheOutOfHomePython is the filesystem half of the round 4 C3 cases: it
+// relocates $HOME/.cache/quickrelay-build outside HOME and leaves a symlink in
+// its old place, so the lock path string still reads as HOME while the file it
+// names lives elsewhere. Swapping the parent component is what the checks taken
+// before locking cannot see: they ran earlier, and the final component of the
+// lock path was never a link.
+const moveCacheOutOfHomePython = `
+def move_cache_out_of_home(home, outside):
+    import os
+    cache = os.path.join(home, ".cache")
+    lock_dir = os.path.join(cache, "quickrelay-build")
+    if os.path.islink(cache) or not os.path.isdir(lock_dir):
+        return False
+    os.rename(lock_dir, os.path.join(outside, "quickrelay-build"))
+    os.rmdir(cache)
+    os.symlink(outside, cache)
+    return True
+`
+
+// swapHookPython wraps the move above in a sitecustomize module so it runs at the
+// start of one chosen python3 process inside a build.sh run. The process is picked
+// by the shape of its argv, which build.sh gives each of its embedded scripts
+// differently: the locking process is "python3 - <script> <lock path> ..." and the
+// inherited-descriptor proof is "python3 - <lock path> <fd>". Keying on argv rather
+// than on a sleep is what makes the window deterministic instead of raced; the
+// caller asserts the hook fired, so a hook that stopped matching fails the test
+// instead of quietly testing nothing.
+func swapHookPython(at string) string {
+	gate := `sys.argv[1].endswith(".lock")`
+	if at == "acquire" {
+		gate = `os.path.basename(sys.argv[1]).endswith("build.sh") and len(sys.argv) >= 3 and sys.argv[2].endswith(".lock")`
+	}
+	return "import os\nimport sys\n" + moveCacheOutOfHomePython + `
+if os.environ.get("QR_SWAP_AT") == "` + at + `" and len(sys.argv) >= 2 and ` + gate + `:
+    if not move_cache_out_of_home(os.environ["QR_SWAP_HOME"], os.environ["QR_SWAP_OUTSIDE"]):
+        sys.stderr.write("SWAP PREMISE FAILED\n")
+    else:
+        with open(os.environ["QR_SWAP_FIRED"], "w") as fh:
+            fh.write("1\n")
+`
+}
+
+// plantChainSwap writes the hook into a PYTHONPATH directory and returns the extra
+// environment for the run, the directory the lock directory gets moved into, and
+// the marker file that proves the hook fired.
+func plantChainSwap(t *testing.T, sb *buildScriptSandbox, at string) (env []string, outside string, fired string) {
+	t.Helper()
+	outside = sb.scratchDir("outside-cache")
+	fake := sb.scratchDir("sitecustomize")
+	fired = filepath.Join(sb.root, "swap-fired")
+	if err := os.WriteFile(filepath.Join(fake, "sitecustomize.py"), []byte(swapHookPython(at)), 0o644); err != nil {
+		t.Fatalf("write swap sitecustomize: %v", err)
+	}
+	return []string{
+		"PYTHONPATH=" + fake,
+		"QR_SWAP_AT=" + at,
+		"QR_SWAP_HOME=" + sb.home,
+		"QR_SWAP_OUTSIDE=" + outside,
+		"QR_SWAP_FIRED=" + fired,
+	}, outside, fired
+}
+
+// assertChainSwapFired turns the injection premise into a failure, because the
+// refusal the cases below expect is only meaningful if the chain really moved.
+func assertChainSwapFired(t *testing.T, sb *buildScriptSandbox, fired, combined string) {
+	t.Helper()
+	if _, err := os.Stat(fired); err != nil {
+		t.Fatalf("the swap hook never fired, so this run never opened the window it means to test: %v\n%s", err, combined)
+	}
+	if info, err := os.Lstat(filepath.Join(sb.home, ".cache")); err != nil {
+		t.Fatalf("stat the swapped %s/.cache: %v", sb.home, err)
+	} else if info.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("%s/.cache is %s after the hook, want the planted symlink", sb.home, info.Mode())
+	}
+}
+
+// TestBuildScriptRefusesLockDirChainSwappedBeforeAcquire drives the window between
+// the anchor checks and the lock: prepare_lock_path sweeps the chain and re-checks
+// the resolved path, and a separate python3 process does the opening afterwards. An
+// open that only refuses a link at the final component follows a parent swapped in
+// between the two, so the lock file is created outside HOME and the run reports a
+// lock it does not hold where it says it holds one (round 4 C3).
+func TestBuildScriptRefusesLockDirChainSwappedBeforeAcquire(t *testing.T) {
+	sb := newBuildScriptSandbox(t)
+	bash := buildScriptNeedsBash(t)
+	swapEnv, outside, fired := plantChainSwap(t, sb, "acquire")
+	res := testproc.Run(t, testproc.Options{
+		Budget: buildScriptBudget,
+		Dir:    sb.repo,
+		Env:    sb.commandEnv(append([]string{"OUT=dist-chain"}, swapEnv...)...),
+	}, bash, sb.buildPath)
+	combined := string(res.Combined())
+	if res.TimedOut {
+		t.Fatalf("the run blocked instead of refusing after the lock chain was moved:\n%s", combined)
+	}
+	assertChainSwapFired(t, sb, fired, combined)
+	if code := res.ExitCode(); code != 1 {
+		t.Fatalf("lock chain swapped between the anchor checks and the open: exit %d, want 1 from the lock refusal\n%s", code, combined)
+	}
+	// The harm is the moved lock file: whoever can rewrite HOME would get a run
+	// that believes it serialized the worktree while its lock sits in a directory
+	// the other process created and can empty.
+	if moved := lockFilesUnder(t, filepath.Join(outside, "quickrelay-build")); len(moved) != 0 {
+		t.Fatalf("build.sh took its lock outside HOME after the chain was swapped: %v\n%s", moved, combined)
+	}
+	assertExactlyOneRefusalLine(t, combined, "build.sh: 无法打开并发锁文件", "锁目录链上的")
+	if strings.Contains(combined, "stub go build reached") {
+		t.Fatalf("the run built while its lock had moved outside HOME:\n%s", combined)
+	}
+	assertNoLockWrittenUnder(t, sb.root)
+	// Refusing is not repairing: the link the other process planted stays put.
+	if target, err := os.Readlink(filepath.Join(sb.home, ".cache")); err != nil {
+		t.Fatalf("readlink %s/.cache: %v", sb.home, err)
+	} else if target != outside {
+		t.Fatalf("build.sh retargeted the planted %s/.cache: %q, want %q", sb.home, target, outside)
+	}
+}
+
+// TestBuildScriptRefusesInheritedFdAfterLockDirMovedOutOfHome is the same escape
+// through the other door: the descriptor comes from a run that really holds the
+// lock, and the chain moves before the run that has to prove it. The proof has to
+// be about the path as it is when the proof runs, not about the string handed to
+// it, or a moved lock keeps proving out and the run skips locking while believing it
+// owns the worktree (round 4 C3).
+func TestBuildScriptRefusesInheritedFdAfterLockDirMovedOutOfHome(t *testing.T) {
+	sb := newBuildScriptSandbox(t)
+	bash := buildScriptNeedsBash(t)
+	lockDir := sb.buildLockDir()
+	if err := os.MkdirAll(lockDir, 0o700); err != nil {
+		t.Fatalf("mkdir %s: %v", lockDir, err)
+	}
+	name := buildScriptLockFileName(t, sb.repo)
+	// A locked, inheritable descriptor on the real lock file, handed over the way a
+	// spoofing run would hand it over; the chain moves later, inside the run that
+	// has to prove the descriptor, so the proof cannot be about a stale view.
+	holder := filepath.Join(sb.root, "hold-and-exec.py")
+	if err := os.WriteFile(holder, []byte(
+		// argv order matters: the hook picks its process by argv shape, so the build
+		// script comes first and the lock file second.
+		"import fcntl\nimport os\nimport sys\n\n"+
+			"fd = os.open(sys.argv[2], os.O_RDWR | os.O_CREAT, 0o600)\n"+
+			"fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)\n"+
+			"os.set_inheritable(fd, True)\n"+
+			"env = dict(os.environ)\n"+
+			"env['_QUICKRELAY_BUILD_LOCK_FD'] = str(fd)\n"+
+			"os.execvpe('bash', ['bash', sys.argv[1]], env)\n"), 0o644); err != nil {
+		t.Fatalf("write %s: %v", holder, err)
+	}
+	swapEnv, outside, fired := plantChainSwap(t, sb, "proof")
+	res := testproc.Run(t, testproc.Options{
+		Budget: buildScriptBudget,
+		Dir:    sb.repo,
+		Env:    sb.commandEnv(append([]string{"OUT=dist"}, swapEnv...)...),
+	}, bash, "-c", fmt.Sprintf("python3 '%s' '%s' '%s'", holder, sb.buildPath, filepath.Join(lockDir, name)))
+	combined := string(res.Combined())
+	if res.TimedOut {
+		t.Fatalf("the run blocked after the lock directory was moved:\n%s", combined)
+	}
+	assertChainSwapFired(t, sb, fired, combined)
+	if strings.Contains(combined, "SWAP PREMISE FAILED") {
+		t.Fatalf("the swap could not move the lock directory, so this case tested nothing:\n%s", combined)
+	}
+	if code := res.ExitCode(); code != 1 {
+		t.Fatalf("inherited fd whose lock directory was moved out of HOME: exit %d, want 1 from the lock refusal\n%s", code, combined)
+	}
+	assertExactlyOneRefusalLine(t, combined, "build.sh: 无法打开并发锁文件", "锁目录链上的")
+	if strings.Contains(combined, "stub go build reached") {
+		t.Fatalf("the moved lock still proved out, so the run built believing it held the worktree:\n%s", combined)
+	}
+	assertNoLockWrittenUnder(t, sb.root, filepath.Join(outside, "quickrelay-build", name))
+}
+
 // TestBuildScriptLockProofUsesLstat pins the shape of the inherited-descriptor
-// proof: it must lstat the lock path, so a lock file swapped for a symlink to the
-// very file the descriptor holds cannot prove out against its own target.
+// proof: it has to lstat the lock file through a descriptor of the chain that was
+// opened component by component with O_NOFOLLOW, so neither a lock file swapped for
+// a symlink to the very file the descriptor holds, nor a parent component swapped
+// for a symlink, can prove out against its own target (item 225 entry 5 review
+// rounds 3 and 4).
 //
-// This is a wiring pin and that is deliberate: a few lines further down the same
-// block opens the lock path with O_NOFOLLOW, and that probe fails for any
-// symlinked final component. Reading the path with stat instead of lstat
-// therefore changes nothing a black-box run can observe - both variants end in
-// the same refusal with the same exit code - so the behavioural cases above cover
-// the outcome while only the source keeps this redundancy in place (item 225
-// entry 5 review round 3, R3-7).
+// The lstat half of this is a wiring pin and that is deliberate: a few lines further
+// down the same block opens the lock file with O_NOFOLLOW, and that probe fails for
+// any symlinked final component. Reading the path with stat instead of lstat
+// therefore changes nothing a black-box run can observe - both variants end in the
+// same refusal with the same exit code - so the behavioural cases above cover the
+// outcome while only the source keeps this redundancy in place. The chain walk is
+// the opposite: it is what makes the moved-parent case observable, and it has a
+// behavioural case each for the locking process and the proof, so what is pinned
+// here is only that both blocks still carry a copy of the same walk.
 func TestBuildScriptLockProofUsesLstat(t *testing.T) {
 	src, err := os.ReadFile("build.sh")
 	if err != nil {
 		t.Fatalf("read build.sh: %v", err)
 	}
 	script := string(src)
-	if !strings.Contains(script, "current = os.lstat(lock_path)") {
-		t.Fatalf("build.sh no longer lstats the lock path when proving the inherited descriptor")
+	if !strings.Contains(script, "current = os.lstat(lock_name, dir_fd=dir_fd)") {
+		t.Fatalf("build.sh no longer lstats the lock file through the verified directory descriptor")
 	}
-	if strings.Contains(script, "current = os.stat(lock_path)") {
+	if strings.Contains(script, "current = os.stat(") {
 		t.Fatalf("build.sh proves the inherited descriptor with stat, which follows a swapped lock path")
+	}
+	// Both python blocks run in their own process, so the walk exists twice on
+	// purpose. If one copy is dropped, that block is back to trusting the path
+	// string, and no behavioural case would notice from the outside.
+	if got := strings.Count(script, "def open_verified_dir(path):"); got != 2 {
+		t.Fatalf("build.sh defines the verified chain walk %d times, want 2 (the locking block and the inherited-descriptor proof)", got)
+	}
+	if got := strings.Count(script, "dir_fd = open_verified_dir("); got != 2 {
+		t.Fatalf("build.sh opens the verified chain %d times, want 2 (the locking block and the inherited-descriptor proof)", got)
+	}
+	for _, stale := range []string{"os.open(lock_path,", "os.lstat(lock_path)"} {
+		if strings.Contains(script, stale) {
+			t.Fatalf("build.sh still touches the lock path by string (%s) where it must go through the verified descriptor", stale)
+		}
 	}
 }
 
