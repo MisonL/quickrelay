@@ -1081,6 +1081,79 @@ func TestBuildScriptFcntlUnavailableCreatesNoLockDir(t *testing.T) {
 			filepath.Join(sb.home, ".cache"), err)
 	}
 	assertNoLockAnywhereUnder(t, sb.root)
+
+	// What "one definition" means, pinned on the source: this run only ever reaches
+	// the first print site (prepare_lock_path probes fcntl before anything else), so
+	// the second one - the defensive copy in the re-exec block, unreachable while the
+	// same interpreter already imported the module - is covered here and not by
+	// behaviour. Saying so out loud, because a doc claiming a behavioural case pinned
+	// the single source would be reading more into this test than it does (round 4
+	// D2).
+	src, err := os.ReadFile("build.sh")
+	if err != nil {
+		t.Fatalf("read build.sh: %v", err)
+	}
+	script := string(src)
+	if got := strings.Count(script, "并发锁需要 POSIX 环境下的 python3"); got != 1 {
+		t.Fatalf("the missing-fcntl wording appears %d times in build.sh, want 1 (only the LOCK_FCTL_MSG definition)", got)
+	}
+	if got := strings.Count(script, "export LOCK_FCTL_MSG"); got != 1 {
+		t.Fatalf("LOCK_FCTL_MSG is exported %d times, want 1", got)
+	}
+	if got := strings.Count(script, `print(os.environ["LOCK_FCTL_MSG"], file=sys.stderr)`); got != 2 {
+		t.Fatalf("the exported wording is printed at %d sites, want the 2 known ones (anchor probe and re-exec block)", got)
+	}
+}
+
+// TestBuildScriptRefusesWhenLockDirResolvesElsewhere drives the last belt in
+// prepare_lock_path: the check that fires when the lock directory resolves to a path
+// other than the one the script just built. No outside process can produce that shape
+// without also tripping the per-component sweep above it - swapping a parent for a
+// symlink is caught there, and the cross-process version of that window is covered by
+// the chain-walk cases - so the divergence itself is introduced through the
+// sitecustomize channel the script's own python3 loads. That makes this a check that
+// the branch works and is reached, not a reproduced race, and the docs say so (round 4
+// D4). Short-circuiting the comparison makes it fail, which is what the earlier
+// "no case can reach this branch" note was standing in for.
+func TestBuildScriptRefusesWhenLockDirResolvesElsewhere(t *testing.T) {
+	sb := newBuildScriptSandbox(t)
+	fake := sb.scratchDir("sitecustomize")
+	fired := filepath.Join(sb.root, "realpath-patch-fired")
+	hook := "import os\nimport os.path\nimport sys\n\n" +
+		`if os.environ.get("QR_REALPATH_DIVERGE") == "1":
+    _orig = os.path.realpath
+    _target = os.path.join(_orig(os.environ["HOME"]), ".cache", "quickrelay-build")
+
+    def _patched(path, *args, **kwargs):
+        out = _orig(path, *args, **kwargs)
+        if path == _target:
+            return out + "-elsewhere"
+        return out
+
+    os.path.realpath = _patched
+    with open(os.environ["QR_REALPATH_FIRED"], "w") as _fh:
+        _fh.write("1\n")
+`
+	if err := os.WriteFile(filepath.Join(fake, "sitecustomize.py"), []byte(hook), 0o644); err != nil {
+		t.Fatalf("write realpath patch: %v", err)
+	}
+	combined, code := sb.run(
+		"OUT=dist-resolve",
+		"PYTHONPATH="+fake,
+		"QR_REALPATH_DIVERGE=1",
+		"QR_REALPATH_FIRED="+fired,
+	)
+	if _, err := os.Stat(fired); err != nil {
+		t.Fatalf("the realpath patch never loaded, so this run tested nothing: %v\n%s", err, combined)
+	}
+	if code != 1 {
+		t.Fatalf("lock directory resolving elsewhere: exit %d, want 1 from the anchor refusal\n%s", code, combined)
+	}
+	assertExactlyOneRefusalLine(t, combined, "build.sh: 并发锁锚点不可用：", "与预期路径不一致")
+	if strings.Contains(combined, "stub go build reached") {
+		t.Fatalf("the run built after the lock directory resolved elsewhere:\n%s", combined)
+	}
+	assertNoLockWrittenUnder(t, sb.root)
 }
 
 // assertAnsiCodePageInEffect fails unless the python3 the environment hands
