@@ -470,7 +470,7 @@ func TestBuildScriptRefusesExistingNonArtifactOut(t *testing.T) {
 	t.Run("existing plain file under an artifact name", func(t *testing.T) {
 		// The name allowlist only inspects the last path segment, so a hand-planted
 		// plain file named dist passed every OUT check and the rm -rf deleted it
-		// before mkdir -p put a directory in its place (round 4 C1). A file build.sh
+		// before mkdir -p put a directory in its place (review of e1c8f56, C1). A file build.sh
 		// did not create is not its to reclaim, artifact-named or not.
 		sb := newBuildScriptSandbox(t)
 		victim := filepath.Join(sb.repo, "dist")
@@ -484,6 +484,18 @@ func TestBuildScriptRefusesExistingNonArtifactOut(t *testing.T) {
 		}
 		if !strings.Contains(combined, "拒绝 OUT") || !strings.Contains(combined, "已存在但不是目录") {
 			t.Fatalf("OUT=dist over a plain file was not refused with the reason:\n%s", combined)
+		}
+		// The advice has to stop at redirecting OUT. Telling the user to delete the
+		// file would be build.sh recommending they destroy something it never read:
+		// the refusal's own point is that reclaiming it is not the script's call
+		// (review of 76b49ad, P3-6). Whole clauses, so dropping either half fails here.
+		for _, wantAdvice := range []string{"请把 OUT 改指向一个目录", "删不删请自己确认"} {
+			if !strings.Contains(combined, wantAdvice) {
+				t.Fatalf("the OUT refusal does not carry this advice (%s):\n%s", wantAdvice, combined)
+			}
+		}
+		if strings.Contains(combined, "或删除该文件") {
+			t.Fatalf("the OUT refusal still tells the user to delete a file the script never read:\n%s", combined)
 		}
 		if strings.Contains(combined, "stub go build reached") {
 			t.Fatalf("OUT=dist over a plain file reached the build phase:\n%s", combined)
@@ -706,7 +718,7 @@ func TestBuildScriptLockAnchoredAtHome(t *testing.T) {
 	// The anchor is only private if the mode build.sh asked for is the mode that
 	// ended up on disk: umask may narrow it, which is fine, but a directory that
 	// group or other users can write lets someone swap the lock file underneath a
-	// running build (round 4 C2).
+	// running build (review of e1c8f56, C2).
 	if dirInfo, err := os.Stat(sb.buildLockDir()); err != nil {
 		t.Fatalf("stat the lock dir build.sh created: %v", err)
 	} else if mode := dirInfo.Mode().Perm(); mode&^0o700 != 0 {
@@ -726,6 +738,140 @@ func TestBuildScriptLockAnchoredAtHome(t *testing.T) {
 	// Same reason as above: walk the worktree for any lock file instead of
 	// stat'ing a name build.sh never writes.
 	assertNoLockAnywhereUnder(t, sb.repo)
+}
+
+// buildScriptCLTInterpreter reports a regular /usr/bin/python3 when this host has
+// one. That interpreter (Apple's CommandLineTools build on macOS) creates
+// $HOME/Library/Caches/com.apple.python while starting up, so a script that asks
+// an interpreter whether HOME exists would get "yes" from the interpreter that
+// just made it: verified directly with `env HOME=<missing> /usr/bin/python3
+// -c 'print(1)'`, which leaves that directory behind. Anchor cases run against it
+// explicitly instead of depending on whichever python3 happens to lead the ambient
+// PATH (review of 76b49ad, P1).
+func buildScriptCLTInterpreter() (string, bool) {
+	clt := filepath.Join(string(filepath.Separator), "usr", "bin", "python3")
+	st, err := os.Stat(clt)
+	if err != nil || !st.Mode().IsRegular() {
+		return "", false
+	}
+	return clt, true
+}
+
+// assertInterpreterResolved checks that a forced PATH really selects the
+// interpreter the variant claims. Without it the case could quietly fall back to
+// the ambient python3 and pass while covering nothing new.
+func assertInterpreterResolved(t *testing.T, sb *buildScriptSandbox, path, want string) {
+	t.Helper()
+	bash := buildScriptNeedsBash(t)
+	cmd := exec.Command(bash, "-c", "command -v python3")
+	cmd.Dir = sb.repo
+	cmd.Env = []string{"PATH=" + path}
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("resolve python3 under the forced PATH: %v: %s", err, out)
+	}
+	if got := strings.TrimSpace(string(out)); got != filepath.Clean(want) {
+		t.Fatalf("the forced PATH resolved python3 to %q, want %q", got, filepath.Clean(want))
+	}
+}
+
+// treePaths lists every path under root so a refused run can be held to leaving
+// the worktree exactly as it found it.
+func treePaths(t *testing.T, root string) map[string]bool {
+	t.Helper()
+	seen := map[string]bool{}
+	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		seen[p] = true
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("snapshot %s: %v", root, err)
+	}
+	return seen
+}
+
+// assertNoNewPathsUnder fails when anything appeared under root since before was
+// taken. An anchor refusal happens before build.sh is allowed to create so much as
+// the lock directory, so a run that refuses after writing into the worktree has
+// already broken the promise - which is how an interpreter that builds $HOME on
+// startup shows up: with HOME relative, python3 drops Library/Caches/com.apple.python
+// inside the repository before any check runs (review of 76b49ad, P1).
+func assertNoNewPathsUnder(t *testing.T, before map[string]bool, root string) {
+	t.Helper()
+	var added []string
+	for p := range treePaths(t, root) {
+		if !before[p] {
+			added = append(added, p)
+		}
+	}
+	if len(added) != 0 {
+		sort.Strings(added)
+		shown := added
+		if len(shown) > 6 {
+			shown = shown[:6]
+		}
+		t.Fatalf("the refused run left %d new path(s) under %s: %v", len(added), root, shown)
+	}
+}
+
+// TestBuildScriptHomeGuardPrecedesFirstPythonCall pins the ordering that makes the
+// anchor decidable at all: every HOME condition bash can check has to be checked
+// before the script's first python3 call, because that call may itself create HOME
+// (Apple's CLT interpreter writes $HOME/Library/Caches/com.apple.python while
+// starting up). Moving the guard below the interpreter would make "HOME does not
+// exist" unobservable on those hosts, and the refusal would be reached only by
+// whichever python3 happens to lead PATH.
+func TestBuildScriptHomeGuardPrecedesFirstPythonCall(t *testing.T) {
+	src, err := os.ReadFile("build.sh")
+	if err != nil {
+		t.Fatalf("read build.sh: %v", err)
+	}
+	script := string(src)
+	lines := strings.Split(script, "\n")
+	guardAt := -1
+	firstPython := -1
+	for i, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		if guardAt < 0 && strings.HasPrefix(trimmed, "[ -d \"$HOME\" ] || refuse_anchor") {
+			guardAt = i
+		}
+		if firstPython < 0 && (strings.Contains(trimmed, "python3 -c ") ||
+			strings.Contains(trimmed, "python3 - <<") ||
+			strings.Contains(trimmed, "python3 \"")) &&
+			!strings.HasPrefix(trimmed, "command -v python3") {
+			firstPython = i
+		}
+		if guardAt >= 0 && firstPython >= 0 {
+			break
+		}
+	}
+	if guardAt < 0 {
+		t.Fatal("build.sh no longer checks that HOME is an existing directory in bash")
+	}
+	if firstPython < 0 {
+		t.Fatal("no python3 invocation found in build.sh; this pin has lost its subject")
+	}
+	if guardAt > firstPython {
+		t.Fatalf("the HOME existence guard is at line %d but the first python3 call is at line %d: the interpreter can create HOME before the script judges it", guardAt+1, firstPython+1)
+	}
+	// The anchor wording has one definition, shared by the bash guard and every
+	// python refuse() call, so the two cannot drift apart (same rule as
+	// LOCK_FCTL_MSG).
+	if got := strings.Count(script, "build.sh: 并发锁锚点不可用："); got != 1 {
+		t.Fatalf("the anchor refusal prefix is written out %d times in build.sh, want exactly 1 (it has to come from LOCK_ANCHOR_PREFIX)", got)
+	}
+	if got := strings.Count(script, "；不退回临时目录、也不在无锁状态下继续构建"); got != 1 {
+		t.Fatalf("the anchor refusal suffix is written out %d times in build.sh, want exactly 1", got)
+	}
+	if got := strings.Count(script, "export LOCK_ANCHOR_PREFIX="); got != 1 {
+		t.Fatalf("LOCK_ANCHOR_PREFIX is exported %d times, want exactly 1", got)
+	}
 }
 
 // TestBuildScriptFailsWhenLockAnchorUnusable pins what happens when the anchor
@@ -752,6 +898,27 @@ func TestBuildScriptFailsWhenLockAnchorUnusable(t *testing.T) {
 		{name: "HOME missing", home: func(sb *buildScriptSandbox) string {
 			return filepath.Join(sb.root, "no-such-home")
 		}, wantReason: "不是已存在的目录"},
+		// A directory bash cannot enter still satisfies `[ -d ]`, so resolving it
+		// has to fail loudly instead of letting the run continue on a path the
+		// script never actually saw (review of 76b49ad, P1 guard).
+		{name: "HOME cannot be entered", home: func(sb *buildScriptSandbox) string {
+			if os.Geteuid() == 0 {
+				sb.t.Skip("running as root: mode 0000 does not block traversal")
+			}
+			// Kept outside sb.root on purpose: the whole-sandbox lock scan cannot
+			// traverse a 0000 directory, and that unreadability is the fixture, not a
+			// gap in the scan.
+			dir := filepath.Join(sb.t.TempDir(), "home-no-traverse")
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				sb.t.Fatalf("mkdir %s: %v", dir, err)
+			}
+			if err := os.Chmod(dir, 0o000); err != nil {
+				sb.t.Fatalf("chmod %s 0000: %v", dir, err)
+			}
+			// t.TempDir removal needs the fixture traversable again.
+			sb.t.Cleanup(func() { os.Chmod(dir, 0o755) })
+			return dir
+		}, wantReason: "无法解析"},
 		{name: "HOME is a file", home: func(sb *buildScriptSandbox) string {
 			file := filepath.Join(sb.root, "home-is-a-file")
 			if err := os.WriteFile(file, []byte("not a directory\n"), 0o644); err != nil {
@@ -780,22 +947,44 @@ func TestBuildScriptFailsWhenLockAnchorUnusable(t *testing.T) {
 			return sb.home
 		}, wantReason: "无法创建锁目录"},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			sb := newBuildScriptSandbox(t)
-			home := tc.home(sb)
-			combined, code := sb.run("OUT=dist", "HOME="+home)
-			// No fallback: not in the sandbox temp dir, not in the worktree,
-			// not anywhere else under the sandbox root. Checked before the exit
-			// code so a run that silently moved the lock reports where it moved it.
-			assertNoLockAnywhereUnder(t, sb.root)
-			// The anchor refusal is this one branch's own exit code, not merely
-			// "something failed": a run that died of an unrelated error would also
-			// be non-zero and not 43 (R3-5).
-			if code != 1 {
-				t.Fatalf("HOME=%q: exit %d, want 1 from the lock anchor refusal\n%s", home, code, combined)
-			}
-			assertExactlyOneRefusalLine(t, combined, "build.sh: 并发锁锚点不可用：", tc.wantReason)
-		})
+		// Every anchor case runs under both interpreter resolutions: a refusal that
+		// only holds while a Homebrew/python.org build is first on PATH is not the
+		// guarantee the anchor claims to make.
+		for _, interpreter := range []string{"sandbox PATH", "CLT python3 first"} {
+			t.Run(tc.name+" ("+interpreter+")", func(t *testing.T) {
+				sb := newBuildScriptSandbox(t)
+				home := tc.home(sb)
+				env := []string{"OUT=dist", "HOME=" + home}
+				if interpreter == "CLT python3 first" {
+					clt, ok := buildScriptCLTInterpreter()
+					if !ok {
+						t.Skip("no regular /usr/bin/python3 on this host")
+					}
+					forced := sb.stubPath + string(os.PathListSeparator) + filepath.Dir(clt) +
+						string(os.PathListSeparator) + os.Getenv("PATH")
+					assertInterpreterResolved(t, sb, forced, clt)
+					env = append(env, "PATH="+forced)
+				}
+				before := treePaths(t, sb.repo)
+				combined, code := sb.run(env...)
+				// No fallback: not in the sandbox temp dir, not in the worktree,
+				// not anywhere else under the sandbox root. Checked before the exit
+				// code so a run that silently moved the lock reports where it moved it.
+				assertNoLockAnywhereUnder(t, sb.root)
+				// The anchor refusal is this one branch's own exit code, not merely
+				// "something failed": a run that died of an unrelated error would also
+				// be non-zero and not 43 (R3-5).
+				if code != 1 {
+					t.Fatalf("HOME=%q: exit %d, want 1 from the lock anchor refusal\n%s", home, code, combined)
+				}
+				assertExactlyOneRefusalLine(t, combined, "build.sh: 并发锁锚点不可用：", tc.wantReason)
+				// A run that refuses has to refuse before it touches anything: if the
+				// interpreter it calls first can create HOME (and, with a relative HOME,
+				// a cache tree inside the worktree), the refusal arrived too late to be
+				// the guard it claims to be (review of 76b49ad, P1).
+				assertNoNewPathsUnder(t, before, sb.repo)
+			})
+		}
 	}
 }
 
@@ -957,7 +1146,7 @@ func TestBuildScriptRefusesSymlinkedLockPath(t *testing.T) {
 }
 
 // TestBuildScriptRefusesInsecurePreexistingLockDir pins what build.sh accepts as
-// an already existing lock directory (round 4 C2). os.makedirs with exist_ok=True
+// an already existing lock directory (review of e1c8f56, C2). os.makedirs with exist_ok=True
 // leaves an existing directory's owner and mode alone, so the 0700 the script
 // asks for only describes a directory it created itself. A lock directory that
 // group or other users can write is not usable: whoever holds that write bit can
@@ -1025,6 +1214,70 @@ func TestBuildScriptRefusesInsecurePreexistingLockDir(t *testing.T) {
 			assertNoLockAnywhereUnder(t, sb.root)
 		})
 	}
+}
+
+// TestBuildScriptRefusesLockDirOwnedByAnotherUser drives the ownership branch of the
+// lock-directory check (review of e1c8f56, C2), which until now only had code-path evidence.
+// Planting a directory that really belongs to another uid needs privileges this host
+// does not have - chown to a foreign uid is root-only - so the mismatch is produced
+// through the same sitecustomize channel round 4 used to make fcntl disappear: the
+// hook replaces os.geteuid, so the uid the script compares against is not the
+// directory's owner.
+//
+// Say exactly what that covers. The directory stays this user's; what changes is the
+// identity the script measures itself against. That is still the branch under test,
+// because st_uid comes from a real lstat the hook does not touch, and the case pins
+// the ordering (ownership is judged before the lock file is opened or anything is
+// chmod'd) and the wording. It does not cover a directory that truly belongs to
+// somebody else, and this repo does not claim that it does: the shape is unreachable
+// on an unprivileged host, which is why it stays a registered gap in
+// docs/known-limitations.md rather than being written off as tested (review of 76b49ad, P3-7).
+func TestBuildScriptRefusesLockDirOwnedByAnotherUser(t *testing.T) {
+	sb := newBuildScriptSandbox(t)
+	bash := buildScriptNeedsBash(t)
+	fake := sb.scratchDir("sitecustomize")
+	// uid 0 owns nothing in the sandbox, so the planted 0700 directory below is a
+	// directory the script must refuse on ownership alone.
+	if err := os.WriteFile(filepath.Join(fake, "sitecustomize.py"),
+		[]byte("import os\nos.geteuid = lambda: 0\n"), 0o644); err != nil {
+		t.Fatalf("write geteuid sitecustomize: %v", err)
+	}
+	probe := testproc.Run(t, testproc.Options{
+		Budget: buildScriptBudget,
+		Dir:    sb.repo,
+		Env:    sb.commandEnv("PYTHONPATH=" + fake),
+	}, bash, "-c", "python3 -c 'import os; print(os.geteuid())'")
+	if out := strings.TrimSpace(string(probe.Combined())); probe.ExitCode() != 0 || out != "0" {
+		t.Fatalf("the geteuid hook did not take effect for the python3 this run uses (exit %d, output %q), so the assertion below would prove nothing",
+			probe.ExitCode(), out)
+	}
+	dir := sb.buildLockDir()
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatalf("mkdir %s: %v", dir, err)
+	}
+	combined, code := sb.run("OUT=dist", "PYTHONPATH="+fake)
+	if code != 1 {
+		t.Fatalf("lock directory owned by another uid: exit %d, want 1 from the anchor refusal\n%s", code, combined)
+	}
+	assertExactlyOneRefusalLine(t, combined, "build.sh: 并发锁锚点不可用：", "不是当前用户")
+	// The message has to name both sides of the mismatch, otherwise a user with a
+	// genuinely foreign-owned directory cannot tell what it found.
+	if !strings.Contains(combined, fmt.Sprintf("属主是 uid %d", os.Getuid())) ||
+		!strings.Contains(combined, "不是当前用户（uid 0）") {
+		t.Fatalf("the refusal does not name the real owner and the effective uid:\n%s", combined)
+	}
+	if !strings.Contains(combined, "请改用自己拥有的 HOME") {
+		t.Fatalf("the ownership refusal gives no way out:\n%s", combined)
+	}
+	// Refusing must not touch what it refused.
+	info, err := os.Stat(dir)
+	if err != nil {
+		t.Fatalf("stat the refused lock directory: %v", err)
+	}
+	if mode := info.Mode().Perm(); mode != 0o700 {
+		t.Fatalf("refused lock directory mode changed to %04o, want 0700", mode)
+	}
+	assertNoLockAnywhereUnder(t, sb.root)
 }
 
 // TestBuildScriptFcntlUnavailableCreatesNoLockDir pins the probe order when the
@@ -1346,7 +1599,8 @@ func TestBuildScriptRejectsInheritedFdWithSymlinkedLockPath(t *testing.T) {
 	assertNoLockWrittenUnder(t, sb.root, link)
 }
 
-// moveCacheOutOfHomePython is the filesystem half of the round 4 C3 cases: it
+// moveCacheOutOfHomePython is the filesystem half of the C3 cases (review of
+// e1c8f56): it
 // relocates $HOME/.cache/quickrelay-build outside HOME and leaves a symlink in
 // its old place, so the lock path string still reads as HOME while the file it
 // names lives elsewhere. Swapping the parent component is what the checks taken
@@ -1422,12 +1676,49 @@ func assertChainSwapFired(t *testing.T, sb *buildScriptSandbox, fired, combined 
 	}
 }
 
+// chainRefusalComponent extracts the component named in the chain refusal, between
+// 「锁目录链上的 」 and 「 在加锁时不是可打开的目录」.
+func chainRefusalComponent(t *testing.T, combined string) string {
+	t.Helper()
+	const marker = "锁目录链上的 "
+	const tail = " 在加锁时不是可打开的目录"
+	i := strings.Index(combined, marker)
+	if i < 0 {
+		t.Fatalf("the refusal does not carry the chain wording at all:\n%s", combined)
+	}
+	rest := combined[i+len(marker):]
+	j := strings.Index(rest, tail)
+	if j < 0 {
+		t.Fatalf("the chain refusal is malformed after the marker:\n%s", combined)
+	}
+	return rest[:j]
+}
+
+// assertChainRefusalNamesPath requires the refused component to be spelled as a path
+// the user can act on. The walk builds its labels by joining components one at a
+// time, and starting the label empty yields ".cache" - which does not say whose
+// cache directory was refused, and reads like a relative path in a message telling
+// the user to go fix it (review of 76b49ad, P3-4).
+func assertChainRefusalNamesPath(t *testing.T, combined, homeBase, wantSuffix string) {
+	t.Helper()
+	comp := chainRefusalComponent(t, combined)
+	if !strings.HasPrefix(comp, "/") {
+		t.Fatalf("the chain refusal names %q, want an absolute path", comp)
+	}
+	if !strings.HasSuffix(comp, wantSuffix) {
+		t.Fatalf("the chain refusal names %q, want the component ending in %q", comp, wantSuffix)
+	}
+	if !strings.Contains(comp, homeBase) {
+		t.Fatalf("the chain refusal names %q, which does not point back at this run's HOME (%s)", comp, homeBase)
+	}
+}
+
 // TestBuildScriptRefusesLockDirChainSwappedBeforeAcquire drives the window between
 // the anchor checks and the lock: prepare_lock_path sweeps the chain and re-checks
 // the resolved path, and a separate python3 process does the opening afterwards. An
 // open that only refuses a link at the final component follows a parent swapped in
 // between the two, so the lock file is created outside HOME and the run reports a
-// lock it does not hold where it says it holds one (round 4 C3).
+// lock it does not hold where it says it holds one (review of e1c8f56, C3).
 func TestBuildScriptRefusesLockDirChainSwappedBeforeAcquire(t *testing.T) {
 	sb := newBuildScriptSandbox(t)
 	bash := buildScriptNeedsBash(t)
@@ -1452,6 +1743,7 @@ func TestBuildScriptRefusesLockDirChainSwappedBeforeAcquire(t *testing.T) {
 		t.Fatalf("build.sh took its lock outside HOME after the chain was swapped: %v\n%s", moved, combined)
 	}
 	assertExactlyOneRefusalLine(t, combined, "build.sh: 无法打开并发锁文件", "锁目录链上的")
+	assertChainRefusalNamesPath(t, combined, filepath.Base(sb.root), ".cache")
 	if strings.Contains(combined, "stub go build reached") {
 		t.Fatalf("the run built while its lock had moved outside HOME:\n%s", combined)
 	}
@@ -1469,7 +1761,7 @@ func TestBuildScriptRefusesLockDirChainSwappedBeforeAcquire(t *testing.T) {
 // lock, and the chain moves before the run that has to prove it. The proof has to
 // be about the path as it is when the proof runs, not about the string handed to
 // it, or a moved lock keeps proving out and the run skips locking while believing it
-// owns the worktree (round 4 C3).
+// owns the worktree (review of e1c8f56, C3).
 func TestBuildScriptRefusesInheritedFdAfterLockDirMovedOutOfHome(t *testing.T) {
 	sb := newBuildScriptSandbox(t)
 	bash := buildScriptNeedsBash(t)
@@ -1512,6 +1804,7 @@ func TestBuildScriptRefusesInheritedFdAfterLockDirMovedOutOfHome(t *testing.T) {
 		t.Fatalf("inherited fd whose lock directory was moved out of HOME: exit %d, want 1 from the lock refusal\n%s", code, combined)
 	}
 	assertExactlyOneRefusalLine(t, combined, "build.sh: 无法打开并发锁文件", "锁目录链上的")
+	assertChainRefusalNamesPath(t, combined, filepath.Base(sb.root), ".cache")
 	if strings.Contains(combined, "stub go build reached") {
 		t.Fatalf("the moved lock still proved out, so the run built believing it held the worktree:\n%s", combined)
 	}
@@ -1618,6 +1911,23 @@ func TestBuildScriptRelativeInvocationAndHelp(t *testing.T) {
 			if !strings.Contains(combined, "并发锁") || !strings.Contains(combined, "绝对路径") {
 				t.Fatalf("relative --help %q does not document the concurrency lock and its HOME prerequisite:\n%s",
 					tc.arg, combined)
+			}
+			// Each of these is a judgement build.sh actually makes now, so the header
+			// has to say it: OUT must be a directory (review of e1c8f56, C1), a pre-existing lock
+			// directory is checked for owner and writable bits (review of e1c8f56, C2), the lock is
+			// taken by opening the chain one component at a time refusing links (round 4
+			// C3), and HOME is judged by bash before the first python3 call (review of 76b49ad, P1).
+			// Whole clauses, not keywords, so dropping one line fails here.
+			for _, want := range []string{
+				"已存在的 OUT 必须是目录",
+				"由 bash 在任何 python3 调用之前判定",
+				"属主是当前用户",
+				"沿链逐级以拒绝符号链接的方式打开目录",
+			} {
+				if !strings.Contains(combined, want) {
+					t.Fatalf("relative --help %q does not document this delivered behaviour (%s):\n%s",
+						tc.arg, want, combined)
+				}
 			}
 		})
 	}
