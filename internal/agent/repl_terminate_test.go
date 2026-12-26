@@ -120,9 +120,12 @@ const probeLine = "not-a-real-command"
 // the same line (with or without a space in front of it), trailing bytes that
 // cannot open a value, a rewritten error text or other declared field, and a
 // key outside response's own fields. Trailing space, tab, and carriage
-// return (\r) pass this check: the second Decode reports io.EOF for them,
-// while any non-whitespace trailing byte fails it; a line feed also passes
-// this gate, yet the newline ends a record there and the two line checks own
+// return (\r) pass this check: the second Decode reports io.EOF for them
+// and for a line feed, and for no other byte - the exempt set is exactly
+// those four JSON whitespace runes, a whitelist, not the wider
+// unicode.IsSpace class: vertical tab, form feed, NEL and NBSP are spaces
+// under unicode yet fail this gate like any other byte. The line feed
+// passes, yet the newline ends a record there and the two line checks own
 // it, so a byte-level "nothing whatsoever may follow" claim restates it in a
 // weaker place without catching any extra defect. Two named refusals carry
 // their own mechanism: undeclared keys need DisallowUnknownFields because plain
