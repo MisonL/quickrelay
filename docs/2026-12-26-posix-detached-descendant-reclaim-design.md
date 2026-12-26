@@ -51,8 +51,9 @@
 | 无（出厂代码） | 两条 PASS | 两条 FAIL：拆除后 20s 仍活着 |
 | A：`killProcessTree` 先快照后代树、再逐组补杀 | 用例 1 FAIL（点名翻常量），用例 2 PASS | 用例 1 PASS，用例 2 FAIL |
 | B：POSIX `commandScopes.detach` 记组号、`releaseAll` 补 `kill(-gid)` | 用例 1 PASS，用例 2 FAIL（点名翻常量） | 用例 1 FAIL，用例 2 PASS |
+| 回退：删掉 `killProcessTree` 的 `kill(-pgid, SIGKILL)` | 用例 1 的**对照组** FAIL（20.92s，留在组内的那个 20s 后仍在跑：`the descendant that stayed in the command's process group is still running 20s after killActive`）——对照断言本身可被证伪；用例 2 PASS（3.36s，它钉的那类遗留本来就不经过组击杀，能对它告警的是缝常量那一层） | 未另跑（「要回收」侧已由上面两行覆盖）；同次注入下既有 POSIX 用例 `TestSessionTeardownKillsTrackedCommandGroup` 一并 FAIL（21.83s，`sshd_scopes_posix_test.go` 报 `the grandchild inside that command's process group is still running 20s after killActive`），`docs/known-limitations.md` 里那格「预期报孙进程仍在，但没有留取证记录」由此补上本机红证 |
 
-这张表就是本任务要的「先红后绿」双向证据：出厂代码下「要回收」断言必红（漏是真的），而任一真修复都会让「钉现状」断言必红（钉子是活的）；同时 A 与 B 各自只关掉一格，说明第 5 节的两层是两回事。回退后 `git status --porcelain` 只剩本用例文件，产品文件与 `956fb50` 逐字节相同。
+这张表就是本任务要的「先红后绿」双向证据：出厂代码下「要回收」断言必红（漏是真的），而任一真修复都会让「钉现状」断言必红（钉子是活的）；同时 A 与 B 各自只关掉一格，说明第 5 节的两层是两回事；第四行的回退注入则从反方向钉住用例 1 的对照组（不是「永远读绿」的死断言）。四组注入都跑完即回退，回退后产品文件按 sha256 核对与 `956fb50` 逐字节相同，`git status --porcelain` 只剩本用例文件与设计稿。
 
 ## 4 任务四问
 
