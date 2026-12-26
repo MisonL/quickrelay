@@ -341,7 +341,10 @@ func newTransferTestClient(t *testing.T, root string, seed ...string) (*sftp.Cli
 		dirs[dir] = true
 	}
 	fs := &transferMemoryFS{root: root, dirs: dirs, files: make(map[string]*transferMemoryFile)}
-	server := sftp.NewRequestServer(wire, sftp.Handlers{FileCmd: fs, FilePut: fs, FileList: fs})
+	// FileGet is registered so a read-open is answered by the handlers. Without
+	// it RequestServer panics in (*Request).open instead of reporting an error,
+	// and a pull test cannot cover the pull at all.
+	server := sftp.NewRequestServer(wire, sftp.Handlers{FileCmd: fs, FilePut: fs, FileList: fs, FileGet: fs})
 	done := make(chan error, 1)
 	go func() { done <- server.Serve() }()
 	t.Cleanup(func() {
@@ -517,6 +520,34 @@ func (f *transferMemoryFS) Filewrite(r *sftp.Request) (io.WriterAt, error) {
 	return file, nil
 }
 
+// Fileread serves a read-open. An unknown path reports os.ErrNotExist, the way
+// the host answers a pull of a file that is not there, so a test can tell "the
+// transfer was attempted and failed" apart from "the transfer was refused".
+func (f *transferMemoryFS) Fileread(r *sftp.Request) (io.ReaderAt, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	p := f.key(r.Filepath)
+	if f.dirs[p] {
+		return nil, os.ErrInvalid
+	}
+	file, ok := f.files[p]
+	if !ok {
+		return nil, os.ErrNotExist
+	}
+	return file, nil
+}
+
+// seedFile places a file in the memory host directly. Seeding with a push would
+// leave that push's requests on the wire, and a pull test reads the wire for
+// requests that must not be there.
+func (f *transferMemoryFS) seedFile(p string, data []byte) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	key := f.key(p)
+	f.dirs[memoryParent(key)] = true
+	f.files[key] = &transferMemoryFile{data: append([]byte(nil), data...)}
+}
+
 // createdAny reports whether any directory beyond the root and its seed was
 // created by a Mkdir.
 func (f *transferMemoryFS) createdAny() bool {
@@ -566,6 +597,21 @@ func (i transferInfo) ListAt(dst []os.FileInfo, off int64) (int, error) {
 type transferMemoryFile struct {
 	mu   sync.Mutex
 	data []byte
+}
+
+// ReadAt serves the pull side of the memory host: the file's bytes, and io.EOF
+// once the offset runs past them.
+func (f *transferMemoryFile) ReadAt(p []byte, off int64) (int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if off < 0 || off >= int64(len(f.data)) {
+		return 0, io.EOF
+	}
+	n := copy(p, f.data[int(off):])
+	if n < len(p) {
+		return n, io.EOF
+	}
+	return n, nil
 }
 
 func (f *transferMemoryFile) WriteAt(p []byte, off int64) (int, error) {
