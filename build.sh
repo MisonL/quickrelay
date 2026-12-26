@@ -99,9 +99,18 @@ OUT="$OUT_ABS"
 # An OUT that already exists is deleted by the rm -rf below, so an existing
 # directory must be a dedicated artifact directory: a dist*/out*/artifacts*/
 # release* name that holds no files tracked by git. Otherwise OUT=cmd or
-# OUT=internal would wipe real source trees inside the repository. A path that
-# does not exist yet is created fresh and needs no name check.
+# OUT=internal would wipe real source trees inside the repository. The name
+# allowlist alone is not enough, because it only looks at the last path segment:
+# a hand-planted plain file named dist passes it and rm -rf would delete that
+# file, then mkdir -p would put a directory where the user's file was. So an
+# existing path must also be a directory. A path that does not exist yet is
+# created fresh and needs no name check. ($OUT is the realpath of the requested
+# path, so a symlink cannot hide behind this test: it was resolved above, and a
+# link pointing outside the tree or at the repo root is refused there.)
 if [ -e "$OUT" ]; then
+  if [ ! -d "$OUT" ]; then
+    refuse_out "${OUT} 已存在但不是目录；不会删掉这个文件再建同名目录，请把 OUT 指向一个目录或删除该文件"
+  fi
   case "${OUT##*/}" in
     dist | dist-* | out | out-* | artifacts | artifacts-* | release | release-*) ;;
     *)

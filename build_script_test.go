@@ -467,6 +467,43 @@ func TestBuildScriptRefusesExistingNonArtifactOut(t *testing.T) {
 		}
 	})
 
+	t.Run("existing plain file under an artifact name", func(t *testing.T) {
+		// The name allowlist only inspects the last path segment, so a hand-planted
+		// plain file named dist passed every OUT check and the rm -rf deleted it
+		// before mkdir -p put a directory in its place (round 4 C1). A file build.sh
+		// did not create is not its to reclaim, artifact-named or not.
+		sb := newBuildScriptSandbox(t)
+		victim := filepath.Join(sb.repo, "dist")
+		content := "not a directory: a file someone put here\n"
+		if err := os.WriteFile(victim, []byte(content), 0o644); err != nil {
+			t.Fatalf("write plain file dist: %v", err)
+		}
+		combined, code := sb.run("OUT=dist")
+		if code != 1 {
+			t.Fatalf("OUT=dist over a plain file: exit %d, want 1 from the OUT refusal\n%s", code, combined)
+		}
+		if !strings.Contains(combined, "拒绝 OUT") || !strings.Contains(combined, "已存在但不是目录") {
+			t.Fatalf("OUT=dist over a plain file was not refused with the reason:\n%s", combined)
+		}
+		if strings.Contains(combined, "stub go build reached") {
+			t.Fatalf("OUT=dist over a plain file reached the build phase:\n%s", combined)
+		}
+		info, err := os.Lstat(victim)
+		if err != nil {
+			t.Fatalf("OUT=dist deleted the plain file despite the refusal: %v", err)
+		}
+		if !info.Mode().IsRegular() {
+			t.Fatalf("OUT=dist replaced the plain file with a %s", info.Mode())
+		}
+		after, err := os.ReadFile(victim)
+		if err != nil {
+			t.Fatalf("read back the plain file: %v", err)
+		}
+		if string(after) != content {
+			t.Fatalf("OUT=dist rewrote the plain file, got %q want %q", after, content)
+		}
+	})
+
 	t.Run("artifact names still work", func(t *testing.T) {
 		for _, out := range []string{"dist", "dist-v1.2.3", "out"} {
 			sb := newBuildScriptSandbox(t)
