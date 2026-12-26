@@ -119,15 +119,15 @@ const probeLine = "not-a-real-command"
 // ending, a second record on its own line, a second JSON value appended inside
 // the same line (with or without a space in front of it), trailing bytes that
 // cannot open a value, a rewritten error text or other declared field, and a
-// key outside response's own fields. Trailing whitespace is deliberately
-// outside that coverage: a space, a tab, or a carriage return (\r) decodes as
+// key outside response's own fields. Trailing space, tab, and carriage
+// return (\r) are deliberately outside that coverage: each decodes as
 // io.EOF and passes. The boundary of "one record" is the newline writeResponse
 // appends, and the two line checks above already own it, so a byte-level
 // "nothing whatsoever may follow" claim would restate that same boundary in a
-// weaker place without catching any extra defect. The last two refusals need
-// their own guards: json.Unmarshal alone drops keys the struct has no field
-// for, and a single Decoder.Decode call stops at the first value, so the stream
-// position has to be checked before a record-count claim is true. Comparing
+// weaker place without catching any extra defect. Two named refusals carry
+// their own mechanism: undeclared keys need DisallowUnknownFields because plain
+// decoding drops unknown fields, and the second-value refusal needs the stream
+// check because one Decode stops at the first value. Comparing
 // decoded fields instead of one whole literal keeps the case honest when the
 // message text itself changes.
 func assertSingleParseErrorResponse(t *testing.T, stdout string) {
