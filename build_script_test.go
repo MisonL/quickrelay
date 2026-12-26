@@ -279,6 +279,31 @@ func assertNothingWrittenUnder(t *testing.T, dir string) {
 	}
 }
 
+// assertExactlyOneRefusalLine fails unless the run printed exactly one non-empty
+// line, and that line carries both the refusal's unified prefix and the reason
+// naming this case. Plain containment is weaker than it looks: a traceback that
+// quotes the message, a warning printed next to it, or a refusal for a different
+// reason would all pass, which is how an assertion stops having teeth (item 225
+// entry 5 review round 3, R3-5).
+func assertExactlyOneRefusalLine(t *testing.T, combined, wantPrefix, wantReason string) {
+	t.Helper()
+	var lines []string
+	for _, line := range strings.Split(combined, "\n") {
+		if strings.TrimSpace(line) != "" {
+			lines = append(lines, line)
+		}
+	}
+	if len(lines) != 1 {
+		t.Fatalf("want exactly one refusal line, got %d: %q\nfull output:\n%s", len(lines), lines, combined)
+	}
+	if !strings.HasPrefix(lines[0], wantPrefix) {
+		t.Fatalf("the refusal is not carried by the unified prefix %q:\n%s", wantPrefix, lines[0])
+	}
+	if wantReason != "" && !strings.Contains(lines[0], wantReason) {
+		t.Fatalf("the refusal does not name this case (%s) inside the prefix message:\n%s", wantReason, lines[0])
+	}
+}
+
 func (sb *buildScriptSandbox) assertRefused(name string, out string, code int, marker string) {
 	sb.t.Helper()
 	if code == 0 {
@@ -711,18 +736,13 @@ func TestBuildScriptFailsWhenLockAnchorUnusable(t *testing.T) {
 			// not anywhere else under the sandbox root. Checked before the exit
 			// code so a run that silently moved the lock reports where it moved it.
 			assertNoLockAnywhereUnder(t, sb.root)
-			if code == 0 {
-				t.Fatalf("HOME=%q: build.sh exited 0, want a refusal\n%s", home, combined)
+			// The anchor refusal is this one branch's own exit code, not merely
+			// "something failed": a run that died of an unrelated error would also
+			// be non-zero and not 43 (R3-5).
+			if code != 1 {
+				t.Fatalf("HOME=%q: exit %d, want 1 from the lock anchor refusal\n%s", home, code, combined)
 			}
-			if code == 43 {
-				t.Fatalf("HOME=%q: the run reached the stub go build without a provable lock anchor\n%s", home, combined)
-			}
-			if !strings.Contains(combined, "并发锁锚点不可用") {
-				t.Fatalf("HOME=%q: output does not name the lock anchor as the cause\n%s", home, combined)
-			}
-			if !strings.Contains(combined, tc.wantReason) {
-				t.Fatalf("HOME=%q: output does not name this case (%s)\n%s", home, tc.wantReason, combined)
-			}
+			assertExactlyOneRefusalLine(t, combined, "build.sh: 并发锁锚点不可用：", tc.wantReason)
 		})
 	}
 }
@@ -738,16 +758,31 @@ func TestBuildScriptFailsWhenLockAnchorUnusable(t *testing.T) {
 func TestBuildScriptRefusesSymlinkedLockPath(t *testing.T) {
 	for _, tc := range []struct {
 		name string
-		// link plants the symlink and returns the directory the link points at,
-		// plus the link path itself so the walk below can exclude a fixture the
-		// test planted rather than a file build.sh wrote.
-		link func(sb *buildScriptSandbox) (outside, planted string)
+		// link plants the symlink and returns the directory the run must not
+		// write through, the link path itself so the walk below can exclude a
+		// fixture the test planted rather than a file build.sh wrote, and the
+		// target the link was pointed at, which has to still be what it points at.
+		link func(sb *buildScriptSandbox) (outside, planted, target string)
+		// wantPrefix/wantReason pin which refusal branch fired, and wantAdvice
+		// pins that the anchor refusal tells the user what to do about it (R3-10):
+		// someone who deliberately symlinked ~/.cache onto a large volume is
+		// refused outright, so the message has to carry the way out.
+		wantPrefix string
+		wantReason string
+		wantAdvice string
+		// wantCacheSymlink is what $HOME/.cache itself has to still be afterwards:
+		// the second case plants the link there, the others build under a real one.
+		wantCacheSymlink bool
 	}{
 		{
 			// The lock directory itself: makedirs(exist_ok=True) accepts a
 			// pre-existing symlink, and os.open then writes through it.
-			name: "lock dir is a symlink",
-			link: func(sb *buildScriptSandbox) (string, string) {
+			name:             "lock dir is a symlink",
+			wantPrefix:       "build.sh: 并发锁锚点不可用：",
+			wantReason:       "是符号链接",
+			wantAdvice:       "真实目录",
+			wantCacheSymlink: false,
+			link: func(sb *buildScriptSandbox) (string, string, string) {
 				outside := sb.scratchDir("outside")
 				if err := os.MkdirAll(filepath.Join(sb.home, ".cache"), 0o755); err != nil {
 					sb.t.Fatalf("mkdir .cache: %v", err)
@@ -755,35 +790,43 @@ func TestBuildScriptRefusesSymlinkedLockPath(t *testing.T) {
 				if err := os.Symlink(outside, sb.buildLockDir()); err != nil {
 					sb.t.Fatalf("symlink lock dir: %v", err)
 				}
-				return outside, sb.buildLockDir()
+				return outside, sb.buildLockDir(), outside
 			},
 		},
 		{
 			// A parent component: the whole cache tree moves, so the lock dir
 			// does not even exist as a real directory under HOME.
-			name: "cache parent is a symlink",
-			link: func(sb *buildScriptSandbox) (string, string) {
+			name:             "cache parent is a symlink",
+			wantPrefix:       "build.sh: 并发锁锚点不可用：",
+			wantReason:       "是符号链接",
+			wantAdvice:       "真实目录",
+			wantCacheSymlink: true,
+			link: func(sb *buildScriptSandbox) (string, string, string) {
 				outside := sb.scratchDir("outside")
 				if err := os.Symlink(outside, filepath.Join(sb.home, ".cache")); err != nil {
 					sb.t.Fatalf("symlink .cache: %v", err)
 				}
-				return outside, filepath.Join(sb.home, ".cache")
+				return outside, filepath.Join(sb.home, ".cache"), outside
 			},
 		},
 		{
 			// Only the lock file: the directory is real, so the directory check
 			// passes and the escape happens at open() time.
-			name: "lock file is a symlink",
-			link: func(sb *buildScriptSandbox) (string, string) {
+			name:             "lock file is a symlink",
+			wantPrefix:       "build.sh: 无法打开并发锁文件",
+			wantReason:       "该路径是符号链接",
+			wantCacheSymlink: false,
+			link: func(sb *buildScriptSandbox) (string, string, string) {
 				outside := sb.scratchDir("outside")
 				if err := os.MkdirAll(sb.buildLockDir(), 0o700); err != nil {
 					sb.t.Fatalf("mkdir lock dir: %v", err)
 				}
 				link := filepath.Join(sb.buildLockDir(), buildScriptLockFileName(t, sb.repo))
-				if err := os.Symlink(filepath.Join(outside, "redirected.lock"), link); err != nil {
+				target := filepath.Join(outside, "redirected.lock")
+				if err := os.Symlink(target, link); err != nil {
 					sb.t.Fatalf("symlink lock file: %v", err)
 				}
-				return outside, link
+				return outside, link, target
 			},
 		},
 	} {
@@ -792,26 +835,60 @@ func TestBuildScriptRefusesSymlinkedLockPath(t *testing.T) {
 			// on Windows, where this script is not exercised at all.
 			buildScriptNeedsBash(t)
 			sb := newBuildScriptSandbox(t)
-			outside, planted := tc.link(sb)
+			outside, planted, target := tc.link(sb)
 			combined, code := sb.run("OUT=dist")
 			// Checked first so the failure names the escaped file instead of only
 			// the exit code the run happened to return. The link target has to stay
 			// empty: a lock redirected through a symlink does not always carry the
 			// worktree lock name.
 			assertNothingWrittenUnder(t, outside)
-			if code == 0 {
-				t.Fatalf("%s: build.sh exited 0, want a refusal\n%s", tc.name, combined)
+			// The symlink refusal is the lock anchor branch's own exit code and its
+			// own message (R3-5): "non-zero, not 43, mentions 符号链接" would also be
+			// satisfied by an unrelated failure that happens to use the word.
+			if code != 1 {
+				t.Fatalf("%s: exit %d, want 1 from the symlink refusal\n%s", tc.name, code, combined)
 			}
-			if code == 43 {
-				t.Fatalf("%s: the run reached the stub go build through a symlinked lock path\n%s", tc.name, combined)
+			assertExactlyOneRefusalLine(t, combined, tc.wantPrefix, tc.wantReason)
+			if tc.wantAdvice != "" && !strings.Contains(combined, tc.wantAdvice) {
+				t.Fatalf("%s: the refusal forbids the symlink but gives no way out (%s):\n%s", tc.name, tc.wantAdvice, combined)
 			}
-			if !strings.Contains(combined, "符号链接") {
-				t.Fatalf("%s: output does not name the symlink as the cause\n%s", tc.name, combined)
-			}
-			// Refuse, do not relocate and do not "repair": the planted link stays
-			// where it was, nothing is written under HOME's lock tree, and no lock
-			// file of build.sh's own appears anywhere in the sandbox.
+			// Refuse, do not relocate and do not "repair": nothing is written under
+			// HOME's lock tree and no lock file of build.sh's own appears anywhere
+			// in the sandbox. The planted link is excluded from the walk because the
+			// test put it there; that exclusion is exactly why the link itself has to
+			// be checked below instead of only being skipped here.
 			assertNoLockWrittenUnder(t, sb.root, planted)
+			// The refusal has to leave the user's link alone: still a symlink, still
+			// pointing at the same target. Deleting it, replacing it with a real
+			// directory, or retargeting it would all be a "repair" build.sh never
+			// asked to do, and it would silently move the user's cache tree (R3-6).
+			info, err := os.Lstat(planted)
+			if err != nil {
+				t.Fatalf("%s: the planted symlink is gone after the refusal: %v", tc.name, err)
+			}
+			if info.Mode()&os.ModeSymlink == 0 {
+				t.Fatalf("%s: build.sh replaced the planted symlink %s with a %s", tc.name, planted, info.Mode())
+			}
+			got, err := os.Readlink(planted)
+			if err != nil {
+				t.Fatalf("%s: readlink %s: %v", tc.name, planted, err)
+			}
+			if got != target {
+				t.Fatalf("%s: build.sh retargeted the planted symlink: %q -> %q, want %q", tc.name, planted, got, target)
+			}
+			// And the component above the planted link has to still be the user's,
+			// with the same shape it had: a real directory created where a link stood
+			// would read as a healthy anchor, and a link swapped for a directory would
+			// move every other cache file along with it.
+			cache := filepath.Join(sb.home, ".cache")
+			cacheInfo, err := os.Lstat(cache)
+			if err != nil {
+				t.Fatalf("%s: %s disappeared: %v", tc.name, cache, err)
+			}
+			if tc.wantCacheSymlink != (cacheInfo.Mode()&os.ModeSymlink != 0) {
+				t.Fatalf("%s: %s is now %s, want symlink=%v after the refusal",
+					tc.name, cache, cacheInfo.Mode(), tc.wantCacheSymlink)
+			}
 		})
 	}
 }
@@ -855,13 +932,12 @@ func TestBuildScriptFcntlUnavailableCreatesNoLockDir(t *testing.T) {
 	}
 	combined, code := sb.run("OUT=dist", "PYTHONPATH="+fake)
 	// Exit code 2 and this exact wording already carry the fcntl message; the
-	// test pins them so the probe cannot be moved to a new message or code.
+	// test pins them so the probe cannot be moved to a new message or code, and
+	// pins that this is the only thing the run printed (R3-5).
 	if code != 2 {
 		t.Fatalf("fcntl unavailable: exit %d, want 2 from the existing fcntl refusal\n%s", code, combined)
 	}
-	if !strings.Contains(combined, "并发锁需要 POSIX 环境下的 python3") {
-		t.Fatalf("fcntl unavailable: output does not carry the existing fcntl message\n%s", combined)
-	}
+	assertExactlyOneRefusalLine(t, combined, "build.sh: 并发锁需要 POSIX 环境下的 python3", "fcntl 不可用")
 	if _, err := os.Stat(sb.buildLockDir()); !os.IsNotExist(err) {
 		t.Fatalf("fcntl unavailable: build.sh created the lock directory %s before reporting the missing module (stat err %v)\n%s",
 			sb.buildLockDir(), err, combined)
@@ -871,6 +947,80 @@ func TestBuildScriptFcntlUnavailableCreatesNoLockDir(t *testing.T) {
 			filepath.Join(sb.home, ".cache"), err)
 	}
 	assertNoLockAnywhereUnder(t, sb.root)
+}
+
+// assertAnsiCodePageInEffect fails unless the python3 the environment hands
+// build.sh really mangles Chinese under the code page the run asked for. Without
+// it, a platform that ignored PYTHONIOENCODING would make the escaping cases pass
+// while testing nothing - the same reason the fcntl case probes its own
+// simulation.
+func assertAnsiCodePageInEffect(t *testing.T, sb *buildScriptSandbox, env []string) {
+	t.Helper()
+	bash := buildScriptNeedsBash(t)
+	probe := testproc.Run(t, testproc.Options{
+		Budget: buildScriptBudget,
+		Dir:    sb.repo,
+		Env:    env,
+	}, bash, "-c", `python3 -c 'import sys; sys.stderr.write("并发锁")'`)
+	if code := probe.ExitCode(); code != 0 {
+		t.Fatalf("the code-page probe failed (exit %d), so the escaping premise is untested:\n%s",
+			code, probe.Combined())
+	}
+	if strings.Contains(string(probe.Combined()), "并发锁") {
+		t.Fatalf("PYTHONIOENCODING=cp1252 did not take effect for the python3 this run uses (the output still carries the raw text), so the assertion below would prove nothing:\n%s",
+			probe.Combined())
+	}
+}
+
+// TestBuildScriptLockRefusalsStayReadableUnderAnsiCodepage pins that build.sh
+// forces UTF-8 on the embedded python before its first python3 call, not only in
+// the build phase (item 225 entry 5 review round 3, R3-1). A Windows console
+// outside a UTF-8 code page is the case that matters: with PYTHONIOENCODING left
+// at the ANSI default, every refusal printed before the export line came out as
+// "并发..." backslash escapes, so the text docs/i18n.md registers was
+// unreadable exactly when a user needed it. Both lock refusals are checked: the
+// unusable anchor (exit 1) and the missing fcntl (exit 2).
+func TestBuildScriptLockRefusalsStayReadableUnderAnsiCodepage(t *testing.T) {
+	const ansiEncoding = "PYTHONIOENCODING=cp1252"
+
+	t.Run("anchor refusal", func(t *testing.T) {
+		sb := newBuildScriptSandbox(t)
+		env := sb.commandEnv("OUT=dist", "HOME=.", ansiEncoding)
+		assertAnsiCodePageInEffect(t, sb, env)
+		bash := buildScriptNeedsBash(t)
+		res := testproc.Run(t, testproc.Options{
+			Budget: buildScriptBudget,
+			Dir:    sb.repo,
+			Env:    env,
+		}, bash, sb.buildPath)
+		combined, code := string(res.Combined()), res.ExitCode()
+		if code != 1 {
+			t.Fatalf("anchor refusal under an ANSI code page: exit %d, want 1\n%s", code, combined)
+		}
+		assertExactlyOneRefusalLine(t, combined, "build.sh: 并发锁锚点不可用：", "不是绝对路径")
+	})
+
+	t.Run("fcntl refusal", func(t *testing.T) {
+		sb := newBuildScriptSandbox(t)
+		fake := sb.scratchDir("fake-pythonpath")
+		if err := os.WriteFile(filepath.Join(fake, "sitecustomize.py"),
+			[]byte("import sys\nsys.modules['fcntl'] = None\n"), 0o644); err != nil {
+			t.Fatalf("write fake sitecustomize: %v", err)
+		}
+		env := sb.commandEnv("OUT=dist", "PYTHONPATH="+fake, ansiEncoding)
+		assertAnsiCodePageInEffect(t, sb, env)
+		bash := buildScriptNeedsBash(t)
+		res := testproc.Run(t, testproc.Options{
+			Budget: buildScriptBudget,
+			Dir:    sb.repo,
+			Env:    env,
+		}, bash, sb.buildPath)
+		combined, code := string(res.Combined()), res.ExitCode()
+		if code != 2 {
+			t.Fatalf("fcntl refusal under an ANSI code page: exit %d, want 2\n%s", code, combined)
+		}
+		assertExactlyOneRefusalLine(t, combined, "build.sh: 并发锁需要 POSIX 环境下的 python3", "fcntl 不可用")
+	})
 }
 
 // TestBuildScriptIgnoresSpoofedLockEnv pins that the serialization cannot be
@@ -922,6 +1072,95 @@ func TestBuildScriptIgnoresSpoofedLockEnv(t *testing.T) {
 				assertNoLockAnywhereUnder(t, dir)
 			}
 		})
+	}
+}
+
+// TestBuildScriptRejectsInheritedFdWithSymlinkedLockPath combines the two
+// spoofing surfaces instead of testing each alone (item 225 entry 5 review round
+// 3, R3-7): an inherited _QUICKRELAY_BUILD_LOCK_FD that really holds a lock, plus
+// the worktree's lock path replaced by a symlink pointing at that same file. The
+// descriptor then matches the link's target, so only a proof that looks at the
+// path itself can tell the two apart; either way the run has to refuse rather
+// than continue with an unheld lock or write through the link.
+func TestBuildScriptRejectsInheritedFdWithSymlinkedLockPath(t *testing.T) {
+	sb := newBuildScriptSandbox(t)
+	bash := buildScriptNeedsBash(t)
+	lockDir := sb.buildLockDir()
+	if err := os.MkdirAll(lockDir, 0o700); err != nil {
+		t.Fatalf("mkdir %s: %v", lockDir, err)
+	}
+	targetDir := sb.scratchDir("spoof-target")
+	target := filepath.Join(targetDir, "spoof.lock")
+	if err := os.WriteFile(target, nil, 0o600); err != nil {
+		t.Fatalf("write %s: %v", target, err)
+	}
+	link := filepath.Join(lockDir, buildScriptLockFileName(t, sb.repo))
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatalf("symlink %s: %v", link, err)
+	}
+	// A locked, inheritable descriptor on the target, handed over the way a
+	// spoofing run would hand it over: the environment value is not trusted by
+	// itself, which is what this pins.
+	holder := filepath.Join(sb.root, "hold-and-exec.py")
+	if err := os.WriteFile(holder, []byte(
+		"import fcntl\nimport os\nimport sys\n\n"+
+			"fd = os.open(sys.argv[1], os.O_RDWR)\n"+
+			"fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)\n"+
+			"os.set_inheritable(fd, True)\n"+
+			"env = dict(os.environ)\n"+
+			"env['_QUICKRELAY_BUILD_LOCK_FD'] = str(fd)\n"+
+			"os.execvpe('bash', ['bash', sys.argv[2]], env)\n"), 0o644); err != nil {
+		t.Fatalf("write %s: %v", holder, err)
+	}
+	res := testproc.Run(t, testproc.Options{
+		Budget: buildScriptBudget,
+		Dir:    sb.repo,
+		Env:    sb.commandEnv("OUT=dist"),
+	}, bash, "-c", fmt.Sprintf("python3 '%s' '%s' '%s'", holder, target, sb.buildPath))
+	combined := string(res.Combined())
+	if res.TimedOut {
+		t.Fatalf("the run blocked on the spoofed lock instead of refusing:\n%s", combined)
+	}
+	if code := res.ExitCode(); code != 1 {
+		t.Fatalf("inherited fd with a symlinked lock path: exit %d, want 1 from the lock-file refusal\n%s", code, combined)
+	}
+	assertExactlyOneRefusalLine(t, combined, "build.sh: 无法打开并发锁文件", "该路径是符号链接")
+	if strings.Contains(combined, "stub go build reached") {
+		t.Fatalf("the spoofed descriptor let the run build while holding no lock on this path:\n%s", combined)
+	}
+	// The file behind the link stays as the attacker left it: build.sh must not
+	// write its pid through the link it just refused, and must leave no lock of
+	// its own anywhere except the planted link itself.
+	if raw, err := os.ReadFile(target); err != nil {
+		t.Fatalf("read %s: %v", target, err)
+	} else if len(raw) != 0 {
+		t.Fatalf("build.sh wrote %q through the symlinked lock path %s", raw, link)
+	}
+	assertNoLockWrittenUnder(t, sb.root, link)
+}
+
+// TestBuildScriptLockProofUsesLstat pins the shape of the inherited-descriptor
+// proof: it must lstat the lock path, so a lock file swapped for a symlink to the
+// very file the descriptor holds cannot prove out against its own target.
+//
+// This is a wiring pin and that is deliberate: a few lines further down the same
+// block opens the lock path with O_NOFOLLOW, and that probe fails for any
+// symlinked final component. Reading the path with stat instead of lstat
+// therefore changes nothing a black-box run can observe - both variants end in
+// the same refusal with the same exit code - so the behavioural cases above cover
+// the outcome while only the source keeps this redundancy in place (item 225
+// entry 5 review round 3, R3-7).
+func TestBuildScriptLockProofUsesLstat(t *testing.T) {
+	src, err := os.ReadFile("build.sh")
+	if err != nil {
+		t.Fatalf("read build.sh: %v", err)
+	}
+	script := string(src)
+	if !strings.Contains(script, "current = os.lstat(lock_path)") {
+		t.Fatalf("build.sh no longer lstats the lock path when proving the inherited descriptor")
+	}
+	if strings.Contains(script, "current = os.stat(lock_path)") {
+		t.Fatalf("build.sh proves the inherited descriptor with stat, which follows a swapped lock path")
 	}
 }
 
