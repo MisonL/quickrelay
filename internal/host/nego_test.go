@@ -19,16 +19,24 @@ import (
 
 // Negotiation tests for the file-audit frame family (item 225 条目 6).
 //
-// A pre-file-audit relay ("old relay") routes every audit frame through the
-// command pipeline: a kind:"file" start lands as a command record with empty
-// text, and its ack carries no kind, so a file begin waits out the audit
-// timeout and softly pauses the whole session. The new host must detect that
-// the peer relay cannot handle file frames during the handshake and refuse
-// file operations before sending anything, while commands keep working.
+// The double in this file models the pre-kind-routing relay: every audit frame
+// goes through the command pipeline, so a kind:"file" start lands as a command
+// record with empty text and its ack carries no kind, making a file begin wait
+// out the audit timeout and softly pause the whole session. The host must refuse
+// the file family during the handshake - on the evidence that the relay did not
+// declare the file-audit capability - before sending anything, while commands
+// keep working. The handshake cannot tell that relay apart from one that routes
+// file frames correctly but does not advertise the capability (see
+// proto.CapabilityFileAudit); both are refused, and no test here claims to know
+// which one it talked to.
 //
-// These tests speak to the observable behavior (error text, wire frames,
-// pause state) so the same assertions compile against both the old code (red,
-// proving the failure mode) and the negotiated code (green).
+// These tests speak to observable behavior (error text, wire frames, pause
+// state) rather than internals. They do not compile against the pre-negotiation
+// code: the refusal sentinel, SupportsFileAudit and the capability constants
+// only exist in the negotiated build, so dropping this file onto 82b15dd fails
+// to build and proves nothing. Reproducing the old failure means keeping these
+// interfaces and mutating the negotiation away (disable the probe so the file
+// family goes out ungated).
 
 // legacyRelay is a test double of a relay that predates file-audit kind
 // routing: the registered frame carries only code + session_id (no
@@ -824,7 +832,7 @@ func TestLegacyRefusalPrecedesSlotAdmission(t *testing.T) {
 }
 
 // TestLegacyRefusalCopyNamesUndeclaredCapability pins the operator-facing text
-// (review B1). The probe only proves the relay did not declare the capability;
+// (review B1) and its recovery step (review C-3). The probe only proves the relay did not declare the capability;
 // a relay can route kind:"file" frames correctly and simply not advertise it
 // (baseline 82b15dd does exactly that). So the copy must not assert the server
 // is old or that it lacks file auditing - that sends the operator the wrong way.
@@ -840,6 +848,17 @@ func TestLegacyRefusalCopyNamesUndeclaredCapability(t *testing.T) {
 	}
 	if !strings.Contains(text, "命令操作不受影响") {
 		t.Errorf("refusal text %q must keep the scope note that commands are unaffected", text)
+	}
+	// The recovery step is the operator's only way out: the host never
+	// reconnects by itself (cmd/host/main.go runs one hostConnect then Serve;
+	// client.go retries only the initial connect), so the copy has to name both
+	// upgrading the server and reconnecting. Without these two the docs'
+	// recovery instruction has nothing on the operator's screen to match it.
+	if !strings.Contains(text, "升级服务端") {
+		t.Errorf("refusal text %q must tell the operator to upgrade the server", text)
+	}
+	if !strings.Contains(text, "重新连接") {
+		t.Errorf("refusal text %q must keep the recovery step of reconnecting, which the host does not do on its own", text)
 	}
 	for _, assertion := range []string{"版本过旧", "不支持"} {
 		if strings.Contains(text, assertion) {
