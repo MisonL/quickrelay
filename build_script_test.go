@@ -283,8 +283,8 @@ func assertNothingWrittenUnder(t *testing.T, dir string) {
 // line, and that line carries both the refusal's unified prefix and the reason
 // naming this case. Plain containment is weaker than it looks: a traceback that
 // quotes the message, a warning printed next to it, or a refusal for a different
-// reason would all pass, which is how an assertion stops having teeth (item 225
-// entry 5, review of b7d9083fd2902d240149b8f3c32a2d197224a40a R3-5).
+// reason would all pass, which is how an assertion stops having teeth.
+// (item 225 entry 5, review of b7d9083fd2902d240149b8f3c32a2d197224a40a R3-5).
 func assertExactlyOneRefusalLine(t *testing.T, combined, wantPrefix, wantReason string) {
 	t.Helper()
 	var lines []string
@@ -1063,9 +1063,9 @@ func TestBuildScriptFailsWhenLockAnchorUnusable(t *testing.T) {
 }
 
 // TestBuildScriptRefusesSymlinkedLockPath pins that the lock anchor cannot be
-// redirected out of HOME by a symlink planted before the run (item 225 entry 5,
-// review of 5bee8efbd34bd6a1a109034f6929b4a824791819, P2; the case was added by
-// the matching fix commit 32454852d1ae2a3f6e0ef966fdd41761aca5dddd).
+// redirected out of HOME by a symlink planted before the run.
+// (item 225 entry 5, review of 5bee8efbd34bd6a1a109034f6929b4a824791819, P2.)
+// The case came in with fix commit 32454852d1ae2a3f6e0ef966fdd41761aca5dddd.
 // realpath() on HOME alone is not enough: $HOME/.cache,
 // $HOME/.cache/quickrelay-build, or the lock file itself may already be a link
 // pointing somewhere else, and following it would put the "stable per-user
