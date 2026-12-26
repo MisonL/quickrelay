@@ -824,17 +824,34 @@ func TestBuildScriptRefusesSymlinkedLockPath(t *testing.T) {
 // leftover the user did not ask for, and it makes the next run look like it had
 // a working anchor.
 //
-// The missing module is simulated with a fcntl.py on PYTHONPATH that raises
-// ImportError at import time. That is a stand-in for Git Bash's Python, not a
-// run on Windows: this test proves build.sh checks fcntl before it touches the
-// filesystem, and nothing more.
+// The simulation is a sitecustomize that puts None in sys.modules for fcntl,
+// which makes `import fcntl` raise ImportError. Not a fake fcntl.py on
+// PYTHONPATH: Ubuntu's system python3 (the family CI runs on - this failed there
+// with the build running on to exit 43) builds fcntl into the interpreter, and a
+// builtin is resolved before any sys.path entry, so a planted module file cannot
+// shadow it. The override is checked against the same interpreter, environment
+// and working directory build.sh gets, so this test cannot pass by silently
+// simulating nothing.
+//
+// Still a simulation, not a run on real Git Bash: it pins that build.sh probes
+// fcntl before it touches the filesystem, and nothing about Windows.
 func TestBuildScriptFcntlUnavailableCreatesNoLockDir(t *testing.T) {
 	sb := newBuildScriptSandbox(t)
-	buildScriptNeedsBash(t)
+	bash := buildScriptNeedsBash(t)
 	fake := sb.scratchDir("fake-pythonpath")
-	if err := os.WriteFile(filepath.Join(fake, "fcntl.py"),
-		[]byte("raise ImportError('fcntl is unavailable (simulated by build_script_test.go)')\n"), 0o644); err != nil {
-		t.Fatalf("write fake fcntl module: %v", err)
+	if err := os.WriteFile(filepath.Join(fake, "sitecustomize.py"),
+		[]byte("import sys\nsys.modules['fcntl'] = None\n"), 0o644); err != nil {
+		t.Fatalf("write fake sitecustomize: %v", err)
+	}
+	env := sb.commandEnv("OUT=dist", "PYTHONPATH="+fake)
+	probe := testproc.Run(t, testproc.Options{
+		Budget: buildScriptBudget,
+		Dir:    sb.repo,
+		Env:    env,
+	}, bash, "-c", "python3 -c 'import fcntl'")
+	if code := probe.ExitCode(); code == 0 {
+		t.Fatalf("the simulated missing fcntl did not take effect for the python3 this run uses (probe exit %d), so the assertion below would prove nothing:\n%s",
+			code, probe.Combined())
 	}
 	combined, code := sb.run("OUT=dist", "PYTHONPATH="+fake)
 	// Exit code 2 and this exact wording already carry the fcntl message; the
