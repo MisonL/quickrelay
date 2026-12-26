@@ -658,7 +658,8 @@ func (s *Session) beginExec() (io.WriteCloser, *bufio.Reader, error) {
 		// ErrInterrupted below.
 		s.shellMu.Unlock()
 		if shell != nil {
-			// The open failed, there is nothing to drop.
+			// The open had finished, so there is an opened shell to drop;
+			// when it failed there is no shell and nothing to close.
 			go func() { _ = shell.Close() }()
 		}
 		return nil, nil, ErrTerminated

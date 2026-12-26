@@ -3,12 +3,15 @@ package agent
 import (
 	"bufio"
 	"bytes"
+	"encoding/json"
 	"errors"
 	"io"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/MisonL/quickrelay/internal/msg"
 )
 
 // recordingShellIn is the cached shell channel's stdin. It records every byte the
@@ -361,6 +364,122 @@ func TestTerminateWhileTheShellOpens(t *testing.T) {
 		if lines := shellOutputLines(out); len(lines) != 0 {
 			t.Fatalf("Terminate with a failed shell open wrote an exec response line, want none: %v", lines)
 		}
+	})
+}
+
+// TestInterruptWhileTheShellOpensIsReturnedByValue pins the return side of
+// beginExec's interrupted branch - the Ctrl-C half of the opening window that
+// TestTerminateWhileTheShellOpens deliberately leaves to it. The dispatch-level
+// guard TestInterruptWhileTheShellOpensIsNotSwallowed honours an interrupt by
+// value or by a still-set flag, and with the hook it uses the interrupt lands
+// after the install, so rewriting the branch's error escapes it entirely. This
+// case parks the open (the interrupt is therefore guaranteed to stand when the
+// final critical section reads it) and asserts the value itself: the branch
+// must return ErrInterrupted, consume the flag it reports, and drop the shell
+// it opened. The dispatch round keeps its one answer line naming the
+// interruption (docs/config.md: Ctrl-C gets a response, SIGTERM stays silent),
+// which is unchanged behaviour, not a new promise.
+func TestInterruptWhileTheShellOpensIsReturnedByValue(t *testing.T) {
+	// interruptBarrier parks the shell open until the test releases it. While
+	// it is parked s.opening still stands (beginExec raises it before calling
+	// the hook and clears it only in the final critical section), so Interrupt
+	// lands as an interrupt-during-open instead of racing the install.
+	interruptBarrier := func() (*Session, *recordingShell, chan struct{}, chan struct{}) {
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		shell := &recordingShell{closed: make(chan struct{})}
+		sess := &Session{ended: make(chan struct{})}
+		sess.openShellFn = func() (shellCloser, io.WriteCloser, *bufio.Reader, error) {
+			close(entered)
+			<-release
+			return shell, nopWriteCloser{}, bufio.NewReader(strings.NewReader("")), nil
+		}
+		return sess, shell, entered, release
+	}
+
+	// Every wait below is bounded (item 202) and names the condition that
+	// failed, so a missing seam kills the case instead of the package.
+	waitEntered := func(t *testing.T, entered <-chan struct{}) {
+		t.Helper()
+		select {
+		case <-entered:
+		case <-time.After(3 * time.Second):
+			t.Fatal("the shell-open hook was never reached (beginExec did not call openShellFn)")
+		}
+	}
+	waitReturned := func(t *testing.T, done <-chan struct{}, who string) {
+		t.Helper()
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("%s never returned after the shell open was released", who)
+		}
+	}
+	waitShellClosed := func(t *testing.T, shell *recordingShell) {
+		t.Helper()
+		select {
+		case <-shell.closed:
+		case <-time.After(3 * time.Second):
+			t.Fatal("the shell opened around the interrupt was never closed (beginExec installed it instead of dropping it)")
+		}
+	}
+
+	t.Run("beginExec returns the interrupt by value", func(t *testing.T) {
+		sess, shell, entered, release := interruptBarrier()
+		done := make(chan error, 1)
+		errDone := make(chan struct{})
+		go func() {
+			_, _, err := sess.beginExec()
+			done <- err
+			close(errDone)
+		}()
+		waitEntered(t, entered)
+		sess.Interrupt()
+		close(release)
+		waitReturned(t, errDone, "beginExec")
+
+		err := <-done
+		if !errors.Is(err, ErrInterrupted) {
+			t.Fatalf("beginExec with an interrupt landing during the shell open = %v, want the ErrInterrupted value itself; the flag fallback in TestInterruptWhileTheShellOpensIsNotSwallowed cannot cover this side, which is why the value is asserted here", err)
+		}
+		// The flag has to be consumed on the way out: an interrupt left
+		// standing would be picked up by the NEXT command's read loop and
+		// misreported there, so reporting it by value means the branch also
+		// ate it.
+		if sess.takeInterrupted() {
+			t.Fatal("beginExec reported the interrupt and left the flag standing for a later command to consume")
+		}
+		waitShellClosed(t, shell)
+	})
+
+	t.Run("dispatch answers the interrupted round with its own line", func(t *testing.T) {
+		sess, shell, entered, release := interruptBarrier()
+		out := &bytes.Buffer{}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			sess.dispatch(Request{ID: 3, Op: "exec", Cmd: "echo during-interrupt"}, out)
+		}()
+		waitEntered(t, entered)
+		sess.Interrupt()
+		close(release)
+		waitReturned(t, done, "dispatch")
+
+		lines := shellOutputLines(out)
+		if len(lines) != 1 {
+			t.Fatalf("the interrupted exec round wrote %d response lines, want exactly one answer line: %v", len(lines), lines)
+		}
+		var resp response
+		if err := json.Unmarshal([]byte(lines[0]), &resp); err != nil {
+			t.Fatalf("the interrupted round wrote a line that is not an exec response: %q (%v)", lines[0], err)
+		}
+		// The error text must name the interruption: under a deleted branch
+		// the command still runs and a transport-error line of the same count
+		// arrives, and only this check tells the two apart.
+		if resp.ID != 3 || !resp.Done || resp.Error != msg.ReplInterruptedCmd() {
+			t.Fatalf("the interrupted round answered %s, want id=3, done=true, error %q", lines[0], msg.ReplInterruptedCmd())
+		}
+		waitShellClosed(t, shell)
 	})
 }
 
