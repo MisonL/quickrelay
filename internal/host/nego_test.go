@@ -196,8 +196,10 @@ func TestFileFamilyRefusedAgainstLegacyRelay(t *testing.T) {
 	ctx := context.Background()
 
 	// 1. push/pull refused with a readable Chinese hint naming the server
-	// upgrade. (Red on the baseline: the begin waits the ack timeout and
-	// reports 审计通道不可用 instead.)
+	// upgrade. (The ungated behavior this guards - the begin waiting out the
+	// ack timeout and reporting 审计通道不可用 instead - is only reproducible
+	// by keeping these interfaces and mutating the negotiation away, as the
+	// file header says: 82b15dd does not even compile this file.)
 	start := time.Now()
 	id, err := gate.BeginFile(ctx, "push", "/srv/data.bin")
 	elapsed := time.Since(start)
@@ -656,10 +658,12 @@ func ackBarrier(t *testing.T, rel *legacyRelay, gate *auditGate, id uint64) {
 // window.
 const decisionStabilityWindow = 700 * time.Millisecond
 
-// assertDecisionStable re-checks the probe across decisionStabilityWindow and,
-// when granted, keeps the file family usable; when refused, it re-issues
-// BeginFile and requires the negotiation sentinel. A refused attempt touches no
-// gate state, so looping on it is free.
+// assertDecisionStable re-samples the probe across decisionStabilityWindow and
+// fails if it drifts from the handshake verdict. In the refused case it also
+// re-issues BeginFile on every pass and requires the negotiation sentinel - a
+// refused attempt touches no gate state, so looping on it is free. In the
+// granted case it only re-samples: keeping the family open is the job of the
+// surrounding assertions, not of this helper.
 func assertDecisionStable(t *testing.T, conn *Conn, gate *auditGate, want bool) {
 	t.Helper()
 	deadline := time.Now().Add(decisionStabilityWindow)
