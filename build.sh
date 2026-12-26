@@ -355,7 +355,7 @@ def open_verified_dir(path):
     fd = os.open("/", os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
     # Start the label at the root so a refused component reads as the path it is:
     # joining onto "" would drop the leading slash and print ".cache" for
-    # /Users/me/.cache (review of 76b49ad, P3-4).
+    # /Users/me/.cache (review of 76b49ad6f63243d4bf86d890466f163b22aa2a47, P3-4).
     walked = os.sep
     try:
         for part in path.split(os.sep):
@@ -479,11 +479,16 @@ def open_verified_dir(path):
     # The inherited descriptor only proves something about an inode; it says nothing
     # about whether the path still reaches that inode through directories build.sh
     # would accept, and a component can be swapped after prepare_lock_path looked
-    # (item 225 entry 5, review of 76b49ad (C3)).
+    # (item 225 entry 5, review of 76b49ad6f63243d4bf86d890466f163b22aa2a47 (C3)).
+    # Only the copy in acquire_lock_and_reexec prints a refusal from this walk: here a
+    # failure means "the inherited value is not proved", so the caller exits 1 without
+    # a message and the normal locking path below produces the visible refusal. The
+    # walked label is kept identical in both copies so they stay recognisably the same
+    # walk (review of 0ea148b9414164d64463141fafd14f1463109a0b, T2).
     fd = os.open("/", os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
     # Start the label at the root so a refused component reads as the path it is:
     # joining onto "" would drop the leading slash and print ".cache" for
-    # /Users/me/.cache (review of 76b49ad, P3-4).
+    # /Users/me/.cache (review of 76b49ad6f63243d4bf86d890466f163b22aa2a47, P3-4).
     walked = os.sep
     try:
         for part in path.split(os.sep):
