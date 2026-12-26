@@ -147,10 +147,11 @@ func TestTerminateBeforeExecStarts(t *testing.T) {
 }
 
 // TestTerminateBeforeExecWritesNoResponseLine covers the half the operator sees.
-// dispatch turns a completed command into a done line and streams the host's
-// output line first, so a command that ran after the termination reaches the
-// terminal as an answer nobody asked for any more. SIGTERM is declared to end the
-// session without either.
+// On success dispatch writes no response line of its own; the line a completed
+// command shows on the terminal is the host's output streamed through execWithID.
+// A command that ran after the termination therefore reaches the terminal as an
+// answer nobody asked for any more. SIGTERM is declared to end the session
+// without it.
 func TestTerminateBeforeExecWritesNoResponseLine(t *testing.T) {
 	t.Run("exec writes nothing", func(t *testing.T) {
 		sess, _ := cachedShellSession(t)
@@ -214,6 +215,66 @@ func TestRefusedExecLeavesNothingForInterruptToMark(t *testing.T) {
 	if shell == nil {
 		t.Fatalf("the interrupt dropped the cached shell of a command that never started")
 	}
+}
+
+// TestTerminateWhileTheShellOpens covers the one window beginExec leaves after
+// the initial check: the signal lands while the shell is opening. Terminate
+// stores its flag first and interrupts afterwards, so with an open in flight
+// interruptExec marks the command interrupted AND the termination flag stands.
+// The final critical section then sees both, and SIGTERM is declared to end the
+// session without a response line (docs/config.md), so the termination must
+// outrank the interrupt here - the same precedence execWithID's read loop gives
+// it. Ctrl-C marks only the interrupt and keeps its answer line
+// (TestInterruptWhileTheShellOpensIsNotSwallowed pins that half).
+func TestTerminateWhileTheShellOpens(t *testing.T) {
+	// openBarrier returns a session whose shell open parks on release until the
+	// test lets it finish, so Terminate lands inside the opening window.
+	openBarrier := func() (*Session, chan struct{}, chan struct{}) {
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		sess := &Session{ended: make(chan struct{})}
+		sess.openShellFn = func() (shellCloser, io.WriteCloser, *bufio.Reader, error) {
+			close(entered)
+			<-release
+			return &recordingShell{closed: make(chan struct{})}, nopWriteCloser{}, bufio.NewReader(strings.NewReader("")), nil
+		}
+		return sess, entered, release
+	}
+
+	t.Run("beginExec reports the termination", func(t *testing.T) {
+		sess, entered, release := openBarrier()
+		done := make(chan error, 1)
+		go func() {
+			_, _, err := sess.beginExec()
+			done <- err
+		}()
+		<-entered
+		sess.Terminate()
+		close(release)
+
+		err := <-done
+		if !errors.Is(err, ErrTerminated) {
+			t.Fatalf("beginExec with Terminate landing during the shell open = %v, want ErrTerminated (the termination outranks the interrupt it also marked)", err)
+		}
+	})
+
+	t.Run("dispatch writes no response line", func(t *testing.T) {
+		sess, entered, release := openBarrier()
+		out := &bytes.Buffer{}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			sess.dispatch(Request{ID: 1, Op: "exec", Cmd: "echo during-open"}, out)
+		}()
+		<-entered
+		sess.Terminate()
+		close(release)
+		<-done
+
+		if lines := shellOutputLines(out); len(lines) != 0 {
+			t.Fatalf("Terminate during the shell open wrote an exec response line, want none: %v", lines)
+		}
+	})
 }
 
 // shellOutputLines describes every non-empty line written to out. Unlike the

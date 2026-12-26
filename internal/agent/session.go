@@ -650,16 +650,20 @@ func (s *Session) beginExec() (io.WriteCloser, *bufio.Reader, error) {
 	case err != nil:
 		s.shellMu.Unlock()
 		return nil, nil, err
+	case closing:
+		// The termination outranks the interrupt: Terminate marks both, and a
+		// command answered with "interrupted" here would get the interrupt
+		// response line the SIGTERM contract forbids. Ctrl-C marks only the
+		// interrupt, so it still reports ErrInterrupted below.
+		s.shellMu.Unlock()
+		go func() { _ = shell.Close() }()
+		return nil, nil, ErrTerminated
 	case interrupted:
-		// An interrupt landed while the shell was opening: drop it and
+		// A Ctrl-C landed while the shell was opening: drop it and
 		// report the interrupt instead of running the command.
 		s.shellMu.Unlock()
 		go func() { _ = shell.Close() }()
 		return nil, nil, ErrInterrupted
-	case closing:
-		s.shellMu.Unlock()
-		go func() { _ = shell.Close() }()
-		return nil, nil, ErrTerminated
 	}
 	s.shell, s.in, s.reader = shell, stdin, reader
 	s.executing = true
