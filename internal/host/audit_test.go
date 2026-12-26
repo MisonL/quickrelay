@@ -125,6 +125,12 @@ func newAuditTestConn() (*Conn, *fakeFC) {
 		fc:        fc,
 		acks:      make(chan Ack, 8),
 		auditSeen: make(chan string, 1),
+		// These gate tests model the two-phase ack protocol against a relay
+		// that understands the file audit family. A new host connected to a
+		// new relay behaves exactly as before this feature, so the file gate
+		// is enabled. The negotiation-refusal path has its own tests that
+		// build a Conn with fileAuditOK=false.
+		fileAuditOK: true,
 	}, fc
 }
 

@@ -39,6 +39,22 @@ const (
 // one heartbeat interval.
 const CapabilityPong = "pong"
 
+// CapabilityFileAudit declares support for the file audit frame family: audit
+// frames carry a "kind" field ("command"/"file") that selects the record
+// family, and acknowledgements name that kind back to the sender. A relay that
+// does not advertise it is refused the file family whichever of the two shapes
+// it has: a build from before kind routing records every FrameCmd as a command
+// (a kind:"file" start lands as a command line with empty text) and acks
+// without a kind, so a host's file begin would never see its acknowledgement
+// and would pause the session on the audit timeout; a build that already routes
+// by kind but does not advertise would handle the frames correctly, and the
+// handshake gives the host no way to tell the two apart. Hosts advertise it in
+// hello (so future relay-side decisions can read it; a new relay never refuses
+// a host for lacking the declaration), and relays advertise it in the
+// registered frame, which is the host's probe: a host only sends kind:"file"
+// frames to a relay that declares this capability.
+const CapabilityFileAudit = "file-audit"
+
 // HasCapability reports whether caps contains name.
 func HasCapability(caps []string, name string) bool {
 	for _, c := range caps {

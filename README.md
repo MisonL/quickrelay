@@ -46,7 +46,7 @@ flowchart LR
 
 ### 审计
 
-审计文件是 `<data-dir>/audit.jsonl`（默认 `data/audit.jsonl`），每行一个 JSON 对象，按 `kind` 区分：`session`、`command-start`、`command-result`、`file-start`、`file-result`、`console`；`command-start` / `file-start` 写盘并 fsync 成功后才回 ack，未确认前 host 不执行命令、不传输文件、不改文件系统。逐字段口径（`reason` 清洗与固定文案、sha256 未计算原因与 256 MiB 上限、路径截断标记、短传判定、写闸门不记审计、旧日志兼容、不审计的请求、审计页各列）见 [`docs/audit.md`](docs/audit.md)。
+审计文件是 `<data-dir>/audit.jsonl`（默认 `data/audit.jsonl`），每行一个 JSON 对象，按 `kind` 区分：`session`、`command-start`、`command-result`、`file-start`、`file-result`、`console`；`command-start` / `file-start` 写盘并 fsync 成功后才回 ack，未确认前 host 不执行命令、不开启受审计的传输或破坏性文件操作（唯一的预检例外在 agent 侧：`push` 在闸门之前还会探测目标是否存在、按需创建远端父目录，见「已知限制」与 [`docs/known-limitations.md`](docs/known-limitations.md)）。逐字段口径（`reason` 清洗与固定文案、sha256 未计算原因与 256 MiB 上限、路径截断标记、短传判定、写闸门不记审计、旧日志兼容、不审计的请求、审计页各列）见 [`docs/audit.md`](docs/audit.md)。
 
 > [!WARNING]
 > 命令全文、远端路径、改名/链接的 `target` 与文件失败原因按设计明文写入 `<data-dir>/audit.jsonl`，`data/` 需按敏感数据目录保护和备份。配对码不写入审计，token 与远程链接不写入审计，服务端日志只记 SHA-256 前 8 字节指纹。
@@ -89,6 +89,7 @@ flowchart LR
 
 - relay 会话状态保存在单进程内存里，只支持单副本部署；免费 PaaS 的休眠/缩容会中断隧道，需要常驻实例。
 - 审计是单文件 JSONL 追加、无轮转、启动时全量加载，长期运行需外部归档，载入时超限与坏行跳过，短写在落盘侧回滚到最后完整记录边界（回滚本身失败则进入不可信态、拒绝后续写入直到重启），文件尾部缺行尾换行时载入自愈：可解析的补回换行保留、解析不了的才回截并记服务端日志；传输的本地 I/O 卡在不会返回的内核系统调用里时 unknown 回报延后，占住每会话 64 条在途文件记录之一，会话结束由 relay 关闭清扫兜底。
+- 服务端在注册确认帧里没有声明 `file-audit` 能力时，新 host 在打开传输文件或执行纳入审计的破坏性文件命令之前拒绝文件操作并提示升级服务端后重连，命令操作不受影响（被拒的 push 可能已先创建远端父目录，且当前 host 不自动重连）；判定只看握手时 relay 回显的 `capabilities`，旧 host 接新 relay 行为不变（见「relay 未声明 file-audit 能力时的文件操作拒绝」）。
 - 持久 shell 中后台方式（`&`）启动的进程 stdout 会归到之后执行的命令；后台任务建议用 `--fresh` 或把输出重定向到文件，但 `--fresh` 的命令本身两端都随会话结束被回收（Windows 走 Job Object，POSIX 走进程组 SIGKILL）；它已结束留下的进程两端不同——Windows 一并随 Job 终止，POSIX 没人杀、能活过会话（自行脱离进程组的后代同样如此），host 被强杀时的残留再按平台分列（见「强杀与崩溃路径的进程回收」）。
 - 同路径写句柄互斥（写闸门）：同一时刻只允许一个写句柄，冲突立即失败不排队，锁在传输自校验结束后归还；Windows 短文件名可归一、硬链接不能，SFTP 通道或会话结束即归还写锁，只读 `pull` 与破坏性操作不参与锁。
 - Windows 持久 PowerShell 中命令以 `exit N` 结束会结束整个 PowerShell 进程，后续命令在新进程执行；退出码判定边界（原生 stderr 并流、`$Error` 滚动缓冲、`-ErrorVariable` 捕获）见 [`docs/known-limitations.md`](docs/known-limitations.md)。
@@ -98,7 +99,7 @@ flowchart LR
 ## 部署与构建
 
 - 局域网内想跳过 Docker 直接试跑，按 [`docs/deploy-lan.md`](docs/deploy-lan.md) 用 `build.sh` 构建、systemd 常驻，并把内网地址烧进 host；同一套步骤包含端口冲突处理与端到端验收清单。自托管：`deploy/docker-compose.yml`、`deploy/nginx.conf.tmpl`、`deploy/Caddyfile.tmpl`；免费 PaaS：[`docs/deploy-paas.md`](docs/deploy-paas.md)（Fly.io、Railway、Render、Koyeb）；域名与证书：[`docs/deploy-domain.md`](docs/deploy-domain.md)（Cloudflare、阿里云 DNS、DNSPod，任意可解析域名均可）。
-- 升级顺序：先升 relay+console（同一 server 二进制），再升 host/agent，两个版本不要混跑；心跳已做能力协商，先升 relay 不会把未升级客户端的会话在心跳后掐断，完整口径见 [「升级顺序」小节](docs/deploy-lan.md#升级顺序)。**HTTP（无 TLS）形态仅建议内网使用，控制台口令与数据明文过网。**
+- 升级顺序：先升 relay+console（同一 server 二进制），再升 host/agent，两个版本不要混跑；心跳与文件审计都已做能力协商（心跳看 `capabilities` 里是否含 `pong`，文件审计看是否含 `file-audit`），先升 relay 不会把未升级客户端的会话在心跳后掐断；服务端未声明 `file-audit` 时文件操作被明确拒绝（提示升级服务端并重新连接）而不是静默写错审计，命令不受影响，完整口径见 [「升级顺序」小节](docs/deploy-lan.md#升级顺序)。**HTTP（无 TLS）形态仅建议内网使用，控制台口令与数据明文过网。**
 
 ```sh
 go build ./...
