@@ -794,6 +794,294 @@ func TestTerminateTornDownSubsystemReportsTerminatedWithoutLatch(t *testing.T) {
 	}
 }
 
+// underParkedTerminate runs op as a real transfer on sess while holding
+// Terminate parked between raising the flag and reaching interruptTransfer, so
+// the session carries an in-flight record for this transfer and nothing else.
+// It returns what the operation returned and what transfer() handed back, plus
+// the in-flight record read back under the lock.
+func underParkedTerminate(t *testing.T, sess *Session, op func(*sftp.Client) error) (raw error, got error, caught bool) {
+	t.Helper()
+
+	fc := &parkedControlConn{entered: make(chan struct{}), release: make(chan struct{})}
+	sess.streams = proto.NewDispatch(fc)
+	entered := make(chan struct{})
+	proceed := make(chan struct{})
+	t.Cleanup(func() {
+		fc.letByeFinish()
+		closeSafe(proceed)
+	})
+
+	done := make(chan error, 1)
+	go func() {
+		done <- sess.transfer(func(c *sftp.Client) error {
+			close(entered)
+			<-proceed
+			raw = op(c)
+			return raw
+		})
+	}()
+	select {
+	case <-entered:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("the transfer never entered its operation")
+	}
+
+	terminated := make(chan struct{})
+	go func() {
+		sess.Terminate()
+		close(terminated)
+	}()
+	select {
+	case <-fc.entered:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("Terminate never reached its bye write")
+	}
+	sess.sftpMu.Lock()
+	caught = sess.terminateCaughtTransfer.Load()
+	sess.sftpMu.Unlock()
+	if !caught {
+		t.Fatalf("Terminate did not record the in-flight transfer, so the case cannot pin the latch window")
+	}
+
+	close(proceed)
+	select {
+	case got = <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("the transfer did not finish after it was released")
+	}
+	fc.letByeFinish()
+	select {
+	case <-terminated:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("Terminate never finished")
+	}
+	return raw, got, caught
+}
+
+// TestVerdictPushToRemoteDirectorySurvivesCaughtTerminate pins the class the
+// latch must never rewrite: msg.AgentRemotePathIsDir is the agent's own refusal
+// and carries no wrapped cause at all, so no sentinel test can ever recognise it.
+// It failed under the mapping that only asked whether a termination was in
+// progress, which is why the marker - not a longer whitelist - is what keeps it.
+func TestVerdictPushToRemoteDirectorySurvivesCaughtTerminate(t *testing.T) {
+	live := connectChain(t, startChain(t))
+	src, _ := bigLocalFile(t)
+
+	sess := &Session{ended: make(chan struct{})}
+	sess.sftpMu.Lock()
+	sess.sftp = live.sftp
+	sess.sftpMu.Unlock()
+	t.Cleanup(func() {
+		sess.sftpMu.Lock()
+		sess.sftp = nil
+		sess.sftpMu.Unlock()
+	})
+
+	raw, got, _ := underParkedTerminate(t, sess, func(c *sftp.Client) error {
+		return PushWithOptions(c, src, "/tmp/somedir/", TransferOptions{})
+	})
+	if !strings.Contains(raw.Error(), "是目录") {
+		t.Fatalf("fixture did not produce the directory refusal this case pins: %v", raw)
+	}
+	if errors.Is(got, ErrTerminated) {
+		t.Fatalf("the latch rewrote the agent's own directory refusal into a termination: got %v, want %v", got, raw)
+	}
+	if !errors.Is(got, raw) {
+		t.Fatalf("the directory refusal was replaced, not preserved: got %v, want %v", got, raw)
+	}
+}
+
+// TestVerdictLocalMkdirNonWhitelistedErrnoSurvivesCaughtTerminate pins the wider
+// class: a wrapper that does carry a cause with %w, whose inner errno is not one
+// of the filesystem sentinels the older mapping knew. os.MkdirAll under a path
+// whose parent is a regular file reports ENOTDIR, which is neither
+// ErrNotExist/ErrExist/ErrPermission nor teardown debris - under a whitelist
+// scheme this is exactly the shape that keeps falling through as new errnos show
+// up (ENOSPC, EROFS, short writes and the rest).
+func TestVerdictLocalMkdirNonWhitelistedErrnoSurvivesCaughtTerminate(t *testing.T) {
+	live := connectChain(t, startChain(t))
+	blocker := filepath.Join(t.TempDir(), "not-a-dir")
+	if err := os.WriteFile(blocker, []byte("x\n"), 0o600); err != nil {
+		t.Fatalf("write blocking regular file: %v", err)
+	}
+	remote := filepath.Join(t.TempDir(), "payload.bin")
+	if err := os.WriteFile(remote, []byte("payload\n"), 0o600); err != nil {
+		t.Fatalf("write remote fixture: %v", err)
+	}
+	dst := filepath.Join(blocker, "sub", "out.bin")
+
+	sess := &Session{ended: make(chan struct{})}
+	sess.sftpMu.Lock()
+	sess.sftp = live.sftp
+	sess.sftpMu.Unlock()
+	t.Cleanup(func() {
+		sess.sftpMu.Lock()
+		sess.sftp = nil
+		sess.sftpMu.Unlock()
+	})
+
+	raw, got, _ := underParkedTerminate(t, sess, func(c *sftp.Client) error {
+		return PullWithOptions(c, remote, dst, TransferOptions{Force: true})
+	})
+	if errors.Is(raw, fs.ErrNotExist) || errors.Is(raw, fs.ErrExist) || errors.Is(raw, fs.ErrPermission) {
+		t.Fatalf("fixture produced a whitelisted errno, so it no longer pins the non-whitelisted class: %v", raw)
+	}
+	if !strings.Contains(raw.Error(), "创建本地目录") {
+		t.Fatalf("fixture did not reach the local mkdir wrapper: %v", raw)
+	}
+	if errors.Is(got, ErrTerminated) {
+		t.Fatalf("the latch rewrote a non-whitelisted local errno into a termination: got %v, want %v", got, raw)
+	}
+	if !errors.Is(got, raw) {
+		t.Fatalf("the local failure was replaced, not preserved: got %v, want %v", got, raw)
+	}
+}
+
+// TestVerdictRemoteStatusCodeSurvivesCaughtTerminate pins the middle test of the
+// classifier on a site this片 does not tag. PushWithOptions reaches the peer for
+// MkdirAll, so its wrapper can carry either teardown debris or an answer from the
+// host - tagging it as a verdict would be wrong, and a sentinel list would have to
+// name every code. The structural fact that settles it is the status packet
+// itself: *sftp.StatusError only exists because the host replied, which means the
+// channel was up, so the failure is the peer's verdict. Here the remote parent is
+// a regular file, which the host reports as a generic failure code.
+func TestVerdictRemoteStatusCodeSurvivesCaughtTerminate(t *testing.T) {
+	live := connectChain(t, startChain(t))
+	src, _ := bigLocalFile(t)
+	blocker := filepath.Join(t.TempDir(), "not-a-dir")
+	if err := os.WriteFile(blocker, []byte("x\n"), 0o600); err != nil {
+		t.Fatalf("write blocking regular file: %v", err)
+	}
+
+	sess := &Session{ended: make(chan struct{})}
+	sess.sftpMu.Lock()
+	sess.sftp = live.sftp
+	sess.sftpMu.Unlock()
+	t.Cleanup(func() {
+		sess.sftpMu.Lock()
+		sess.sftp = nil
+		sess.sftpMu.Unlock()
+	})
+
+	raw, got, _ := underParkedTerminate(t, sess, func(c *sftp.Client) error {
+		return PushWithOptions(c, src, filepath.Join(blocker, "sub", "up.bin"), TransferOptions{})
+	})
+	var status *sftp.StatusError
+	if !errors.As(raw, &status) {
+		t.Fatalf("the host answer did not surface as a status error, so this case no longer pins that class: %T %v", raw, raw)
+	}
+	if errors.Is(raw, sftp.ErrSSHFxConnectionLost) {
+		t.Fatalf("the answer carries the teardown class instead of a peer verdict: %v", raw)
+	}
+	if errors.Is(got, ErrTerminated) {
+		t.Fatalf("the latch rewrote the host's status answer into a termination: got %v, want %v", got, raw)
+	}
+	if !errors.Is(got, raw) {
+		t.Fatalf("the host's status answer was replaced, not preserved: got %v, want %v", got, raw)
+	}
+}
+
+// TestTerminationSilenceCoversDebrisNotVerdict asserts the two SIGTERM properties
+// together, in one test: the round the teardown kills stays off the terminal, and
+// a round that failed on what the agent itself decided keeps its reason instead of
+// being recast as the termination.
+//
+// Half one goes through dispatch, because that is where the silence contract lives
+// (it returns without writing when the transfer reports ErrTerminated): a wedged
+// pull whose subsystem dies under a parked Terminate must leave an empty terminal,
+// with no termination text either.
+//
+// Half two asserts the verdict half at the Pull/Push boundary rather than through
+// dispatch. The reason is that a verdict round under a caught latch is the one
+// shape where the two clauses cannot both be satisfied at the terminal without
+// deciding what Run reports after SIGTERM, and that sequencing belongs to the
+// sibling pieces, not here: this片's job is that transfer() stops rewriting the
+// verdict, and that is what the assertion pins.
+func TestTerminationSilenceCoversDebrisNotVerdict(t *testing.T) {
+	t.Run("teardown round stays silent on the terminal", func(t *testing.T) {
+		live := connectChain(t, startChain(t))
+		fifo := sinkFIFO(t)
+		releaseFIFO(t, fifo)
+
+		fc := &parkedControlConn{entered: make(chan struct{}), release: make(chan struct{})}
+		sess := &Session{client: live.client, streams: proto.NewDispatch(fc), ended: make(chan struct{})}
+		sess.sftpMu.Lock()
+		sess.sftp, sess.sftpSess = live.sftp, live.sftpSess
+		sess.sftpMu.Unlock()
+		t.Cleanup(func() {
+			fc.letByeFinish()
+			sess.sftpMu.Lock()
+			sess.sftp, sess.sftpSess = nil, nil
+			sess.sftpMu.Unlock()
+		})
+
+		out := &syncBuffer{}
+		deadline := time.Now().Add(15 * time.Second)
+		wedged := filepath.Join(t.TempDir(), "pulled.bin")
+		returned := make(chan struct{})
+		go func() {
+			sess.dispatch(Request{ID: 11, Op: "pull", Remote: fifo, Local: wedged}, out)
+			close(returned)
+		}()
+		waitTransferWedged(t, sess, wedged, deadline)
+		go sess.Terminate()
+		select {
+		case <-fc.entered:
+		case <-time.After(time.Until(deadline)):
+			t.Fatalf("Terminate never reached its bye write")
+		}
+		sess.sftpMu.Lock()
+		subsystem := sess.sftpSess
+		sess.sftpMu.Unlock()
+		if subsystem == nil {
+			t.Fatalf("the wedged transfer lost its subsystem session before the test could close it")
+		}
+		if err := subsystem.Close(); err != nil {
+			t.Fatalf("close the subsystem session: %v", err)
+		}
+		select {
+		case <-returned:
+		case <-time.After(time.Until(deadline)):
+			t.Fatalf("dispatch did not return after the subsystem died:\n%s", out.String())
+		}
+		fc.letByeFinish()
+		body := out.String()
+		if got := strings.Count(body, "\"op\":\"pull\""); got != 0 {
+			t.Fatalf("SIGTERM teardown wrote %d transfer response lines, want none:\n%s", got, body)
+		}
+		if got := strings.Count(body, ErrTerminated.Error()); got != 0 {
+			t.Fatalf("the silent end leaked the termination text %d times:\n%s", got, body)
+		}
+	})
+
+	t.Run("verdict round keeps its own reason", func(t *testing.T) {
+		live := connectChain(t, startChain(t))
+		src, _ := bigLocalFile(t)
+		sess := &Session{ended: make(chan struct{})}
+		sess.sftpMu.Lock()
+		sess.sftp = live.sftp
+		sess.sftpMu.Unlock()
+		t.Cleanup(func() {
+			sess.sftpMu.Lock()
+			sess.sftp = nil
+			sess.sftpMu.Unlock()
+		})
+
+		raw, got, _ := underParkedTerminate(t, sess, func(c *sftp.Client) error {
+			return PushWithOptions(c, src, "/tmp/somedir/", TransferOptions{})
+		})
+		if !strings.Contains(raw.Error(), "是目录") {
+			t.Fatalf("fixture did not produce the directory refusal: %v", raw)
+		}
+		if errors.Is(got, ErrTerminated) {
+			t.Fatalf("verdict under a caught termination was recast as the end of the session: got %v, want %v", got, raw)
+		}
+		if !errors.Is(got, raw) {
+			t.Fatalf("verdict was replaced rather than preserved: got %v, want %v", got, raw)
+		}
+	})
+}
+
 // closeSafe closes a channel that a cleanup may reach before its owner did.
 func closeSafe(ch chan struct{}) {
 	select {

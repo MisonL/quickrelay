@@ -18,6 +18,42 @@ import (
 // ErrTargetExists reports that a transfer would overwrite without Force.
 var ErrTargetExists = errors.New(msg.AgentTargetExists())
 
+// TransferVerdict marks an error the agent reached on its own terms: a decision
+// it made about the request, or a condition of the local filesystem. Transport
+// teardown never produces one, and neither does a value that came back from the
+// peer inside a status code (that case is recognised by its own structure in
+// transferOwnFailure).
+//
+// Why a marker at the production side rather than a list of sentinels: the
+// transfer layer reports its verdicts through eleven msg.Agent* constructors,
+// and only four distinct error values are matchable as sentinels. Ten of the
+// wrappers pass an inner error through with %w, so a list of inner sentinels
+// would have to name every errno the operating system or the peer can produce -
+// ENOTDIR, ENOSPC, EROFS, a short write - and it would silently miss the next
+// one. The msg.AgentRemotePathIsDir refusal carries no cause at all, so no
+// sentinel list can ever reach it. Marking at the place that knows it is a
+// verdict means a new verdict site is covered by marking it, not by editing the
+// classifier.
+type TransferVerdict struct {
+	cause error
+}
+
+func (v *TransferVerdict) Error() string { return v.cause.Error() }
+
+// Unwrap keeps the underlying error matchable, so wrapping changes nothing a
+// caller can already ask: errors.Is against the cause, and against
+// ErrTargetExists, keep working through the marker.
+func (v *TransferVerdict) Unwrap() error { return v.cause }
+
+// ownVerdict tags err as a verdict. It returns nil for nil so the transfer
+// helpers can wrap a call whose error may be absent.
+func ownVerdict(err error) error {
+	if err == nil {
+		return nil
+	}
+	return &TransferVerdict{cause: err}
+}
+
 // TransferOptions tunes push/pull overwrite behaviour.
 type TransferOptions struct {
 	Force bool
@@ -146,16 +182,16 @@ func Push(p *sftp.Client, local, remote string) error {
 func PushWithOptions(p *sftp.Client, local, remote string, opts TransferOptions) error {
 	src, err := os.Open(local)
 	if err != nil {
-		return msg.AgentOpenLocal(local, err)
+		return ownVerdict(msg.AgentOpenLocal(local, err))
 	}
 	defer src.Close()
 
 	if remoteTargetIsDir(remote) {
-		return msg.AgentRemotePathIsDir(remote)
+		return ownVerdict(msg.AgentRemotePathIsDir(remote))
 	}
 	if !opts.Force {
 		if _, err := p.Stat(remote); err == nil {
-			return msg.AgentTargetExistsAt(ErrTargetExists, remote)
+			return ownVerdict(msg.AgentTargetExistsAt(ErrTargetExists, remote))
 		} else if !errors.Is(err, os.ErrNotExist) {
 			return msg.AgentStatFailed(remote, err)
 		}
@@ -199,26 +235,26 @@ func PullWithOptions(p *sftp.Client, remote, local string, opts TransferOptions)
 
 	if !opts.Force {
 		if _, err := os.Stat(local); err == nil {
-			return msg.AgentTargetExistsAt(ErrTargetExists, local)
+			return ownVerdict(msg.AgentTargetExistsAt(ErrTargetExists, local))
 		} else if !errors.Is(err, os.ErrNotExist) {
-			return msg.AgentStatFailed(local, err)
+			return ownVerdict(msg.AgentStatFailed(local, err))
 		}
 	}
 	if dir := filepath.Dir(local); dir != "" && dir != "." {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
-			return msg.AgentMkdirLocal(dir, err)
+			return ownVerdict(msg.AgentMkdirLocal(dir, err))
 		}
 	}
 	dst, err := os.Create(local)
 	if err != nil {
-		return msg.AgentCreateFile(local, err)
+		return ownVerdict(msg.AgentCreateFile(local, err))
 	}
 	if _, err := io.Copy(dst, src); err != nil {
 		dst.Close()
 		return msg.AgentDownload(remote, err)
 	}
 	if err := dst.Close(); err != nil {
-		return msg.AgentCloseFile(local, err)
+		return ownVerdict(msg.AgentCloseFile(local, err))
 	}
 	return nil
 }

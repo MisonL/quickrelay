@@ -881,15 +881,40 @@ func transferTeardownDebris(err error) bool {
 }
 
 // transferOwnFailure reports a failure the request produced on its own terms: a
-// verdict from the peer or from the local filesystem, which is the operator's
-// only report of what went wrong and must survive a termination that arrives
-// around it. The set is the shapes the transfer layer actually returns for those
-// two sources - the refused-overwrite sentinel PullWithOptions raises when the
-// target exists and force is off, and the filesystem sentinels carried by the
-// local open, stat, mkdir and create wrappers. Nothing here claims to recognise
-// every business error the peer can report; it only names the ones that must not
-// be swallowed, so an unknown error falls to the teardown tests instead.
+// decision the agent made, a condition of the local filesystem, or a verdict the
+// host actually answered with - as opposed to wreckage left by tearing this
+// session down. Such an error is the operator's only report of what went wrong
+// and must survive a termination that arrives around it.
+//
+// The three tests are structural, in decreasing order of how much they cover:
+//
+//   - TransferVerdict, tagged by the production side (see the type's comment in
+//     transfer.go) at every site whose failure cannot come from the transport:
+//     the directory refusal, the refused-overwrite sentinel, and the local
+//     open/stat/mkdir/create/close wrappers.
+//   - *sftp.StatusError, which the client only returns when the host sent a
+//     status packet: an answer proves the channel was still up, so the failure is
+//     the peer's verdict. pkg/sftp normalises FxEOF, FxNoSuchFile and
+//     FxPermissionDenied into io.EOF, fs.ErrNotExist and fs.ErrPermission before
+//     returning (normaliseError in the module's client.go), and leaves every other
+//     code - FxFailure among them - as a StatusError, which is why the third test
+//     below is still needed.
+//   - The four sentinel errors, covering the normalised answers and the local
+//     syscalls that already match them.
+//
+// What this deliberately does not claim: an untagged error that is neither a
+// status packet nor one of those four sentinels is not recognised as a verdict.
+// Those are the shapes that reach transfer() from the transport itself, and the
+// mapping there prefers silence on a torn-down session over guessing.
 func transferOwnFailure(err error) bool {
+	var verdict *TransferVerdict
+	if errors.As(err, &verdict) {
+		return true
+	}
+	var status *sftp.StatusError
+	if errors.As(err, &status) {
+		return true
+	}
 	return errors.Is(err, ErrTargetExists) ||
 		errors.Is(err, fs.ErrNotExist) ||
 		errors.Is(err, fs.ErrExist) ||
