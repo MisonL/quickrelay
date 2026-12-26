@@ -760,6 +760,11 @@ func buildScriptCLTInterpreter() (string, bool) {
 // python3UnderPath reports which python3 bash resolves under exactly this PATH
 // value. It runs through testproc like every other subprocess in this file, so a
 // lookup that hangs fails the case instead of the suite.
+//
+// Prerequisite, stated where it can fail: every case that asks this question needs
+// a python3 on PATH. That is the same prerequisite build.sh enforces on itself before
+// it touches anything, so this helper reports the gap as a failure with the fix in it
+// rather than skipping (review of a966745f84870d2c9ebc7e74bbf8dd07150890c5, T24).
 func python3UnderPath(t *testing.T, dir, path string) string {
 	t.Helper()
 	bash := buildScriptNeedsBash(t)
@@ -769,7 +774,14 @@ func python3UnderPath(t *testing.T, dir, path string) string {
 		Env:    []string{"PATH=" + path},
 	}, bash, "-c", "command -v python3")
 	if res.ExitCode() != 0 {
-		t.Fatalf("resolve python3 under PATH=%q: exit %d: %s",
+		// A missing python3 is a stated prerequisite of these cases, not a reason to
+		// skip: build.sh itself refuses at its `command -v python3` check, so a host
+		// that cannot answer this question cannot build either, and silently skipping
+		// would hide that (review of a966745f84870d2c9ebc7e74bbf8dd07150890c5, T24).
+		t.Fatalf("no python3 resolvable under PATH=%q (bash exit %d: %s). These build.sh cases "+
+			"require python3 on PATH as a prerequisite - build.sh refuses the same way at its own "+
+			"`command -v python3` check - so expose python3 on PATH (brew install python, dnf/apt "+
+			"install python3, or the Xcode command line tools on macOS) instead of expecting a skip.",
 			path, res.ExitCode(), strings.TrimSpace(string(res.Combined())))
 	}
 	got := strings.TrimSpace(string(res.Combined()))
@@ -777,6 +789,18 @@ func python3UnderPath(t *testing.T, dir, path string) string {
 		t.Fatalf("PATH=%q resolved python3 to %q, want an absolute python3", path, got)
 	}
 	return filepath.Clean(got)
+}
+
+// interpreterLabel turns an interpreter path into something safe to put in a
+// subtest name. Go splits subtest names on "/", so embedding "/usr/local/bin/python3"
+// makes "-run TestX/HOME_empty_(sandbox_PATH_->_/usr" ambiguous and buries the case
+// under phantom nesting. The label keeps the part that distinguishes interpreters
+// (usr-bin, usr-local-bin, opt-homebrew-bin) and the full path is still printed by the
+// case itself (review of a966745f84870d2c9ebc7e74bbf8dd07150890c5, T23).
+func interpreterLabel(path string) string {
+	trimmed := strings.Trim(path, string(filepath.Separator))
+	trimmed = strings.ReplaceAll(trimmed, string(filepath.Separator), "-")
+	return strings.TrimSuffix(trimmed, "-python3")
 }
 
 // assertInterpreterResolved checks that the PATH a run actually gets selects the
@@ -900,7 +924,8 @@ func TestBuildScriptHomeGuardPrecedesFirstPythonCall(t *testing.T) {
 //
 // The anchor has to be a location the whole per-user rule can stand on, so the
 // cases cover a HOME that is not absolute and a HOME that sits inside the
-// worktree (item 225 entry 5 review, P3): a relative HOME would be resolved
+// worktree
+// (item 225 entry 5, review of 5bee8efbd34bd6a1a109034f6929b4a824791819, P3): a relative HOME would be resolved
 // against whatever directory build.sh happens to run from, which moves the
 // anchor per invocation and puts it back inside the worktree it must not touch.
 func TestBuildScriptFailsWhenLockAnchorUnusable(t *testing.T) {
@@ -917,17 +942,19 @@ func TestBuildScriptFailsWhenLockAnchorUnusable(t *testing.T) {
 		forcedCLT bool
 		wantHit   string
 	}
-	variants := []anchorVariant{{label: "sandbox PATH -> " + sandboxHit, wantHit: sandboxHit}}
+	variants := []anchorVariant{{label: "sandbox PATH -> " + interpreterLabel(sandboxHit), wantHit: sandboxHit}}
 	switch {
 	case !haveCLT:
 		variants = append(variants, anchorVariant{
 			label: "CLT python3 first -> absent", forcedCLT: true, wantHit: sandboxHit})
 	case filepath.Clean(clt) == sandboxHit:
 		variants = append(variants, anchorVariant{
-			label: "CLT python3 first -> same " + filepath.Clean(clt), forcedCLT: true, wantHit: filepath.Clean(clt)})
+			label:     "CLT python3 first -> same " + interpreterLabel(filepath.Clean(clt)),
+			forcedCLT: true, wantHit: filepath.Clean(clt)})
 	default:
 		variants = append(variants, anchorVariant{
-			label: "CLT python3 first -> " + filepath.Clean(clt), forcedCLT: true, wantHit: filepath.Clean(clt)})
+			label:     "CLT python3 first -> " + interpreterLabel(filepath.Clean(clt)),
+			forcedCLT: true, wantHit: filepath.Clean(clt)})
 	}
 	for _, tc := range []struct {
 		name string
@@ -1010,6 +1037,8 @@ func TestBuildScriptFailsWhenLockAnchorUnusable(t *testing.T) {
 					env = append(env, "PATH="+runPath)
 				}
 				assertInterpreterResolved(t, sb, runPath, variant.wantHit)
+				// The name carries a slash-free label; the log carries the path it came from.
+				t.Logf("run PATH=%s resolves python3 to %s", runPath, variant.wantHit)
 				before := treePaths(t, sb.repo)
 				combined, code := sb.run(env...)
 				// No fallback: not in the sandbox temp dir, not in the worktree,
@@ -1018,7 +1047,7 @@ func TestBuildScriptFailsWhenLockAnchorUnusable(t *testing.T) {
 				assertNoLockAnywhereUnder(t, sb.root)
 				// The anchor refusal is this one branch's own exit code, not merely
 				// "something failed": a run that died of an unrelated error would also
-				// be non-zero and not 43 (R3-5).
+				// be non-zero and not 43 (item 225 entry 5, review of b7d9083fd2902d240149b8f3c32a2d197224a40a R3-5).
 				if code != 1 {
 					t.Fatalf("HOME=%q: exit %d, want 1 from the lock anchor refusal\n%s", home, code, combined)
 				}
@@ -1050,7 +1079,8 @@ func TestBuildScriptRefusesSymlinkedLockPath(t *testing.T) {
 		// target the link was pointed at, which has to still be what it points at.
 		link func(sb *buildScriptSandbox) (outside, planted, target string)
 		// wantPrefix/wantReason pin which refusal branch fired, and wantAdvice
-		// pins that the anchor refusal tells the user what to do about it (R3-10):
+		// pins that the anchor refusal tells the user what to do about it
+		// (item 225 entry 5, review of b7d9083fd2902d240149b8f3c32a2d197224a40a R3-10):
 		// someone who deliberately symlinked ~/.cache onto a large volume is
 		// refused outright, so the message has to carry the way out. Each entry is
 		// a whole clause rather than a word shared by several clauses, so dropping
@@ -1138,7 +1168,8 @@ func TestBuildScriptRefusesSymlinkedLockPath(t *testing.T) {
 			// worktree lock name.
 			assertNothingWrittenUnder(t, outside)
 			// The symlink refusal is the lock anchor branch's own exit code and its
-			// own message (R3-5): "non-zero, not 43, mentions 符号链接" would also be
+			// own message (item 225 entry 5, review of b7d9083fd2902d240149b8f3c32a2d197224a40a R3-5):
+			// "non-zero, not 43, mentions 符号链接" would also be
 			// satisfied by an unrelated failure that happens to use the word.
 			if code != 1 {
 				t.Fatalf("%s: exit %d, want 1 from the symlink refusal\n%s", tc.name, code, combined)
@@ -1158,7 +1189,8 @@ func TestBuildScriptRefusesSymlinkedLockPath(t *testing.T) {
 			// The refusal has to leave the user's link alone: still a symlink, still
 			// pointing at the same target. Deleting it, replacing it with a real
 			// directory, or retargeting it would all be a "repair" build.sh never
-			// asked to do, and it would silently move the user's cache tree (R3-6).
+			// asked to do, and it would silently move the user's cache tree
+			// (item 225 entry 5, review of b7d9083fd2902d240149b8f3c32a2d197224a40a R3-6).
 			info, err := os.Lstat(planted)
 			if err != nil {
 				t.Fatalf("%s: the planted symlink is gone after the refusal: %v", tc.name, err)
@@ -1204,8 +1236,8 @@ func TestBuildScriptRefusesSymlinkedLockPath(t *testing.T) {
 // This case covers the writable-bit half of the pre-existing-directory check. The
 // owner half is a case of its own: TestBuildScriptRefusesLockDirOwnedByAnotherUser
 // drives the real comparison through the script's own sitecustomize channel by
-// replacing os.geteuid, so that refuse path is exercised end to end (review of
-// 76b49ad6f63243d4bf86d890466f163b22aa2a47, P3-7). What no case here can produce is the world state of a
+// replacing os.geteuid, so that refuse path is exercised end to end
+// (review of 76b49ad6f63243d4bf86d890466f163b22aa2a47, P3-7). What no case here can produce is the world state of a
 // directory that really belongs to another uid - chown to a foreign uid is
 // root-only - and that limit is registered in docs/known-limitations.md, section
 // 「构建锁的 `HOME` 锚点可被同权限进程搬迁」, not in docs/build.md.
@@ -1334,8 +1366,8 @@ func TestBuildScriptRefusesLockDirOwnedByAnotherUser(t *testing.T) {
 // TestBuildScriptRefusesUnstatableLockDir drives the anchor branch that sits between
 // creating the lock directory and judging it: build.sh lstats that directory to read
 // its owner and mode, and when the lstat fails it must refuse with the 「无法检查锁目
-// 录 …」 reason rather than carry on with a directory it has not looked at (review of
-// 0ea148b9414164d64463141fafd14f1463109a0b, T5).
+// 录 …」 reason rather than carry on with a directory it has not looked at
+// (review of 0ea148b9414164d64463141fafd14f1463109a0b, T5).
 //
 // The channel is the one this file already uses for fcntl and geteuid: inside
 // prepare_lock_path, os.lstat is called on the lock directory exactly once, and
@@ -1431,7 +1463,8 @@ else:
 }
 
 // TestBuildScriptFcntlUnavailableCreatesNoLockDir pins the probe order when the
-// POSIX locking module is missing (item 225 entry 5 review, P3). Windows Git
+// POSIX locking module is missing
+// (item 225 entry 5, review of 5bee8efbd34bd6a1a109034f6929b4a824791819, P3). Windows Git
 // Bash python3 has no fcntl, so this is the normal path there: the script must
 // say so and stop, and it must not have created $HOME/.cache/quickrelay-build
 // on the way out. A lock directory that appears next to a failed lock is a
@@ -1470,7 +1503,8 @@ func TestBuildScriptFcntlUnavailableCreatesNoLockDir(t *testing.T) {
 	combined, code := sb.run("OUT=dist", "PYTHONPATH="+fake)
 	// Exit code 2 and this exact wording already carry the fcntl message; the
 	// test pins them so the probe cannot be moved to a new message or code, and
-	// pins that this is the only thing the run printed (R3-5).
+	// pins that this is the only thing the run printed
+	// (item 225 entry 5, review of b7d9083fd2902d240149b8f3c32a2d197224a40a R3-5).
 	if code != 2 {
 		t.Fatalf("fcntl unavailable: exit %d, want 2 from the existing fcntl refusal\n%s", code, combined)
 	}
@@ -1490,8 +1524,8 @@ func TestBuildScriptFcntlUnavailableCreatesNoLockDir(t *testing.T) {
 	// the second one - the defensive copy in the re-exec block, unreachable while the
 	// same interpreter already imported the module - is covered here and not by
 	// behaviour. Saying so out loud, because a doc claiming a behavioural case pinned
-	// the single source would be reading more into this test than it does (review of
-	// e1c8f565f85919787b3a311c885c3301360c4ce9 D2).
+	// the single source would be reading more into this test than it does
+	// (review of e1c8f565f85919787b3a311c885c3301360c4ce9 D2).
 	src, err := os.ReadFile("build.sh")
 	if err != nil {
 		t.Fatalf("read build.sh: %v", err)
@@ -1686,8 +1720,9 @@ func TestBuildScriptIgnoresSpoofedLockEnv(t *testing.T) {
 }
 
 // TestBuildScriptRejectsInheritedFdWithSymlinkedLockPath combines the two
-// spoofing surfaces instead of testing each alone (item 225 entry 5 review round
-// 3, R3-7): an inherited _QUICKRELAY_BUILD_LOCK_FD that really holds a lock, plus
+// spoofing surfaces instead of testing each alone
+// (item 225 entry 5, review of b7d9083fd2902d240149b8f3c32a2d197224a40a R3-7): an inherited
+// _QUICKRELAY_BUILD_LOCK_FD that really holds a lock, plus
 // the worktree's lock path replaced by a symlink pointing at that same file. The
 // descriptor then matches the link's target, so only a proof that looks at the
 // path itself can tell the two apart; either way the run has to refuse rather
@@ -1749,8 +1784,8 @@ func TestBuildScriptRejectsInheritedFdWithSymlinkedLockPath(t *testing.T) {
 	assertNoLockWrittenUnder(t, sb.root, link)
 }
 
-// moveCacheOutOfHomePython is the filesystem half of the C3 cases (review of
-// e1c8f56): it
+// moveCacheOutOfHomePython is the filesystem half of the C3 cases
+// (review of e1c8f565f85919787b3a311c885c3301360c4ce9): it
 // relocates $HOME/.cache/quickrelay-build outside HOME and leaves a symlink in
 // its old place, so the lock path string still reads as HOME while the file it
 // names lives elsewhere. Swapping the parent component is what the checks taken
@@ -1965,8 +2000,8 @@ func TestBuildScriptRefusesInheritedFdAfterLockDirMovedOutOfHome(t *testing.T) {
 // proof: it has to lstat the lock file through a descriptor of the chain that was
 // opened component by component with O_NOFOLLOW, so neither a lock file swapped for
 // a symlink to the very file the descriptor holds, nor a parent component swapped
-// for a symlink, can prove out against its own target (item 225 entry 5 review
-// rounds 3 and 4).
+// for a symlink, can prove out against its own target (review of b7d9083fd2902d240149b8f3c32a2d197224a40a
+// and review of e1c8f565f85919787b3a311c885c3301360c4ce9).
 //
 // The lstat half of this is a wiring pin and that is deliberate: a few lines further
 // down the same block opens the lock file with O_NOFOLLOW, and that probe fails for
@@ -2057,7 +2092,8 @@ func TestBuildScriptRelativeInvocationAndHelp(t *testing.T) {
 			}
 			// The lock anchor is a prerequisite of every run, so it belongs where
 			// the other prerequisites are documented instead of only in the
-			// comments and docs (item 225 entry 5 review, P3).
+			// comments and docs
+			// (item 225 entry 5, review of 5bee8efbd34bd6a1a109034f6929b4a824791819, P3).
 			if !strings.Contains(combined, "并发锁") || !strings.Contains(combined, "绝对路径") {
 				t.Fatalf("relative --help %q does not document the concurrency lock and its HOME prerequisite:\n%s",
 					tc.arg, combined)
@@ -2065,8 +2101,8 @@ func TestBuildScriptRelativeInvocationAndHelp(t *testing.T) {
 			// Each of these is a judgement build.sh actually makes now, so the header
 			// has to say it: OUT must be a directory (review of e1c8f565f85919787b3a311c885c3301360c4ce9, C1), a pre-existing lock
 			// directory is checked for owner and writable bits (review of e1c8f565f85919787b3a311c885c3301360c4ce9, C2), the lock is
-			// taken by opening the chain one component at a time refusing links (review of
-			// e1c8f565f85919787b3a311c885c3301360c4ce9 C3), and HOME is judged by bash before the first python3 call
+			// taken by opening the chain one component at a time refusing links
+			// (review of e1c8f565f85919787b3a311c885c3301360c4ce9 C3), and HOME is judged by bash before the first python3 call
 			// (review of 76b49ad6f63243d4bf86d890466f163b22aa2a47, P1).
 			// Whole clauses, not keywords, so dropping one line fails here.
 			for _, want := range []string{
