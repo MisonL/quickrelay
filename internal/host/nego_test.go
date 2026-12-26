@@ -218,10 +218,11 @@ func TestFileFamilyRefusedAgainstLegacyRelay(t *testing.T) {
 	}
 
 	// 3. Order the sample with one command round-trip before reading the frame
-	// list: the double records a frame before it acks, so an acknowledged
-	// barrier proves any file frame the refusals leaked is already recorded (a
-	// bare snapshot right after BeginFile can miss it - the recorder runs on the
-	// double's goroutine, not the test's).
+	// list: ackBarrier waits until the double has recorded the barrier frames in
+	// stream order, and a single reader appends in read order, so everything the
+	// refusals leaked earlier is in the list by then (a bare snapshot right after
+	// BeginFile races the recorder goroutine - the list is written on the
+	// double's side, not the test's).
 	ackBarrier(t, rel, gate, 9101)
 	// No kind:"file" frame may reach the relay at all: the old relay would
 	// mis-record it as a command with empty text.
