@@ -4,8 +4,10 @@ package agent
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,6 +15,11 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/pkg/sftp"
+	"golang.org/x/crypto/ssh"
+
+	"github.com/MisonL/quickrelay/internal/proto"
 )
 
 type syncBuffer struct {
@@ -274,6 +281,522 @@ func TestTransportDeathMidTransferStillReports(t *testing.T) {
 		}
 	case <-time.After(time.Until(deadline)):
 		t.Fatalf("Run did not return after the transport died:\n%s", out.String())
+	}
+}
+
+// TestLateTerminateKeepsOwnTransferFailure pins the half the termination
+// precedence must not reach: a request that failed on its own terms keeps its
+// own error even when the termination flag lands before transfer() reads it.
+//
+// The two subtests take the two own-failure shapes the transfer layer really
+// produces (probed on the live chain, not invented here): a refused overwrite,
+// where the subsystem answered normally and PullWithOptions stopped on the local
+// target, and a missing local source, where the failure is the local
+// filesystem's own *os.PathError. Neither is channel debris.
+//
+// The flag is raised inside the operation because that is the narrowest faithful
+// expression of the window: Terminate stores it first and runs its interrupt
+// step afterwards (with a best-effort bye in between), so a request can finish
+// failing - and endTransfer can clear the in-flight mark - while Terminate is
+// still on its way to interruptTransfer. By the time that step runs there is
+// nothing to mark, and the failure the operator needs is the request's own. A
+// mapping that reads only the flag cannot tell this apart from a teardown; it is
+// what this case fails on until the mapping also asks whether the teardown
+// actually caught the transfer, or the error carries teardown structure.
+func TestLateTerminateKeepsOwnTransferFailure(t *testing.T) {
+	t.Run("refused overwrite keeps its own error", func(t *testing.T) {
+		sess := connectChain(t, startChain(t))
+		remote := filepath.Join(t.TempDir(), "source.bin")
+		if err := os.WriteFile(remote, []byte("payload\n"), 0o600); err != nil {
+			t.Fatalf("write remote fixture: %v", err)
+		}
+		dst := filepath.Join(t.TempDir(), "already-there.bin")
+		if err := os.WriteFile(dst, []byte("old\n"), 0o600); err != nil {
+			t.Fatalf("write local fixture: %v", err)
+		}
+
+		var own error
+		err := sess.transfer(func(c *sftp.Client) error {
+			own = PullWithOptions(c, remote, dst, TransferOptions{})
+			sess.terminated.Store(true)
+			return own
+		})
+
+		if !errors.Is(own, ErrTargetExists) {
+			t.Fatalf("fixture did not produce the refused-overwrite failure it claims to pin: %v", own)
+		}
+		if errors.Is(err, ErrTerminated) {
+			t.Fatalf("a terminate that arrived after the request failed swallowed the operator's own failure: got %v, want %v", err, own)
+		}
+		if !errors.Is(err, own) {
+			t.Fatalf("late terminate rewrote the transfer's own failure: got %v, want %v", err, own)
+		}
+	})
+
+	t.Run("missing local source keeps its own error", func(t *testing.T) {
+		sess := connectChain(t, startChain(t))
+		missing := filepath.Join(t.TempDir(), "no-such-local.bin")
+
+		var own error
+		err := sess.transfer(func(c *sftp.Client) error {
+			own = PushWithOptions(c, missing, "/tmp/whatever.bin", TransferOptions{})
+			sess.terminated.Store(true)
+			return own
+		})
+
+		if !errors.Is(own, fs.ErrNotExist) {
+			t.Fatalf("fixture did not produce the local-source failure it claims to pin: %v", own)
+		}
+		if errors.Is(err, ErrTerminated) {
+			t.Fatalf("a terminate that arrived after the request failed swallowed the operator's own failure: got %v, want %v", err, own)
+		}
+		if !errors.Is(err, own) {
+			t.Fatalf("late terminate rewrote the transfer's own failure: got %v, want %v", err, own)
+		}
+	})
+
+	t.Run("own failure survives a termination that caught the transfer", func(t *testing.T) {
+		// This is the branch where the two signals disagree: Terminate began while
+		// the transfer was in flight, so the in-flight record is set, and the bye
+		// is held in the exit path so the interrupt step has not run yet. The
+		// request then completes with a verdict the peer and the local filesystem
+		// actually gave - the refused overwrite - and that verdict is what the
+		// operator has to see. Without the own-failure guard this shape is the one
+		// the in-flight record swallows.
+		rig := startChain(t)
+		live := connectChain(t, rig)
+		remote := filepath.Join(t.TempDir(), "payload.bin")
+		if err := os.WriteFile(remote, []byte("payload\n"), 0o600); err != nil {
+			t.Fatalf("write remote fixture: %v", err)
+		}
+		dst := filepath.Join(t.TempDir(), "already-there.bin")
+		if err := os.WriteFile(dst, []byte("old\n"), 0o600); err != nil {
+			t.Fatalf("write local fixture: %v", err)
+		}
+
+		fc := &parkedControlConn{entered: make(chan struct{}), release: make(chan struct{})}
+		sess := &Session{client: live.client, streams: proto.NewDispatch(fc), ended: make(chan struct{})}
+		sess.sftpMu.Lock()
+		sess.sftp = live.sftp
+		sess.sftpMu.Unlock()
+		t.Cleanup(func() {
+			fc.letByeFinish()
+			sess.sftpMu.Lock()
+			sess.sftp = nil
+			sess.sftpMu.Unlock()
+		})
+
+		started := make(chan struct{})
+		proceed := make(chan struct{})
+		var own error
+		done := make(chan error, 1)
+		go func() {
+			done <- sess.transfer(func(c *sftp.Client) error {
+				close(started)
+				<-proceed
+				own = PullWithOptions(c, remote, dst, TransferOptions{})
+				return own
+			})
+		}()
+		select {
+		case <-started:
+		case <-time.After(10 * time.Second):
+			t.Fatalf("the transfer never entered its operation")
+		}
+
+		terminated := make(chan struct{})
+		go func() {
+			sess.Terminate()
+			close(terminated)
+		}()
+		select {
+		case <-fc.entered:
+		case <-time.After(10 * time.Second):
+			t.Fatalf("Terminate never reached its bye write")
+		}
+		sess.sftpMu.Lock()
+		caught := sess.terminateCaughtTransfer.Load()
+		sess.sftpMu.Unlock()
+		if !caught {
+			t.Fatalf("Terminate did not record the in-flight transfer, so this case no longer pins the disagreement")
+		}
+
+		close(proceed)
+		var err error
+		select {
+		case err = <-done:
+		case <-time.After(10 * time.Second):
+			t.Fatalf("the transfer did not finish after it was released")
+		}
+		fc.letByeFinish()
+		select {
+		case <-terminated:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("Terminate never finished")
+		}
+
+		if !errors.Is(own, ErrTargetExists) {
+			t.Fatalf("fixture did not produce the refused-overwrite verdict this case pins: %v", own)
+		}
+		if !errors.Is(err, own) {
+			t.Fatalf("a termination that caught the transfer swallowed its own verdict: got %v, want %v", err, own)
+		}
+	})
+}
+
+// parkedControlConn is a relay connection that reports the moment the exit path
+// starts writing a frame and then holds it, so a test can keep Terminate parked
+// between raising the termination flag and reaching its interrupt step.
+type parkedControlConn struct {
+	entered     chan struct{}
+	release     chan struct{}
+	releaseOnce sync.Once
+	mu          sync.Mutex
+	parked      bool
+}
+
+// letByeFinish releases the parked write; safe to call from both the test body
+// and a cleanup.
+func (c *parkedControlConn) letByeFinish() { c.releaseOnce.Do(func() { close(c.release) }) }
+
+func (c *parkedControlConn) ReadFrame(ctx context.Context) (proto.Frame, error) {
+	<-ctx.Done()
+	return proto.Frame{}, ctx.Err()
+}
+
+func (c *parkedControlConn) WriteFrame(ctx context.Context, f proto.Frame) error {
+	c.mu.Lock()
+	if !c.parked {
+		c.parked = true
+		close(c.entered)
+	}
+	c.mu.Unlock()
+	select {
+	case <-c.release:
+		return errors.New("parked control write released")
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (c *parkedControlConn) Close(string) error { return nil }
+
+// TestTerminateDuringInFlightMapsEvenUnmarked pins the other half, and the shape
+// the CI history actually went red on (run 51813836058, check job
+// 160184773119): the in-flight request dies on the torn-down subsystem *before*
+// the interrupt step ever marks it, so the interrupt flag cannot be what carries
+// the mapping.
+//
+// The interleaving is sequenced rather than raced. Terminate is parked inside
+// its best-effort bye, which is after the flag and the in-flight latch and
+// before interruptTransfer; while it is parked the test closes the subsystem's
+// own SSH session, which is what the real bye does from the other side. The
+// request then fails with the value the library broadcasts for a lost channel
+// ("connection lost: EOF"), transfer() returns, and only then is Terminate
+// released - so interruptTransfer runs against a transfer that has already
+// ended and the flag stays clear, which the test asserts rather than assumes.
+func TestTerminateDuringInFlightMapsEvenUnmarked(t *testing.T) {
+	rig := startChain(t)
+	live := connectChain(t, rig)
+	fifo := sinkFIFO(t)
+	releaseFIFO(t, fifo)
+	dst := filepath.Join(t.TempDir(), "pulled.bin")
+
+	// A session of the test's own, on the chain's live SSH connection: its
+	// control channel is the parking double from the start, because swapping
+	// Session.streams under a connected session races with the control
+	// goroutine Connect leaves running on the old one.
+	fc := &parkedControlConn{entered: make(chan struct{}), release: make(chan struct{})}
+	sess := &Session{client: live.client, streams: proto.NewDispatch(fc), ended: make(chan struct{})}
+	t.Cleanup(func() {
+		fc.letByeFinish()
+		sess.sftpMu.Lock()
+		cl, ss := sess.sftp, sess.sftpSess
+		sess.sftp, sess.sftpSess = nil, nil
+		sess.sftpMu.Unlock()
+		if ss != nil {
+			_ = ss.Close()
+		}
+		if cl != nil {
+			_ = cl.Close()
+		}
+	})
+
+	deadline := time.Now().Add(10 * time.Second)
+	raw := make(chan error, 1)
+	done := make(chan error, 1)
+	go func() {
+		done <- sess.transfer(func(c *sftp.Client) error {
+			err := PullWithOptions(c, fifo, dst, TransferOptions{})
+			raw <- err
+			return err
+		})
+	}()
+	waitTransferWedged(t, sess, dst, deadline)
+
+	terminated := make(chan struct{})
+	go func() {
+		sess.Terminate()
+		close(terminated)
+	}()
+	select {
+	case <-fc.entered:
+	case <-time.After(time.Until(deadline)):
+		t.Fatalf("Terminate never reached its bye write")
+	}
+
+	sess.sftpMu.Lock()
+	subsystem := sess.sftpSess
+	sess.sftpMu.Unlock()
+	if subsystem == nil {
+		t.Fatalf("the wedged transfer lost its subsystem before the test could close it")
+	}
+	if err := subsystem.Close(); err != nil {
+		t.Fatalf("close the subsystem session: %v", err)
+	}
+
+	var own error
+	select {
+	case own = <-raw:
+	case <-time.After(time.Until(deadline)):
+		t.Fatalf("closing the subsystem did not fail the in-flight request")
+	}
+	// The value the historic red printed, as the library broadcasts it: this is
+	// what the structural test in transfer() has to go on, not a bare io.EOF.
+	if !errors.Is(own, sftp.ErrSSHFxConnectionLost) {
+		t.Fatalf("in-flight failure is not the teardown class this case pins: %T %v", own, own)
+	}
+	var err error
+	select {
+	case err = <-done:
+	case <-time.After(time.Until(deadline)):
+		t.Fatalf("transfer did not return after its subsystem died")
+	}
+
+	fc.letByeFinish()
+	select {
+	case <-terminated:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("Terminate never finished after the bye write was released")
+	}
+
+	sess.sftpMu.Lock()
+	marked := sess.transferInterrupted
+	inFlight := sess.transferring
+	sess.sftpMu.Unlock()
+	if marked {
+		t.Fatalf("this run did not exercise the unmarked shape: the interrupt step still marked the finished transfer")
+	}
+	if inFlight {
+		t.Fatalf("the finished transfer left the session marked as in flight")
+	}
+	if !errors.Is(err, ErrTerminated) {
+		t.Fatalf("unmarked teardown failure under Terminate = %v, want ErrTerminated", err)
+	}
+}
+
+// TestTerminateDuringSubsystemOpenMapsEvenNonDebris covers the third signal: the
+// signal caught the transfer while it was in flight, but the error carries none
+// of the connection-lost structure - the request never reached the peer, it
+// failed when the subsystem open ran on a transport the exit had already killed.
+// The real string for that value is 「agent: 启动 SFTP 子系统失败：EOF」, which is
+// neither the module's connection-lost broadcast nor one of the filesystem
+// verdicts, so only the in-flight record can carry the mapping here.
+//
+// openSFTPFn sequences the interleaving instead of racing it: the hook reports
+// the moment beginTransfer has raised the in-flight mark, waits for the test, and
+// then runs the real openSFTP against a client the test has just closed.
+func TestTerminateDuringSubsystemOpenMapsEvenNonDebris(t *testing.T) {
+	rig := startChain(t)
+	live := connectChain(t, rig)
+
+	fc := &parkedControlConn{entered: make(chan struct{}), release: make(chan struct{})}
+	sess := &Session{client: live.client, streams: proto.NewDispatch(fc), ended: make(chan struct{})}
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var openErr error
+	sess.openSFTPFn = func() (*sftp.Client, *ssh.Session, error) {
+		close(entered)
+		<-release
+		cl, ss, err := openSFTP(sess.client)
+		openErr = err
+		return cl, ss, err
+	}
+	t.Cleanup(func() {
+		fc.letByeFinish()
+		closeSafe(release)
+	})
+
+	done := make(chan error, 1)
+	go func() {
+		done <- sess.transfer(func(*sftp.Client) error { return nil })
+	}()
+	select {
+	case <-entered:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("beginTransfer never reached the subsystem open")
+	}
+
+	terminated := make(chan struct{})
+	go func() {
+		sess.Terminate()
+		close(terminated)
+	}()
+	select {
+	case <-fc.entered:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("Terminate never reached its bye write")
+	}
+
+	// The transport the deferred open will use is gone by the time it runs, so the
+	// failure is the open's own, not a torn-down request.
+	if err := live.client.Close(); err != nil {
+		t.Fatalf("close the chain client: %v", err)
+	}
+	close(release)
+
+	var err error
+	select {
+	case err = <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("transfer did not return after the subsystem open failed")
+	}
+	fc.letByeFinish()
+	select {
+	case <-terminated:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("Terminate never finished")
+	}
+
+	if openErr == nil {
+		t.Fatalf("the open on a closed transport unexpectedly succeeded")
+	}
+	if errors.Is(openErr, sftp.ErrSSHFxConnectionLost) {
+		t.Fatalf("the open failure carries the connection-lost class, so this case no longer pins the in-flight record: %v", openErr)
+	}
+	if transferOwnFailure(openErr) {
+		t.Fatalf("the open failure is classified as the request's own, so this case no longer pins the in-flight record: %v", openErr)
+	}
+	if !errors.Is(err, ErrTerminated) {
+		t.Fatalf("non-debris open failure under a termination that caught the transfer = %v, want ErrTerminated (open error %v)", err, openErr)
+	}
+}
+
+// TestTerminateBeforeTransferStartsNonDebrisReportsTerminated covers the fourth
+// signal: the transfer started after the termination had already begun, so no
+// in-flight record exists to catch it, and its failure is again one the operator
+// queued behind a SIGTERM and should not have to read as a transfer error.
+func TestTerminateBeforeTransferStartsNonDebrisReportsTerminated(t *testing.T) {
+	rig := startChain(t)
+	live := connectChain(t, rig)
+
+	sess := &Session{client: live.client, ended: make(chan struct{})}
+	if err := live.client.Close(); err != nil {
+		t.Fatalf("close the chain client: %v", err)
+	}
+	sess.Terminate()
+
+	err := sess.transfer(func(*sftp.Client) error { return nil })
+	if !errors.Is(err, ErrTerminated) {
+		t.Fatalf("transfer started after Terminate on a dead transport = %v, want ErrTerminated", err)
+	}
+	if errors.Is(err, sftp.ErrSSHFxConnectionLost) {
+		t.Fatalf("the refused transfer surfaced the connection-lost class instead: %v", err)
+	}
+}
+
+// TestTerminateQueuedTransferOnDeadSubsystemReportsTerminated pins the structural
+// signal on its own, with the in-flight record provably clear. The request is
+// already on the wire, waiting on the host's blocked open of the FIFO, when the
+// subsystem channel is closed under it - the failure then carries the value the
+// library broadcasts for a lost channel ("connection lost: EOF"), and it is not
+// one of the peer's own verdicts. Nothing recorded this transfer as in flight, so
+// the latch cannot be what maps it; the class is, which is what dropping that
+// clause turns red here.
+//
+// The flag is raised directly rather than through Terminate, and that is the
+// point of the case: it isolates the predicate's input. Terminate's own recording
+// is what the two in-flight cases pin.
+func TestTerminateQueuedTransferOnDeadSubsystemReportsTerminated(t *testing.T) {
+	rig := startChain(t)
+	live := connectChain(t, rig)
+	fifo := sinkFIFO(t)
+	releaseFIFO(t, fifo)
+	dst := filepath.Join(t.TempDir(), "pulled.bin")
+
+	sess := &Session{client: live.client, ended: make(chan struct{})}
+	live.sftpMu.Lock()
+	sftpClient, sftpSession := live.sftp, live.sftpSess
+	live.sftpMu.Unlock()
+	sess.sftpMu.Lock()
+	sess.sftp, sess.sftpSess = sftpClient, sftpSession
+	sess.sftpMu.Unlock()
+	t.Cleanup(func() {
+		sess.sftpMu.Lock()
+		sess.sftp, sess.sftpSess = nil, nil
+		sess.sftpMu.Unlock()
+	})
+
+	sess.terminated.Store(true)
+	sess.sftpMu.Lock()
+	caught := sess.terminateCaughtTransfer.Load()
+	sess.sftpMu.Unlock()
+	if caught {
+		t.Fatalf("the in-flight record is set, so this case no longer isolates the structural signal")
+	}
+
+	deadline := time.Now().Add(10 * time.Second)
+	raw := make(chan error, 1)
+	done := make(chan error, 1)
+	go func() {
+		done <- sess.transfer(func(c *sftp.Client) error {
+			err := PullWithOptions(c, fifo, dst, TransferOptions{})
+			raw <- err
+			return err
+		})
+	}()
+	waitTransferWedged(t, sess, dst, deadline)
+
+	sess.sftpMu.Lock()
+	subsystem := sess.sftpSess
+	sess.sftpMu.Unlock()
+	if subsystem == nil {
+		t.Fatalf("the session holds no subsystem session to close")
+	}
+	if err := subsystem.Close(); err != nil {
+		t.Fatalf("close the subsystem session: %v", err)
+	}
+
+	var own error
+	select {
+	case own = <-raw:
+	case <-time.After(time.Until(deadline)):
+		t.Fatalf("closing the subsystem did not fail the in-flight request")
+	}
+	var err error
+	select {
+	case err = <-done:
+	case <-time.After(time.Until(deadline)):
+		t.Fatalf("transfer did not return after its subsystem died")
+	}
+
+	if !errors.Is(own, sftp.ErrSSHFxConnectionLost) {
+		t.Fatalf("the in-flight failure did not carry the teardown class this case pins: %T %v", own, own)
+	}
+	if transferOwnFailure(own) {
+		t.Fatalf("the teardown failure is classified as the request's own, so this case no longer pins the class signal: %v", own)
+	}
+	if !errors.Is(err, ErrTerminated) {
+		t.Fatalf("in-flight request torn down with the flag up and no in-flight record = %v, want ErrTerminated (raw %v)", err, own)
+	}
+}
+
+// closeSafe closes a channel that a cleanup may reach before its owner did.
+func closeSafe(ch chan struct{}) {
+	select {
+	case <-ch:
+	default:
+		close(ch)
 	}
 }
 
