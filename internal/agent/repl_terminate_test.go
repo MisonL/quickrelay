@@ -33,8 +33,8 @@ import (
 // grading through it silently. With no advance, the released line is the only
 // thing the inner select can have answered, and the stdout record proves it
 // was handled rather than answered around: exactly one newline-terminated
-// record, decoded into response with unknown keys rejected, nothing left after
-// that value, and the fields compared one by one against the parse-error answer
+// record, decoded into response with unknown keys rejected, with no second value
+// following it, and the fields compared one by one against the parse-error answer
 // this line produces. A branch that returned early without touching handleLine,
 // one that wrote a second line, one that appended a second JSON value to the
 // same line, one that rewrote the parse-error text, and one that put a key
@@ -120,7 +120,7 @@ const probeLine = "not-a-real-command"
 // the same line (with or without a space in front of it), trailing bytes that
 // cannot open a value, a rewritten error text or other declared field, and a
 // key outside response's own fields. Trailing whitespace is deliberately
-// outside that coverage: a space or a tab after the value still decodes as
+// outside that coverage: a space, a tab, or a carriage return (\r) decodes as
 // io.EOF and passes. The boundary of "one record" is the newline writeResponse
 // appends, and the two line checks above already own it, so a byte-level
 // "nothing whatsoever may follow" claim would restate that same boundary in a
