@@ -163,9 +163,7 @@ func TestTerminateBeforeExecWritesNoResponseLine(t *testing.T) {
 
 		sess.dispatch(Request{ID: 1, Op: "exec", Cmd: "echo after-terminate"}, out)
 
-		if lines := shellOutputLines(out); len(lines) != 0 {
-			t.Fatalf("early Terminate wrote exec output, want none: %v", lines)
-		}
+		assertStreamSilent(t, out, "early Terminate exec round")
 	})
 
 	t.Run("fresh exec writes nothing", func(t *testing.T) {
@@ -175,9 +173,7 @@ func TestTerminateBeforeExecWritesNoResponseLine(t *testing.T) {
 
 		sess.dispatch(Request{ID: 2, Op: "exec", Cmd: "echo after-terminate-fresh", Fresh: true}, out)
 
-		if lines := shellOutputLines(out); len(lines) != 0 {
-			t.Fatalf("early Terminate wrote fresh exec output, want none: %v", lines)
-		}
+		assertStreamSilent(t, out, "early Terminate fresh exec round")
 	})
 }
 
@@ -318,9 +314,7 @@ func TestTerminateWhileTheShellOpens(t *testing.T) {
 		close(release)
 		waitReturned(t, done, "dispatch")
 
-		if lines := shellOutputLines(out); len(lines) != 0 {
-			t.Fatalf("Terminate during the shell open wrote an exec response line, want none: %v", lines)
-		}
+		assertStreamSilent(t, out, "Terminate during the shell open")
 	})
 
 	// The failure side of the same window: the open parks, Terminate lands, and
@@ -361,9 +355,7 @@ func TestTerminateWhileTheShellOpens(t *testing.T) {
 		close(release)
 		waitReturned(t, done, "dispatch")
 
-		if lines := shellOutputLines(out); len(lines) != 0 {
-			t.Fatalf("Terminate with a failed shell open wrote an exec response line, want none: %v", lines)
-		}
+		assertStreamSilent(t, out, "Terminate with a failed shell open")
 	})
 }
 
@@ -465,14 +457,14 @@ func TestInterruptWhileTheShellOpensIsReturnedByValue(t *testing.T) {
 		close(release)
 		waitReturned(t, done, "dispatch")
 
-		// Byte-level forensics instead of shellOutputLines: that helper drops
-		// empty elements, so an answer line padded with a blank line still
-		// counted as "one line" (3b387655 review, F3-1). The round must emit
-		// exactly one JSON record followed by one newline - no blank line
-		// before it, after it, or in place of it. json.Unmarshal over the
-		// whole buffer would reject trailing text on the same line, but only
-		// this split-level check names the offending empty line, which is
-		// what a regression that adds one needs to be reported as.
+		// Byte-level forensics instead of counting non-empty lines: a helper
+		// that drops empty elements let an answer line padded with a blank
+		// line still count as "one line" (3b387655 review, F3-1). The round
+		// must emit exactly one JSON record followed by one newline - no
+		// blank line before it, after it, or in place of it. json.Unmarshal
+		// over the whole buffer would reject trailing text on the same line,
+		// but only this split-level check names the offending empty line,
+		// which is what a regression that adds one needs to be reported as.
 		raw := out.Bytes()
 		records := bytes.Split(raw, []byte("\n"))
 		if len(records[len(records)-1]) != 0 {
@@ -505,16 +497,16 @@ func TestInterruptWhileTheShellOpensIsReturnedByValue(t *testing.T) {
 	})
 }
 
-// shellOutputLines describes every non-empty line written to out. Unlike the
-// transfer responses these carry no per-run temporary paths, so the lines are
-// printed as they are and a regression message reads the same every time.
-func shellOutputLines(out *bytes.Buffer) []string {
-	var lines []string
-	for _, raw := range bytes.Split(out.Bytes(), []byte("\n")) {
-		if len(bytes.TrimSpace(raw)) == 0 {
-			continue
-		}
-		lines = append(lines, string(raw))
+// assertStreamSilent fails unless out received zero bytes at all. The
+// terminated round must write nothing, and counting non-empty lines (what the
+// former shellOutputLines / transferResponseLines helpers did) lets a bare
+// blank line through - the shape the 25d20f68 review (H3) registered. The
+// message therefore reports the byte count and the raw stream, so it names
+// exactly what the check refuses rather than claiming "no line" while a
+// whitespace-only stream passed unnoticed.
+func assertStreamSilent(t *testing.T, out *bytes.Buffer, what string) {
+	t.Helper()
+	if raw := out.Bytes(); len(raw) != 0 {
+		t.Fatalf("%s wrote %d byte(s), want none: %q", what, len(raw), raw)
 	}
-	return lines
 }

@@ -2,9 +2,7 @@ package agent
 
 import (
 	"bytes"
-	"encoding/json"
 	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -177,9 +175,7 @@ func TestTerminateBeforeTransferWritesNoResponseLine(t *testing.T) {
 
 		sess.dispatch(Request{ID: 1, Op: "pull", Remote: "/data/gone.bin", Local: dst}, out)
 
-		if lines := transferResponseLines(t, out); len(lines) != 0 {
-			t.Fatalf("early Terminate wrote a transfer response line, want none: %v", lines)
-		}
+		assertStreamSilent(t, out, "early Terminate after a failed pull")
 	})
 
 	// A pull that would have succeeded leaves a completion line behind, which is
@@ -192,9 +188,7 @@ func TestTerminateBeforeTransferWritesNoResponseLine(t *testing.T) {
 
 		sess.dispatch(Request{ID: 2, Op: "pull", Remote: "/data/file.bin", Local: dst}, out)
 
-		if lines := transferResponseLines(t, out); len(lines) != 0 {
-			t.Fatalf("early Terminate wrote a transfer response line, want none: %v", lines)
-		}
+		assertStreamSilent(t, out, "early Terminate after a would-be-successful pull")
 	})
 
 	t.Run("push writes nothing", func(t *testing.T) {
@@ -204,9 +198,7 @@ func TestTerminateBeforeTransferWritesNoResponseLine(t *testing.T) {
 
 		sess.dispatch(Request{ID: 3, Op: "push", Remote: "/upload.bin", Local: local}, out)
 
-		if lines := transferResponseLines(t, out); len(lines) != 0 {
-			t.Fatalf("early Terminate wrote a transfer response line, want none: %v", lines)
-		}
+		assertStreamSilent(t, out, "early Terminate after a push")
 	})
 }
 
@@ -271,27 +263,4 @@ func TestRefusedTransferLeavesNothingForInterruptToMark(t *testing.T) {
 		t.Fatalf("an interrupt after the refusal marked a transfer that never started")
 	}
 	assertSubsystemNotHalfStarted(t, sess)
-}
-
-// transferResponseLines describes every push or pull response line written to out
-// as a request id, an op and an error text. The paths a response carries stay out
-// of the description: they name per-run temporary directories, and a regression
-// message has to read the same every time it fires.
-func transferResponseLines(t *testing.T, out *bytes.Buffer) []string {
-	t.Helper()
-	var lines []string
-	for _, raw := range bytes.Split(out.Bytes(), []byte("\n")) {
-		if len(bytes.TrimSpace(raw)) == 0 {
-			continue
-		}
-		var resp response
-		if err := json.Unmarshal(raw, &resp); err != nil {
-			t.Fatalf("response line is not JSON: %s", raw)
-		}
-		if resp.Op != "pull" && resp.Op != "push" {
-			continue
-		}
-		lines = append(lines, fmt.Sprintf(`{"id":%d,"op":%q,"error":%q}`, resp.ID, resp.Op, resp.Error))
-	}
-	return lines
 }
