@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"io"
 	"strings"
 	"sync"
 	"testing"
@@ -32,13 +33,14 @@ import (
 // grading through it silently. With no advance, the released line is the only
 // thing the inner select can have answered, and the stdout record proves it
 // was handled rather than answered around: exactly one newline-terminated
-// record, decoded into response with unknown keys rejected and compared field
-// by field against the parse-error answer this line produces. A branch that
-// returned early without touching handleLine, one that wrote a second line, one
-// that rewrote the parse-error text, and one that put a key outside the
-// response struct on the wire all fail here, so the assertion pins content and
-// not just the presence of a key. Deleting only the grace branch's terminated
-// check therefore turns this red through takeSessionErr.
+// record, decoded into response with unknown keys rejected, nothing left after
+// that value, and the fields compared one by one against the parse-error answer
+// this line produces. A branch that returned early without touching handleLine,
+// one that wrote a second line, one that appended a second JSON value to the
+// same line, one that rewrote the parse-error text, and one that put a key
+// outside the response struct on the wire all fail here, so the assertion pins
+// content and not just the presence of a key. Deleting only the grace branch's
+// terminated check therefore turns this red through takeSessionErr.
 func TestRunGraceBranchPrefersTerminated(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		// The shared counting reader fixture (also used by
@@ -112,14 +114,16 @@ const probeLine = "not-a-real-command"
 // assertSingleParseErrorResponse pins the one stdout record the released line
 // is allowed to leave behind: exactly one newline-terminated record, which
 // decodes - rejecting any key the agent's response struct does not declare -
-// into a response equal to wantParseErrorResponse field by field. It therefore
-// refuses an empty buffer, a record with no line ending, a second record, a
-// rewritten error text, a declared field set to something else, and a key
-// outside response's own fields. The unknown-key refusal needs
-// DisallowUnknownFields: json.Unmarshal alone drops keys the struct has no
-// field for, so comparing decoded fields would not see them. Comparing decoded
-// fields instead of one whole literal keeps the case honest when the message
-// text itself changes.
+// into a response equal to wantParseErrorResponse field by field, with nothing
+// left after that value. It therefore refuses six shapes: an empty buffer, a
+// record with no line ending, a second record on its own line, a second JSON
+// value appended inside the same line (or any other trailing bytes), a
+// rewritten error text or other declared field, and a key outside response's
+// own fields. The last two need their own guards: json.Unmarshal alone drops
+// keys the struct has no field for, and a single Decoder.Decode call stops at
+// the first value, so the stream position has to be checked before the record
+// count claim is true. Comparing decoded fields instead of one whole literal
+// keeps the case honest when the message text itself changes.
 func assertSingleParseErrorResponse(t *testing.T, stdout string) {
 	t.Helper()
 	if stdout == "" {
@@ -138,6 +142,10 @@ func assertSingleParseErrorResponse(t *testing.T, stdout string) {
 	var got response
 	if decodeErr := dec.Decode(&got); decodeErr != nil {
 		t.Fatalf("stdout record %q is not one response as the agent declares it: %v", body, decodeErr)
+	}
+	if trailingErr := dec.Decode(new(json.RawMessage)); trailingErr != io.EOF {
+		t.Fatalf("stdout record %q is followed by more data (second value decoded with err=%v, want io.EOF): "+
+			"the released line is answered by exactly one record", body, trailingErr)
 	}
 	if want := wantParseErrorResponse(); got != want {
 		t.Fatalf("stdout record = %+v, want %+v: the released line must be answered by the existing "+
