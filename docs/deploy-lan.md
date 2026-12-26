@@ -365,7 +365,8 @@ sudo ss -ltnp | grep ':18080'         # 换成实际 --port；示例用 18080
   时补记 `status: unknown`。
 - 运维端 Ctrl-C 对在途传输（push/pull）同样生效：agent 关闭 SFTP 子系统所在的 SSH
   通道，被阻塞的传输请求随即报错并输出「当前传输已中断」响应，会话保持可用；下一次
-  传输重新打开 SFTP 子系统。SIGTERM 时先发 `bye` 并打断在途命令与传输，若 REPL 循环
+  传输重新打开 SFTP 子系统。SIGTERM 时先发 `bye` 并打断在途命令与传输，排在信号之后、
+  还没有开始的传输不再启动（按「已终止」拒绝，不发请求也不写响应行）；若 REPL 循环
   在 3 秒内没有返回（例如阻塞在写输出上），agent 进程强制退出（退出码 1）。被中断的
   传输在会话仍存活期间由 host 在句柄清理时回报一条 `status: unknown`、`reason: 传输被中断`
   的 file result 记录（不带 `bytes`/`sha256`），relay 落盘后清除该传输的在途审计记录；

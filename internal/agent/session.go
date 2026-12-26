@@ -796,18 +796,28 @@ func (s *Session) takeInterrupted() bool {
 
 // beginTransfer marks a push/pull in flight and returns the SFTP subsystem to
 // use, re-opening it after an earlier interrupt closed it.
+//
+// Termination outranks a transfer that has not started, so the check runs before
+// the cached subsystem is handed out and not only on the branch that re-opens it.
+// A termination that arrived while nothing was in flight marked nothing:
+// interruptTransfer returns as soon as it finds transferring clear. A transfer
+// started after that would run to its own failure on the subsystem the exit path
+// is tearing down, and the REPL would report that failure - while SIGTERM is
+// declared to end the session without an error line. Refusing here leaves nothing
+// half-set: the in-flight flag was never raised, and the subsystem stays installed
+// for Close to drop.
 func (s *Session) beginTransfer() (*sftp.Client, error) {
 	s.sftpMu.Lock()
+	if s.terminated.Load() || s.closing.Load() {
+		s.sftpMu.Unlock()
+		return nil, ErrTerminated
+	}
 	s.transferring = true
 	s.transferInterrupted = false
 	cl := s.sftp
 	if cl != nil {
 		s.sftpMu.Unlock()
 		return cl, nil
-	}
-	if s.terminated.Load() || s.closing.Load() {
-		s.sftpMu.Unlock()
-		return nil, ErrTerminated
 	}
 	s.sftpMu.Unlock()
 
