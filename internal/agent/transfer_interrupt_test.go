@@ -196,26 +196,36 @@ func TestTerminateStopsBlockedTransfer(t *testing.T) {
 // that cannot complete, so a termination afterwards lands on a wedged transfer
 // instead of racing the REPL's read of the input line.
 //
-// Two facts make the state verifiable: Session.transferring is set by
-// beginTransfer, which the pull reaches only after Run has taken the line, and
-// PullWithOptions creates the local target only after the remote open returns,
-// so a still-missing dst pins the wedge to the open. With no writer on the FIFO
-// the host stays inside open(2); nothing interrupts the transfer before this
-// test calls Terminate (the chain is live and the rig's session/token TTLs are
-// a minute), so once the state is observed it holds until the termination.
+// Three facts are read under one sftpMu section. Session.transferring is set by
+// beginTransfer, which the pull reaches only after Run has taken the line. A
+// non-nil Session.sftp means the subsystem is installed - Connect opens one up
+// front, and on the re-open path beginTransfer stores it only after
+// openSFTP returned - so the observation excludes the window where
+// beginTransfer itself is still waiting on the subsystem open, the one place
+// the pull could park before it holds a client. And PullWithOptions issues the
+// remote open as its first call before touching the local filesystem, so a
+// still-missing dst pins the wedge to that open once the pull is past
+// beginTransfer; the only remaining slack is the unblocked path between the
+// two, where a termination closes the installed subsystem and the open fails
+// on a closed client, which transfer still maps to ErrTerminated. With no
+// writer on the FIFO the host stays inside open(2); nothing interrupts the
+// transfer before this test calls Terminate (the chain is live and the rig's
+// session/token TTLs are a minute), so once the state is observed it holds
+// until the termination.
 func waitTransferWedged(t *testing.T, sess *Session, dst string) {
 	t.Helper()
 	deadline := time.Now().Add(10 * time.Second)
 	for {
 		sess.sftpMu.Lock()
 		inFlight := sess.transferring
+		subsystemInstalled := sess.sftp != nil
 		sess.sftpMu.Unlock()
 		_, statErr := os.Stat(dst)
-		if inFlight && errors.Is(statErr, os.ErrNotExist) {
+		if inFlight && subsystemInstalled && errors.Is(statErr, os.ErrNotExist) {
 			return
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("pull never reached the wedged transfer state: in flight %v, stat %s = %v", inFlight, dst, statErr)
+			t.Fatalf("pull never reached the wedged transfer state: in flight %v, subsystem installed %v, stat %s = %v", inFlight, subsystemInstalled, dst, statErr)
 		}
 		time.Sleep(time.Millisecond)
 	}
