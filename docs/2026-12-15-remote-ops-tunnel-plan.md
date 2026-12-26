@@ -277,7 +277,7 @@
 
 6. **`bye` 的线格式**（2026-12-16 评审 r1）：spec 写的是控制帧 `kind:"bye"`，实现使用独立的 `FrameBye` 帧类型（`internal/proto/frame.go`），relay 在 agent 控制帧循环中识别。语义相同（表明正常退出、会话仍立即拆除、关闭原因 `agent-quit`），区别只在帧类型而非 JSON `kind` 字段；无需协议兼容层。
 
-7. **部署顺序与旧 relay 边界**（2026-12-16 评审 r2）：新 host 的 `kind:"file"` 审计帧依赖新 relay 的 kind 路由与独立 id 空间；旧 relay 会把文件帧当命令 start/result 记录（文本为空），并因 ack 不带 kind 导致 host 文件 start 等不到确认而暂停。当前协议没有能力协商，部署时必须**先升级 relay、再升级 host**。host 对旧 relay 的失败是安全侧失败（暂停而非未审计放行），但审计内容会被旧 relay 记错，因此不要把旧 relay 与新 host 混跑。
+7. **部署顺序与旧 relay 边界**（2026-12-16 评审 r2；2026-12-26 改为真协商，item 225 条目 6）：新 host 的 `kind:"file"` 审计帧依赖新 relay 的 kind 路由与独立 id 空间；旧 relay 会把文件帧当命令 start/result 记录（文本为空），并因 ack 不带 kind 导致 host 文件 start 等不到确认而暂停。原先协议没有能力协商，只靠部署顺序兜底；现已改为真协商（`proto.CapabilityFileAudit` = `file-audit`）：新 host 在 hello 的 `capabilities` 里声明，新 relay 在注册确认帧（`registered`）的 `capabilities` 字段里回显自身能力，host 以该回显为探针判定对面是否理解文件帧族。对面是旧 relay（registered 无 `capabilities` 字段，或字段在但不含 `file-audit`）时，host 在发起 push / pull / 破坏性文件操作之前就明确拒绝并返回可读中文提示（提示先升级服务端），**不发出任何 `kind:"file"` 审计帧**（避免被旧 relay 误记成命令）、不进入「等不到 ack → 暂停会话」路径、不占文件传输槽位；命令族（`cmd` 帧）不受影响照常可用。旧 host（hello 不声明该能力）接新 relay 照常工作，新 relay 不因对端缺声明而关会话或拒服务；新 relay 的 `registered` 新增字段对旧 host 无害（旧 host 用默认 `json.Unmarshal` 解析 `registered`，未知字段被忽略）。部署顺序仍建议**先升级 relay、再升级 host**：混跑时新 host 的文件操作被明确拒绝而不是静默出错，但文件传输功能要等 relay 升上来才可用。
 
 8. **SFTP request-server 的路径语义边界**（2026-12-16 评审 r2，架构限制，不改实现）：`Fstat`/`Fsetstat` 由请求携带路径而不是句柄，若客户端在打开句柄后 `rename` 了该文件，后续 `Fstat`/`Fsetstat` 可能作用到同路径的新文件；`FileList` 分页（offset 翻页）每次重读整个目录再切片，大目录翻页是 O(n²)，未做句柄级快照缓存。两者只影响非审计路径的元数据操作，不影响 put/get 的审计记录。
 

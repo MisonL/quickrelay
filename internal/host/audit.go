@@ -87,6 +87,16 @@ var (
 	// on the relay and no ack can ever arrive, so only this operation fails
 	// and the gate is not paused.
 	errAuditRecordTooLarge = errors.New("审计记录超过控制帧上限，本次操作被拒")
+	// errFileAuditUnsupportedRelay refuses a file-family operation before it
+	// starts when the handshake proved the relay predates the file audit
+	// frame family (proto.CapabilityFileAudit). Sending anyway would let the
+	// old relay mis-record the frame as a command and answer with a
+	// missing-kind ack the file begin can never match, so the begin would
+	// time out and softly pause the whole session for an outage that never
+	// happened. This refusal is a negotiation outcome: it sends no frame,
+	// takes no transfer slot, and pauses nothing; commands keep working.
+	// The text lives in internal/msg (HostFileAuditUnsupported).
+	errFileAuditUnsupportedRelay = errors.New(msg.HostFileAuditUnsupported())
 )
 
 // backpressureError is the refusal for a start whose previous result did not
@@ -776,6 +786,12 @@ func (g *auditGate) settleRefusedResult(kind string, id uint64) {
 // relay counts transfers and FileCmds against the same per-session pending
 // cap of 64, so the host's own admission bound has to cover both).
 func (g *auditGate) BeginFileCmd(ctx context.Context, op, path, target string) (uint64, error) {
+	// Refuse the file family before any state is touched when the relay
+	// predates file-audit capability: no slot taken, no id consumed, no frame
+	// sent, no gate pause. See errFileAuditUnsupportedRelay.
+	if !g.conn.SupportsFileAudit() {
+		return 0, errFileAuditUnsupportedRelay
+	}
 	if !g.acquireTransferSlot() {
 		return 0, errTooManyTransfers
 	}
@@ -852,6 +868,12 @@ var errTooManyTransfers = errors.New("并发文件传输过多")
 // the record is durable. The transfer must not touch file data before this
 // returns nil.
 func (g *auditGate) BeginFile(ctx context.Context, dir, path string) (uint64, error) {
+	// Refuse the file family before any state is touched when the relay
+	// predates file-audit capability: no slot taken, no id consumed, no frame
+	// sent, no gate pause. See errFileAuditUnsupportedRelay.
+	if !g.conn.SupportsFileAudit() {
+		return 0, errFileAuditUnsupportedRelay
+	}
 	if !g.acquireTransferSlot() {
 		return 0, errTooManyTransfers
 	}

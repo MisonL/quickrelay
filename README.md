@@ -89,6 +89,7 @@ flowchart LR
 
 - relay 会话状态保存在单进程内存里，只支持单副本部署；免费 PaaS 的休眠/缩容会中断隧道，需要常驻实例。
 - 审计是单文件 JSONL 追加、无轮转、启动时全量加载，长期运行需外部归档，载入时超限与坏行跳过，短写在落盘侧回滚到最后完整记录边界（回滚本身失败则进入不可信态、拒绝后续写入直到重启），文件尾部缺行尾换行时载入自愈：可解析的补回换行保留、解析不了的才回截并记服务端日志；传输的本地 I/O 卡在不会返回的内核系统调用里时 unknown 回报延后，占住每会话 64 条在途文件记录之一，会话结束由 relay 关闭清扫兜底。
+- 新 host 接旧 relay（未带 `file-audit` 能力的 server 二进制）时，文件操作在发起前就被 host 明确拒绝并提示先升级服务端，命令操作不受影响；判定来自握手时 relay 回显的 `capabilities`，旧 host 接新 relay 行为不变（见「旧 relay 下的文件审计协商」）。
 - 持久 shell 中后台方式（`&`）启动的进程 stdout 会归到之后执行的命令；后台任务建议用 `--fresh` 或把输出重定向到文件，但 `--fresh` 的命令本身两端都随会话结束被回收（Windows 走 Job Object，POSIX 走进程组 SIGKILL）；它已结束留下的进程两端不同——Windows 一并随 Job 终止，POSIX 没人杀、能活过会话（自行脱离进程组的后代同样如此），host 被强杀时的残留再按平台分列（见「强杀与崩溃路径的进程回收」）。
 - 同路径写句柄互斥（写闸门）：同一时刻只允许一个写句柄，冲突立即失败不排队，锁在传输自校验结束后归还；Windows 短文件名可归一、硬链接不能，SFTP 通道或会话结束即归还写锁，只读 `pull` 与破坏性操作不参与锁。
 - Windows 持久 PowerShell 中命令以 `exit N` 结束会结束整个 PowerShell 进程，后续命令在新进程执行；退出码判定边界（原生 stderr 并流、`$Error` 滚动缓冲、`-ErrorVariable` 捕获）见 [`docs/known-limitations.md`](docs/known-limitations.md)。
@@ -98,7 +99,7 @@ flowchart LR
 ## 部署与构建
 
 - 局域网内想跳过 Docker 直接试跑，按 [`docs/deploy-lan.md`](docs/deploy-lan.md) 用 `build.sh` 构建、systemd 常驻，并把内网地址烧进 host；同一套步骤包含端口冲突处理与端到端验收清单。自托管：`deploy/docker-compose.yml`、`deploy/nginx.conf.tmpl`、`deploy/Caddyfile.tmpl`；免费 PaaS：[`docs/deploy-paas.md`](docs/deploy-paas.md)（Fly.io、Railway、Render、Koyeb）；域名与证书：[`docs/deploy-domain.md`](docs/deploy-domain.md)（Cloudflare、阿里云 DNS、DNSPod，任意可解析域名均可）。
-- 升级顺序：先升 relay+console（同一 server 二进制），再升 host/agent，两个版本不要混跑；心跳已做能力协商，先升 relay 不会把未升级客户端的会话在心跳后掐断，完整口径见 [「升级顺序」小节](docs/deploy-lan.md#升级顺序)。**HTTP（无 TLS）形态仅建议内网使用，控制台口令与数据明文过网。**
+- 升级顺序：先升 relay+console（同一 server 二进制），再升 host/agent，两个版本不要混跑；心跳与文件审计都已做能力协商，先升 relay 不会把未升级客户端的会话在心跳后掐断，新 host 接旧 relay 时文件操作被明确拒绝（提示先升级服务端）而不是静默写错审计，命令不受影响，完整口径见 [「升级顺序」小节](docs/deploy-lan.md#升级顺序)。**HTTP（无 TLS）形态仅建议内网使用，控制台口令与数据明文过网。**
 
 ```sh
 go build ./...

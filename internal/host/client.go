@@ -178,6 +178,15 @@ type Conn struct {
 	done      chan struct{}
 	auditSeen chan string
 
+	// fileAuditOK records whether the relay's registered frame declared
+	// proto.CapabilityFileAudit. Only a relay that declares it understands
+	// kind:"file" audit frames and kind-bearing acks; against any other relay
+	// the host refuses file operations before sending (see the audit gate),
+	// because the relay would mis-record the frame as a command and the
+	// missing-kind ack would stall the begin into the audit-outage pause.
+	// Set once at handshake; read by the file-audit gate.
+	fileAuditOK bool
+
 	mu        sync.Mutex
 	approval  Approval
 	err       error
@@ -218,9 +227,22 @@ type helloPayload struct {
 	Capabilities []string `json:"capabilities,omitempty"`
 }
 
+// hostHelloCapabilities is the capability set the host declares in its hello.
+// Keep it in step with what this build really does: a capability may only be
+// listed once the host actually honours it on the wire. Tests shrink the list
+// to simulate a released old host that predates a capability (nego_test).
+var hostHelloCapabilities = []string{proto.CapabilityPong, proto.CapabilityFileAudit}
+
 type registeredPayload struct {
 	Code      string `json:"code"`
 	SessionID string `json:"session_id"`
+	// Capabilities is the relay's own advertisement, echoed back in the
+	// frame that completes the host's registration. A relay that predates
+	// this field decodes to an empty list here, which is exactly what the
+	// host's file-audit probe needs: no capabilities means no
+	// proto.CapabilityFileAudit, so the host refuses the file family before
+	// it can send a frame the relay would mis-record.
+	Capabilities []string `json:"capabilities,omitempty"`
 }
 
 type ackPayload struct {
@@ -398,7 +420,7 @@ func connectOnce(parent context.Context, endpoint string, ui UI, signer ssh.Sign
 	hello, _ := json.Marshal(helloPayload{
 		Hostname: hostname, OS: runtime.GOOS, Arch: runtime.GOARCH,
 		Version: Version, HostPubkey: hostPubkey,
-		Capabilities: []string{proto.CapabilityPong},
+		Capabilities: hostHelloCapabilities,
 	})
 	hsCtx, cancelHS := context.WithTimeout(parent, 10*time.Second)
 	defer cancelHS()
@@ -429,19 +451,20 @@ func connectOnce(parent context.Context, endpoint string, ui UI, signer ssh.Sign
 	}
 
 	c := &Conn{
-		fc:         fc,
-		dispatch:   dispatch,
-		ui:         ui,
-		ctx:        ctx,
-		cancel:     cancel,
-		id:         reg.SessionID,
-		code:       reg.Code,
-		signer:     signer,
-		hostPubkey: hostPubkey,
-		acks:       make(chan Ack, 64),
-		approved:   make(chan struct{}),
-		done:       make(chan struct{}),
-		auditSeen:  make(chan string, 1),
+		fc:          fc,
+		dispatch:    dispatch,
+		ui:          ui,
+		ctx:         ctx,
+		cancel:      cancel,
+		id:          reg.SessionID,
+		code:        reg.Code,
+		signer:      signer,
+		hostPubkey:  hostPubkey,
+		fileAuditOK: proto.HasCapability(reg.Capabilities, proto.CapabilityFileAudit),
+		acks:        make(chan Ack, 64),
+		approved:    make(chan struct{}),
+		done:        make(chan struct{}),
+		auditSeen:   make(chan string, 1),
 	}
 	owned = true
 	if ui != nil {
@@ -775,6 +798,15 @@ func (c *Conn) AuditFailed() bool {
 	defer c.mu.Unlock()
 	return c.auditFail
 }
+
+// SupportsFileAudit reports whether the relay declared proto.CapabilityFileAudit
+// in its registered frame, i.e. whether it routes kind:"file" audit frames and
+// acks them with the kind. It is fixed by the handshake. A false result means
+// the peer predates the file audit family: the audit gate refuses push/pull and
+// destructive file commands before sending rather than letting the relay
+// mis-record the frame and stall the begin into the audit-outage pause. The
+// command family is unaffected either way.
+func (c *Conn) SupportsFileAudit() bool { return c.fileAuditOK }
 
 // Close tears down the relay connection.
 func (c *Conn) Close() {

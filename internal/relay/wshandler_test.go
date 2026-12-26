@@ -2477,3 +2477,68 @@ func TestHelloOSArchVersionSanitised(t *testing.T) {
 		t.Fatalf("stored version = %q, want sanitised %q", sess.Version, "1.2.3")
 	}
 }
+
+// TestRegisteredAdvertisesFileAuditCapability pins the relay side of the
+// file-audit negotiation (item 225 条目 6): the registered frame must echo the
+// relay's own capabilities so a new host can probe file-audit support before
+// sending a kind:"file" frame. Removing the echo turns this red
+// (fault-injection run recorded in the PR/worker report).
+func TestRegisteredAdvertisesFileAuditCapability(t *testing.T) {
+	rig := newTestRig(t)
+	host, reg := rig.registerHost(t, wsHostPubkey)
+	defer host.close()
+	if !proto.HasCapability(reg.Capabilities, proto.CapabilityFileAudit) {
+		t.Fatalf("registered capabilities = %v, want %q (hosts refuse the file family without it)",
+			reg.Capabilities, proto.CapabilityFileAudit)
+	}
+	// The handshake stays otherwise intact: code + session_id are present.
+	if reg.Code == "" || reg.SessionID == "" {
+		t.Fatalf("registered lost its payload fields alongside the new one: %+v", reg)
+	}
+}
+
+// TestFileAuditNotGatedOnHostHelloCapability pins the other compatibility
+// direction: a new relay must never refuse an old host for not declaring
+// proto.CapabilityFileAudit in its hello. File frames are routed by the frame
+// kind exactly as before, and the session stays usable, whichever hello the
+// host sent (no capabilities at all — the released old host — or the pong-only
+// and the full declaration).
+func TestFileAuditNotGatedOnHostHelloCapability(t *testing.T) {
+	for _, caps := range [][]string{nil, {proto.CapabilityPong}, {proto.CapabilityPong, proto.CapabilityFileAudit}} {
+		t.Run(strings.Join(append([]string{"hello"}, caps...), "+"), func(t *testing.T) {
+			rig := newTestRig(t)
+			host := dialWS(t, wsURL(rig.srv, "/ws/host"))
+			defer host.close()
+			writeJSON(t, host.fc, proto.FrameHello, helloPayload{
+				Hostname: "PC-OLD", OS: "windows", Arch: "amd64", Version: "test",
+				HostPubkey: wsHostPubkey, Capabilities: caps,
+			})
+			f := readFrame(t, host)
+			if f.Type != proto.FrameRegistered {
+				t.Fatalf("hello %v got %q, want registered (the relay must serve the host either way)", caps, f.Type)
+			}
+			writeJSON(t, host.fc, proto.FrameCmd, auditPayload{
+				Kind: auditKindFile, Phase: "start", ID: 3, Dir: "push", Path: "/srv/old-host.bin",
+			})
+			if ack := readAck(t, host); ack.Kind != auditKindFile || ack.ID != 3 || ack.Phase != "start" {
+				t.Fatalf("file ack = %+v, want (file, 3, start) regardless of the hello declaration", ack)
+			}
+			writeJSON(t, host.fc, proto.FrameCmd, auditPayload{
+				Kind: auditKindFile, Phase: "result", ID: 3, Dir: "push",
+				Path: "/srv/old-host.bin", Status: "completed",
+			})
+			if ack := readAck(t, host); ack.Kind != auditKindFile || ack.ID != 3 || ack.Phase != "result" {
+				t.Fatalf("file result ack = %+v", ack)
+			}
+			if starts, results := rig.audit.fileCounts(); starts != 1 || results != 1 {
+				t.Fatalf("file audit = %d starts / %d results, want 1/1 (routed by the frame kind)", starts, results)
+			}
+			// The session is usable: a command frame after the file pair still
+			// acks (nothing about the hello closed the audit path).
+			writeJSON(t, host.fc, proto.FrameCmd, auditPayload{Phase: "start", ID: 1, Text: "echo hi"})
+			if ack := readAck(t, host); ack.Kind != auditKindCommand || ack.ID != 1 {
+				t.Fatalf("command ack = %+v", ack)
+			}
+		})
+	}
+}

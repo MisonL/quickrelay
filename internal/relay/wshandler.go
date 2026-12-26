@@ -503,7 +503,19 @@ type agentHello struct {
 type registeredPayload struct {
 	Code      string `json:"code"`
 	SessionID string `json:"session_id"`
+	// Capabilities is this relay's own advertisement, sent in the frame that
+	// completes a host's registration. It is the host's probe for the audit
+	// frame families this build really handles; a host that sees no
+	// proto.CapabilityFileAudit here refuses the file family before sending,
+	// instead of handing a relay an audit frame it would mis-record.
+	Capabilities []string `json:"capabilities,omitempty"`
 }
+
+// relayHostCapabilities is the capability list every registered frame carries.
+// It describes what THIS relay does on the audit path: kind-routed file records
+// and kind-bearing acks. Keep it in step with the handler: a capability may only
+// be listed here once handleAuditFrame really routes and acks by kind.
+var relayHostCapabilities = []string{proto.CapabilityFileAudit}
 
 type readyPayload struct {
 	SessionID  string `json:"session_id"`
@@ -648,7 +660,9 @@ func (h *Handler) handleHost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	regRaw, _ := json.Marshal(registeredPayload{Code: sess.Code, SessionID: sess.ID})
+	regRaw, _ := json.Marshal(registeredPayload{
+		Code: sess.Code, SessionID: sess.ID, Capabilities: relayHostCapabilities,
+	})
 	writeCtx, cancelWrite := context.WithTimeout(runCtx, 10*time.Second)
 	err = dispatch.SendControl(writeCtx, proto.Frame{Type: proto.FrameRegistered, JSON: regRaw})
 	cancelWrite()
