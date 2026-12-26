@@ -2,38 +2,16 @@ package agent
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
-	"io"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/MisonL/quickrelay/internal/msg"
 )
-
-// gatedReader parks its first Read until the test releases it, then yields one
-// line at once; later Reads park until cleanup so the scan goroutine neither
-// reaches EOF early nor lingers. The test observes where Run is parked through
-// synctest.Wait and the bubble's virtual clock, not through signals from this
-// reader: Wait returns only once every other goroutine in the bubble is
-// durably blocked, and the release order below is what puts the line in front
-// of the grace branch's inner select.
-type gatedReader struct {
-	line    string
-	release chan struct{}
-	park    chan struct{}
-	reads   atomic.Int32
-}
-
-func (r *gatedReader) Read(p []byte) (int, error) {
-	if r.reads.Add(1) == 1 {
-		<-r.release
-		return copy(p, r.line), nil
-	}
-	<-r.park
-	return 0, io.EOF
-}
 
 // TestRunGraceBranchPrefersTerminated pins the grace branch to ErrTerminated
 // when a SIGTERM's bye echo also left an agent-quit SessionClosedError:
@@ -52,14 +30,22 @@ func (r *gatedReader) Read(p []byte) (int, error) {
 // zero virtual time between the commit and the result - any advance means a
 // wait or timer took part in the ordering, and the case goes red instead of
 // grading through it silently. With no advance, the released line is the only
-// thing the inner select can have answered, and the required parse-error
-// response on stdout proves the result came from handling that line rather
-// than from the session ending underneath it. Deleting only the grace
-// branch's terminated check therefore turns this red through takeSessionErr.
+// thing the inner select can have answered, and the stdout record proves it
+// was handled rather than answered around: exactly one newline-terminated
+// record, decoded into response and compared field by field against the
+// parse-error answer this line produces. A branch that returned early without
+// touching handleLine, one that wrote a second line, and one that rewrote the
+// parse-error text all fail here, so the assertion pins content and not just
+// the presence of a key. Deleting only the grace branch's terminated check
+// therefore turns this red through takeSessionErr.
 func TestRunGraceBranchPrefersTerminated(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		in := &gatedReader{
-			line:    "not-a-real-command\n",
+		// The shared counting reader fixture (also used by
+		// TestStdinReaderDoesNotReadAgainAfterStop): the first Read parks
+		// until released and then yields this one complete line, so the line
+		// reaches stdin.lines exactly when the test says it may.
+		in := &readCountingStdin{
+			first:   probeLine + "\n",
 			release: make(chan struct{}),
 			park:    make(chan struct{}),
 		}
@@ -104,10 +90,7 @@ func TestRunGraceBranchPrefersTerminated(t *testing.T) {
 				"the result; the bubble went idle, so a timer or an injected wait decided the "+
 				"ordering instead of the released line", elapsed)
 		}
-		if !strings.Contains(out.String(), `"error"`) {
-			t.Fatalf("no parse-error response on stdout (%q); the released line was not "+
-				"answered by the grace branch", out.String())
-		}
+		assertSingleParseErrorResponse(t, out.String())
 		if errors.Is(err, ErrTerminated) {
 			return
 		}
@@ -118,4 +101,46 @@ func TestRunGraceBranchPrefersTerminated(t *testing.T) {
 		}
 		t.Fatalf("grace branch returned %v, want ErrTerminated", err)
 	})
+}
+
+// probeLine is the queued input the case feeds the grace branch: not a command
+// the REPL knows, so handling it must produce the parse-error response and
+// nothing else.
+const probeLine = "not-a-real-command"
+
+// assertSingleParseErrorResponse pins the one stdout record the released line
+// is allowed to leave behind: exactly one newline-terminated record, which
+// decodes into a response equal to wantParseErrorResponse field by field.
+// Comparing decoded fields rather than a whole literal keeps the case honest
+// when the message text itself changes, while still refusing a second record,
+// an empty buffer, a rewritten error, or a response carrying any other field.
+func assertSingleParseErrorResponse(t *testing.T, stdout string) {
+	t.Helper()
+	if stdout == "" {
+		t.Fatal("no response on stdout: the grace branch returned without answering the released line")
+	}
+	if !strings.HasSuffix(stdout, "\n") {
+		t.Fatalf("stdout %q does not end a complete record: the answer to the released line is not one line", stdout)
+	}
+	body := strings.TrimSuffix(stdout, "\n")
+	if strings.Contains(body, "\n") {
+		t.Fatalf("stdout holds %d records, want the single answer to the released line: %q",
+			strings.Count(stdout, "\n"), stdout)
+	}
+	var got response
+	if decodeErr := json.Unmarshal([]byte(body), &got); decodeErr != nil {
+		t.Fatalf("stdout record %q is not a response line: %v", body, decodeErr)
+	}
+	if want := wantParseErrorResponse(); got != want {
+		t.Fatalf("stdout record = %+v, want %+v: the released line must be answered by the existing "+
+			"parse-error path, not by a termination response written around handleLine",
+			got, want)
+	}
+}
+
+// wantParseErrorResponse is the response handleLine writes for probeLine:
+// parseRequest falls through to its default branch and writeResponse emits the
+// error with no id, op or done flag set.
+func wantParseErrorResponse() response {
+	return response{Error: msg.ReplUnknownCommand(probeLine)}
 }
