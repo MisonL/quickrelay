@@ -112,11 +112,23 @@ fi
 # The second run waits for the first (a message says why), then proceeds; the
 # lock disappears with the process even after a kill -9.
 #
-# The lock path is TMPDIR (or the system temp dir when TMPDIR is unset), so two
-# runs of the same worktree with different TMPDIR values do not exclude each
-# other. POSIX only: the lock uses Python fcntl, which the Python found under
-# Git Bash on Windows lacks; the block fails there with a clear message instead
-# of running unlocked.
+# The lock lives under "$HOME/.cache/quickrelay-build", named from the uid and a
+# digest of this worktree's real root. HOME is the anchor because it does not
+# drift the way TMPDIR does: while the lock path was derived from the temp dir,
+# two runs of one worktree with different TMPDIR values resolved to two
+# different lock files and did not exclude each other at all, which is the
+# collision this lock exists to prevent. prepare_lock_path below is the only
+# place that computes the path, so the lock the re-exec acquires and the lock the
+# inherited descriptor is proved against are the same file by construction.
+# An unusable anchor stops the build with the reason instead of moving the lock
+# somewhere else: a temp-directory fallback would reopen the drift, and
+# continuing without a lock would break the guarantee stated above. The anchor is
+# per user, so two different users building the same worktree are still not
+# excluded; a system-wide lock file would need a privileged or world-writable
+# directory that another user could pre-create and hold, so it is not used.
+# POSIX only: the lock uses Python fcntl, which the Python found under Git Bash
+# on Windows lacks; the block fails there with a clear message instead of
+# running unlocked.
 #
 # The re-exec passes the inherited lock descriptor in _QUICKRELAY_BUILD_LOCK_FD.
 # That value is not trusted by itself: before skipping the lock, the inherited
@@ -125,8 +137,44 @@ fi
 # descriptor must itself still own the exclusive lock. A preset environment
 # value that fails the proof is discarded and the normal locking path runs, so
 # serialization cannot be turned off from the environment.
+#
+# prepare_lock_path is the single source of the lock path. It validates the
+# anchor, creates the (private) lock directory, and prints the path; it never
+# picks a different place when HOME cannot be used.
+prepare_lock_path() {
+  python3 - "$SCRIPT_PATH" <<'PY'
+import hashlib
+import os
+import sys
+
+def refuse(reason):
+    print(f"build.sh: 并发锁锚点不可用：{reason}；不退回临时目录、也不在无锁状态下继续构建", file=sys.stderr)
+    sys.exit(1)
+
+raw_home = os.environ.get("HOME", "")
+if not raw_home:
+    refuse("HOME 未设置或为空")
+home = os.path.realpath(raw_home)
+if home == os.sep:
+    refuse(f"HOME（{raw_home}）解析到文件系统根目录")
+if not os.path.isdir(home):
+    refuse(f"HOME（{raw_home}）不是已存在的目录")
+lock_dir = os.path.join(home, ".cache", "quickrelay-build")
+try:
+    os.makedirs(lock_dir, mode=0o700, exist_ok=True)
+except OSError as exc:
+    refuse(f"无法创建锁目录 {lock_dir}（{exc.strerror or exc}）")
+
+script = os.path.realpath(sys.argv[1])
+root = os.path.dirname(script)
+uid = getattr(os, "getuid", lambda: 0)()
+digest = hashlib.sha256(root.encode("utf-8", "surrogateescape")).hexdigest()[:16]
+print(os.path.join(lock_dir, f"quickrelay-build-{uid}-{digest}.lock"))
+PY
+}
+
 acquire_lock_and_reexec() {
-  exec python3 - "$SCRIPT_PATH" "${ORIGINAL_ARGS[@]+"${ORIGINAL_ARGS[@]}"}" <<'PY'
+  exec python3 - "$SCRIPT_PATH" "$LOCK_PATH" "${ORIGINAL_ARGS[@]+"${ORIGINAL_ARGS[@]}"}" <<'PY'
 import sys
 
 try:
@@ -134,16 +182,16 @@ try:
 except ImportError:
     print("build.sh: 并发锁需要 POSIX 环境下的 python3（fcntl 不可用；Windows Git Bash 的 Python 没有 fcntl）", file=sys.stderr)
     sys.exit(2)
-import hashlib
 import os
-import tempfile
 
 script = os.path.realpath(sys.argv[1])
-root = os.path.dirname(script)
-uid = getattr(os, "getuid", lambda: 0)()
-digest = hashlib.sha256(root.encode("utf-8", "surrogateescape")).hexdigest()[:16]
-lock_path = os.path.join(tempfile.gettempdir(), f"quickrelay-build-{uid}-{digest}.lock")
-fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+lock_path = sys.argv[2]
+script_args = sys.argv[3:]
+try:
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+except OSError as exc:
+    print(f"build.sh: 无法打开并发锁文件 {lock_path}（{exc.strerror or exc}）；不无锁构建，直接失败", file=sys.stderr)
+    sys.exit(1)
 try:
     fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
 except BlockingIOError:
@@ -156,12 +204,16 @@ os.write(fd, f"{os.getpid()}\n".encode())
 os.set_inheritable(fd, True)
 env = dict(os.environ)
 env["_QUICKRELAY_BUILD_LOCK_FD"] = str(fd)
-os.execvpe("bash", ["bash", script, *sys.argv[2:]], env)
+os.execvpe("bash", ["bash", script, *script_args], env)
 PY
 }
 
+# Taken once here and handed to both users below, so the acquisition and the
+# inherited-descriptor proof cannot drift apart.
+LOCK_PATH="$(prepare_lock_path)" || exit 1
+
 if [ -n "${_QUICKRELAY_BUILD_LOCK_FD:-}" ]; then
-  if python3 - "$SCRIPT_PATH" "${_QUICKRELAY_BUILD_LOCK_FD:-}" <<'PY'
+  if python3 - "$LOCK_PATH" "${_QUICKRELAY_BUILD_LOCK_FD:-}" <<'PY'
 import os
 import sys
 
@@ -169,14 +221,8 @@ try:
     import fcntl
 except ImportError:
     sys.exit(2)
-import hashlib
-import tempfile
 
-script = os.path.realpath(sys.argv[1])
-root = os.path.dirname(script)
-uid = getattr(os, "getuid", lambda: 0)()
-digest = hashlib.sha256(root.encode("utf-8", "surrogateescape")).hexdigest()[:16]
-lock_path = os.path.join(tempfile.gettempdir(), f"quickrelay-build-{uid}-{digest}.lock")
+lock_path = sys.argv[1]
 try:
     fd = int(sys.argv[2])
     held = os.fstat(fd)

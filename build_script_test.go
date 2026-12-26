@@ -1,10 +1,12 @@
 package quickrelay_test
 
 import (
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -118,11 +120,13 @@ func (sb *buildScriptSandbox) writeStub(name, body string) {
 const buildScriptBudget = 30 * time.Second
 
 // commandEnv builds the environment one sandboxed run gets: the sandbox HOME,
-// TMPDIR and stub PATH plus the caller's extra entries. Drop inherited
-// PATH/HOME/OUT/TMPDIR so later duplicates cannot lose: getenv returns the
-// first matching entry. TMPDIR points into the sandbox so both the lock file
-// and the mktemp files stay inside t.TempDir() instead of accumulating in the
-// real user temp dir.
+// TMPDIR and stub PATH plus the caller's extra entries, which win over the
+// sandbox defaults. exec.Cmd keeps the LAST entry for a duplicated key (Go's
+// dedupEnv, so "later duplicates cannot lose" here), and the inherited PATH,
+// HOME, OUT and TMPDIR are dropped so they cannot leak a real home or temp dir
+// into a run that asked for the sandbox one. TMPDIR defaults into the sandbox
+// so the mktemp files stay inside t.TempDir() instead of accumulating in the
+// real user temp dir; a caller that needs TMPDIR drift overrides it.
 func (sb *buildScriptSandbox) commandEnv(env ...string) []string {
 	base := make([]string, 0, len(os.Environ())+len(env)+3)
 	for _, kv := range os.Environ() {
@@ -164,6 +168,58 @@ func (sb *buildScriptSandbox) placeMarker(dir string) string {
 		sb.t.Fatalf("write marker: %v", err)
 	}
 	return marker
+}
+
+// scratchDir creates an extra directory under the sandbox root. Runs that need
+// their own TMPDIR must be handed one that exists, or mktemp fails for a reason
+// that has nothing to do with the lock.
+func (sb *buildScriptSandbox) scratchDir(name string) string {
+	sb.t.Helper()
+	dir := filepath.Join(sb.root, name)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		sb.t.Fatalf("mkdir %s: %v", dir, err)
+	}
+	return dir
+}
+
+// buildLockDir is where build.sh must keep its worktree lock: anchored at the
+// sandbox HOME, which every run here shares, instead of TMPDIR, which a run may
+// be pointed somewhere else (item 225 entry 5).
+func (sb *buildScriptSandbox) buildLockDir() string {
+	return filepath.Join(sb.home, ".cache", "quickrelay-build")
+}
+
+// lockFilesUnder lists the worktree lock files in dir.
+func lockFilesUnder(t *testing.T, dir string) []string {
+	t.Helper()
+	files, err := filepath.Glob(filepath.Join(dir, "quickrelay-build-*.lock"))
+	if err != nil {
+		t.Fatalf("glob %s: %v", dir, err)
+	}
+	return files
+}
+
+// assertNoLockAnywhereUnder walks dir and fails on any worktree lock file, which
+// is how a silent fallback to some other location gets caught rather than only
+// the location the test happened to think of.
+func assertNoLockAnywhereUnder(t *testing.T, dir string) {
+	t.Helper()
+	var found []string
+	err := filepath.WalkDir(dir, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if !entry.IsDir() && strings.HasPrefix(entry.Name(), "quickrelay-build-") && strings.HasSuffix(entry.Name(), ".lock") {
+			found = append(found, path)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walk %s: %v", dir, err)
+	}
+	if len(found) != 0 {
+		t.Fatalf("build.sh wrote a lock file somewhere unexpected: %v", found)
+	}
 }
 
 func (sb *buildScriptSandbox) assertRefused(name string, out string, code int, marker string) {
@@ -359,10 +415,14 @@ func TestBuildScriptRefusesExistingNonArtifactOut(t *testing.T) {
 // installOverlapStub replaces the goversioninfo stub with one that detects
 // overlapping concurrent runs through an exclusive marker file: the second run
 // to enter while the marker exists prints OVERLAP and exits 9. It returns the
-// marker path, also passed to the runs as QSTUB_OVERLAP.
+// marker path, also passed to the runs as QSTUB_OVERLAP. The stub also records
+// the TMPDIR each run really saw, which assertDistinctTmpdirs checks so a
+// TMPDIR-drift case cannot silently degrade into two runs sharing one TMPDIR.
 func installOverlapStub(sb *buildScriptSandbox) string {
 	marker := filepath.Join(sb.root, "goversioninfo-overlap.marker")
-	sb.writeStub("goversioninfo", "#!/bin/sh\nexec python3 - \"$QSTUB_OVERLAP\" <<'PY'\n"+
+	sb.writeStub("goversioninfo", "#!/bin/sh\n"+
+		"printf '%s\\n' \"${TMPDIR-<unset>}\" >> \"$QSTUB_OVERLAP.tmpdirs\"\n"+
+		"exec python3 - \"$QSTUB_OVERLAP\" <<'PY'\n"+
 		"import os, sys, time\n"+
 		"marker = sys.argv[1]\n"+
 		"try:\n"+
@@ -375,6 +435,41 @@ func installOverlapStub(sb *buildScriptSandbox) string {
 		"os.unlink(marker)\n"+
 		"PY\n")
 	return marker
+}
+
+// assertDistinctTmpdirs reads back what the stubbed goversioninfo processes saw
+// and requires at least want distinct TMPDIR values. The premise of every "the
+// lock does not follow TMPDIR" case is that the runs really had different
+// TMPDIR: commandEnv appends the caller's entries after its own defaults and
+// exec.Cmd resolves a duplicated key to the last entry. If that precedence ever
+// changed, both runs would get the sandbox TMPDIR and the case would pass while
+// testing nothing, so the premise is read from the child's own view instead of
+// assumed from the environment the test thinks it built.
+func assertDistinctTmpdirs(t *testing.T, marker string, want int) {
+	t.Helper()
+	raw, err := os.ReadFile(marker + ".tmpdirs")
+	if err != nil {
+		t.Fatalf("read recorded TMPDIR log: %v", err)
+	}
+	seen := make(map[string]bool)
+	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+		if line != "" {
+			seen[line] = true
+		}
+	}
+	if len(seen) < want {
+		t.Fatalf("the build.sh runs saw %d distinct TMPDIR value(s) %v, want at least %d: this run no longer exercises TMPDIR drift",
+			len(seen), sortedKeys(seen), want)
+	}
+}
+
+func sortedKeys(set map[string]bool) []string {
+	keys := make([]string, 0, len(set))
+	for key := range set {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	return keys
 }
 
 // runConcurrentBuildScripts starts one build.sh per OUT concurrently from the
@@ -418,25 +513,39 @@ func assertConcurrentSerialized(t *testing.T, outs []string, results []testproc.
 }
 
 // TestBuildScriptSerializesConcurrentRuns pins the worktree build lock: both
-// Windows artifacts get their *resources from syso files that go build only
-// picks up under fixed names inside cmd/host and cmd/agent. Without
+// Windows artifacts get their version resources from syso files that go build
+// only picks up under fixed names inside cmd/host and cmd/agent. Without
 // serialization two runs in the same worktree share those paths, so one run's
 // goversioninfo overwrites the other's version resource and an EXIT trap
-// deletes the syso the other run still needs. The stub detects overlapping
-// runs through an exclusive marker file; two concurrent build.sh runs with
-// different OUT must both reach the stubbed go build (exit 43) with no
-// overlap, the lock file must stay inside the sandbox TMPDIR, and no lock file
-// may be left in the worktree.
+// deletes the syso the other run still needs. The stub detects overlapping runs
+// through an exclusive marker file; two concurrent build.sh runs with different
+// OUT must both reach the stubbed go build (exit 43) with no overlap, and no
+// lock file may be left in the worktree.
+//
+// The two runs are handed separate TMPDIR on purpose (item 225 entry 5): a lock
+// path derived from TMPDIR is not one lock. A build.sh that put its lock under
+// tempfile.gettempdir() let both runs into the critical section at once just
+// because TMPDIR drifted, which is the hole this case is red for.
 func TestBuildScriptSerializesConcurrentRuns(t *testing.T) {
 	sb := newBuildScriptSandbox(t)
 	bash := buildScriptNeedsBash(t)
 	marker := installOverlapStub(sb)
 
+	// Each run gets its own existing TMPDIR: build.sh also mktemp's the
+	// generated versioninfo files under TMPDIR, and a missing directory would
+	// fail the run for a reason that has nothing to do with the lock.
+	tmpPerOut := map[string]string{
+		"dist-a": sb.scratchDir("tmp-a"),
+		"dist-b": sb.scratchDir("tmp-b"),
+	}
 	outs := []string{"dist-a", "dist-b"}
 	results := runConcurrentBuildScripts(sb, bash, outs, func(out string) []string {
-		return sb.commandEnv("OUT="+out, "QSTUB_OVERLAP="+marker)
+		return sb.commandEnv("OUT="+out, "QSTUB_OVERLAP="+marker, "TMPDIR="+tmpPerOut[out])
 	}, "--version", "1.2.3")
 	assertConcurrentSerialized(t, outs, results)
+	// The drift this case is about has to have reached the child processes, or
+	// this is the old shared-TMPDIR case wearing a different hat.
+	assertDistinctTmpdirs(t, marker, 2)
 	for i, res := range results {
 		// The lock re-exec must pass the original arguments through: the
 		// version flag has to survive into the re-executed script.
@@ -444,15 +553,86 @@ func TestBuildScriptSerializesConcurrentRuns(t *testing.T) {
 			t.Fatalf("concurrent run OUT=%s lost --version 1.2.3 across the lock re-exec:\n%s", outs[i], res.Combined())
 		}
 	}
-	lockFiles, err := filepath.Glob(filepath.Join(sb.tmpDir, "quickrelay-build-*.lock"))
-	if err != nil {
-		t.Fatalf("glob sandbox tmp: %v", err)
+	// One worktree under one HOME means one lock file, not one per TMPDIR:
+	// that shared file is what kept the two runs out of each other above.
+	locks := lockFilesUnder(t, sb.buildLockDir())
+	if len(locks) == 0 {
+		t.Fatalf("build.sh left no lock under the HOME anchor %s, so two runs with different TMPDIR did not share one lock", sb.buildLockDir())
 	}
-	if len(lockFiles) == 0 {
-		t.Fatalf("build.sh did not put its lock file under the sandbox TMPDIR (%s)", sb.tmpDir)
+	if len(locks) != 1 {
+		t.Fatalf("build.sh created %d lock files for one worktree in %s, want exactly 1: %v", len(locks), sb.buildLockDir(), locks)
 	}
 	if _, err := os.Stat(filepath.Join(sb.repo, ".build.lock")); !os.IsNotExist(err) {
 		t.Fatalf("build.sh left a lock file inside the worktree: %v", err)
+	}
+}
+
+// TestBuildScriptLockAnchoredAtHome pins where the lock lives without needing
+// two runs to overlap first: a build whose TMPDIR points elsewhere must still
+// take its lock from the HOME anchor and leave nothing in either temp directory.
+// This is the deterministic half of item 225 entry 5; the concurrency above is
+// the behavioural half.
+func TestBuildScriptLockAnchoredAtHome(t *testing.T) {
+	sb := newBuildScriptSandbox(t)
+	drifted := sb.scratchDir("tmp-drift")
+	combined, code := sb.run("OUT=dist-anchor", "TMPDIR="+drifted)
+	if code != 43 {
+		t.Fatalf("run with TMPDIR=%s: exit %d, want 43 from the stub go build\n%s", drifted, code, combined)
+	}
+	if locks := lockFilesUnder(t, sb.buildLockDir()); len(locks) == 0 {
+		t.Fatalf("build.sh took no lock under the HOME anchor %s while TMPDIR was %s:\n%s", sb.buildLockDir(), drifted, combined)
+	}
+	if locks := lockFilesUnder(t, drifted); len(locks) != 0 {
+		t.Fatalf("build.sh followed TMPDIR into %v; the worktree lock must not move with it", locks)
+	}
+	if locks := lockFilesUnder(t, sb.tmpDir); len(locks) != 0 {
+		t.Fatalf("build.sh locked inside the sandbox default TMPDIR: %v", locks)
+	}
+	if _, err := os.Stat(filepath.Join(sb.repo, ".build.lock")); !os.IsNotExist(err) {
+		t.Fatalf("build.sh left a lock file inside the worktree: %v", err)
+	}
+}
+
+// TestBuildScriptFailsWhenLockAnchorUnusable pins what happens when the anchor
+// cannot be used: name the reason and stop. Falling back to a temp directory
+// would reopen the drift this lock exists to close, and building without a lock
+// would break the promise build.sh makes about never running unlocked, so an
+// unusable anchor has to end the run before it reaches go build, and it has to
+// leave a lock file nowhere in the sandbox.
+func TestBuildScriptFailsWhenLockAnchorUnusable(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		home func(sb *buildScriptSandbox) string
+	}{
+		{name: "HOME empty", home: func(*buildScriptSandbox) string { return "" }},
+		{name: "HOME missing", home: func(sb *buildScriptSandbox) string {
+			return filepath.Join(sb.root, "no-such-home")
+		}},
+		{name: "HOME is a file", home: func(sb *buildScriptSandbox) string {
+			file := filepath.Join(sb.root, "home-is-a-file")
+			if err := os.WriteFile(file, []byte("not a directory\n"), 0o644); err != nil {
+				sb.t.Fatalf("write %s: %v", file, err)
+			}
+			return file
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sb := newBuildScriptSandbox(t)
+			home := tc.home(sb)
+			combined, code := sb.run("OUT=dist", "HOME="+home)
+			if code == 0 {
+				t.Fatalf("HOME=%q: build.sh exited 0, want a refusal\n%s", home, combined)
+			}
+			if code == 43 {
+				t.Fatalf("HOME=%q: the run reached the stub go build without a provable lock anchor\n%s", home, combined)
+			}
+			if !strings.Contains(combined, "并发锁锚点不可用") {
+				t.Fatalf("HOME=%q: output does not name the lock anchor as the cause\n%s", home, combined)
+			}
+			// No fallback: not in the sandbox temp dir, not in the worktree,
+			// not anywhere else under the sandbox root.
+			assertNoLockAnywhereUnder(t, sb.root)
+		})
 	}
 }
 
@@ -463,6 +643,13 @@ func TestBuildScriptSerializesConcurrentRuns(t *testing.T) {
 // must stay serialized and reach the stubbed go build, and a rejected preset
 // value is discarded silently (no Python traceback in the output, including a
 // value too large for a C int, where os.fstat raises OverflowError).
+//
+// Both runs drift TMPDIR apart (item 225 entry 5) and the accepted lock is the
+// one under the HOME anchor, so a spoof that only proves out against some
+// temp-directory path cannot pass. The same path has to serve the acquisition
+// and the proof: if the two ever computed different paths, the re-exec would
+// reject its own still-held lock and then block acquiring a lock its own
+// inherited descriptor owns, which the per-run budget turns into a failure.
 func TestBuildScriptIgnoresSpoofedLockEnv(t *testing.T) {
 	for _, spoof := range []string{
 		"_QUICKRELAY_BUILD_LOCKED=1",
@@ -474,16 +661,28 @@ func TestBuildScriptIgnoresSpoofedLockEnv(t *testing.T) {
 			sb := newBuildScriptSandbox(t)
 			bash := buildScriptNeedsBash(t)
 			marker := installOverlapStub(sb)
+			tmpPerOut := map[string]string{
+				"dist-a": sb.scratchDir("tmp-a"),
+				"dist-b": sb.scratchDir("tmp-b"),
+			}
 			outs := []string{"dist-a", "dist-b"}
 			results := runConcurrentBuildScripts(sb, bash, outs, func(out string) []string {
-				return sb.commandEnv("OUT="+out, "QSTUB_OVERLAP="+marker, spoof)
+				return sb.commandEnv("OUT="+out, "QSTUB_OVERLAP="+marker, "TMPDIR="+tmpPerOut[out], spoof)
 			})
 			assertConcurrentSerialized(t, outs, results)
+			assertDistinctTmpdirs(t, marker, 2)
 			for i, res := range results {
 				combined := string(res.Combined())
 				if strings.Contains(combined, "Traceback") || strings.Contains(combined, "OverflowError") {
 					t.Fatalf("preset %s leaked a Python traceback in OUT=%s:\n%s", spoof, outs[i], combined)
 				}
+			}
+			if locks := lockFilesUnder(t, sb.buildLockDir()); len(locks) != 1 {
+				t.Fatalf("preset %s: want exactly one lock under the HOME anchor %s, found %v", spoof, sb.buildLockDir(), locks)
+			}
+			assertNoLockAnywhereUnder(t, sb.tmpDir)
+			for _, dir := range tmpPerOut {
+				assertNoLockAnywhereUnder(t, dir)
 			}
 		})
 	}
