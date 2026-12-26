@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"io/fs"
 	"net"
 	"net/url"
 	"strings"
@@ -163,6 +164,13 @@ type Session struct {
 	// open finished" and "the shell is installed".
 	openShellFn func() (shellCloser, io.WriteCloser, *bufio.Reader, error)
 
+	// openSFTPFn starts the SFTP subsystem. It is nil in production, where
+	// openSFTP does the work; tests set it to drive the window between "the
+	// transfer is marked in flight" and "the subsystem was opened" - the same
+	// window openShellFn exists for on the command side, and the place where a
+	// SIGTERM lands on a request that failed without ever reaching the peer.
+	openSFTPFn func() (*sftp.Client, *ssh.Session, error)
+
 	// sftpMu guards the SFTP subsystem used by push/pull. Closing the
 	// subsystem's SSH session is how an interrupt unblocks an in-flight
 	// transfer, and the next transfer re-opens it.
@@ -174,6 +182,16 @@ type Session struct {
 
 	terminated atomic.Bool
 	closing    atomic.Bool
+
+	// terminateCaughtTransfer records that Terminate began while a transfer was
+	// in flight, so transfer() can tell a request the teardown killed from one
+	// that failed on its own terms before the signal arrived. Terminate sets it
+	// under sftpMu, in the same section that raises terminated: beginTransfer
+	// raises transferring in that same lock, so a transfer is either already
+	// running when the signal starts (caught) or starts after the flag is
+	// visible to it (see the snapshot in transfer). Nothing ever clears it - once
+	// the session is terminating it stays terminating.
+	terminateCaughtTransfer atomic.Bool
 }
 
 // shellCloser is the part of *ssh.Session the session needs from the shell
@@ -811,7 +829,11 @@ func (s *Session) beginTransfer() (*sftp.Client, error) {
 	}
 	s.sftpMu.Unlock()
 
-	opened, sess, err := openSFTP(s.client)
+	open := s.openSFTPFn
+	if open == nil {
+		open = func() (*sftp.Client, *ssh.Session, error) { return openSFTP(s.client) }
+	}
+	opened, sess, err := open()
 	if err != nil {
 		return nil, err
 	}
@@ -842,19 +864,108 @@ func (s *Session) endTransfer() bool {
 	return was
 }
 
+// transferTeardownDebris reports an error that is the wreckage of a subsystem
+// being torn down rather than an answer anybody gave.
+//
+// The handle is structural, not the wording: when the subsystem's channel dies,
+// pkg/sftp broadcasts its own connection-lost value to every request still in
+// flight (connectionLostError in the module's conn.go, which either returns
+// ErrSSHFxConnectionLost or wraps the read error inside it), and that is exactly
+// what the CI history printed - "打开远端文件 … 失败：connection lost: EOF" in run
+// 51813836058, check job 160184773119. A bare io.EOF is deliberately not the
+// test: end of file is a normal protocol event that the module itself
+// distinguishes from a lost channel, and it also shows up in errors that are not
+// teardown at all (the subsystem re-open on a dead transport reports it).
+func transferTeardownDebris(err error) bool {
+	return errors.Is(err, sftp.ErrSSHFxConnectionLost)
+}
+
+// transferOwnFailure reports a failure the request produced on its own terms: a
+// decision the agent made, a condition of the local filesystem, or a verdict the
+// host actually answered with - as opposed to wreckage left by tearing this
+// session down. Such an error is the operator's only report of what went wrong
+// and must survive a termination that arrives around it.
+//
+// The three tests are structural, in decreasing order of how much they cover:
+//
+//   - TransferVerdict, tagged by the production side (see the type's comment in
+//     transfer.go) at every site whose failure cannot come from the transport:
+//     the directory refusal, the refused-overwrite sentinel, and the local
+//     open/stat/mkdir/create/close wrappers.
+//   - *sftp.StatusError, which the client only returns when the host sent a
+//     status packet: an answer proves the channel was still up, so the failure is
+//     the peer's verdict. pkg/sftp normalises FxEOF, FxNoSuchFile and
+//     FxPermissionDenied into io.EOF, fs.ErrNotExist and fs.ErrPermission before
+//     returning (normaliseError in the module's client.go), and leaves every other
+//     code - FxFailure among them - as a StatusError, which is why the third test
+//     below is still needed.
+//   - The four sentinel errors, covering the normalised answers and the local
+//     syscalls that already match them.
+//
+// What this deliberately does not claim: an untagged error that is neither a
+// status packet nor one of those four sentinels is not recognised as a verdict.
+// Those are the shapes that reach transfer() from the transport itself, and the
+// mapping there prefers silence on a torn-down session over guessing.
+func transferOwnFailure(err error) bool {
+	var verdict *TransferVerdict
+	if errors.As(err, &verdict) {
+		return true
+	}
+	var status *sftp.StatusError
+	if errors.As(err, &status) {
+		return true
+	}
+	return errors.Is(err, ErrTargetExists) ||
+		errors.Is(err, fs.ErrNotExist) ||
+		errors.Is(err, fs.ErrExist) ||
+		errors.Is(err, fs.ErrPermission)
+}
+
 // transfer runs one push or pull with the interrupt plumbing: an interrupt
-// during the transfer aborts it, and SIGTERM reports the termination instead.
+// during the transfer aborts it, and SIGTERM reports the termination instead of
+// the channel wreckage the teardown leaves behind.
+//
+// SIGTERM outranks a teardown error but never the request's own verdict. The
+// teardown triggered by Terminate's own bye can fail the in-flight request
+// before interruptTransfer marks anything (run 51813836058 went red on exactly
+// that), so the interrupt flag cannot be what carries the mapping - but the flag
+// alone is also too broad, because a request that failed on its own can have its
+// error reach transfer() while the same termination is still on its way to
+// interruptTransfer, and swallowing that leaves the operator with a silent end on
+// a real error. Two signals say the failure came from this session being torn
+// down: the error carries the module's connection-lost structure, or the signal
+// began while this transfer was the in-flight one. An error that is instead
+// recognisably the peer's or the filesystem's own answer is reported as it came.
+//
+// A transfer that begins after the signal has already landed needs no third
+// signal, and the shapes were measured rather than reasoned out: with no
+// subsystem cached, beginTransfer refuses the request itself (its own check,
+// pinned by TestTerminateBeforeTransferStartsNonDebrisReportsTerminated), and
+// with a cached subsystem on a transport that is gone the request fails with the
+// connection-lost value above (pinned by TestTransportDeathMidTransferStillReports
+// for the untorn case and TestLateTerminateKeepsOwnTransferFailure for the torn
+// one). A snapshot of the flag taken at entry would therefore decide nothing the
+// two signals do not, so it is not there.
+//
+// The remaining ambiguity is documented rather than hidden: a request still in
+// flight when Terminate begins, failing with something neither signal can
+// classify, is reported as the termination. There is no state left to consult at
+// that point - the session is ending, and SIGTERM is declared to end it without
+// an extra error line.
 func (s *Session) transfer(op func(*sftp.Client) error) error {
 	p, err := s.beginTransfer()
 	if err == nil {
 		err = op(p)
 	}
 	interrupted := s.endTransfer()
-	if interrupted && err != nil {
-		if s.terminated.Load() {
+	if err != nil {
+		if s.terminated.Load() && !transferOwnFailure(err) &&
+			(transferTeardownDebris(err) || s.terminateCaughtTransfer.Load()) {
 			return ErrTerminated
 		}
-		return ErrInterrupted
+		if interrupted {
+			return ErrInterrupted
+		}
 	}
 	return err
 }
@@ -904,7 +1015,20 @@ func (s *Session) sendBye() {
 // command or transfer and wakes Run, which returns ErrTerminated for a normal
 // exit. It is bounded so a dead transport cannot wedge the exit path.
 func (s *Session) Terminate() {
+	// Record what the signal caught before it is visible to anyone else, under
+	// the lock that guards the in-flight mark. Doing the two steps in one
+	// critical section is what closes the gap where a transfer starts between
+	// raising the flag and the interrupt running: it either finds the flag set at
+	// its own start, or it is already marked as transferring here. sftpMu is never
+	// held across a network write (beginTransfer opens outside it, Close detaches
+	// with a bounded wait), so this cannot stall the exit path behind the peer.
+	s.sftpMu.Lock()
+	if s.transferring {
+		s.terminateCaughtTransfer.Store(true)
+	}
 	s.terminated.Store(true)
+	s.sftpMu.Unlock()
+
 	s.sendBye()
 	s.interruptCurrent()
 	s.endSession()
