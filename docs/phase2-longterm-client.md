@@ -218,7 +218,7 @@ enrollment 码的生成与管理强烈建议参考 Tailscale pre-authenticated k
 
 ### 5.1 一期已有的地基
 
-- 升级顺序已定：**先升 relay，再升 host/agent**，两个版本不要混跑；心跳有 `capabilities:["pong"]` 能力协商，文件审计有 `capabilities:["file-audit"]` 能力协商，旧 host 接新 relay 向后兼容，新 host 接未声明该能力的服务端时在打开传输文件之前拒绝文件操作（命令不受影响）。完整口径（含混合版本的文件审计协商边界、被拒 push 的目录预检残余与不自动重连）见 [`docs/deploy-lan.md`](deploy-lan.md#升级顺序)「升级顺序」节；代码见 `internal/proto/frame.go` 的 `CapabilityPong` / `CapabilityFileAudit` 与 `internal/relay/wshandler.go` 的 hello 处理（已验证）。
+- 升级顺序已定：**先升 relay，再升 host/agent**，两个版本不要混跑；心跳按 hello `capabilities` 列表里是否含 `pong` 协商，文件审计按注册确认帧的 `capabilities` 列表里是否含 `file-audit` 协商（新 host 声明 `pong` 与 `file-audit`，新 agent 只声明 `pong`），旧 host 接新 relay 向后兼容，新 host 接未声明该能力的服务端时在打开传输文件或执行纳入审计的破坏性文件命令之前拒绝文件操作（命令不受影响）。完整口径（含混合版本的文件审计协商边界、被拒 push 的目录预检残余与不自动重连）见 [`docs/deploy-lan.md`](deploy-lan.md#升级顺序)「升级顺序」节；代码见 `internal/proto/frame.go` 的 `CapabilityPong` / `CapabilityFileAudit` 与 `internal/relay/wshandler.go` 的 hello 处理（已验证）。
 - host 已在 hello 帧上报 `version`（构建期 ldflags 注入；host 侧是 `internal/host/client.go` 的 `Version` 变量与 `helloPayload.Version`，relay 侧解析为 `internal/relay/wshandler.go` 的 `hostHello.Version`，已验证）——**relay 天然能看到每台受管设备的版本**，控制台设备列表据此可做版本汇总，这是二期灰度观测的现成通道。
 - `build.sh --deploytag` 已把「部署版冻结产物」定为流程，产物带 tag、SHA256SUMS 齐全；该产物（exe 与安装包）的属性清单与 SHA256SUMS 是 IP-Guard 属性匹配加白与发布核对的依据（主人 2026-12-22 拍板，决策 10：按安装包属性匹配加白、哈希不做加白）。一期设计文档「已确认的部署与环境事实」第 3 条原为「哈希审批」旧口径，已于 2026-12-23 按本文件同一口径改写（IP-Guard 按安装包属性匹配加白、哈希不做加白），两份文档现行口径一致（详见 6.1 的口径说明）。
 
