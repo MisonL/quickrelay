@@ -1063,8 +1063,10 @@ func TestBuildScriptFailsWhenLockAnchorUnusable(t *testing.T) {
 }
 
 // TestBuildScriptRefusesSymlinkedLockPath pins that the lock anchor cannot be
-// redirected out of HOME by a symlink planted before the run (item 225 entry 5
-// review, P2). realpath() on HOME alone is not enough: $HOME/.cache,
+// redirected out of HOME by a symlink planted before the run (item 225 entry 5,
+// review of 5bee8efbd34bd6a1a109034f6929b4a824791819, P2; the case was added by
+// the matching fix commit 32454852d1ae2a3f6e0ef966fdd41761aca5dddd).
+// realpath() on HOME alone is not enough: $HOME/.cache,
 // $HOME/.cache/quickrelay-build, or the lock file itself may already be a link
 // pointing somewhere else, and following it would put the "stable per-user
 // anchor" wherever an attacker or a stale dotfiles setup chose, while the
