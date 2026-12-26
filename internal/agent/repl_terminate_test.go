@@ -32,12 +32,13 @@ import (
 // grading through it silently. With no advance, the released line is the only
 // thing the inner select can have answered, and the stdout record proves it
 // was handled rather than answered around: exactly one newline-terminated
-// record, decoded into response and compared field by field against the
-// parse-error answer this line produces. A branch that returned early without
-// touching handleLine, one that wrote a second line, and one that rewrote the
-// parse-error text all fail here, so the assertion pins content and not just
-// the presence of a key. Deleting only the grace branch's terminated check
-// therefore turns this red through takeSessionErr.
+// record, decoded into response with unknown keys rejected and compared field
+// by field against the parse-error answer this line produces. A branch that
+// returned early without touching handleLine, one that wrote a second line, one
+// that rewrote the parse-error text, and one that put a key outside the
+// response struct on the wire all fail here, so the assertion pins content and
+// not just the presence of a key. Deleting only the grace branch's terminated
+// check therefore turns this red through takeSessionErr.
 func TestRunGraceBranchPrefersTerminated(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		// The shared counting reader fixture (also used by
@@ -110,10 +111,15 @@ const probeLine = "not-a-real-command"
 
 // assertSingleParseErrorResponse pins the one stdout record the released line
 // is allowed to leave behind: exactly one newline-terminated record, which
-// decodes into a response equal to wantParseErrorResponse field by field.
-// Comparing decoded fields rather than a whole literal keeps the case honest
-// when the message text itself changes, while still refusing a second record,
-// an empty buffer, a rewritten error, or a response carrying any other field.
+// decodes - rejecting any key the agent's response struct does not declare -
+// into a response equal to wantParseErrorResponse field by field. It therefore
+// refuses an empty buffer, a record with no line ending, a second record, a
+// rewritten error text, a declared field set to something else, and a key
+// outside response's own fields. The unknown-key refusal needs
+// DisallowUnknownFields: json.Unmarshal alone drops keys the struct has no
+// field for, so comparing decoded fields would not see them. Comparing decoded
+// fields instead of one whole literal keeps the case honest when the message
+// text itself changes.
 func assertSingleParseErrorResponse(t *testing.T, stdout string) {
 	t.Helper()
 	if stdout == "" {
@@ -127,9 +133,11 @@ func assertSingleParseErrorResponse(t *testing.T, stdout string) {
 		t.Fatalf("stdout holds %d records, want the single answer to the released line: %q",
 			strings.Count(stdout, "\n"), stdout)
 	}
+	dec := json.NewDecoder(strings.NewReader(body))
+	dec.DisallowUnknownFields()
 	var got response
-	if decodeErr := json.Unmarshal([]byte(body), &got); decodeErr != nil {
-		t.Fatalf("stdout record %q is not a response line: %v", body, decodeErr)
+	if decodeErr := dec.Decode(&got); decodeErr != nil {
+		t.Fatalf("stdout record %q is not one response as the agent declares it: %v", body, decodeErr)
 	}
 	if want := wantParseErrorResponse(); got != want {
 		t.Fatalf("stdout record = %+v, want %+v: the released line must be answered by the existing "+
