@@ -18,11 +18,20 @@ import (
 // ErrTargetExists reports that a transfer would overwrite without Force.
 var ErrTargetExists = errors.New(msg.AgentTargetExists())
 
-// TransferVerdict marks an error the agent reached on its own terms: a decision
-// it made about the request, or a condition of the local filesystem. Transport
-// teardown never produces one, and neither does a value that came back from the
-// peer inside a status code (that case is recognised by its own structure in
-// transferOwnFailure).
+// TransferVerdict marks an error this file reached on its own terms: a decision
+// it made about the request, or the outcome of a local syscall it issued itself
+// (open, stat, mkdir, create, close). Transport teardown never produces one, and
+// neither does a value that came back from the peer inside a status code (that
+// case is recognised by its own structure in transferOwnFailure).
+//
+// The scope is the checkpoints and local syscalls in this file, nothing wider.
+// It does not extend to a failure returned by io.Copy while bytes are moving:
+// that error can come from the local half (reading the source, or writing to the
+// local destination of a pull) or from the remote half, and nothing about the
+// value says which, so neither half is tagged here and both are reported as they
+// came. See the closing paragraph of transferOwnFailure's comment in session.go,
+// and TestCaughtTerminateRewritesCopyStageLocalFailure, which fences the boundary:
+// tag those two sites and that case goes red together with this paragraph.
 //
 // Why a marker at the production side rather than a list of sentinels: the
 // transfer layer reports its verdicts through eleven msg.Agent* constructors,
@@ -45,8 +54,10 @@ func (v *TransferVerdict) Error() string { return v.cause.Error() }
 // ErrTargetExists, keep working through the marker.
 func (v *TransferVerdict) Unwrap() error { return v.cause }
 
-// ownVerdict tags err as a verdict. It returns nil for nil so the transfer
-// helpers can wrap a call whose error may be absent.
+// ownVerdict tags err as a verdict. No call site in this file can hand it nil -
+// each one wraps a msg.Agent* value, and fmt.Errorf never returns nil - so the
+// pass-through below is a defensive guard, not a live path: it keeps tagging
+// harmless if a future site wraps an error variable that may be absent.
 func ownVerdict(err error) error {
 	if err == nil {
 		return nil

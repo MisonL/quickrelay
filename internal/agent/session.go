@@ -185,12 +185,22 @@ type Session struct {
 
 	// terminateCaughtTransfer records that Terminate began while a transfer was
 	// in flight, so transfer() can tell a request the teardown killed from one
-	// that failed on its own terms before the signal arrived. Terminate sets it
-	// under sftpMu, in the same section that raises terminated: beginTransfer
-	// raises transferring in that same lock, so a transfer is either already
-	// running when the signal starts (caught) or starts after the flag is
-	// visible to it (see the snapshot in transfer). Nothing ever clears it - once
-	// the session is terminating it stays terminating.
+	// that failed on its own terms before the signal arrived. It only ever means
+	// the transfer that was in flight when the signal started; a request issued
+	// later is not something the signal caught. Terminate sets it under sftpMu,
+	// in the same section that raises terminated: beginTransfer raises
+	// transferring in that same lock, so a transfer is either already running
+	// when the signal starts (caught, pinned by
+	// TestTerminateDuringSubsystemOpenMapsEvenNonDebris) or starts after the flag
+	// is visible to it. The second needs no record when no subsystem is cached -
+	// beginTransfer refuses the request itself (pinned by
+	// TestTerminateBeforeTransferStartsNonDebrisReportsTerminated) - but a cached
+	// subsystem is returned before that check, so a late transfer still finds
+	// this record set and can have its own failure swallowed by it. That window
+	// is the residual named in CHANGELOG.md and pinned by
+	// TestStaleCaughtTransferRecordSwallowsLateCachedTransfer, not a case this
+	// slice closes. Nothing ever clears it - once the session is terminating it
+	// stays terminating.
 	terminateCaughtTransfer atomic.Bool
 }
 
@@ -892,9 +902,14 @@ func transferTeardownDebris(err error) bool {
 //     transfer.go) at every site whose failure cannot come from the transport:
 //     the directory refusal, the refused-overwrite sentinel, and the local
 //     open/stat/mkdir/create/close wrappers.
-//   - *sftp.StatusError, which the client only returns when the host sent a
-//     status packet: an answer proves the channel was still up, so the failure is
-//     the peer's verdict. pkg/sftp normalises FxEOF, FxNoSuchFile and
+//   - *sftp.StatusError, which on this code path only arrives from a status
+//     packet: an answer proves the channel was still up, so the failure is
+//     the peer's verdict. The value is not proof in general - the library also
+//     synthesises two StatusError values locally, in Client.lockOpenSlot when
+//     ForceSingleFile is enabled (module's client.go:822) and in File.Sync when
+//     the fsync extension is missing (client.go:2349) - and neither is reachable
+//     here: no caller passes ForceSingleFile, and the transfer helpers never call
+//     Sync. pkg/sftp normalises FxEOF, FxNoSuchFile and
 //     FxPermissionDenied into io.EOF, fs.ErrNotExist and fs.ErrPermission before
 //     returning (normaliseError in the module's client.go), and leaves every other
 //     code - FxFailure among them - as a StatusError, which is why the third test
@@ -905,7 +920,14 @@ func transferTeardownDebris(err error) bool {
 // What this deliberately does not claim: an untagged error that is neither a
 // status packet nor one of those four sentinels is not recognised as a verdict.
 // Those are the shapes that reach transfer() from the transport itself, and the
-// mapping there prefers silence on a torn-down session over guessing.
+// mapping there prefers silence on a torn-down session over guessing. It also
+// does not cover the copy stage: io.Copy in PushWithOptions and PullWithOptions
+// can fail on the local half (a read error on the source file, a write error such
+// as ENOSPC on the destination) and those two sites are not tagged, because the
+// same call can fail on the remote half too and no structure tells the two apart
+// after the fact. A local condition raised while copying, caught by a
+// termination, is therefore reported as the termination - registered as a
+// residual in CHANGELOG.md rather than claimed as covered.
 func transferOwnFailure(err error) bool {
 	var verdict *TransferVerdict
 	if errors.As(err, &verdict) {

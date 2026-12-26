@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"os"
@@ -19,6 +20,7 @@ import (
 	"github.com/pkg/sftp"
 	"golang.org/x/crypto/ssh"
 
+	"github.com/MisonL/quickrelay/internal/msg"
 	"github.com/MisonL/quickrelay/internal/proto"
 )
 
@@ -481,6 +483,33 @@ func (c *parkedControlConn) WriteFrame(ctx context.Context, f proto.Frame) error
 
 func (c *parkedControlConn) Close(string) error { return nil }
 
+// sendPacketFailureShape is the value pkg/sftp hands back when a request's packet
+// could not be written because the channel was already gone: module packet.go:349
+// returns fmt.Errorf("failed to send packet: %w", err) from sendPacket, which
+// conn.go:33 calls under the connection lock while the close is landing. It is the
+// sibling of the broadcast value the same teardown produces, and unlike that one it
+// carries no classifiable structure - the residual recorded in CHANGELOG.md.
+func sendPacketFailureShape() error { return fmt.Errorf("failed to send packet: %w", io.EOF) }
+
+// isTeardownWreckage reports whether err is one of the two ways the library surfaces
+// the teardown of the subsystem channel an in-flight request was waiting on: the
+// broadcast connection-lost value (conn.go:220 connectionLostError) or a failed
+// packet write (sendPacketFailureShape above). Which of the two a real teardown
+// produces depends on whether the write landed before the channel closed, and under
+// load it can be either - the two preconditions in this file used to demand the
+// first one only and went red on a loaded machine. Nothing here is a classification
+// the product makes: transfer() only recognises the first shape, and the cases that
+// accept the second one assert that it is not mapped.
+func isTeardownWreckage(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, sftp.ErrSSHFxConnectionLost) {
+		return true
+	}
+	return strings.HasPrefix(err.Error(), "failed to send packet: ")
+}
+
 // TestTerminateDuringInFlightMapsEvenUnmarked pins the other half, and the shape
 // the CI history actually went red on (run 51813836058, check job
 // 160184773119): the in-flight request dies on the torn-down subsystem *before*
@@ -561,10 +590,16 @@ func TestTerminateDuringInFlightMapsEvenUnmarked(t *testing.T) {
 	case <-time.After(time.Until(deadline)):
 		t.Fatalf("closing the subsystem did not fail the in-flight request")
 	}
-	// The value the historic red printed, as the library broadcasts it: this is
-	// what the structural test in transfer() has to go on, not a bare io.EOF.
-	if !errors.Is(own, sftp.ErrSSHFxConnectionLost) {
-		t.Fatalf("in-flight failure is not the teardown class this case pins: %T %v", own, own)
+	// The teardown has to surface as teardown, not as some unrelated failure: either
+	// of the two shapes the library produces for it (see isTeardownWreckage). Which
+	// one arrives depends on whether the request's packet was written before the
+	// channel closed, and this case does not depend on it - Terminate ran, so the
+	// in-flight record is set and either shape maps.
+	if !isTeardownWreckage(own) {
+		t.Fatalf("in-flight failure is not a teardown shape this case pins: %T %v", own, own)
+	}
+	if transferOwnFailure(own) {
+		t.Fatalf("the teardown failure is classified as the request's own, so this case no longer pins the unmarked shape: %v", own)
 	}
 	var err error
 	select {
@@ -583,7 +618,11 @@ func TestTerminateDuringInFlightMapsEvenUnmarked(t *testing.T) {
 	sess.sftpMu.Lock()
 	marked := sess.transferInterrupted
 	inFlight := sess.transferring
+	caught := sess.terminateCaughtTransfer.Load()
 	sess.sftpMu.Unlock()
+	if !caught {
+		t.Fatalf("Terminate left no in-flight record, so this run cannot say which signal mapped the failure")
+	}
 	if marked {
 		t.Fatalf("this run did not exercise the unmarked shape: the interrupt step still marked the finished transfer")
 	}
@@ -714,6 +753,11 @@ func TestTerminateBeforeTransferStartsNonDebrisReportsTerminated(t *testing.T) {
 // transfer as caught by a termination, so the record cannot be what maps it; the
 // class is, which is what dropping that clause turns red here.
 //
+// Whether the torn-down channel answers with the broadcast value or with a failed
+// packet write depends on the scheduler, so the case branches on the shape it got
+// and asserts the matching consequence; the class signal itself is also pinned
+// without any timing at all by TestTerminationClassificationOfTeardownShapes.
+//
 // Ordering matters for the case to survive either sibling: the transfer starts
 // before the flag, so no beginTransfer refusal can take this path away from it.
 func TestTerminateTornDownSubsystemReportsTerminatedWithoutLatch(t *testing.T) {
@@ -783,14 +827,225 @@ func TestTerminateTornDownSubsystemReportsTerminatedWithoutLatch(t *testing.T) {
 		t.Fatalf("transfer did not return after its subsystem died")
 	}
 
-	if !errors.Is(own, sftp.ErrSSHFxConnectionLost) {
-		t.Fatalf("the in-flight failure did not carry the teardown class this case pins: %T %v", own, own)
+	if !isTeardownWreckage(own) {
+		t.Fatalf("the in-flight failure did not surface as a teardown shape this case pins: %T %v", own, own)
 	}
 	if transferOwnFailure(own) {
 		t.Fatalf("the teardown failure is classified as the request's own, so this case no longer pins the class signal: %v", own)
 	}
-	if !errors.Is(err, ErrTerminated) {
-		t.Fatalf("in-flight request torn down with the flag up and no in-flight record = %v, want ErrTerminated (raw %v)", err, own)
+	if transferTeardownDebris(own) {
+		// The broadcast shape, which is what this case exists for: the structure
+		// alone has to carry the mapping, with the record provably clear.
+		if !errors.Is(err, ErrTerminated) {
+			t.Fatalf("in-flight request torn down with the flag up and no in-flight record = %v, want ErrTerminated (raw %v)", err, own)
+		}
+	} else {
+		// The write landed after the channel was gone, so there is no structure for
+		// the mapping to go on and no record either - the case then documents the
+		// residual instead, and says so rather than passing quietly. The structural
+		// signal this case names is pinned without timing by
+		// TestTerminationClassificationOfTeardownShapes.
+		if errors.Is(err, ErrTerminated) {
+			t.Fatalf("an unclassifiable send failure with no in-flight record was mapped to the termination, which is the guessing this mapping forbids: %v (raw %v)", err, own)
+		}
+		if !errors.Is(err, own) {
+			t.Fatalf("the send-phase failure was replaced instead of reported: got %v, want %v", err, own)
+		}
+		t.Logf("teardown surfaced as the send-phase shape; the class signal is covered by the classification case")
+	}
+}
+
+// TestTerminationClassificationOfTeardownShapes pins the three classifier decisions
+// that the timing-shaped cases cannot pin on their own, without any scheduling in
+// the way. Each value is the exact shape the library or transfer.go produces:
+// connectionLostError's double wrap (module conn.go:220-223), sendPacket's failed
+// write (packet.go:349-351), a msg.Agent* wrapper around a normalised answer
+// (client.go normaliseError turns FxPermissionDenied into fs.ErrPermission and
+// transfer.go's untagged remote sites wrap it), and ownVerdict's marker.
+//
+// It exists because two of the mapping's parts had no red-able injection at all:
+// the deliberate exclusion of a bare io.EOF from the teardown class, and the four
+// sentinel fallback. Dropping either turns a line here red, and so does widening
+// either - which is the other direction a later "fix" could go.
+func TestTerminationClassificationOfTeardownShapes(t *testing.T) {
+	broadcast := fmt.Errorf("%w: %w", sftp.ErrSSHFxConnectionLost, io.EOF)
+	if !transferTeardownDebris(broadcast) {
+		t.Fatalf("the value the library broadcasts for a lost channel is not the teardown class: %v", broadcast)
+	}
+	if transferOwnFailure(broadcast) {
+		t.Fatalf("teardown wreckage is classified as the request's own verdict: %v", broadcast)
+	}
+
+	if transferTeardownDebris(io.EOF) {
+		t.Fatalf("a bare io.EOF became the teardown class, which the comment on transferTeardownDebris rules out on purpose: %v", io.EOF)
+	}
+	if !transferOwnFailure(io.EOF) {
+		// io.EOF is not one of the four sentinels and is not a verdict: this is the
+		// shape the historic red arrived in when the read hit end of file, so the
+		// exclusion above is what keeps it out of the teardown class.
+		t.Logf("io.EOF is neither class, which is why the mapping needs the in-flight record for it")
+	}
+
+	sendFailure := sendPacketFailureShape()
+	if transferTeardownDebris(sendFailure) {
+		t.Fatalf("the send-phase failure was classified as the teardown class, so CHANGELOG.md's residual no longer describes the code: %v", sendFailure)
+	}
+	if transferOwnFailure(sendFailure) {
+		t.Fatalf("the send-phase failure was classified as the request's own verdict: %v", sendFailure)
+	}
+
+	normalised := msg.AgentOpenRemote("down.bin", fs.ErrPermission)
+	if !transferOwnFailure(normalised) {
+		t.Fatalf("a normalised peer answer is not recognised as the request's own, so the sentinel fallback has been dropped: %v", normalised)
+	}
+	if transferTeardownDebris(normalised) {
+		t.Fatalf("a peer's permission answer carries the teardown class: %v", normalised)
+	}
+	exists := msg.AgentStatFailed("up.bin", fs.ErrExist)
+	if !transferOwnFailure(exists) {
+		t.Fatalf("a local condition that matches fs.ErrExist is not recognised: %v", exists)
+	}
+	if !transferOwnFailure(ownVerdict(errors.New("an unlisted errno"))) {
+		t.Fatalf("the production-side marker is not honoured, so tagging buys nothing: %v", errors.New("x"))
+	}
+	if transferOwnFailure(errors.New("nothing about this error identifies it")) {
+		t.Fatalf("the classifier now accepts any error as a verdict, which would stop the teardown from ever mapping")
+	}
+}
+
+// TestTerminateWithoutInFlightTransferLeavesOwnFailure pins the narrowing inside
+// Terminate: the in-flight record is only raised when a transfer was actually
+// running when the signal started. Drop that condition and the record becomes a
+// copy of the termination flag, so every later failure of the session would be
+// swallowed - and the first assertion below goes red. Together with
+// TestStaleCaughtTransferRecordSwallowsLateCachedTransfer, which shows what a
+// raised record does, this is the whole story of the record: set only for the
+// transfer the signal caught.
+func TestTerminateWithoutInFlightTransferLeavesOwnFailure(t *testing.T) {
+	live := connectChain(t, startChain(t))
+
+	// A session with no subsystem installed and nothing in flight.
+	sess := &Session{client: live.client, ended: make(chan struct{})}
+
+	// Nothing is in flight when the signal lands.
+	sess.Terminate()
+
+	sess.sftpMu.Lock()
+	caught := sess.terminateCaughtTransfer.Load()
+	sess.sftpMu.Unlock()
+	if caught {
+		t.Fatalf("Terminate recorded an in-flight transfer although none was running, so the record no longer says what its name says")
+	}
+	if !sess.terminated.Load() {
+		t.Fatalf("Terminate did not raise the termination flag, so the case tested nothing")
+	}
+
+	// The other two inputs a rewrite would need are also absent for a failure of
+	// the operator's own: it carries no teardown structure and no verdict marker,
+	// which is what makes the record above the only thing that could swallow it.
+	own := msg.AgentMkdirRemote("sub", errors.New("mkdir failed on the peer"))
+	if transferTeardownDebris(own) || transferOwnFailure(own) {
+		t.Fatalf("the fixture error is not the unclassified shape this case needs: %v", own)
+	}
+}
+
+// TestStaleCaughtTransferRecordSwallowsLateCachedTransfer pins the residual the
+// in-flight record leaves open, as it actually behaves rather than as it should.
+//
+// A record set by a signal that caught one transfer is never cleared, and
+// beginTransfer hands back a cached subsystem before it reads terminated (its
+// refusal sits after that return), so a second transfer started after the signal
+// can have its own, untagged failure rewritten as the termination. This slice does
+// not close that window: the gate belongs to #57, which moved the terminated ||
+// closing check ahead of the cached return in
+// bed224f507c58f7e591ed6ce5d0605ac6fcef991. Two things here are the cue to retire
+// the residual, and both are asserted rather than assumed: the cached hand-back
+// below goes red when the gate refuses the late transfer first, and the rewrite
+// goes red if the record is ever scoped to the transfer it was raised for. When
+// either fires, this case and CHANGELOG.md move together.
+func TestStaleCaughtTransferRecordSwallowsLateCachedTransfer(t *testing.T) {
+	live := connectChain(t, startChain(t))
+
+	sess := &Session{ended: make(chan struct{})}
+	sess.sftpMu.Lock()
+	sess.sftp = live.sftp
+	sess.sftpMu.Unlock()
+	t.Cleanup(func() {
+		sess.sftpMu.Lock()
+		sess.sftp = nil
+		sess.sftpMu.Unlock()
+	})
+
+	// First transfer: caught by the signal, which is what raises the record.
+	if _, _, caught := underParkedTerminate(t, sess, func(*sftp.Client) error {
+		return errors.New("first transfer torn down by the signal")
+	}); !caught {
+		t.Fatalf("the first transfer left no in-flight record, so the case cannot reach the stale window")
+	}
+
+	// Mechanism: the flag is up, and a late transfer still gets the cached
+	// subsystem because beginTransfer returns it before reading terminated.
+	cl, beginErr := sess.beginTransfer()
+	if beginErr != nil || cl == nil {
+		t.Fatalf("a late transfer no longer gets the cached subsystem (client %v, err %v): the window closed at the source, so retire this case and the residual in CHANGELOG.md together", cl != nil, beginErr)
+	}
+	if sess.endTransfer() {
+		t.Fatalf("the probe transfer was reported as interrupted, which is not the shape this case is documenting")
+	}
+
+	// Consequence: an untagged failure of its own on that late transfer.
+	own := msg.AgentMkdirRemote("late", errors.New("mkdir failed on the peer"))
+	got := sess.transfer(func(*sftp.Client) error { return own })
+	if !errors.Is(got, ErrTerminated) {
+		t.Fatalf("the stale record no longer swallows a late cached transfer (got %v, own %v): the record is scoped now - update this case and CHANGELOG.md", got, own)
+	}
+	if errors.Is(got, own) {
+		t.Fatalf("the late transfer reported its own failure, which contradicts the residual this case pins: %v", got)
+	}
+}
+
+// TestCaughtTerminateRewritesCopyStageLocalFailure pins the boundary this slice
+// drew instead of crossing it: PushWithOptions and PullWithOptions leave their
+// io.Copy failures untagged, because the same call can fail on either half and no
+// structure says which. Here the local half fails - reading a directory as if it
+// were a file gives EISDIR before a single byte reaches the peer - and because the
+// signal caught the transfer, the operator gets "已终止" instead of the reason.
+//
+// That is a residual, written up in CHANGELOG.md and in transferOwnFailure's
+// comment, not a covered case. Tagging the two copy sites is the alternative that
+// was rejected: it would need the copy split in two, and the split loses the
+// library's own ReadFrom/WriteTo path. If a later change tags those sites, the
+// first assertion below goes red and both this comment and CHANGELOG.md have to move
+// with it.
+func TestCaughtTerminateRewritesCopyStageLocalFailure(t *testing.T) {
+	live := connectChain(t, startChain(t))
+	srcDir := t.TempDir()
+	remote := filepath.Join(t.TempDir(), "sink.bin")
+
+	sess := &Session{ended: make(chan struct{})}
+	sess.sftpMu.Lock()
+	sess.sftp = live.sftp
+	sess.sftpMu.Unlock()
+	t.Cleanup(func() {
+		sess.sftpMu.Lock()
+		sess.sftp = nil
+		sess.sftpMu.Unlock()
+	})
+
+	raw, got, _ := underParkedTerminate(t, sess, func(c *sftp.Client) error {
+		return PushWithOptions(c, srcDir, remote, TransferOptions{})
+	})
+	if raw == nil {
+		t.Fatalf("pushing a directory as the source did not fail at the copy stage")
+	}
+	if !errors.Is(raw, syscall.EISDIR) {
+		t.Fatalf("fixture produced %T %v, want the local read of a directory (EISDIR)", raw, raw)
+	}
+	if transferOwnFailure(raw) {
+		t.Fatalf("the copy-stage local failure is now tagged as a verdict: the boundary in transfer.go's comment and CHANGELOG.md no longer matches the code (raw %v)", raw)
+	}
+	if !errors.Is(got, ErrTerminated) {
+		t.Fatalf("the copy-stage local failure was reported instead of rewritten, so the residual this case fences has closed: got %v, want ErrTerminated (raw %v)", got, raw)
 	}
 }
 
@@ -938,7 +1193,7 @@ func TestVerdictLocalMkdirNonWhitelistedErrnoSurvivesCaughtTerminate(t *testing.
 }
 
 // TestVerdictRemoteStatusCodeSurvivesCaughtTerminate pins the middle test of the
-// classifier on a site this片 does not tag. PushWithOptions reaches the peer for
+// classifier on a site this slice does not tag. PushWithOptions reaches the peer for
 // MkdirAll, so its wrapper can carry either teardown debris or an answer from the
 // host - tagging it as a verdict would be wrong, and a sentinel list would have to
 // name every code. The structural fact that settles it is the status packet
@@ -995,7 +1250,7 @@ func TestVerdictRemoteStatusCodeSurvivesCaughtTerminate(t *testing.T) {
 // dispatch. The reason is that a verdict round under a caught latch is the one
 // shape where the two clauses cannot both be satisfied at the terminal without
 // deciding what Run reports after SIGTERM, and that sequencing belongs to the
-// sibling pieces, not here: this片's job is that transfer() stops rewriting the
+// sibling pieces, not here: this slice's job is that transfer() stops rewriting the
 // verdict, and that is what the assertion pins.
 func TestTerminationSilenceCoversDebrisNotVerdict(t *testing.T) {
 	t.Run("teardown round stays silent on the terminal", func(t *testing.T) {
@@ -1096,12 +1351,13 @@ func closeSafe(ch chan struct{}) {
 // afterwards lands on a wedged transfer instead of racing the REPL's read of
 // the input line.
 //
-// The observation is exactly four facts, and the claim stops there: the pull
-// line has been dispatched and its transfer started (Session.transferring is
-// set only by beginTransfer, which the pull reaches after Run takes the
-// line), the subsystem client is installed (Session.sftp is non-nil), and no
-// local artifact exists yet. The two session fields are read under one sftpMu
-// section; the artifact check runs after the unlock. Nothing here identifies
+// The observation is three checks plus one inference drawn from the code, and the
+// claim stops there: the transfer is in flight (`Session.transferring`), the
+// subsystem client is installed (`Session.sftp` is non-nil), and no local artifact
+// exists yet. That the pull line was already dispatched is not measured here - it
+// follows from `Session.transferring` being set only by beginTransfer, which the
+// pull reaches after Run takes the line. Two session fields are read under one
+// sftpMu section; the artifact check runs after the unlock. Nothing here identifies
 // where inside the transfer the pull is parked: PullWithOptions issues the
 // remote open as its first call before touching the local filesystem, and on
 // the host side each transfer first passes the two-phase audit handshake and
