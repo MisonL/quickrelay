@@ -381,8 +381,9 @@ sudo ss -ltnp | grep ':18080'         # 换成实际 --port；示例用 18080
   链接；页面不依赖内联脚本（控制台 CSP 为 `default-src 'none'`，没有 `script-src`）。
 - 心跳默认每 30s 发 ping、每次 ping 写与等 pong 各 10s 上限（`--heartbeat-interval` /
   `--heartbeat-timeout`，环境变量 `QUICKRELAY_HEARTBEAT_INTERVAL` /
-  `QUICKRELAY_HEARTBEAT_TIMEOUT`）；只对 hello 声明 `capabilities:["pong"]` 的
-  host/agent 等待 pong，未声明的旧对端保持「ping 写成功即存活」。ping/pong 与 32 KiB
+  `QUICKRELAY_HEARTBEAT_TIMEOUT`）；只对 hello 的 `capabilities` 列表包含 `pong` 的
+  host/agent 等待 pong（host 的列表还含 `file-audit`，agent 的只有 `pong`），列表里没有
+  `pong` 的旧对端保持「ping 写成功即存活」。ping/pong 与 32 KiB
   流帧共用单写队列，极慢链路（约 <3–5 KB/s 或严重拥塞）可能 10s 内发不出或回不来而误关
   活跃会话，需按链路调大超时。
 - 持久 shell（POSIX）执行命令时命令的 stdin 指向 `/dev/null`（exec 协议不带 stdin），
