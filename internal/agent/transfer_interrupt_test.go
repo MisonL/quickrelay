@@ -705,19 +705,18 @@ func TestTerminateBeforeTransferStartsNonDebrisReportsTerminated(t *testing.T) {
 	}
 }
 
-// TestTerminateQueuedTransferOnDeadSubsystemReportsTerminated pins the structural
+// TestTerminateTornDownSubsystemReportsTerminatedWithoutLatch pins the structural
 // signal on its own, with the in-flight record provably clear. The request is
 // already on the wire, waiting on the host's blocked open of the FIFO, when the
-// subsystem channel is closed under it - the failure then carries the value the
-// library broadcasts for a lost channel ("connection lost: EOF"), and it is not
-// one of the peer's own verdicts. Nothing recorded this transfer as in flight, so
-// the latch cannot be what maps it; the class is, which is what dropping that
-// clause turns red here.
+// flag goes up and the subsystem channel is closed under it - the failure then
+// carries the value the library broadcasts for a lost channel ("connection lost:
+// EOF"), and it is not one of the peer's own verdicts. Nothing recorded this
+// transfer as caught by a termination, so the record cannot be what maps it; the
+// class is, which is what dropping that clause turns red here.
 //
-// The flag is raised directly rather than through Terminate, and that is the
-// point of the case: it isolates the predicate's input. Terminate's own recording
-// is what the two in-flight cases pin.
-func TestTerminateQueuedTransferOnDeadSubsystemReportsTerminated(t *testing.T) {
+// Ordering matters for the case to survive either sibling: the transfer starts
+// before the flag, so no beginTransfer refusal can take this path away from it.
+func TestTerminateTornDownSubsystemReportsTerminatedWithoutLatch(t *testing.T) {
 	rig := startChain(t)
 	live := connectChain(t, rig)
 	fifo := sinkFIFO(t)
@@ -737,14 +736,6 @@ func TestTerminateQueuedTransferOnDeadSubsystemReportsTerminated(t *testing.T) {
 		sess.sftpMu.Unlock()
 	})
 
-	sess.terminated.Store(true)
-	sess.sftpMu.Lock()
-	caught := sess.terminateCaughtTransfer.Load()
-	sess.sftpMu.Unlock()
-	if caught {
-		t.Fatalf("the in-flight record is set, so this case no longer isolates the structural signal")
-	}
-
 	deadline := time.Now().Add(10 * time.Second)
 	raw := make(chan error, 1)
 	done := make(chan error, 1)
@@ -756,6 +747,18 @@ func TestTerminateQueuedTransferOnDeadSubsystemReportsTerminated(t *testing.T) {
 		})
 	}()
 	waitTransferWedged(t, sess, dst, deadline)
+
+	// The flag goes up after the request is on the wire, and it is raised here
+	// rather than through Terminate on purpose: Terminate also records that it
+	// caught a transfer, and this case exists to show the connection-lost structure
+	// carries the mapping when that record is absent.
+	sess.terminated.Store(true)
+	sess.sftpMu.Lock()
+	caught := sess.terminateCaughtTransfer.Load()
+	sess.sftpMu.Unlock()
+	if caught {
+		t.Fatalf("the in-flight record is set, so this case no longer isolates the structural signal")
+	}
 
 	sess.sftpMu.Lock()
 	subsystem := sess.sftpSess
