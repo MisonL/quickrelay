@@ -41,7 +41,7 @@ func sourceFunctionBody(t *testing.T, src, header string) string {
 	t.Helper()
 	start := strings.Index(src, header)
 	if start < 0 {
-		t.Fatalf("client.go: function %q not found - the guard's anchor is stale", header)
+		t.Fatalf("guarded source: function %q not found - the guard's anchor is stale", header)
 	}
 	rest := src[start+1:]
 	if idx := topLevelFunc.FindStringIndex(rest); idx != nil {
