@@ -126,15 +126,27 @@ func (h *auditedFileCmder) settleCtx() context.Context {
 func (h *auditedFileCmder) Filecmd(r *sftp.Request) error {
 	op, ok := fileCmdAuditOp(r)
 	if !ok {
-		// Mkdir is not an audited operation, but it is a host mutation the
-		// push flow issues (the agent creates the remote parent directory
-		// before opening the file). On a session whose file family is refused
-		// it must not run either, or a "refused" transfer still leaves
-		// unaudited directories behind (review X4). The refusal rides the
-		// negotiation verdict only - Mkdir is deliberately not added to the
-		// audited set, so an allowed push keeps its frame cost.
-		if r.Method == "Mkdir" && h.audit != nil && !h.audit.FileFamilyAllowed() {
-			return errFileAuditUnsupportedRelay
+		// Operations outside the audited set that still change host state
+		// must not run on a refused file family either, or a "refused" session
+		// leaves mutations behind: Mkdir, which the push flow issues for the
+		// remote parent directory (review X4), and the metadata Setstat forms
+		// - chmod / utimes / chown (review Y2). fileCmdAuditOp counts Setstat
+		// only with the Size bit, so a truncate never reaches this branch. A
+		// Setstat with no attribute bits at all changes nothing and stays with
+		// the filesystem layer, which reports it as malformed (it is not
+		// folded into the negotiation refusal). The refusal rides the
+		// negotiation verdict only - none of these ops joins the audited set,
+		// so an allowed session keeps its frame cost.
+		if h.audit != nil && !h.audit.FileFamilyAllowed() {
+			switch r.Method {
+			case "Mkdir":
+				return errFileAuditUnsupportedRelay
+			case "Setstat":
+				flags := r.AttrFlags()
+				if flags.Permissions || flags.Acmodtime || flags.UidGid {
+					return errFileAuditUnsupportedRelay
+				}
+			}
 		}
 		return h.fs.Filecmd(r)
 	}

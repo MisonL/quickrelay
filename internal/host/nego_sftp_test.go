@@ -3,6 +3,7 @@ package host
 import (
 	"context"
 	"errors"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -200,5 +201,66 @@ func TestSFTPFilecmdRemoveRefusedBeforeExecution(t *testing.T) {
 	}
 	if frames := fc.snapshot(); len(frames) != 0 {
 		t.Errorf("a refused Filecmd wrote %d frames to the wire, want none", len(frames))
+	}
+}
+
+// TestSFTPMetadataSetstatRefusedBeforeMutation covers review Y2: a Setstat
+// without the Size bit (chmod / utimes / chown) is not one of the audited
+// FileCmd operations, so it slipped past the negotiation gate and let a
+// refused session change host metadata - the X4 claim "a refused family
+// leaves no host mutation" only held for Mkdir. Driven through a real SFTP
+// client over a pipe so the wire Setstat attr flags are real (they cannot be
+// set on a bare Request from outside pkg/sftp).
+func TestSFTPMetadataSetstatRefusedBeforeMutation(t *testing.T) {
+	_, gate, _ := negotiationDeniedFixture(t)
+	dir := t.TempDir()
+	target := filepath.Join(dir, "meta.bin")
+	if err := os.WriteFile(target, []byte("keep"), 0o644); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	past := time.Unix(1600000000, 0)
+	if err := os.Chtimes(target, past, past); err != nil {
+		t.Fatalf("seed times: %v", err)
+	}
+	serverSide, clientSide := net.Pipe()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		_ = SFTPSubsystem(ctx, &pipeChannel{Conn: serverSide, stderr: discardReadWriter{}}, gate)
+	}()
+	client, err := sftp.NewClientPipe(clientSide, clientSide)
+	if err != nil {
+		t.Fatalf("sftp client pipe: %v", err)
+	}
+	defer client.Close()
+
+	if err := client.Chmod(realPath(target), 0o600); err == nil {
+		t.Fatalf("Chmod on an undeclared session = nil, want the negotiation refusal")
+	} else if !strings.Contains(err.Error(), "未声明") {
+		t.Errorf("Chmod refusal %q must say the capability was not declared", err)
+	}
+	st, statErr := os.Stat(target)
+	if statErr != nil {
+		t.Fatalf("stat after Chmod: %v", statErr)
+	}
+	if st.Mode().Perm() != 0o644 {
+		t.Errorf("a refused Chmod changed the mode to %o, want 0644", st.Mode().Perm())
+	}
+
+	stamp := time.Unix(1700000000, 0)
+	if err := client.Chtimes(realPath(target), stamp, stamp); err == nil {
+		t.Fatalf("Chtimes on an undeclared session = nil, want the negotiation refusal")
+	} else if !strings.Contains(err.Error(), "未声明") {
+		t.Errorf("Chtimes refusal %q must say the capability was not declared", err)
+	}
+	st, statErr = os.Stat(target)
+	if statErr != nil {
+		t.Fatalf("stat after Chtimes: %v", statErr)
+	}
+	if !st.ModTime().Equal(past) {
+		t.Errorf("a refused Chtimes moved mtime to %v, want %v", st.ModTime(), past)
+	}
+	if got := gate.openTransfers.Load(); got != 0 {
+		t.Errorf("openTransfers = %d, refused metadata writes must take no slot", got)
 	}
 }
