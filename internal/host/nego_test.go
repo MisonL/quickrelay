@@ -346,7 +346,15 @@ func TestNewHostHelloAdvertisesFileAudit(t *testing.T) {
 	defer conn.Close()
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
-		if caps := helloCaps(); caps != nil {
+		if caps, raw := helloCaps(); caps != nil {
+			// Bare wire literals (review X7): the assertions that pin the
+			// wire spelling itself. Every constant-mediated check above or
+			// elsewhere stays green when proto.CapabilityPong's value is
+			// renamed (the tests would follow the constant); these strings do
+			// not, because they are what the protocol promises.
+			if !strings.Contains(string(raw), `"pong"`) {
+				t.Fatalf("host hello wire bytes no longer spell the %q capability (raw hello not printed)", proto.CapabilityPong)
+			}
 			if !proto.HasCapability(caps, proto.CapabilityFileAudit) {
 				t.Fatalf("host hello capabilities = %v, want it to include %q", caps, proto.CapabilityFileAudit)
 			}
@@ -362,10 +370,11 @@ func TestNewHostHelloAdvertisesFileAudit(t *testing.T) {
 
 // startHelloCapturingRelay answers the handshake like a modern relay and
 // exposes the hello payload's declared capabilities.
-func startHelloCapturingRelay(t *testing.T) (func() []string, *httptest.Server) {
+func startHelloCapturingRelay(t *testing.T) (func() (caps []string, raw []byte), *httptest.Server) {
 	t.Helper()
 	var mu sync.Mutex
 	var caps []string
+	var rawHello []byte
 	mux := http.NewServeMux()
 	mux.HandleFunc("/ws/host", func(w http.ResponseWriter, req *http.Request) {
 		ws, err := websocket.Accept(w, req, &websocket.AcceptOptions{InsecureSkipVerify: true})
@@ -384,6 +393,7 @@ func startHelloCapturingRelay(t *testing.T) (func() []string, *httptest.Server) 
 		_ = json.Unmarshal(f.JSON, &hello)
 		mu.Lock()
 		caps = hello.Capabilities
+		rawHello = append([]byte(nil), f.JSON...)
 		mu.Unlock()
 		reg, _ := json.Marshal(map[string]any{
 			"code": "ABC-1234", "session_id": "modern-session",
@@ -402,10 +412,10 @@ func startHelloCapturingRelay(t *testing.T) (func() []string, *httptest.Server) 
 	})
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
-	return func() []string {
+	return func() ([]string, []byte) {
 		mu.Lock()
 		defer mu.Unlock()
-		return caps
+		return caps, rawHello
 	}, srv
 }
 
@@ -481,6 +491,13 @@ func TestOldHostToleratesNewRegisteredField(t *testing.T) {
 	}
 	if !strings.Contains(string(f.JSON), `"capabilities"`) {
 		t.Fatal("the real relay's registered frame no longer carries the capabilities key on the wire")
+	}
+	// Bare wire literal (review X7): the registered frame must spell the
+	// capability as "file-audit" on the wire itself. Every other assertion in
+	// these tests reads the value through proto.CapabilityFileAudit, so a
+	// constant rename stays green without this line.
+	if !strings.Contains(string(f.JSON), `"file-audit"`) {
+		t.Fatal("the real relay's registered frame no longer spells the file-audit capability on the wire")
 	}
 	var old oldRegisteredPayload
 	if err := json.Unmarshal(f.JSON, &old); err != nil {
