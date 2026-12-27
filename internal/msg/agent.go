@@ -47,11 +47,12 @@ func HostCmdNotExecuted(reason string) string {
 // (proto.CapabilityFileAudit). The probe proves only that the peer did not
 // declare it, so the copy must not assert the server is old or cannot audit
 // files: a relay may route kind:"file" frames and simply not advertise them.
-// It names the action (upgrade the server and reconnect) and the scope
-// (commands keep working) instead of letting the operation stall into the
-// generic audit-outage pause.
+// It names the action (upgrade the server, then restart the host - there is
+// no post-registration auto-reconnect, review X10) and the scope (commands
+// keep working) instead of letting the operation stall into the generic
+// audit-outage pause.
 func HostFileAuditUnsupported() string {
-	return "服务端未声明文件审计能力，文件操作已被拒绝；请升级服务端并重新连接（命令操作不受影响）"
+	return "服务端未声明文件审计能力，文件操作已被拒绝；请升级服务端后重新启动 host（命令操作不受影响）"
 }
 
 // AgentInvalidLink rejects a value that is not a QuickRelay link.

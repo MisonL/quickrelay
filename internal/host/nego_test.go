@@ -995,14 +995,19 @@ func TestLegacyRefusalCopyNamesUndeclaredCapability(t *testing.T) {
 	}
 	// The recovery step is the operator's only way out: the host never
 	// reconnects by itself (cmd/host/main.go runs one hostConnect then Serve;
-	// client.go retries only the initial connect), so the copy has to name both
-	// upgrading the server and reconnecting. Without these two the docs'
-	// recovery instruction has nothing on the operator's screen to match it.
+	// client.go retries only the initial connect), so the copy has to name
+	// both upgrading the server and restarting the host. "重新连接" would
+	// promise an action the software does not take on its own (review X10);
+	// without the accurate step the docs' recovery instruction has nothing on
+	// the operator's screen to match it.
 	if !strings.Contains(text, "升级服务端") {
 		t.Errorf("refusal text %q must tell the operator to upgrade the server", text)
 	}
-	if !strings.Contains(text, "重新连接") {
-		t.Errorf("refusal text %q must keep the recovery step of reconnecting, which the host does not do on its own", text)
+	if !strings.Contains(text, "重新启动") {
+		t.Errorf("refusal text %q must name restarting the host as the recovery step, which the host does not do on its own", text)
+	}
+	if strings.Contains(text, "重新连接") {
+		t.Errorf("refusal text %q promises reconnecting, which no host code path performs after registration", text)
 	}
 	for _, assertion := range []string{"版本过旧", "不支持"} {
 		if strings.Contains(text, assertion) {
