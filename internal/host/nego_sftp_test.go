@@ -222,6 +222,21 @@ func TestSFTPMetadataSetstatRefusedBeforeMutation(t *testing.T) {
 	if err := os.Chtimes(target, past, past); err != nil {
 		t.Fatalf("seed times: %v", err)
 	}
+	// Snapshot the seed state from the filesystem instead of assuming it: on
+	// Windows a writable file reports 0666 however os.WriteFile was called, so
+	// an absolute 0644 below would assert a platform artifact rather than the
+	// guard (that is what turned the windows CI job red at 81247d2). What the
+	// case has to prove on every platform is that the refused writes never
+	// landed - hence compare against the snapshot, and additionally against the
+	// target mode/timestamp the refused Setstat carried.
+	seed, statErr := os.Stat(target)
+	if statErr != nil {
+		t.Fatalf("stat seed: %v", statErr)
+	}
+	seedPerm, seedMod := seed.Mode().Perm(), seed.ModTime()
+	if seedPerm == 0o600 {
+		t.Fatalf("seed mode already equals the refused target 0600: the case would prove nothing here")
+	}
 	serverSide, clientSide := net.Pipe()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -243,8 +258,11 @@ func TestSFTPMetadataSetstatRefusedBeforeMutation(t *testing.T) {
 	if statErr != nil {
 		t.Fatalf("stat after Chmod: %v", statErr)
 	}
-	if st.Mode().Perm() != 0o644 {
-		t.Errorf("a refused Chmod changed the mode to %o, want 0644", st.Mode().Perm())
+	if st.Mode().Perm() != seedPerm {
+		t.Errorf("a refused Chmod changed the mode from %o to %o, want the seed mode kept", seedPerm, st.Mode().Perm())
+	}
+	if st.Mode().Perm() == 0o600 {
+		t.Errorf("a refused Chmod applied its 0600 target mode on a session the gate refuses")
 	}
 
 	stamp := time.Unix(1700000000, 0)
@@ -257,8 +275,11 @@ func TestSFTPMetadataSetstatRefusedBeforeMutation(t *testing.T) {
 	if statErr != nil {
 		t.Fatalf("stat after Chtimes: %v", statErr)
 	}
-	if !st.ModTime().Equal(past) {
-		t.Errorf("a refused Chtimes moved mtime to %v, want %v", st.ModTime(), past)
+	if !st.ModTime().Equal(seedMod) {
+		t.Errorf("a refused Chtimes moved mtime from %v to %v, want the seed mtime kept", seedMod, st.ModTime())
+	}
+	if st.ModTime().Equal(stamp) {
+		t.Errorf("a refused Chtimes applied its target mtime %v on a session the gate refuses", stamp)
 	}
 	if got := gate.openTransfers.Load(); got != 0 {
 		t.Errorf("openTransfers = %d, refused metadata writes must take no slot", got)
