@@ -869,10 +869,11 @@ func TestTerminateTornDownSubsystemReportsTerminatedWithoutLatch(t *testing.T) {
 // from the teardown class is what stops an ordinary end of file (the subsystem
 // re-open on a dead transport reports one) from being swallowed as wreckage - a
 // torn channel is carried instead by the connection-lost structure or by the
-// in-flight record, as the t.Logf below says about the record - and asserting it
-// is not a verdict is what stops that exclusion from being widened the other way.
-// Dropping either turns a line here red, and so does widening either - which is
-// the other direction a later "fix" could go.
+// in-flight record, as the t.Logf below says about the record. The two assertions
+// below keep the two classes apart: widening the teardown class goes red at the
+// debris check, widening the verdict class goes red at the verdict check. Dropping
+// either turns a line here red, and so does widening either - which is the other
+// direction a later "fix" could go.
 func TestTerminationClassificationOfTeardownShapes(t *testing.T) {
 	broadcast := fmt.Errorf("%w: %w", sftp.ErrSSHFxConnectionLost, io.EOF)
 	if !transferTeardownDebris(broadcast) {
@@ -1216,9 +1217,12 @@ func TestVerdictLocalMkdirNonWhitelistedErrnoSurvivesCaughtTerminate(t *testing.
 // MkdirAll, so its wrapper can carry either teardown debris or an answer from the
 // host - tagging it as a verdict would be wrong, and a sentinel list would have to
 // name every code. The structural fact that settles it is the status packet
-// itself: *sftp.StatusError only exists because the host replied, which means the
-// channel was up, so the failure is the peer's verdict. Here the remote parent is
-// a regular file, which the host reports as a generic failure code.
+// itself: on this path *sftp.StatusError only arrives from a host reply, which
+// means the channel was up, so the failure is the peer's verdict. That is a claim
+// about this path, not about the type: the library also synthesises the value
+// locally in two places this path cannot reach (see transferOwnFailure's comment
+// in session.go). Here the remote parent is a regular file, which the host
+// reports as a generic failure code.
 func TestVerdictRemoteStatusCodeSurvivesCaughtTerminate(t *testing.T) {
 	live := connectChain(t, startChain(t))
 	src, _ := bigLocalFile(t)
