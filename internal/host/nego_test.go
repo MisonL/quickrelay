@@ -274,6 +274,21 @@ func TestFileFamilyRefusedAgainstLegacyRelay(t *testing.T) {
 	if errors.Is(errFileAuditUnsupportedRelay, errAuditUnavailable) || errors.Is(err, errAuditUnavailable) {
 		t.Error("the legacy-relay refusal must not be the audit-outage sentinel (callers would treat it as a pause)")
 	}
+
+	// 6. The second refusal needs the same ordering proof as the first one
+	// (review Y15): the barrier round-trip at step 3 only orders the frames
+	// that existed before it. A leak written by the refusal reached here is
+	// still in flight when step 3 reads the table, so barrier again with a new
+	// id and re-read the whole list. Injecting a synthetic kind:"file" frame
+	// into the refusal branch (path /srv/again) is the mutation this step
+	// makes load-bearing: without it the case stayed green under the leak.
+	ackBarrier(t, rel, gate, 9105)
+	for _, rec := range rel.auditFrames() {
+		if rec.Kind == "file" {
+			t.Errorf("a file audit frame reached the legacy relay after the second refusal (kind %q phase %q id %d)",
+				rec.Kind, rec.Phase, rec.ID)
+		}
+	}
 }
 
 // TestFileFamilyWorksWhenRelayAdvertises covers the "new host + new relay"
