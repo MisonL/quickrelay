@@ -60,11 +60,14 @@ const launcherGuardInterval = time.Second
 const closeNoticeWait = time.Second
 
 // legacyFileAuditEnvDefault reads QUICKRELAY_ALLOW_LEGACY_FILE_AUDIT into the
-// flag default. Only the empty value and the literals true/1/false/0 (any
-// case) are accepted: a typo like "yes" or "ture" must fail at startup rather
-// than quietly select the opposite of what the operator wrote.
+// flag default. Only the empty value and the exact lowercase literals
+// true/1/false/0 are accepted - no case folding, no trimming: a typo like
+// "yes" or "ture", a different spelling like "TRUE", or padding like " true "
+// must fail at startup rather than quietly select the opposite of what the
+// operator wrote (review Y3; the error copy in msg and the docs promise
+// exactly this set).
 func legacyFileAuditEnvDefault(raw string) (bool, error) {
-	switch strings.ToLower(strings.TrimSpace(raw)) {
+	switch raw {
 	case "":
 		return false, nil
 	case "true", "1":
