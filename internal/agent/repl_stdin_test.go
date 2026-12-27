@@ -58,10 +58,15 @@ func TestStdinReaderStopsWithPendingRead(t *testing.T) {
 	}
 }
 
-// readCountingStdin is the reader for the after-stop case. Its first Read
-// parks until released and then yields one complete line; any later Read is
-// counted and parks until the test ends. A scanner that keeps reading after
-// stopReading therefore shows up as a second Read call.
+// readCountingStdin yields exactly one complete line and then blocks. Its first
+// Read parks until the test closes release and then hands over that line; any
+// later Read is counted and parks until the test closes park, so the reader
+// never returns EOF on its own and never ends the input stream early. Two cases
+// use it differently: TestStdinReaderDoesNotReadAgainAfterStop polls reads to
+// find the parked first Read and asserts the scanner stops after stopReading,
+// while TestRunGraceBranchPrefersTerminated releases the line only after
+// synctest.Wait shows the REPL parked in the grace branch, and reads nothing
+// further.
 type readCountingStdin struct {
 	first   string
 	release chan struct{}

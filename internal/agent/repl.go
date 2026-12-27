@@ -67,7 +67,11 @@ func (s *Session) Run(in io.Reader, out io.Writer) error {
 			// Give the stdin reader a bounded moment to hand over a line it
 			// already had (a piped script): those requests arrived before the
 			// end and are answered first. An idle, blocked stdin produces
-			// nothing and the REPL ends with the session.
+			// nothing and the REPL ends with the session. A non-quit line
+			// answered here keeps termination ahead of any recorded session
+			// error (matching the normal input branch and sessionEnd): a
+			// SIGTERM reports ErrTerminated even when the bye echo left an
+			// agent-quit error behind.
 			select {
 			case line, ok := <-stdin.lines:
 				if !ok {
@@ -75,6 +79,9 @@ func (s *Session) Run(in io.Reader, out io.Writer) error {
 				}
 				if s.handleLine(line, out) {
 					return s.finishQuit()
+				}
+				if s.terminated.Load() {
+					return ErrTerminated
 				}
 				if sessErr := s.takeSessionErr(); sessErr != nil {
 					return sessErr
