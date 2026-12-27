@@ -511,11 +511,17 @@ func isTeardownWreckage(err error) bool {
 	return strings.HasPrefix(err.Error(), "failed to send packet: ")
 }
 
-// TestTerminateDuringInFlightMapsEvenUnmarked pins the other half, and the shape
-// the CI history actually went red on (run 51813836058, check job
-// 160184773119): the in-flight request dies on the torn-down subsystem *before*
-// the interrupt step ever marks it, so the interrupt flag cannot be what carries
-// the mapping.
+// TestTerminateDuringInFlightMapsEvenUnmarked pins the other half: the in-flight
+// request dies on the torn-down subsystem *before* the interrupt step ever marks it,
+// so the interrupt flag cannot be what carries the mapping. The history behind that
+// shape is run 51813836058 with its check job 160184773119, both attempt 1 - the run
+// has since been re-run, and the default /jobs view answers with attempt 2's ids
+// (check 160192983615, windows 160192983259), so reaching that pair needs
+// /actions/runs/51813836058/attempts/1/jobs. What went red there was not this case
+// but TestTerminateStopsBlockedTransfer, which printed the value this case pins: the
+// broadcast "connection lost: EOF". This case arrived with
+// b05c1327e912e0eb43e04570527458e2285d49af, after that run's head
+// 1bb1235e6b281c7d6e593b32998cb44313e41eab.
 //
 // The interleaving is sequenced rather than raced. Terminate is parked inside
 // its best-effort bye, which is after the flag and the in-flight latch and
@@ -1037,8 +1043,8 @@ func TestStaleCaughtTransferRecordSwallowsLateCachedTransfer(t *testing.T) {
 // comment, not a covered case. Tagging the two copy sites is the alternative that
 // was rejected: it would need the copy split in two, and the split loses the
 // library's own ReadFrom/WriteTo path. If a later change tags those sites, the
-// first assertion below goes red and both this comment and CHANGELOG.md have to move
-// with it.
+// `transferOwnFailure(raw)` assertion below goes red and both this comment and
+// CHANGELOG.md have to move with it.
 func TestCaughtTerminateRewritesCopyStageLocalFailure(t *testing.T) {
 	live := connectChain(t, startChain(t))
 	srcDir := t.TempDir()
