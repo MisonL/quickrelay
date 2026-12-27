@@ -56,6 +56,11 @@ type Config struct {
 	// Zero selects the production backoff; the field exists so the retry
 	// classification can be tested without waiting for the real delay.
 	retryBackoff time.Duration
+	// helloCapabilities overrides the capability list this host declares in
+	// its hello. Nil selects the production set (hostHelloCapabilities); the
+	// field exists so a test can dial the relay with an old-shape hello
+	// without rewriting a production global (review X9).
+	helloCapabilities []string
 }
 
 // ErrConnClosed reports that the relay connection ended before approval.
@@ -246,15 +251,17 @@ type helloPayload struct {
 	Capabilities []string `json:"capabilities,omitempty"`
 }
 
-// hostHelloCapabilities is the capability set the host declares in its hello.
-// Keep it in step with what this build really does: a capability may only be
-// listed once the host actually honours it on the wire - and only while
-// somebody on the other side reads it. file-audit is not in the list (review
-// X8): no relay decision consumes the host's declaration, and the host's own
-// probe is the relay's registered echo. pong stays: the heartbeat negotiation
-// reads it. Tests shrink the list to simulate a released old host that
-// predates a capability (nego_test).
-var hostHelloCapabilities = []string{proto.CapabilityPong}
+// hostHelloCapabilities returns the capability set the host declares in its
+// hello. Keep it in step with what this build really does: a capability may
+// only be listed once the host actually honours it on the wire - and only
+// while somebody on the other side reads it. file-audit is not in the list
+// (review X8): no relay decision consumes the host's declaration, and the
+// host's own probe is the relay's registered echo. pong stays: the heartbeat
+// negotiation reads it. This is a function returning a fresh slice rather
+// than a package variable (review X9): a caller must not be able to mutate
+// the shared value, and old-shape hellos are simulated through
+// Config.helloCapabilities instead of rewriting global state.
+func hostHelloCapabilities() []string { return []string{proto.CapabilityPong} }
 
 type registeredPayload struct {
 	Code      string `json:"code"`
@@ -441,10 +448,14 @@ func connectOnce(parent context.Context, endpoint string, cfg Config, signer ssh
 	}()
 
 	hostname, _ := os.Hostname()
+	caps := cfg.helloCapabilities
+	if caps == nil {
+		caps = hostHelloCapabilities()
+	}
 	hello, _ := json.Marshal(helloPayload{
 		Hostname: hostname, OS: runtime.GOOS, Arch: runtime.GOARCH,
 		Version: Version, HostPubkey: hostPubkey,
-		Capabilities: hostHelloCapabilities,
+		Capabilities: caps,
 	})
 	hsCtx, cancelHS := context.WithTimeout(parent, 10*time.Second)
 	defer cancelHS()

@@ -549,17 +549,15 @@ func (a *fileAuditStub) counts() (int, int) {
 }
 
 // TestLegacyHelloHostCompletesFileAuditWithRealRelay is the requirement-3a
-// host-code case: a host whose hello does NOT declare the new capability
-// (the released old shape) still completes a full file audit against the real
-// relay, because the gate decision comes from the relay's registered echo,
-// never from the host's own declaration, and the relay never gates on it.
-// Removing the host-side probe turns this red (fault-injection run recorded
-// in the PR/worker report).
+// host-code case: a host whose hello carries no capability declarations at
+// all - the oldest released shape, predating even the capabilities field
+// (helloPayload omits it when empty) - still completes a full file audit
+// against the real relay, because the gate decision comes from the relay's
+// registered echo, never from the host's own declaration, and the relay never
+// gates on it. The hello is injected through Config.helloCapabilities instead
+// of rewriting a production global (review X9). Removing the host-side probe
+// turns this red (fault-injection run recorded in the PR/worker report).
 func TestLegacyHelloHostCompletesFileAuditWithRealRelay(t *testing.T) {
-	orig := hostHelloCapabilities
-	hostHelloCapabilities = []string{proto.CapabilityPong}
-	t.Cleanup(func() { hostHelloCapabilities = orig })
-
 	st := relay.NewStore(relay.Config{
 		SessionTTL: time.Minute,
 		TokenTTL:   time.Minute,
@@ -574,7 +572,13 @@ func TestLegacyHelloHostCompletesFileAuditWithRealRelay(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	conn, err := Connect(ctx, Config{ServerURL: srv.URL, WakeBudget: 5 * time.Second})
+	conn, err := Connect(ctx, Config{
+		ServerURL: srv.URL, WakeBudget: 5 * time.Second,
+		// An empty (non-nil) list omits the capabilities field from hello
+		// (omitempty), the oldest released hello shape; nil would select the
+		// production set instead.
+		helloCapabilities: []string{},
+	})
 	if err != nil {
 		t.Fatalf("connect: %v", err)
 	}

@@ -517,11 +517,13 @@ type registeredPayload struct {
 	Capabilities []string `json:"capabilities,omitempty"`
 }
 
-// relayHostCapabilities is the capability list every registered frame carries.
-// It describes what THIS relay does on the audit path: kind-routed file records
-// and kind-bearing acks. Keep it in step with the handler: a capability may only
-// be listed here once handleAuditFrame really routes and acks by kind.
-var relayHostCapabilities = []string{proto.CapabilityFileAudit}
+// relayHostCapabilities returns the capability list every registered frame
+// carries. It describes what THIS relay does on the audit path: kind-routed
+// file records and kind-bearing acks. Keep it in step with the handler: a
+// capability may only be listed here once handleAuditFrame really routes and
+// acks by kind. A function returning a fresh slice, not a package variable
+// (review X9): no code path may mutate the advertisement between sessions.
+func relayHostCapabilities() []string { return []string{proto.CapabilityFileAudit} }
 
 type readyPayload struct {
 	SessionID  string `json:"session_id"`
@@ -667,7 +669,7 @@ func (h *Handler) handleHost(w http.ResponseWriter, r *http.Request) {
 	}
 
 	regRaw, _ := json.Marshal(registeredPayload{
-		Code: sess.Code, SessionID: sess.ID, Capabilities: relayHostCapabilities,
+		Code: sess.Code, SessionID: sess.ID, Capabilities: relayHostCapabilities(),
 	})
 	// The negotiation outcome is session state before it is a frame: the
 	// heartbeat already keeps p.requiresPong from the same handshake, so the
@@ -675,7 +677,7 @@ func (h *Handler) handleHost(w http.ResponseWriter, r *http.Request) {
 	// log. Only capability names go to the log - the registered payload carries
 	// the pairing code, and server-side logging keeps to the SHA-256 fingerprint
 	// for session identity.
-	p.advertisesFileAudit = proto.HasCapability(relayHostCapabilities, proto.CapabilityFileAudit)
+	p.advertisesFileAudit = proto.HasCapability(relayHostCapabilities(), proto.CapabilityFileAudit)
 	h.logger.Printf("relay: session %s file-audit negotiation: advertised=%t",
 		Fingerprint(sess.ID), p.advertisesFileAudit)
 	writeCtx, cancelWrite := context.WithTimeout(runCtx, 10*time.Second)
