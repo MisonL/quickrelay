@@ -2570,11 +2570,14 @@ func (w *syncWriter) lines() []string {
 }
 
 // TestRegistrationLogRecordsNegotiatedCapabilities pins the relay-side
-// visibility half of the negotiation outcome (review X2): one log line per
-// host registration naming the advertised capability, mirroring the explicit
-// p.requiresPong bit on the pong path. Only capability names may appear - the
-// registered payload carries the pairing code, so a line containing it (or any
-// code-shaped token) would violate the log red line.
+// visibility half of the negotiation outcome (review X2) and, since review
+// Y6, that the log line and the wire frame describe the same advertisement:
+// the line's boolean must equal what the registered payload actually carried
+// (the list that went out on the wire), so a send site that drops the field
+// cannot leave the log claiming an advertisement the host never received.
+// Only capability names may appear - the registered payload carries the
+// pairing code, so a line containing it (or any code-shaped token) would
+// violate the log red line.
 func TestRegistrationLogRecordsNegotiatedCapabilities(t *testing.T) {
 	st := NewStore(Config{
 		SessionTTL:    time.Minute,
@@ -2594,17 +2597,31 @@ func TestRegistrationLogRecordsNegotiatedCapabilities(t *testing.T) {
 	if reg.Code == "" {
 		t.Fatal("fixture did not register")
 	}
+	wantAdvertised := proto.HasCapability(reg.Capabilities, proto.CapabilityFileAudit)
 	var hits int
+	var loggedValue string
 	for _, line := range logged.lines() {
 		if strings.Contains(line, proto.CapabilityFileAudit) {
 			hits++
 			if strings.Contains(line, reg.Code) {
 				t.Errorf("registration log line carries the pairing code: %q", line)
 			}
+			// The line reports the advertised boolean; capture it for the
+			// same-source cross-check against the wire frame below.
+			if i := strings.LastIndex(line, "="); i >= 0 {
+				loggedValue = strings.TrimSpace(line[i+1:])
+			}
 		}
 	}
 	if hits != 1 {
 		t.Fatalf("registration lines naming the file-audit capability = %d, want exactly 1", hits)
+	}
+	if loggedValue != fmt.Sprintf("%t", wantAdvertised) {
+		t.Fatalf("log line advertises %q while the registered frame carried file-audit=%v (the log and the wire must describe the same advertisement)",
+			loggedValue, wantAdvertised)
+	}
+	if !wantAdvertised {
+		t.Fatal("the fixture relay should advertise file-audit in its registered frame")
 	}
 }
 

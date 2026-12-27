@@ -282,11 +282,13 @@ type peer struct {
 	// Peers that predate the capability keep the old write-success liveness
 	// rule, so a new relay does not drop their sessions after one heartbeat.
 	requiresPong bool
-	// advertisesFileAudit mirrors requiresPong for the other negotiated
-	// capability: this relay's own decision to put proto.CapabilityFileAudit in
-	// the registered frame, which is what lets the host run the file audit
-	// family. It exists so the outcome is a named, observable piece of session
-	// state rather than only a side effect of building the payload.
+	// advertisesFileAudit mirrors requiresPong for the other capability that
+	// has a one-sided verdict: it records whether the registered frame this
+	// session was handed to the writer carried proto.CapabilityFileAudit (the
+	// same slice the frame was marshalled from - review Y6 - so it describes
+	// the frame, not a two-sided agreement the host's later behaviour alone
+	// can show). It exists so the outcome is a named, observable piece of
+	// session state rather than only a side effect of building the payload.
 	advertisesFileAudit bool
 	// heartbeatFailed marks a peer the heartbeat loop is closing after a
 	// failed ping write or a missing pong, so the session records
@@ -673,18 +675,20 @@ func (h *Handler) handleHost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// One list, two users (review Y6): the advertisement is decided once here
+	// and the SAME slice goes into the marshalled frame and into the logged
+	// verdict, so the log can never report an advertisement the frame did not
+	// carry. The line is written after the frame is handed to the writer, and
+	// it states what the registered frame carried - not a settled two-sided
+	// negotiation, which only the host's later behaviour can show.
+	// Only capability names go to the log - the registered payload carries
+	// the pairing code, and server-side logging keeps to the SHA-256
+	// fingerprint for session identity.
+	caps := registeredCapabilities()
 	regRaw, _ := json.Marshal(registeredPayload{
-		Code: sess.Code, SessionID: sess.ID, Capabilities: registeredCapabilities(),
+		Code: sess.Code, SessionID: sess.ID, Capabilities: caps,
 	})
-	// The negotiation outcome is session state before it is a frame: the
-	// heartbeat already keeps p.requiresPong from the same handshake, so the
-	// file-audit half is recorded alongside it and written once to the session
-	// log. Only capability names go to the log - the registered payload carries
-	// the pairing code, and server-side logging keeps to the SHA-256 fingerprint
-	// for session identity.
-	p.advertisesFileAudit = proto.HasCapability(registeredCapabilities(), proto.CapabilityFileAudit)
-	h.logger.Printf("relay: session %s file-audit negotiation: advertised=%t",
-		Fingerprint(sess.ID), p.advertisesFileAudit)
+	p.advertisesFileAudit = proto.HasCapability(caps, proto.CapabilityFileAudit)
 	writeCtx, cancelWrite := context.WithTimeout(runCtx, 10*time.Second)
 	err = dispatch.SendControl(writeCtx, proto.Frame{Type: proto.FrameRegistered, JSON: regRaw})
 	cancelWrite()
@@ -692,6 +696,8 @@ func (h *Handler) handleHost(w http.ResponseWriter, r *http.Request) {
 		h.hostGoneWith(sess.ID, peerCloseReason(p, ""))
 		return
 	}
+	h.logger.Printf("relay: session %s registered frame advertises file-audit=%t",
+		Fingerprint(sess.ID), p.advertisesFileAudit)
 
 	go heartbeat(runCtx, p, h.cfg.HeartbeatInterval, h.cfg.HeartbeatTimeout)
 
