@@ -865,11 +865,14 @@ func TestTerminateTornDownSubsystemReportsTerminatedWithoutLatch(t *testing.T) {
 // transfer.go's untagged remote sites wrap it), and ownVerdict's marker.
 //
 // It exists because parts of the mapping had no red-able injection at all: a bare
-// io.EOF must sit in neither class (excluding it from the teardown class is what
-// keeps a torn channel mapped, asserting it is what keeps that exclusion from
-// being widened into a verdict), and the four sentinel fallback. Dropping either
-// turns a line here red, and so does widening either - which is the other
-// direction a later "fix" could go.
+// io.EOF must sit in neither class, and the four sentinel fallback. Excluding it
+// from the teardown class is what stops an ordinary end of file (the subsystem
+// re-open on a dead transport reports one) from being swallowed as wreckage - a
+// torn channel is carried instead by the connection-lost structure or by the
+// in-flight record, as the t.Logf below says about the record - and asserting it
+// is not a verdict is what stops that exclusion from being widened the other way.
+// Dropping either turns a line here red, and so does widening either - which is
+// the other direction a later "fix" could go.
 func TestTerminationClassificationOfTeardownShapes(t *testing.T) {
 	broadcast := fmt.Errorf("%w: %w", sftp.ErrSSHFxConnectionLost, io.EOF)
 	if !transferTeardownDebris(broadcast) {
@@ -964,7 +967,7 @@ func TestTerminateWithoutInFlightTransferLeavesOwnFailure(t *testing.T) {
 // can have its own, untagged failure rewritten as the termination. This slice does
 // not close that window and does not claim it is closed: the gate belongs to #57,
 // which moved the terminated || closing check ahead of the cached return in
-// bed224f507c58f7e591ed6ce5d0605ac6fcef991. The case therefore asks beginTransfer
+// fe0beed4039c7403b71ce0f9258efae021e40239. The case therefore asks beginTransfer
 // which of the two states it is in and asserts the consequence of that state -
 // swallowed by the stale record while the window is open, refused outright once the
 // gate is in front of the cached return - and fails on any third combination. The
