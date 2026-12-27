@@ -1034,12 +1034,53 @@ func TestLegacyRefusalCopyNamesUndeclaredCapability(t *testing.T) {
 	}
 }
 
+// isWideRune reports whether r occupies two terminal columns under the East
+// Asian Width property (Unicode EastAsianWidth classes W and F, restricted to
+// the CJK / fullwidth ranges this product's copy can contain - no emoji, which
+// AGENTS.md keeps out of user-facing text). ConsoleUI.ShowStatus prints its
+// argument verbatim (internal/host/ui.go has no width handling), so the column
+// sum - not the rune count - decides whether a line wraps in an 80-column
+// window: a run of CJK punctuation is one rune per two columns.
+func isWideRune(r rune) bool {
+	switch {
+	case r >= 0x1100 && r <= 0x115F,
+		r >= 0x2E80 && r <= 0x303E,
+		r >= 0x3041 && r <= 0x33FF,
+		r >= 0x3400 && r <= 0x4DBF,
+		r >= 0x4E00 && r <= 0x9FFF,
+		r >= 0xA000 && r <= 0xA4CF,
+		r >= 0xA960 && r <= 0xA97F,
+		r >= 0xAC00 && r <= 0xD7A3,
+		r >= 0xF900 && r <= 0xFAFF,
+		r >= 0xFE10 && r <= 0xFE19,
+		r >= 0xFE30 && r <= 0xFE6F,
+		r >= 0xFF00 && r <= 0xFF60,
+		r >= 0xFFE0 && r <= 0xFFE6,
+		r >= 0x20000 && r <= 0x3FFFD:
+		return true
+	}
+	return false
+}
+
+// terminalColumns returns the number of terminal columns s occupies.
+func terminalColumns(s string) int {
+	n := 0
+	for _, r := range s {
+		if isWideRune(r) {
+			n += 2
+			continue
+		}
+		n++
+	}
+	return n
+}
+
 // TestHandshakeNotesUndeclaredFileAudit pins the X2 visibility fix: when the
 // relay's registered frame does not declare the capability, the host window
-// gets exactly one fixed note at the moment the negotiation is decided -
-// stating whether the session refuses (default) or runs opted-in via
-// --allow-legacy-file-audit - and that note never carries the pairing code.
-// A declared relay prints no such note.
+// gets exactly one fixed two-line note (state line, then recovery or risk
+// line) at the moment the negotiation is decided - stating whether the session
+// refuses (default) or runs opted-in via --allow-legacy-file-audit - and that
+// note never carries the pairing code. A declared relay prints no such note.
 func TestHandshakeNotesUndeclaredFileAudit(t *testing.T) {
 	type run struct {
 		name        string
@@ -1050,9 +1091,11 @@ func TestHandshakeNotesUndeclaredFileAudit(t *testing.T) {
 	}
 	undeclared := relayDoubleOpts{sendCapsField: false, kindAcks: true}
 	declared := relayDoubleOpts{caps: []string{proto.CapabilityFileAudit}, sendCapsField: true, kindAcks: true}
-	// Review Y11: each note is two fixed lines (state, then recovery/risk),
-	// both within the host window's 60-rune line budget so an 80-column
-	// terminal does not wrap the only place the negotiation state is shown.
+	// Review Y11: each note is two fixed lines (state, then recovery/risk).
+	// Review Y22: the 60-rune bound is only the copy-length budget - CJK copy
+	// takes two columns per rune, so the anti-wrap guard for the one place the
+	// negotiation state is shown is the column sum below (<= 78), asserted
+	// alongside the rune budget.
 	for _, tc := range []run{
 		{"refused session notes the refusal", undeclared, false, 2, "已被拒绝"},
 		{"opted-in session names the flag", undeclared, true, 2, "--allow-legacy-file-audit"},
@@ -1087,7 +1130,13 @@ func TestHandshakeNotesUndeclaredFileAudit(t *testing.T) {
 						t.Errorf("handshake note must not echo the pairing code: %q", line)
 					}
 					if n := len([]rune(line)); n > 60 {
-						t.Errorf("handshake note line is %d runes (%q), want <= 60 so an 80-column window does not wrap it", n, line)
+						t.Errorf("handshake note line is %d runes (%q), want <= 60 as the copy-length budget", n, line)
+					}
+					// The wrap guard: ShowStatus prints verbatim into an
+					// 80-column window, so 78 columns is the widest line that
+					// cannot be pushed onto a second row.
+					if w := terminalColumns(line); w > 78 {
+						t.Errorf("handshake note line is %d columns wide (%q), want <= 78 so an 80-column terminal window does not wrap it", w, line)
 					}
 				}
 			}
