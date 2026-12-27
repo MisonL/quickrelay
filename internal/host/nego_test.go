@@ -1076,11 +1076,28 @@ func terminalColumns(s string) int {
 	return n
 }
 
-// TestTerminalColumnsRuler guards the width ruler itself (review X3): the
+// noteWrapGuardColumns is the terminal-column bound the handshake-note wrap
+// guard enforces: a note line wider than this fails
+// TestHandshakeNotesUndeclaredFileAudit through noteLineFitsWrapGuard.
+// TestTerminalColumnsRuler pins both the value and the accept/reject boundary
+// below it, so raising the bound to 79 or 80 cannot pass without also moving
+// that assertion (review R4-X3, review F5-4).
+const noteWrapGuardColumns = 78
+
+// noteLineFitsWrapGuard reports whether a handshake note line stays unwrapped
+// in an 80-column window under the bound above.
+func noteLineFitsWrapGuard(line string) bool {
+	return terminalColumns(line) <= noteWrapGuardColumns
+}
+
+// TestTerminalColumnsRuler guards the width ruler itself (review R4-X3): the
 // anti-wrap assertion below trusts terminalColumns, and a ruler whose range
 // table degenerates computes an 80-column CJK line as 59 columns - the
 // assertion would then pass while telling a false story. So the ruler is
-// pinned on its own, independently of the note texts.
+// pinned on its own, independently of the note texts. The same test also
+// pins the wrap bound itself (review F5-4): before that, widening
+// noteWrapGuardColumns from 78 to 79 or 80 left every assertion green, which
+// made the guard toothless.
 func TestTerminalColumnsRuler(t *testing.T) {
 	for _, tc := range []struct {
 		in   string
@@ -1098,8 +1115,9 @@ func TestTerminalColumnsRuler(t *testing.T) {
 		}
 	}
 	// The four handshake note lines are pinned to the rune/column readings
-	// registered in docs/i18n.md and the release notes, so copy that changes
-	// width cannot leave those numbers stale.
+	// registered in docs/i18n.md (the HostFileAuditHandshakeNote entry) and
+	// in the PR #55 body ledger, so copy that changes width cannot leave
+	// those numbers stale.
 	pinned := []struct{ runes, cols int }{
 		{34, 57}, // refused: state line
 		{47, 63}, // refused: recovery line
@@ -1114,6 +1132,28 @@ func TestTerminalColumnsRuler(t *testing.T) {
 		if n, w := len([]rune(line)), terminalColumns(line); n != pinned[i].runes || w != pinned[i].cols {
 			t.Errorf("note line %d = %d runes / %d columns (%q), want %d / %d (the registered reading)",
 				i+1, n, w, line, pinned[i].runes, pinned[i].cols)
+		}
+	}
+	// The wrap bound is pinned too (review F5-4): the guard has to reject
+	// what the bound says it rejects, and changing the bound alone must
+	// turn this red rather than silently widening the accepted copy.
+	if noteWrapGuardColumns != 78 {
+		t.Errorf("noteWrapGuardColumns = %d, want 78 (the registered wrap bound)", noteWrapGuardColumns)
+	}
+	for _, tc := range []struct {
+		cols int
+		fits bool
+	}{
+		{78, true},  // the bound itself still fits
+		{79, false}, // one over the bound: rejected, even though most terminals would not wrap it yet
+		{80, false}, // the window width: always wraps
+	} {
+		line := strings.Repeat("a", tc.cols)
+		if got := terminalColumns(line); got != tc.cols {
+			t.Errorf("terminalColumns(%d-column ASCII line) = %d, want %d", tc.cols, got, tc.cols)
+		}
+		if got := noteLineFitsWrapGuard(line); got != tc.fits {
+			t.Errorf("noteLineFitsWrapGuard(%d-column line) = %v, want %v", tc.cols, got, tc.fits)
 		}
 	}
 }
@@ -1137,8 +1177,8 @@ func TestHandshakeNotesUndeclaredFileAudit(t *testing.T) {
 	// Review Y11: each note is two fixed lines (state, then recovery/risk).
 	// Review Y22: the 60-rune bound is only the copy-length budget - CJK copy
 	// takes two columns per rune, so the anti-wrap guard for the one place the
-	// negotiation state is shown is the column sum below (<= 78), asserted
-	// alongside the rune budget.
+	// negotiation state is shown is the column sum below
+	// (noteWrapGuardColumns), asserted alongside the rune budget.
 	for _, tc := range []run{
 		{"refused session notes the refusal", undeclared, false, 2, "已被拒绝"},
 		{"opted-in session names the flag", undeclared, true, 2, "--allow-legacy-file-audit"},
@@ -1177,13 +1217,15 @@ func TestHandshakeNotesUndeclaredFileAudit(t *testing.T) {
 					}
 					// The wrap guard: ShowStatus prints the line verbatim
 					// (internal/host/ui.go), so what matters is terminal
-					// columns. 78 is a deliberately conservative bound that
-					// keeps a one-column margin below the 80-column wrap
-					// point - it is not the widest line that cannot wrap: a
-					// 79-column line also survives a terminal that defers
-					// wrapping until the next character is written.
-					if w := terminalColumns(line); w > 78 {
-						t.Errorf("handshake note line is %d columns wide (%q), want <= 78 so an 80-column terminal window does not wrap it", w, line)
+					// columns. The bound (noteWrapGuardColumns = 78) sits
+					// one column below the widest line that always
+					// survives - 79 - and two below the 80-column window,
+					// so it is a deliberate margin rather than the widest
+					// line that cannot wrap: a 79-column line also
+					// survives a terminal that defers wrapping until the
+					// next character is written.
+					if w := terminalColumns(line); !noteLineFitsWrapGuard(line) {
+						t.Errorf("handshake note line is %d columns wide (%q), want <= %d so an 80-column terminal window does not wrap it", w, line, noteWrapGuardColumns)
 					}
 				}
 			}
