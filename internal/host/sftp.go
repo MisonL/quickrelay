@@ -333,6 +333,14 @@ func (h *transferHandler) begin(dir string, verifySize bool, r *sftp.Request, op
 	if h.audit == nil {
 		return nil, errFileAuditUnavailable
 	}
+	// Refuse the negotiation verdict before acquiring anything local (review
+	// X12): BeginFile re-checks this same verdict, but it runs after the path's
+	// write slot is taken, so a session that can never start a transfer would
+	// otherwise report path-busy for a contended path and touch a lock it has
+	// no business touching.
+	if !h.audit.FileFamilyAllowed() {
+		return nil, errFileAuditUnsupportedRelay
+	}
 	local := localPath(r.Filepath)
 	release := func() {}
 	if dir == "push" || dir == "rw" {

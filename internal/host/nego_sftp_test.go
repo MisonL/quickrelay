@@ -145,6 +145,43 @@ func TestSFTPMkdirRunsOnAdvertisedSession(t *testing.T) {
 	}
 }
 
+// TestSFTPPushRefusedTakesNoWritePathSlot pins the ordering review X12 asked
+// for: begin() must refuse on the negotiation verdict before acquiring the
+// path's write slot. A session that can never start a transfer must not
+// report the unrelated path-busy error for a path another writer holds, and
+// must not queue against a lock it has no business touching.
+func TestSFTPPushRefusedTakesNoWritePathSlot(t *testing.T) {
+	_, gate, fc := negotiationDeniedFixture(t)
+	dir := t.TempDir()
+	target := filepath.Join(dir, "busy.bin")
+	// Another writer in this host process holds the path's slot.
+	release, err := writePaths.tryAcquire(context.Background(), writeLockKey(target))
+	if err != nil {
+		t.Fatalf("seed: hold the write slot: %v", err)
+	}
+	defer release()
+	h := &transferHandler{ctx: context.Background(), audit: gate, fs: localFileSystem{}}
+	_, err = (&filePutHandler{h}).Filewrite(&sftp.Request{
+		Method: "Put", Filepath: realPath(target), Flags: xfxWrite | xfxCreat | xfxTrunc,
+	})
+	assertDeniedError(t, err, errFileAuditUnavailable, "Filewrite on a contended path")
+	if errors.Is(err, errPathGateBusy) {
+		t.Errorf("a refused session still hit the path-busy gate: %v", err)
+	}
+	// The holder's slot must be untouched by the refused attempt: still held
+	// (waiting reports "held"), and it goes back once the holder releases.
+	if got := writePaths.waiting(writeLockKey(target)); got != 1 {
+		t.Errorf("writePaths.waiting = %d while the seed holds the slot, want 1", got)
+	}
+	release()
+	if got := writePaths.waiting(writeLockKey(target)); got != 0 {
+		t.Errorf("writePaths.waiting = %d after the holder released, want 0", got)
+	}
+	if frames := fc.snapshot(); len(frames) != 0 {
+		t.Errorf("a refused push wrote %d frames to the wire, want none", len(frames))
+	}
+}
+
 func TestSFTPFilecmdRemoveRefusedBeforeExecution(t *testing.T) {
 	_, gate, fc := negotiationDeniedFixture(t)
 	dir := t.TempDir()
