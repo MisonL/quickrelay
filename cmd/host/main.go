@@ -167,7 +167,16 @@ func runWithSession(args []string, stdout, stderr io.Writer) (int, bool) {
 		// child would see no address and exit 2. Pass the resolved address as
 		// an explicit --server flag instead (prepended so a user-supplied
 		// --server later in args stays the effective value, same address).
-		elevated := append([]string{"--server", resolved}, args...)
+		// The same stripping erases QUICKRELAY_ALLOW_LEGACY_FILE_AUDIT, which
+		// would silently flip the child back to the off default on a session
+		// the operator opted in by env (review Y1): carry the outer process's
+		// RESOLVED value (env default folded with any explicit flag) as
+		// --allow-legacy-file-audit=<t|f>, prepended for the same reason - an
+		// explicit flag later in args keeps winning.
+		elevated := append([]string{
+			"--server", resolved,
+			fmt.Sprintf("--allow-legacy-file-audit=%t", *allowLegacyFileAudit),
+		}, args...)
 		handled, err := hostEnsureElevated(elevated)
 		if err != nil {
 			// A child that ran and exited non-zero already printed its own

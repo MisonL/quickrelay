@@ -68,3 +68,64 @@ func TestLegacyFileAuditBadEnvFailsStartup(t *testing.T) {
 		t.Fatalf("stderr does not name the env slot: %q", errOut.String())
 	}
 }
+
+// TestElevatedRelaunchCarriesLegacyFileAuditSwitch pins review Y1: when the
+// operator enabled the opt-in through QUICKRELAY_ALLOW_LEGACY_FILE_AUDIT only,
+// the sudo relaunch must carry the resolved value on the command line, because
+// sudo's default env_reset strips the env slot just like it strips
+// QUICKRELAY_SERVER (which is already passed explicitly as --server). The
+// child then runs with the same switch the outer process resolved; a later
+// explicit flag in the inherited args still wins (Go's flag package keeps the
+// last value).
+func TestElevatedRelaunchCarriesLegacyFileAuditSwitch(t *testing.T) {
+	cases := []struct {
+		name     string
+		env      string
+		args     []string
+		wantFlag string
+	}{
+		{
+			name:     "env only enables the switch",
+			env:      "true",
+			args:     []string{"--server", "http://127.0.0.1:9000"},
+			wantFlag: "--allow-legacy-file-audit=true",
+		},
+		{
+			name:     "env unset resolves to the off default",
+			env:      "",
+			args:     []string{"--server", "http://127.0.0.1:9000"},
+			wantFlag: "--allow-legacy-file-audit=false",
+		},
+		{
+			name:     "explicit flag overrides the env default",
+			env:      "true",
+			args:     []string{"--server", "http://127.0.0.1:9000", "--allow-legacy-file-audit=false"},
+			wantFlag: "--allow-legacy-file-audit=false",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("QUICKRELAY_SERVER", "")
+			t.Setenv("QUICKRELAY_ALLOW_LEGACY_FILE_AUDIT", tc.env)
+			prevElevated, prevEnsure := hostIsElevated, hostEnsureElevated
+			t.Cleanup(func() { hostIsElevated, hostEnsureElevated = prevElevated, prevEnsure })
+			hostIsElevated = func() bool { return false }
+			var got []string
+			hostEnsureElevated = func(args []string) (bool, error) {
+				got = append([]string(nil), args...)
+				return true, nil
+			}
+			var out, errOut bytes.Buffer
+			code, ran := runWithSession(tc.args, &out, &errOut)
+			if code != 0 || ran {
+				t.Fatalf("elevation launcher = (%d, %v), want (0, false), stderr=%q", code, ran, errOut.String())
+			}
+			for _, a := range got {
+				if a == tc.wantFlag {
+					return
+				}
+			}
+			t.Fatalf("elevated args %v do not carry %s", got, tc.wantFlag)
+		})
+	}
+}
