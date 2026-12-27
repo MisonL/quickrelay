@@ -864,10 +864,12 @@ func TestTerminateTornDownSubsystemReportsTerminatedWithoutLatch(t *testing.T) {
 // (client.go normaliseError turns FxPermissionDenied into fs.ErrPermission and
 // transfer.go's untagged remote sites wrap it), and ownVerdict's marker.
 //
-// It exists because two of the mapping's parts had no red-able injection at all:
-// the deliberate exclusion of a bare io.EOF from the teardown class, and the four
-// sentinel fallback. Dropping either turns a line here red, and so does widening
-// either - which is the other direction a later "fix" could go.
+// It exists because parts of the mapping had no red-able injection at all: a bare
+// io.EOF must sit in neither class (excluding it from the teardown class is what
+// keeps a torn channel mapped, asserting it is what keeps that exclusion from
+// being widened into a verdict), and the four sentinel fallback. Dropping either
+// turns a line here red, and so does widening either - which is the other
+// direction a later "fix" could go.
 func TestTerminationClassificationOfTeardownShapes(t *testing.T) {
 	broadcast := fmt.Errorf("%w: %w", sftp.ErrSSHFxConnectionLost, io.EOF)
 	if !transferTeardownDebris(broadcast) {
@@ -880,12 +882,15 @@ func TestTerminationClassificationOfTeardownShapes(t *testing.T) {
 	if transferTeardownDebris(io.EOF) {
 		t.Fatalf("a bare io.EOF became the teardown class, which the comment on transferTeardownDebris rules out on purpose: %v", io.EOF)
 	}
-	if !transferOwnFailure(io.EOF) {
-		// io.EOF is not one of the four sentinels and is not a verdict: this is the
-		// shape the historic red arrived in when the read hit end of file, so the
-		// exclusion above is what keeps it out of the teardown class.
-		t.Logf("io.EOF is neither class, which is why the mapping needs the in-flight record for it")
+	// io.EOF is not one of the four sentinels and is not a verdict: this is the
+	// shape the historic red arrived in when the read hit end of file, so the
+	// exclusion above is what keeps it out of the teardown class. Asserted, not
+	// logged: classifying it as the request's own verdict would make a torn
+	// channel look like an operator error and print a failure line on SIGTERM.
+	if transferOwnFailure(io.EOF) {
+		t.Fatalf("a bare io.EOF was classified as the request's own verdict, so the mapping would report an end-of-file read instead of the termination: %v", io.EOF)
 	}
+	t.Logf("io.EOF is neither class, which is why the mapping needs the in-flight record for it")
 
 	sendFailure := sendPacketFailureShape()
 	if transferTeardownDebris(sendFailure) {

@@ -28,10 +28,14 @@ var ErrTargetExists = errors.New(msg.AgentTargetExists())
 // It does not extend to a failure returned by io.Copy while bytes are moving:
 // that error can come from the local half (reading the source, or writing to the
 // local destination of a pull) or from the remote half, and nothing about the
-// value says which, so neither half is tagged here and both are reported as they
-// came. See the closing paragraph of transferOwnFailure's comment in session.go,
-// and TestCaughtTerminateRewritesCopyStageLocalFailure, which fences the boundary:
-// tag those two sites and that case goes red together with this paragraph.
+// value says which, so neither half is tagged here and the two transfer
+// functions return both as they came. One layer up the picture is not the same:
+// Session.transfer can still map such an untagged error to ErrTerminated when the
+// termination caught this transfer, which is the residual registered in
+// CHANGELOG.md. See the closing paragraph of transferOwnFailure's comment in
+// session.go, and TestCaughtTerminateRewritesCopyStageLocalFailure, which fences
+// the boundary: tag those two sites and that case goes red together with this
+// paragraph.
 //
 // Why a marker at the production side rather than a list of sentinels: the
 // transfer layer reports its verdicts through eleven msg.Agent* constructors,
