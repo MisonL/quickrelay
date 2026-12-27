@@ -439,31 +439,54 @@ func startAdvertisingRelay(t *testing.T) (*legacyRelay, *httptest.Server) {
 }
 
 // TestOldHostToleratesNewRegisteredField proves the compatibility claim for
-// requirement 3c: the added capabilities field is harmless to an OLD host that
-// predates it. The old host decoded registered into a Code/SessionID-only
-// struct with encoding/json's default (no DisallowUnknownFields anywhere in
-// the repo), so an unknown field is ignored and Code/SessionID still parse.
+// requirement 3c against the real wire: an OLD host (hello without the
+// capabilities field, registered decoded into the pre-feature Code/SessionID-
+// only struct - git 272db58/bca08d3/82b15dd shape, encoding/json ignores
+// unknown fields) is served unchanged by the REAL relay handler. The payload
+// is captured as the relay actually marshalled it, so the extra
+// capabilities key on the wire is asserted too, not assumed: a send site that
+// drops the field (Capabilities: nil, which omitempty hides) turns this red.
+// The payload carries the pairing code: it is never formatted into any
+// message.
 func TestOldHostToleratesNewRegisteredField(t *testing.T) {
-	// oldRegisteredPayload is verbatim the pre-feature struct shape
-	// (git 272db58/bca08d3/82b15dd: only Code and SessionID).
 	type oldRegisteredPayload struct {
 		Code      string `json:"code"`
 		SessionID string `json:"session_id"`
 	}
-	// The new relay's wire payload, with the extra capabilities field.
-	raw, err := json.Marshal(map[string]any{
-		"code": "ABC-1234", "session_id": "modern-session",
-		"capabilities": []string{proto.CapabilityFileAudit},
+	_, srv := startRelay(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	ws, _, err := websocket.Dial(ctx, wsBase(srv)+"/ws/host", nil)
+	if err != nil {
+		t.Fatalf("dial the real relay as an old host: %v", err)
+	}
+	defer ws.CloseNow()
+	fc := proto.NewFrameConn(ws)
+	hello, err := json.Marshal(map[string]string{
+		"hostname": "old-host", "os": "linux", "arch": "amd64",
+		"version": "0.9", "host_pubkey": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIforTest",
 	})
 	if err != nil {
-		t.Fatalf("marshal: %v", err)
+		t.Fatalf("hello: %v", err)
+	}
+	if err := fc.WriteFrame(ctx, proto.Frame{Type: proto.FrameHello, JSON: hello}); err != nil {
+		t.Fatalf("send hello: %v", err)
+	}
+	f, err := fc.ReadFrame(ctx)
+	if err != nil {
+		t.Fatalf("read the relay's first reply: %v", err)
+	}
+	if f.Type != proto.FrameRegistered {
+		t.Fatalf("first frame type = %q, want registered (no payload printed: it carries the pairing code)", f.Type)
+	}
+	if !strings.Contains(string(f.JSON), `"capabilities"`) {
+		t.Fatal("the real relay's registered frame no longer carries the capabilities key on the wire")
 	}
 	var old oldRegisteredPayload
-	if err := json.Unmarshal(raw, &old); err != nil {
-		t.Fatalf("old host decode of the new registered payload failed: %v", err)
+	if err := json.Unmarshal(f.JSON, &old); err != nil {
+		t.Fatalf("old host decode of the relay's registered payload failed: %v", err)
 	}
-	if old.Code != "ABC-1234" || old.SessionID != "modern-session" {
-		// Never format the decoded payload: it holds the pairing code.
+	if old.Code == "" || old.SessionID == "" {
 		t.Fatalf("old host lost fields: codeMissing=%v sessionIDMissing=%v",
 			old.Code == "", old.SessionID == "")
 	}
