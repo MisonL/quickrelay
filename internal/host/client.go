@@ -847,11 +847,14 @@ func (c *Conn) AuditFailed() bool {
 
 // SupportsFileAudit reports whether the relay declared proto.CapabilityFileAudit
 // in its registered frame, i.e. whether it is known to route kind:"file" audit
-// frames and ack them with the kind. It is fixed by the handshake. A false
-// result means the peer did not declare the file audit family: the audit gate
-// refuses push/pull and destructive file commands before sending rather than
-// letting an unprepared relay mis-record the frame and stall the begin into the
-// audit-outage pause. The command family is unaffected either way.
+// frames and ack them with the kind. It is fixed by the handshake. The value
+// keeps the strict meaning "what the relay declared" (an opted-in session via
+// --allow-legacy-file-audit stays false here), and it is read by tests and
+// diagnostics only (review Y7: no production call site). The audit gate's
+// decision point is fileFamilyAllowed below, never SupportsFileAudit alone,
+// because the gate must also honour the operator opt-in; do not switch the
+// gate back to this method (a mutation of exactly that shape turns the
+// negotiation tests red). The command family is unaffected either way.
 func (c *Conn) SupportsFileAudit() bool { return c.fileAuditOK }
 
 // fileFamilyAllowed reports whether the file audit family may run on this
