@@ -561,10 +561,20 @@ func TestLegacyHelloHostCompletesFileAuditWithRealRelay(t *testing.T) {
 // the frame recorder and a gate whose ack pump is running.
 func capConn(t *testing.T, opts relayDoubleOpts, timeout time.Duration) (*Conn, *legacyRelay, *auditGate) {
 	t.Helper()
+	return capConnFlag(t, opts, timeout, false)
+}
+
+// capConnFlag is capConn with the --allow-legacy-file-audit opt-in made
+// explicit, so the same double can be driven under both gate decisions.
+func capConnFlag(t *testing.T, opts relayDoubleOpts, timeout time.Duration, allowLegacy bool) (*Conn, *legacyRelay, *auditGate) {
+	t.Helper()
 	rel, srv := startCapRelay(t, opts)
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
-	conn, err := Connect(ctx, Config{ServerURL: srv.URL, WakeBudget: 5 * time.Second})
+	conn, err := Connect(ctx, Config{
+		ServerURL: srv.URL, WakeBudget: 5 * time.Second,
+		AllowLegacyFileAudit: allowLegacy,
+	})
 	if err != nil {
 		t.Fatalf("connect to relay double: %v", err)
 	}
@@ -871,6 +881,51 @@ func TestLegacyRefusalPrecedesSlotAdmission(t *testing.T) {
 	if got := gate.openTransfers.Load(); got != MaxOpenFileTransfers {
 		t.Errorf("openTransfers = %d, want the refusal to leave the saturated count untouched", got)
 	}
+}
+
+// TestLegacyFileAuditOptInFlagControlsTheFileFamily is the X1 escape hatch: the
+// default refusal stays (protecting against pre-kind-routing relays), while an
+// operator who cannot upgrade the relay now can opt this session in with
+// --allow-legacy-file-audit and get working push/pull again. The double here is
+// the shape that opt-in exists for: it routes file frames and acks them by
+// kind, but never advertised the capability (baseline main is exactly this
+// relay). The opt-in must not rewrite what the handshake observed:
+// SupportsFileAudit stays false so the refusal copy and the note keep telling
+// the truth about the declaration.
+func TestLegacyFileAuditOptInFlagControlsTheFileFamily(t *testing.T) {
+	// The relay double: modern audit path, no capabilities field at all.
+	opts := relayDoubleOpts{sendCapsField: false, kindAcks: true}
+	t.Run("flag off keeps the refusal", func(t *testing.T) {
+		conn, _, gate := capConnFlag(t, opts, 200*time.Millisecond, false)
+		if conn.SupportsFileAudit() {
+			t.Fatal("this case needs a relay that never declared the capability")
+		}
+		if _, err := gate.BeginFile(context.Background(), "push", "/srv/off.bin"); !errors.Is(err, errFileAuditUnsupportedRelay) {
+			t.Fatalf("BeginFile with the flag off = %v, want the negotiation refusal", err)
+		}
+	})
+	t.Run("flag on admits the file family end to end", func(t *testing.T) {
+		conn, rel, gate := capConnFlag(t, opts, time.Second, true)
+		if conn.SupportsFileAudit() {
+			t.Fatal("the opt-in must not pretend the relay declared the capability")
+		}
+		id, err := gate.BeginFile(context.Background(), "push", "/srv/on.bin")
+		if err != nil {
+			t.Fatalf("BeginFile with the flag on = %v, want the file family admitted", err)
+		}
+		if !waitForFileStart(t, rel, id, time.Second) {
+			t.Fatalf("no file start frame for id %d reached the relay: the opt-in must run the real file audit path", id)
+		}
+		if !gate.FinishFile(context.Background(), id, "push", "/srv/on.bin", 4, "abcd", "", "completed", "") {
+			t.Fatal("FinishFile was not acknowledged on the opted-in session")
+		}
+		if got := gate.openTransfers.Load(); got != 0 {
+			t.Errorf("openTransfers = %d after the completed transfer, want 0", got)
+		}
+		if _, err := gate.BeginFileCmd(context.Background(), "remove", "/srv/on-gone", ""); err != nil {
+			t.Errorf("BeginFileCmd on the opted-in session = %v, want the file family admitted", err)
+		}
+	})
 }
 
 // TestLegacyRefusalCopyNamesUndeclaredCapability pins the operator-facing text

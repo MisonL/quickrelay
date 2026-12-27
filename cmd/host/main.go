@@ -59,6 +59,23 @@ const launcherGuardInterval = time.Second
 // loop to record the close reason before falling back to the generic line.
 const closeNoticeWait = time.Second
 
+// legacyFileAuditEnvDefault reads QUICKRELAY_ALLOW_LEGACY_FILE_AUDIT into the
+// flag default. Only the empty value and the literals true/1/false/0 (any
+// case) are accepted: a typo like "yes" or "ture" must fail at startup rather
+// than quietly select the opposite of what the operator wrote.
+func legacyFileAuditEnvDefault(raw string) (bool, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "":
+		return false, nil
+	case "true", "1":
+		return true, nil
+	case "false", "0":
+		return false, nil
+	default:
+		return false, errors.New(msg.HostFlagLegacyEnvInvalid())
+	}
+}
+
 // run is main without process exits so the early exit codes can be tested.
 func run(args []string, stdout, stderr io.Writer) int {
 	code, _ := runWithSession(args, stdout, stderr)
@@ -82,10 +99,19 @@ func runWithSession(args []string, stdout, stderr io.Writer) (int, bool) {
 	auditTimeout := fs.Duration("audit-timeout", 10*time.Second, msg.HostFlagAuditTimeoutUsage())
 	wakeBudget := fs.Duration("wake-budget", 0, msg.HostFlagWakeBudgetUsage())
 	launcherPID := fs.Int("launcher-pid", 0, msg.HostFlagLauncherPIDUsage())
+	legacyDefault, legacyEnvErr := legacyFileAuditEnvDefault(os.Getenv("QUICKRELAY_ALLOW_LEGACY_FILE_AUDIT"))
+	allowLegacyFileAudit := fs.Bool("allow-legacy-file-audit", legacyDefault, msg.HostFlagAllowLegacyFileAuditUsage())
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0, false
 		}
+		return 2, false
+	}
+	// A malformed environment value fails at startup instead of silently
+	// selecting a default: whether the file family is gated is a decision an
+	// operator must not get by accident (same rule as every numeric env here).
+	if legacyEnvErr != nil {
+		fmt.Fprintln(stderr, legacyEnvErr)
 		return 2, false
 	}
 	// host takes no positional arguments. Go's flag package stops parsing at
@@ -172,7 +198,10 @@ func runWithSession(args []string, stdout, stderr io.Writer) (int, bool) {
 	}()
 
 	ui := host.ConsoleUI{Out: stdout}
-	conn, err := hostConnect(ctx, host.Config{ServerURL: resolved, UI: ui, WakeBudget: *wakeBudget})
+	conn, err := hostConnect(ctx, host.Config{
+		ServerURL: resolved, UI: ui, WakeBudget: *wakeBudget,
+		AllowLegacyFileAudit: *allowLegacyFileAudit,
+	})
 	if err != nil {
 		fmt.Fprintln(stderr, diagnosticLine(err))
 		return 1, true

@@ -42,6 +42,16 @@ type Config struct {
 	// WakeBudget bounds the initial registration retries, covering PaaS cold
 	// starts. Zero selects 90s.
 	WakeBudget time.Duration
+	// AllowLegacyFileAudit opts the session into the file audit family even
+	// when the relay's registered frame did not declare
+	// proto.CapabilityFileAudit. Default false keeps the negotiation refusal;
+	// an operator sets it when the relay cannot be upgraded now and the risk
+	// below is accepted: the refusal protects against relays from before kind
+	// routing, which mis-record a kind:"file" start as an empty-text command
+	// line and answer without a kind, turning every file begin into a
+	// phantom audit outage. Against such a relay this opt-in trades correct
+	// audit records for working transfers. See docs/known-limitations.md.
+	AllowLegacyFileAudit bool
 	// retryBackoff overrides the delay before the next registration attempt.
 	// Zero selects the production backoff; the field exists so the retry
 	// classification can be tested without waiting for the real delay.
@@ -188,6 +198,13 @@ type Conn struct {
 	// advertising them is refused the same way: the handshake cannot tell them
 	// apart. Set once at handshake; read by the file-audit gate.
 	fileAuditOK bool
+
+	// allowLegacyFileAudit carries the operator's --allow-legacy-file-audit
+	// choice for this session. The audit gate consults fileFamilyAllowed,
+	// which folds it into fileAuditOK; the negotiation note at handshake reads
+	// both so the window line states what actually happens, not just what the
+	// relay declared. Set once at handshake, alongside fileAuditOK.
+	allowLegacyFileAudit bool
 
 	mu        sync.Mutex
 	approval  Approval
@@ -345,7 +362,7 @@ func Connect(ctx context.Context, cfg Config) (*Conn, error) {
 	var lastErr error
 	for {
 		attempt++
-		conn, err := connectOnce(ctx, endpoint, cfg.UI, signer, hostPubkey)
+		conn, err := connectOnce(ctx, endpoint, cfg, signer, hostPubkey)
 		if err == nil {
 			return conn, nil
 		}
@@ -400,7 +417,8 @@ func wsEndpoint(serverURL, path string) (string, error) {
 	return u.String(), nil
 }
 
-func connectOnce(parent context.Context, endpoint string, ui UI, signer ssh.Signer, hostPubkey string) (*Conn, error) {
+func connectOnce(parent context.Context, endpoint string, cfg Config, signer ssh.Signer, hostPubkey string) (*Conn, error) {
+	ui := cfg.UI
 	dialCtx, cancelDial := context.WithTimeout(parent, 10*time.Second)
 	ws, resp, err := websocket.Dial(dialCtx, endpoint, nil)
 	cancelDial()
@@ -463,10 +481,14 @@ func connectOnce(parent context.Context, endpoint string, ui UI, signer ssh.Sign
 		signer:      signer,
 		hostPubkey:  hostPubkey,
 		fileAuditOK: proto.HasCapability(reg.Capabilities, proto.CapabilityFileAudit),
-		acks:        make(chan Ack, 64),
-		approved:    make(chan struct{}),
-		done:        make(chan struct{}),
-		auditSeen:   make(chan string, 1),
+		// The opt-in is folded in here, at the single handshake assignment,
+		// so the gate decision stays fixed for the whole connection (the same
+		// invariant the fileAuditOK probe follows; see its field comment).
+		allowLegacyFileAudit: cfg.AllowLegacyFileAudit,
+		acks:                 make(chan Ack, 64),
+		approved:             make(chan struct{}),
+		done:                 make(chan struct{}),
+		auditSeen:            make(chan string, 1),
 	}
 	owned = true
 	if ui != nil {
@@ -809,6 +831,16 @@ func (c *Conn) AuditFailed() bool {
 // letting an unprepared relay mis-record the frame and stall the begin into the
 // audit-outage pause. The command family is unaffected either way.
 func (c *Conn) SupportsFileAudit() bool { return c.fileAuditOK }
+
+// fileFamilyAllowed reports whether the file audit family may run on this
+// session: the relay declared proto.CapabilityFileAudit at handshake, or the
+// operator passed --allow-legacy-file-audit. The audit gate consults this,
+// never SupportsFileAudit alone, so the opt-in has exactly one place where it
+// changes behavior. SupportsFileAudit keeps its strict meaning (what the relay
+// declared) so the refusal copy and the handshake note stay truthful: an
+// opted-in session admits the file family while still knowing the relay never
+// advertised it.
+func (c *Conn) fileFamilyAllowed() bool { return c.fileAuditOK || c.allowLegacyFileAudit }
 
 // Close tears down the relay connection.
 func (c *Conn) Close() {

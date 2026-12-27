@@ -789,9 +789,10 @@ func (g *auditGate) settleRefusedResult(kind string, id uint64) {
 // cap of 64, so the host's own admission bound has to cover both).
 func (g *auditGate) BeginFileCmd(ctx context.Context, op, path, target string) (uint64, error) {
 	// Refuse the file family before any state is touched when the relay did not
-	// declare the capability: no slot taken, no id consumed, no frame sent, no
-	// gate pause. See errFileAuditUnsupportedRelay.
-	if !g.conn.SupportsFileAudit() {
+	// declare the capability and the operator did not opt in: no slot taken, no
+	// id consumed, no frame sent, no gate pause. See errFileAuditUnsupportedRelay
+	// and Conn.fileFamilyAllowed for the --allow-legacy-file-audit escape.
+	if !g.conn.fileFamilyAllowed() {
 		return 0, errFileAuditUnsupportedRelay
 	}
 	if !g.acquireTransferSlot() {
@@ -871,9 +872,10 @@ var errTooManyTransfers = errors.New("并发文件传输过多")
 // returns nil.
 func (g *auditGate) BeginFile(ctx context.Context, dir, path string) (uint64, error) {
 	// Refuse the file family before any state is touched when the relay did not
-	// declare the capability: no slot taken, no id consumed, no frame sent, no
-	// gate pause. See errFileAuditUnsupportedRelay.
-	if !g.conn.SupportsFileAudit() {
+	// declare the capability and the operator did not opt in: no slot taken, no
+	// id consumed, no frame sent, no gate pause. See errFileAuditUnsupportedRelay
+	// and Conn.fileFamilyAllowed for the --allow-legacy-file-audit escape.
+	if !g.conn.fileFamilyAllowed() {
 		return 0, errFileAuditUnsupportedRelay
 	}
 	if !g.acquireTransferSlot() {

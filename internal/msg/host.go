@@ -78,6 +78,17 @@ func HostFlagWakeBudgetUsage() string {
 	return "初始注册退避重试的总预算（0 表示使用内置默认 90s）"
 }
 
+// HostFlagAllowLegacyFileAuditUsage documents --allow-legacy-file-audit.
+func HostFlagAllowLegacyFileAuditUsage() string {
+	return "服务端未声明 file-audit 能力时仍放行文件操作：给无法立即升级的服务端留出口，代价是对早于 kind 路由的服务端会写错文件审计记录并把会话误判为审计故障（口径见 docs/known-limitations.md）"
+}
+
+// HostFlagLegacyEnvInvalid rejects a malformed QUICKRELAY_ALLOW_LEGACY_FILE_AUDIT.
+// The value is not echoed: an env slot is operator input like any other.
+func HostFlagLegacyEnvInvalid() string {
+	return "host: QUICKRELAY_ALLOW_LEGACY_FILE_AUDIT 只接受 true/1/false/0 或留空，本次启动已拒绝"
+}
+
 // HostFlagLauncherPIDUsage documents --launcher-pid. The flag is an internal
 // handoff (the sudo relaunch adds it), but Go's flag package advertises every
 // registered flag, so it needs user-readable wording and must say it is not meant
