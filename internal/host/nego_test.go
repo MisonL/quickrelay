@@ -13,6 +13,7 @@ import (
 
 	"github.com/coder/websocket"
 
+	"github.com/MisonL/quickrelay/internal/msg"
 	"github.com/MisonL/quickrelay/internal/proto"
 	"github.com/MisonL/quickrelay/internal/relay"
 )
@@ -1075,6 +1076,48 @@ func terminalColumns(s string) int {
 	return n
 }
 
+// TestTerminalColumnsRuler guards the width ruler itself (review X3): the
+// anti-wrap assertion below trusts terminalColumns, and a ruler whose range
+// table degenerates computes an 80-column CJK line as 59 columns - the
+// assertion would then pass while telling a false story. So the ruler is
+// pinned on its own, independently of the note texts.
+func TestTerminalColumnsRuler(t *testing.T) {
+	for _, tc := range []struct {
+		in   string
+		want int
+	}{
+		{"", 0},                           // empty string occupies nothing
+		{"abc", 3},                        // ASCII: one column per rune
+		{"--allow-legacy-file-audit", 25}, // the flag name, all ASCII
+		{"拒绝", 4},                         // CJK ideographs: two columns each
+		{"：（）", 6},                        // fullwidth punctuation: two each
+		{"a拒：b", 6},                       // mixed: 1 + 2 + 2 + 1
+	} {
+		if got := terminalColumns(tc.in); got != tc.want {
+			t.Errorf("terminalColumns(%q) = %d, want %d", tc.in, got, tc.want)
+		}
+	}
+	// The four handshake note lines are pinned to the rune/column readings
+	// registered in docs/i18n.md and the release notes, so copy that changes
+	// width cannot leave those numbers stale.
+	pinned := []struct{ runes, cols int }{
+		{34, 57}, // refused: state line
+		{47, 63}, // refused: recovery line
+		{53, 68}, // opted-in: state line
+		{29, 52}, // opted-in: risk line
+	}
+	lines := append(msg.HostFileAuditHandshakeNote(false), msg.HostFileAuditHandshakeNote(true)...)
+	if len(lines) != len(pinned) {
+		t.Fatalf("handshake note lines = %d, want %d", len(lines), len(pinned))
+	}
+	for i, line := range lines {
+		if n, w := len([]rune(line)), terminalColumns(line); n != pinned[i].runes || w != pinned[i].cols {
+			t.Errorf("note line %d = %d runes / %d columns (%q), want %d / %d (the registered reading)",
+				i+1, n, w, line, pinned[i].runes, pinned[i].cols)
+		}
+	}
+}
+
 // TestHandshakeNotesUndeclaredFileAudit pins the X2 visibility fix: when the
 // relay's registered frame does not declare the capability, the host window
 // gets exactly one fixed two-line note (state line, then recovery or risk
@@ -1132,9 +1175,13 @@ func TestHandshakeNotesUndeclaredFileAudit(t *testing.T) {
 					if n := len([]rune(line)); n > 60 {
 						t.Errorf("handshake note line is %d runes (%q), want <= 60 as the copy-length budget", n, line)
 					}
-					// The wrap guard: ShowStatus prints verbatim into an
-					// 80-column window, so 78 columns is the widest line that
-					// cannot be pushed onto a second row.
+					// The wrap guard: ShowStatus prints the line verbatim
+					// (internal/host/ui.go), so what matters is terminal
+					// columns. 78 is a deliberately conservative bound that
+					// keeps a one-column margin below the 80-column wrap
+					// point - it is not the widest line that cannot wrap: a
+					// 79-column line also survives a terminal that defers
+					// wrapping until the next character is written.
 					if w := terminalColumns(line); w > 78 {
 						t.Errorf("handshake note line is %d columns wide (%q), want <= 78 so an 80-column terminal window does not wrap it", w, line)
 					}

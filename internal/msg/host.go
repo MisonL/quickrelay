@@ -86,7 +86,7 @@ func HostFlagWakeBudgetUsage() string {
 // it is decided instead of only when a file operation fails, and an opted-in
 // session can never look like a refused one. Since review Y11 it is two lines
 // (state, then recovery or residual risk) so that every line stays within the
-// host window's 60-rune copy budget and stay within 78 terminal columns
+// host window's 60-rune copy budget and stays within 78 terminal columns
 // (CJK copy costs two columns per rune), which is what keeps an 80-column
 // terminal from wrapping them - the bounds are asserted in
 // internal/host/nego_test.go (review Y22).
