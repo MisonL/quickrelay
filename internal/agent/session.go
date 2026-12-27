@@ -601,20 +601,30 @@ func (s *Session) execWithID(id uint64, command string, fresh bool, out io.Write
 // An interrupt that lands while the shell is opening is recorded, and the
 // opened shell is dropped instead of being handed to a command nobody is
 // waiting for. The same shape the SFTP subsystem already uses.
+//
+// Termination outranks a command that has not started, so the check runs before
+// the cached shell is handed out and not only on the branch that opens a new
+// one. A termination that arrived while nothing was in flight marked nothing:
+// interruptExec returns as soon as it finds executing and opening both clear.
+// A command started after that would be written into the shell the exit path
+// is keeping for teardown, run on the host, and stream a completion the REPL
+// then reports - while SIGTERM is declared to end the session without an error
+// line. Refusing here leaves nothing half-set: the executing flag was never
+// raised, and the cached shell stays installed for Close to drop.
 func (s *Session) beginExec() (io.WriteCloser, *bufio.Reader, error) {
 	s.shellOpenMu.Lock()
 	defer s.shellOpenMu.Unlock()
 	s.shellMu.Lock()
+	if s.terminated.Load() || s.closing.Load() {
+		s.shellMu.Unlock()
+		return nil, nil, ErrTerminated
+	}
 	if s.shell != nil {
 		s.executing = true
 		s.interrupted = false
 		in, reader := s.in, s.reader
 		s.shellMu.Unlock()
 		return in, reader, nil
-	}
-	if s.terminated.Load() || s.closing.Load() {
-		s.shellMu.Unlock()
-		return nil, nil, ErrTerminated
 	}
 	s.opening = true
 	s.interrupted = false
@@ -637,19 +647,31 @@ func (s *Session) beginExec() (io.WriteCloser, *bufio.Reader, error) {
 	closing := s.closing.Load() || s.terminated.Load()
 	s.opening = false
 	switch {
+	case closing:
+		// The termination outranks everything the open left behind. Terminate
+		// marks both flags, so an interrupt seen here is the termination's own
+		// and answering it with "interrupted" would write the response line the
+		// SIGTERM contract forbids. An open that failed outright belongs to the
+		// same case: no command byte had been written, so this command never
+		// started and its open error is not a started command's own result to
+		// report. Ctrl-C marks only the interrupt, so it still reports
+		// ErrInterrupted below.
+		s.shellMu.Unlock()
+		if shell != nil {
+			// The open had finished, so there is an opened shell to drop;
+			// when it failed there is no shell and nothing to close.
+			go func() { _ = shell.Close() }()
+		}
+		return nil, nil, ErrTerminated
 	case err != nil:
 		s.shellMu.Unlock()
 		return nil, nil, err
 	case interrupted:
-		// An interrupt landed while the shell was opening: drop it and
+		// A Ctrl-C landed while the shell was opening: drop it and
 		// report the interrupt instead of running the command.
 		s.shellMu.Unlock()
 		go func() { _ = shell.Close() }()
 		return nil, nil, ErrInterrupted
-	case closing:
-		s.shellMu.Unlock()
-		go func() { _ = shell.Close() }()
-		return nil, nil, ErrTerminated
 	}
 	s.shell, s.in, s.reader = shell, stdin, reader
 	s.executing = true
@@ -796,18 +818,28 @@ func (s *Session) takeInterrupted() bool {
 
 // beginTransfer marks a push/pull in flight and returns the SFTP subsystem to
 // use, re-opening it after an earlier interrupt closed it.
+//
+// Termination outranks a transfer that has not started, so the check runs before
+// the cached subsystem is handed out and not only on the branch that re-opens it.
+// A termination that arrived while nothing was in flight marked nothing:
+// interruptTransfer returns as soon as it finds transferring clear. A transfer
+// started after that would run to its own failure on the subsystem the exit path
+// is tearing down, and the REPL would report that failure - while SIGTERM is
+// declared to end the session without an error line. Refusing here leaves nothing
+// half-set: the in-flight flag was never raised, and the subsystem stays installed
+// for Close to drop.
 func (s *Session) beginTransfer() (*sftp.Client, error) {
 	s.sftpMu.Lock()
+	if s.terminated.Load() || s.closing.Load() {
+		s.sftpMu.Unlock()
+		return nil, ErrTerminated
+	}
 	s.transferring = true
 	s.transferInterrupted = false
 	cl := s.sftp
 	if cl != nil {
 		s.sftpMu.Unlock()
 		return cl, nil
-	}
-	if s.terminated.Load() || s.closing.Load() {
-		s.sftpMu.Unlock()
-		return nil, ErrTerminated
 	}
 	s.sftpMu.Unlock()
 
