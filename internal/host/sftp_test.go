@@ -521,6 +521,10 @@ func (s *stubAuditor) AbandonFile(_ context.Context, _ uint64, _ string, path, r
 	s.abandonedPaths = append(s.abandonedPaths, path+": "+reason)
 }
 
+// FileFamilyAllowed keeps these tests on the negotiated side of the gate;
+// refusal-of-the-family behaviour is pinned in nego_sftp_test.go.
+func (s *stubAuditor) FileFamilyAllowed() bool { return true }
+
 func TestLocalPath(t *testing.T) {
 	cases := []struct{ in, windows string }{
 		// A drive-less POSIX path maps to a root-relative path on the current
@@ -2223,6 +2227,8 @@ func (c *cancelAfterBeginAuditor) AbandonFile(ctx context.Context, id uint64, di
 	c.inner.AbandonFile(ctx, id, dir, path, reason)
 }
 
+func (c *cancelAfterBeginAuditor) FileFamilyAllowed() bool { return c.inner.FileFamilyAllowed() }
+
 // TestCancelledBeginSettlesPersistedAuditStart pins G3: when the audit start
 // record was already acknowledged and the session (or channel) ends right
 // after, the transfer must still be settled. The host's transfer slot and the
@@ -2489,6 +2495,8 @@ func (b *blockingFinishAuditor) AbandonFile(ctx context.Context, id uint64, dir,
 	b.inner.AbandonFile(ctx, id, dir, path, reason)
 }
 
+func (b *blockingFinishAuditor) FileFamilyAllowed() bool { return b.inner.FileFamilyAllowed() }
+
 // TestPathSlotIsFreedBeforeTheAuditResultIsConfirmed pins the N6/G11 side of
 // the release point (H1 pins the other side): the write slot goes back once
 // the transfer's self-check (stat, size check, sha256) is done, and not
@@ -2742,6 +2750,8 @@ func (b *slowAbandonAuditor) AbandonFile(ctx context.Context, id uint64, dir, pa
 	<-b.release
 	b.inner.AbandonFile(ctx, id, dir, path, reason)
 }
+
+func (b *slowAbandonAuditor) FileFamilyAllowed() bool { return b.inner.FileFamilyAllowed() }
 
 // TestCancelledBeginReleasesPathSlotBeforeSettlingTheRecord pins H8: when the
 // audit start record was acknowledged and the channel or the session ended

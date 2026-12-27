@@ -66,6 +66,13 @@ type FileAuditor interface {
 	// start is refused. When the session is ending it only releases the local
 	// slot and the relay's close sweep writes the unknown record instead.
 	AbandonFile(ctx context.Context, id uint64, dir, path, reason string)
+	// FileFamilyAllowed reports the negotiation verdict for the whole file
+	// family: the relay declared proto.CapabilityFileAudit, or the operator
+	// opted into --allow-legacy-file-audit. Delivery entries that must refuse
+	// before touching any local resource - a write-path slot, a directory
+	// creation - consult it; BeginFile and BeginFileCmd re-check the same
+	// verdict as the single gate that also spends the audit slot.
+	FileFamilyAllowed() bool
 }
 
 // Sentinel errors for a refused audit gate.
@@ -930,5 +937,11 @@ func (g *auditGate) FinishFile(ctx context.Context, id uint64, dir, path string,
 	})
 	return g.resultKindAfterRelease(ctx, auditKindFile, id, payload, g.releaseTransferSlot)
 }
+
+// FileFamilyAllowed carries the session's negotiation verdict to the delivery
+// entries that must refuse before taking a local resource. The verdict itself
+// lives on the Conn (fileFamilyAllowed); BeginFile and BeginFileCmd consult
+// the same function, so the probe and the gate can never disagree.
+func (g *auditGate) FileFamilyAllowed() bool { return g.conn.fileFamilyAllowed() }
 
 var _ FileAuditor = (*auditGate)(nil)

@@ -126,6 +126,16 @@ func (h *auditedFileCmder) settleCtx() context.Context {
 func (h *auditedFileCmder) Filecmd(r *sftp.Request) error {
 	op, ok := fileCmdAuditOp(r)
 	if !ok {
+		// Mkdir is not an audited operation, but it is a host mutation the
+		// push flow issues (the agent creates the remote parent directory
+		// before opening the file). On a session whose file family is refused
+		// it must not run either, or a "refused" transfer still leaves
+		// unaudited directories behind (review X4). The refusal rides the
+		// negotiation verdict only - Mkdir is deliberately not added to the
+		// audited set, so an allowed push keeps its frame cost.
+		if r.Method == "Mkdir" && h.audit != nil && !h.audit.FileFamilyAllowed() {
+			return errFileAuditUnsupportedRelay
+		}
 		return h.fs.Filecmd(r)
 	}
 	if h.audit == nil {

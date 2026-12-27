@@ -102,6 +102,49 @@ func TestSFTPPullRefusedBeforeOpeningFile(t *testing.T) {
 	}
 }
 
+// TestSFTPMkdirRefusedBeforeCreatingDir covers the push flow's companion
+// mutation: the agent's MkdirAll creates the remote parent directory before
+// the file open, and Mkdir is not one of the audited FileCmd ops. On a
+// session whose relay never declared the capability that directory creation
+// must not run either - a refused file family may not leave host mutations
+// behind (review X4).
+func TestSFTPMkdirRefusedBeforeCreatingDir(t *testing.T) {
+	_, gate, fc := negotiationDeniedFixture(t)
+	dir := t.TempDir()
+	newdir := filepath.Join(dir, "child")
+	cmder := &auditedFileCmder{ctx: context.Background(), audit: gate, fs: localFileSystem{}}
+	err := cmder.Filecmd(&sftp.Request{Method: "Mkdir", Filepath: realPath(newdir)})
+	assertDeniedError(t, err, errFileCmdAuditUnavailable, "Filecmd(Mkdir)")
+	if _, statErr := os.Stat(newdir); !os.IsNotExist(statErr) {
+		t.Errorf("a refused session created the directory %s (stat err %v), Mkdir must not run", newdir, statErr)
+	}
+	if frames := fc.snapshot(); len(frames) != 0 {
+		t.Errorf("a refused Mkdir wrote %d frames to the wire, want none", len(frames))
+	}
+}
+
+// TestSFTPMkdirRunsOnAdvertisedSession pins the other side of the same gate:
+// when the relay declared the capability, the push flow keeps creating its
+// parent directory without any audit frame (Mkdir stays out of the audited
+// set by design - the refusal fix must not turn it into a recorded op).
+func TestSFTPMkdirRunsOnAdvertisedSession(t *testing.T) {
+	fc := &fakeFC{}
+	conn := &Conn{fc: fc, acks: make(chan Ack, 8), auditSeen: make(chan string, 1), fileAuditOK: true}
+	gate := newAuditGate(conn, 200*time.Millisecond)
+	dir := t.TempDir()
+	newdir := filepath.Join(dir, "child")
+	cmder := &auditedFileCmder{ctx: context.Background(), audit: gate, fs: localFileSystem{}}
+	if err := cmder.Filecmd(&sftp.Request{Method: "Mkdir", Filepath: realPath(newdir)}); err != nil {
+		t.Fatalf("Mkdir on an advertised session = %v, want the push flow to work", err)
+	}
+	if st, statErr := os.Stat(newdir); statErr != nil || !st.IsDir() {
+		t.Errorf("Mkdir did not create the directory on an allowed session: stat %v", statErr)
+	}
+	if frames := fc.snapshot(); len(frames) != 0 {
+		t.Errorf("Mkdir wrote %d frames to the wire, want none (it is not an audited op)", len(frames))
+	}
+}
+
 func TestSFTPFilecmdRemoveRefusedBeforeExecution(t *testing.T) {
 	_, gate, fc := negotiationDeniedFixture(t)
 	dir := t.TempDir()
