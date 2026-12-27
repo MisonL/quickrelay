@@ -869,11 +869,13 @@ func TestTerminateTornDownSubsystemReportsTerminatedWithoutLatch(t *testing.T) {
 // from the teardown class is what stops an ordinary end of file (the subsystem
 // re-open on a dead transport reports one) from being swallowed as wreckage - a
 // torn channel is carried instead by the connection-lost structure or by the
-// in-flight record, as the t.Logf below says about the record. The two assertions
-// below keep the two classes apart: widening the teardown class goes red at the
-// debris check, widening the verdict class goes red at the verdict check. Dropping
-// either turns a line here red, and so does widening either - which is the other
-// direction a later "fix" could go.
+// in-flight record, as the t.Logf below says about the record. The two io.EOF
+// assertions below are what keep end of file out of both classes: the check on
+// transferTeardownDebris(io.EOF) goes red when io.EOF is added to that class, the
+// check on transferOwnFailure(io.EOF) goes red when io.EOF is added to that
+// function's four-sentinel fallback. Those are the two widening directions a later
+// "fix" could take. Dropping that fallback itself is pinned further down, by the
+// normalised peer answer.
 func TestTerminationClassificationOfTeardownShapes(t *testing.T) {
 	broadcast := fmt.Errorf("%w: %w", sftp.ErrSSHFxConnectionLost, io.EOF)
 	if !transferTeardownDebris(broadcast) {
