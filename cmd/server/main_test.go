@@ -473,7 +473,13 @@ func TestShutdownClosesSessionsAndStopsServer(t *testing.T) {
 
 	got, ok := st.Get(sess.ID)
 	if !ok || got.State != relay.StateClosed {
-		t.Fatalf("session after shutdown = %+v (found %v), want closed", got, ok)
+		// Session carries the pairing code, so %+v would dump the code into
+		// the failure log; print only the decision fields.
+		var state, reason string
+		if ok {
+			state, reason = string(got.State), got.CloseReason
+		}
+		t.Fatalf("session after shutdown: found=%v state=%q reason=%q, want closed", ok, state, reason)
 	}
 	if got.CloseReason != "relay-shutdown" {
 		t.Fatalf("close reason = %q, want relay-shutdown", got.CloseReason)

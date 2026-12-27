@@ -138,6 +138,9 @@ func decodeAudit(t *testing.T, f proto.Frame) auditFrame {
 	t.Helper()
 	var a auditFrame
 	if err := json.Unmarshal(f.JSON, &a); err != nil {
+		// f.JSON is a host-built audit frame (kind/phase/dir/path/status);
+		// the relay's registered payload, the only frame that carries the
+		// pairing code, never flows through the host auditor.
 		t.Fatalf("decode audit frame %s: %v", f.JSON, err)
 	}
 	return a

@@ -130,6 +130,9 @@ func connectAgent(t *testing.T, srv *httptest.Server, token, pubkey string) (*we
 	}
 	f, err := dispatch.ReadControl(ctx)
 	if err != nil || f.Type != proto.FrameReady {
+		// f is the agent-side ready frame: %+v prints its json.RawMessage as
+		// byte values, and ready (session deadline, host pubkey) carries no
+		// pairing code.
 		t.Fatalf("agent ready frame = %+v, err %v", f, err)
 	}
 	var ready hostReady
