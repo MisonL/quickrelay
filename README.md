@@ -99,7 +99,7 @@ flowchart LR
 ## 部署与构建
 
 - 局域网内想跳过 Docker 直接试跑，按 [`docs/deploy-lan.md`](docs/deploy-lan.md) 用 `build.sh` 构建、systemd 常驻，并把内网地址烧进 host；同一套步骤包含端口冲突处理与端到端验收清单。自托管：`deploy/docker-compose.yml`、`deploy/nginx.conf.tmpl`、`deploy/Caddyfile.tmpl`；免费 PaaS：[`docs/deploy-paas.md`](docs/deploy-paas.md)（Fly.io、Railway、Render、Koyeb）；域名与证书：[`docs/deploy-domain.md`](docs/deploy-domain.md)（Cloudflare、阿里云 DNS、DNSPod，任意可解析域名均可）。
-- 升级顺序：先升 relay+console（同一 server 二进制），再升 host/agent，两个版本不要混跑；心跳与文件审计都已做能力协商（心跳看 `capabilities` 里是否含 `pong`，文件审计看是否含 `file-audit`），先升 relay 不会把未升级客户端的会话在心跳后掐断；服务端未声明 `file-audit` 时文件操作被明确拒绝（提示升级服务端后重新启动 host）而不是静默写错审计，命令不受影响；确实无法先升服务端的，host 可显式开 `--allow-legacy-file-audit` 放行本会话文件操作（对更老的服务端会以写错审计为代价，窗口有一行握手提示），完整口径见 [「升级顺序」小节](docs/deploy-lan.md#升级顺序)。**HTTP（无 TLS）形态仅建议内网使用，控制台口令与数据明文过网。**
+- 升级顺序：先升 relay+console（同一 server 二进制），再升 host/agent，两个版本不要混跑；心跳与文件审计都已做能力协商（心跳看 `capabilities` 里是否含 `pong`，文件审计看是否含 `file-audit`），先升 relay 不会把未升级客户端的会话在心跳后掐断；服务端未声明 `file-audit` 时文件操作被明确拒绝（提示升级服务端后重新启动 host）而不是静默写错审计，命令不受影响；确实无法先升服务端的，host 可显式开 `--allow-legacy-file-audit` 放行本会话文件操作（对更老的服务端会以写错审计为代价，窗口有两行握手提示），完整口径见 [「升级顺序」小节](docs/deploy-lan.md#升级顺序)。**HTTP（无 TLS）形态仅建议内网使用，控制台口令与数据明文过网。**
 
 ```sh
 go build ./...

@@ -513,7 +513,9 @@ func connectOnce(parent context.Context, endpoint string, cfg Config, signer ssh
 		// admitted under --allow-legacy-file-audit). Before this the whole
 		// negotiation was invisible until an operator's push failed.
 		if !c.fileAuditOK {
-			ui.ShowStatus(msg.HostFileAuditHandshakeNote(cfg.AllowLegacyFileAudit))
+			for _, line := range msg.HostFileAuditHandshakeNote(cfg.AllowLegacyFileAudit) {
+				ui.ShowStatus(line)
+			}
 		}
 	}
 	go c.readLoop()

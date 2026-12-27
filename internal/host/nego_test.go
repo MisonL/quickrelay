@@ -1031,13 +1031,16 @@ func TestHandshakeNotesUndeclaredFileAudit(t *testing.T) {
 		opts        relayDoubleOpts
 		allowLegacy bool
 		wantNotes   int
-		wantWord    string // substring the note must name, if any
+		wantWord    string // substring one of the note lines must name, if any
 	}
 	undeclared := relayDoubleOpts{sendCapsField: false, kindAcks: true}
 	declared := relayDoubleOpts{caps: []string{proto.CapabilityFileAudit}, sendCapsField: true, kindAcks: true}
+	// Review Y11: each note is two fixed lines (state, then recovery/risk),
+	// both within the host window's 60-rune line budget so an 80-column
+	// terminal does not wrap the only place the negotiation state is shown.
 	for _, tc := range []run{
-		{"refused session notes the refusal", undeclared, false, 1, "已被拒绝"},
-		{"opted-in session names the flag", undeclared, true, 1, "--allow-legacy-file-audit"},
+		{"refused session notes the refusal", undeclared, false, 2, "已被拒绝"},
+		{"opted-in session names the flag", undeclared, true, 2, "--allow-legacy-file-audit"},
 		{"declared session stays silent", declared, false, 0, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1054,23 +1057,23 @@ func TestHandshakeNotesUndeclaredFileAudit(t *testing.T) {
 			}
 			defer conn.Close()
 			_, statuses := ui.snapshot()
-			var notes []string
-			for _, s := range statuses {
-				if strings.Contains(s, "file-audit") {
-					notes = append(notes, s)
-				}
+			if len(statuses) != tc.wantNotes {
+				t.Fatalf("handshake note lines = %d (%v), want %d", len(statuses), statuses, tc.wantNotes)
 			}
-			if len(notes) != tc.wantNotes {
-				t.Fatalf("handshake notes = %d (%v), want %d", len(notes), notes, tc.wantNotes)
-			}
-			if tc.wantNotes == 1 {
-				if !strings.Contains(notes[0], tc.wantWord) {
-					t.Errorf("note %q must name the applied path %q", notes[0], tc.wantWord)
+			if tc.wantNotes > 0 {
+				joined := strings.Join(statuses, "\n")
+				if !strings.Contains(joined, tc.wantWord) {
+					t.Errorf("note lines %q must name the applied path %q", statuses, tc.wantWord)
 				}
-				// The double's registered payload carries this code; the note
-				// must not repeat it (nor any token).
-				if strings.Contains(notes[0], "ABC-1234") {
-					t.Errorf("handshake note must not echo the pairing code: %q", notes[0])
+				for _, line := range statuses {
+					// The double's registered payload carries this code; the
+					// note must not repeat it (nor any token).
+					if strings.Contains(line, "ABC-1234") {
+						t.Errorf("handshake note must not echo the pairing code: %q", line)
+					}
+					if n := len([]rune(line)); n > 60 {
+						t.Errorf("handshake note line is %d runes (%q), want <= 60 so an 80-column window does not wrap it", n, line)
+					}
 				}
 			}
 		})
