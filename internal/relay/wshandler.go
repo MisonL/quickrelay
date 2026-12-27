@@ -282,6 +282,12 @@ type peer struct {
 	// Peers that predate the capability keep the old write-success liveness
 	// rule, so a new relay does not drop their sessions after one heartbeat.
 	requiresPong bool
+	// advertisesFileAudit mirrors requiresPong for the other negotiated
+	// capability: this relay's own decision to put proto.CapabilityFileAudit in
+	// the registered frame, which is what lets the host run the file audit
+	// family. It exists so the outcome is a named, observable piece of session
+	// state rather than only a side effect of building the payload.
+	advertisesFileAudit bool
 	// heartbeatFailed marks a peer the heartbeat loop is closing after a
 	// failed ping write or a missing pong, so the session records
 	// heartbeat-timeout instead of host-lost/agent-lost.
@@ -663,6 +669,15 @@ func (h *Handler) handleHost(w http.ResponseWriter, r *http.Request) {
 	regRaw, _ := json.Marshal(registeredPayload{
 		Code: sess.Code, SessionID: sess.ID, Capabilities: relayHostCapabilities,
 	})
+	// The negotiation outcome is session state before it is a frame: the
+	// heartbeat already keeps p.requiresPong from the same handshake, so the
+	// file-audit half is recorded alongside it and written once to the session
+	// log. Only capability names go to the log - the registered payload carries
+	// the pairing code, and server-side logging keeps to the SHA-256 fingerprint
+	// for session identity.
+	p.advertisesFileAudit = proto.HasCapability(relayHostCapabilities, proto.CapabilityFileAudit)
+	h.logger.Printf("relay: session %s file-audit negotiation: advertised=%t",
+		Fingerprint(sess.ID), p.advertisesFileAudit)
 	writeCtx, cancelWrite := context.WithTimeout(runCtx, 10*time.Second)
 	err = dispatch.SendControl(writeCtx, proto.Frame{Type: proto.FrameRegistered, JSON: regRaw})
 	cancelWrite()

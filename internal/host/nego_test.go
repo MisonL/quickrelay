@@ -966,3 +966,61 @@ func TestLegacyRefusalCopyNamesUndeclaredCapability(t *testing.T) {
 		t.Errorf("refusal text is %d runes, other host copy stays under 60", n)
 	}
 }
+
+// TestHandshakeNotesUndeclaredFileAudit pins the X2 visibility fix: when the
+// relay's registered frame does not declare the capability, the host window
+// gets exactly one fixed note at the moment the negotiation is decided -
+// stating whether the session refuses (default) or runs opted-in via
+// --allow-legacy-file-audit - and that note never carries the pairing code.
+// A declared relay prints no such note.
+func TestHandshakeNotesUndeclaredFileAudit(t *testing.T) {
+	type run struct {
+		name        string
+		opts        relayDoubleOpts
+		allowLegacy bool
+		wantNotes   int
+		wantWord    string // substring the note must name, if any
+	}
+	undeclared := relayDoubleOpts{sendCapsField: false, kindAcks: true}
+	declared := relayDoubleOpts{caps: []string{proto.CapabilityFileAudit}, sendCapsField: true, kindAcks: true}
+	for _, tc := range []run{
+		{"refused session notes the refusal", undeclared, false, 1, "已被拒绝"},
+		{"opted-in session names the flag", undeclared, true, 1, "--allow-legacy-file-audit"},
+		{"declared session stays silent", declared, false, 0, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, srv := startCapRelay(t, tc.opts)
+			ui := &fakeUI{}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			conn, err := Connect(ctx, Config{
+				ServerURL: srv.URL, WakeBudget: 5 * time.Second,
+				UI: ui, AllowLegacyFileAudit: tc.allowLegacy,
+			})
+			if err != nil {
+				t.Fatalf("connect: %v", err)
+			}
+			defer conn.Close()
+			_, statuses := ui.snapshot()
+			var notes []string
+			for _, s := range statuses {
+				if strings.Contains(s, "file-audit") {
+					notes = append(notes, s)
+				}
+			}
+			if len(notes) != tc.wantNotes {
+				t.Fatalf("handshake notes = %d (%v), want %d", len(notes), notes, tc.wantNotes)
+			}
+			if tc.wantNotes == 1 {
+				if !strings.Contains(notes[0], tc.wantWord) {
+					t.Errorf("note %q must name the applied path %q", notes[0], tc.wantWord)
+				}
+				// The double's registered payload carries this code; the note
+				// must not repeat it (nor any token).
+				if strings.Contains(notes[0], "ABC-1234") {
+					t.Errorf("handshake note must not echo the pairing code: %q", notes[0])
+				}
+			}
+		})
+	}
+}

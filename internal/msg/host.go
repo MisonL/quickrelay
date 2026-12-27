@@ -78,6 +78,21 @@ func HostFlagWakeBudgetUsage() string {
 	return "初始注册退避重试的总预算（0 表示使用内置默认 90s）"
 }
 
+// HostFileAuditHandshakeNote is the one-line host-window note printed right
+// after the pairing code when the relay's registered frame did not declare
+// the file audit capability (item 225 entry 6, review X2). It names the path
+// this session actually takes - refused by default, admitted when
+// --allow-legacy-file-audit is on - so the negotiation outcome is visible when
+// it is decided instead of only when a file operation fails, and an opted-in
+// session can never look like a refused one. It carries no pairing code and
+// no token.
+func HostFileAuditHandshakeNote(optedIn bool) string {
+	if optedIn {
+		return "服务端未声明 file-audit 能力：本会话已按 --allow-legacy-file-audit 放行文件操作（若服务端早于 kind 路由，审计记录会写错）"
+	}
+	return "服务端未声明 file-audit 能力：本会话的文件操作已被拒绝（命令不受影响）；升级服务端后重新启动 host，或临时开 --allow-legacy-file-audit"
+}
+
 // HostFlagAllowLegacyFileAuditUsage documents --allow-legacy-file-audit.
 func HostFlagAllowLegacyFileAuditUsage() string {
 	return "服务端未声明 file-audit 能力时仍放行文件操作：给无法立即升级的服务端留出口，代价是对早于 kind 路由的服务端会写错文件审计记录并把会话误判为审计故障（口径见 docs/known-limitations.md）"

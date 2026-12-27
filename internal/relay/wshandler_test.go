@@ -2549,3 +2549,81 @@ func TestFileAuditNotGatedOnHostHelloCapability(t *testing.T) {
 		})
 	}
 }
+
+// syncWriter is a bytes.Buffer behind a mutex: the handler goroutine logs
+// while the test reads the captured lines.
+type syncWriter struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (w *syncWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.buf.Write(p)
+}
+
+func (w *syncWriter) lines() []string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return strings.Split(w.buf.String(), "\n")
+}
+
+// TestRegistrationLogRecordsNegotiatedCapabilities pins the relay-side
+// visibility half of the negotiation outcome (review X2): one log line per
+// host registration naming the advertised capability, mirroring the explicit
+// p.requiresPong bit on the pong path. Only capability names may appear - the
+// registered payload carries the pairing code, so a line containing it (or any
+// code-shaped token) would violate the log red line.
+func TestRegistrationLogRecordsNegotiatedCapabilities(t *testing.T) {
+	st := NewStore(Config{
+		SessionTTL:    time.Minute,
+		TokenTTL:      time.Minute,
+		ExternalURL:   "https://relay.example.test",
+		RegisterBurst: 100,
+	})
+	t.Cleanup(st.Stop)
+	logged := &syncWriter{}
+	handler, mux := newHandler(st, HandlerConfig{Audit: &fakeAudit{}})
+	handler.logger = log.New(logged, "", 0)
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+
+	host, reg := registerHostOn(t, srv, wsHostPubkey)
+	defer host.close()
+	if reg.Code == "" {
+		t.Fatal("fixture did not register")
+	}
+	var hits int
+	for _, line := range logged.lines() {
+		if strings.Contains(line, proto.CapabilityFileAudit) {
+			hits++
+			if strings.Contains(line, reg.Code) {
+				t.Errorf("registration log line carries the pairing code: %q", line)
+			}
+		}
+	}
+	if hits != 1 {
+		t.Fatalf("registration lines naming the file-audit capability = %d, want exactly 1", hits)
+	}
+}
+
+// registerHostOn runs the host handshake against an arbitrary relay server and
+// returns the pair with the registered payload.
+func registerHostOn(t *testing.T, srv *httptest.Server, pubkey string) (wsPair, registeredPayload) {
+	t.Helper()
+	host := dialWS(t, wsURL(srv, "/ws/host"))
+	writeJSON(t, host.fc, proto.FrameHello, helloPayload{
+		Hostname: "PC-TEST", OS: "windows", Arch: "amd64", Version: "test", HostPubkey: pubkey,
+		Capabilities: []string{proto.CapabilityPong},
+	})
+	f := readFrame(t, host)
+	if f.Type != proto.FrameRegistered {
+		t.Fatalf("got %q, want registered", f.Type)
+	}
+	var reg registeredPayload
+	if err := json.Unmarshal(f.JSON, &reg); err != nil {
+		t.Fatalf("decode registered: %v", err)
+	}
+	return host, reg
+}
