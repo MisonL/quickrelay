@@ -1146,7 +1146,7 @@ func TestTerminalColumnsRuler(t *testing.T) {
 	}{
 		{78, true},  // the bound itself still fits
 		{79, false}, // one over the bound: rejected, even though most terminals would not wrap it yet
-		{80, false}, // the window width: always wraps
+		{80, false}, // the window width: no margin left, any further cell forces a wrap
 	} {
 		line := strings.Repeat("a", tc.cols)
 		if got := terminalColumns(line); got != tc.cols {

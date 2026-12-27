@@ -80,3 +80,28 @@ func TestFileAuditProbeWriteSitesAreGuarded(t *testing.T) {
 		t.Errorf("readLoop references FrameRegistered: the loop must not re-read registered frames, or the handshake decision is no longer once per connection")
 	}
 }
+
+// TestHandshakeNoteWrapGuardUsesThePinnedHelper closes the hole the F5-4 pins
+// left open (review E6-2): TestTerminalColumnsRuler pins the threshold
+// constant and the helper's boundary, but nothing noticed when the call site
+// in TestHandshakeNotesUndeclaredFileAudit stopped calling the helper - an
+// inline literal comparison or deleting the guard outright both stayed
+// green. This guard reads nego_test.go and requires the wrap decision to be
+// exactly the helper call, so a bypass has to move this test too.
+func TestHandshakeNoteWrapGuardUsesThePinnedHelper(t *testing.T) {
+	raw, err := os.ReadFile("nego_test.go")
+	if err != nil {
+		t.Fatalf("read nego_test.go: %v", err)
+	}
+	src := stripLineComments(string(raw))
+	body := sourceFunctionBody(t, src, "func TestHandshakeNotesUndeclaredFileAudit(")
+
+	guardCall := regexp.MustCompile(`if w := terminalColumns\(line\); !noteLineFitsWrapGuard\(line\) \{`)
+	if n := len(guardCall.FindAllString(body, -1)); n != 1 {
+		t.Errorf("TestHandshakeNotesUndeclaredFileAudit has %d wrap-guard calls of the pinned form, want exactly 1 (`if w := terminalColumns(line); !noteLineFitsWrapGuard(line) {`): an inline literal comparison or a deleted guard bypasses noteWrapGuardColumns and the F5-4 pins", n)
+	}
+	inline := regexp.MustCompile(`terminalColumns\(line\)\s*[<>]=?\s*[0-9]`)
+	if n := len(inline.FindAllString(body, -1)); n != 0 {
+		t.Errorf("TestHandshakeNotesUndeclaredFileAudit compares terminalColumns(line) against a literal %d time(s), want 0: the threshold belongs to noteWrapGuardColumns via noteLineFitsWrapGuard", n)
+	}
+}
