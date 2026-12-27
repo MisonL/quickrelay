@@ -879,10 +879,11 @@ func (s *Session) endTransfer() bool {
 //
 // The handle is structural, not the wording: when the subsystem's channel dies,
 // pkg/sftp broadcasts its own connection-lost value to every request still in
-// flight (connectionLostError in the module's conn.go, which either returns
+// flight (connectionLostError, module conn.go:218-223, which either returns
 // ErrSSHFxConnectionLost or wraps the read error inside it), and that is exactly
 // what the CI history printed - "打开远端文件 … 失败：connection lost: EOF" in run
-// 51813836058, check job 160184773119. A bare io.EOF is deliberately not the
+// 51813836058's check job 160184773119 (that job's run_attempt 1; the run has since
+// been re-run and now reports run_attempt 2 with conclusion success). A bare io.EOF is deliberately not the
 // test: end of file is a normal protocol event that the module itself
 // distinguishes from a lost channel, and it also shows up in errors that are not
 // teardown at all (the subsystem re-open on a dead transport reports it).
@@ -905,11 +906,12 @@ func transferTeardownDebris(err error) bool {
 //   - *sftp.StatusError, which on this code path only arrives from a status
 //     packet: an answer proves the channel was still up, so the failure is
 //     the peer's verdict. The value is not proof in general - the library also
-//     synthesises two StatusError values locally, in Client.lockOpenSlot when
-//     ForceSingleFile is enabled (module's client.go:822) and in File.Sync when
-//     the fsync extension is missing (client.go:2349) - and neither is reachable
-//     here: no caller passes ForceSingleFile, and the transfer helpers never call
-//     Sync. pkg/sftp normalises FxEOF, FxNoSuchFile and
+//     synthesises two StatusError values locally: Client.lockOpenSlot (module
+//     client.go:816-829) returns one when ForceSingleFile is enabled, and
+//     File.Sync (client.go:2340-2369) returns one when the fsync extension is
+//     missing. Neither is reachable on this path - the option name appears in
+//     this repository only in the sentences that say it is unused (CHANGELOG.md
+//     included), and the transfer helpers never call Sync. pkg/sftp normalises FxEOF, FxNoSuchFile and
 //     FxPermissionDenied into io.EOF, fs.ErrNotExist and fs.ErrPermission before
 //     returning (normaliseError in the module's client.go), and leaves every other
 //     code - FxFailure among them - as a StatusError, which is why the third test

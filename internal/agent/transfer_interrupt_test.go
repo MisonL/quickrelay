@@ -484,16 +484,17 @@ func (c *parkedControlConn) WriteFrame(ctx context.Context, f proto.Frame) error
 func (c *parkedControlConn) Close(string) error { return nil }
 
 // sendPacketFailureShape is the value pkg/sftp hands back when a request's packet
-// could not be written because the channel was already gone: module packet.go:349
-// returns fmt.Errorf("failed to send packet: %w", err) from sendPacket, which
-// conn.go:33 calls under the connection lock while the close is landing. It is the
+// could not be written because the channel was already gone: module
+// packet.go:350-351 returns fmt.Errorf("failed to send packet: %w", err) from
+// sendPacket, which (*conn).sendPacket (conn.go:32-37) reaches after taking the
+// connection lock, while the close is landing. It is the
 // sibling of the broadcast value the same teardown produces, and unlike that one it
 // carries no classifiable structure - the residual recorded in CHANGELOG.md.
 func sendPacketFailureShape() error { return fmt.Errorf("failed to send packet: %w", io.EOF) }
 
 // isTeardownWreckage reports whether err is one of the two ways the library surfaces
 // the teardown of the subsystem channel an in-flight request was waiting on: the
-// broadcast connection-lost value (conn.go:220 connectionLostError) or a failed
+// broadcast connection-lost value (conn.go:218-223 connectionLostError) or a failed
 // packet write (sendPacketFailureShape above). Which of the two a real teardown
 // produces depends on whether the write landed before the channel closed, and under
 // load it can be either - the two preconditions in this file used to demand the
@@ -858,8 +859,8 @@ func TestTerminateTornDownSubsystemReportsTerminatedWithoutLatch(t *testing.T) {
 // TestTerminationClassificationOfTeardownShapes pins the three classifier decisions
 // that the timing-shaped cases cannot pin on their own, without any scheduling in
 // the way. Each value is the exact shape the library or transfer.go produces:
-// connectionLostError's double wrap (module conn.go:220-223), sendPacket's failed
-// write (packet.go:349-351), a msg.Agent* wrapper around a normalised answer
+// connectionLostError's double wrap (module conn.go:218-223), (*conn).sendPacket's
+// failed write (packet.go:350-351), a msg.Agent* wrapper around a normalised answer
 // (client.go normaliseError turns FxPermissionDenied into fs.ErrPermission and
 // transfer.go's untagged remote sites wrap it), and ownVerdict's marker.
 //
