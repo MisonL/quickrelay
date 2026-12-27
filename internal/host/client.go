@@ -248,9 +248,13 @@ type helloPayload struct {
 
 // hostHelloCapabilities is the capability set the host declares in its hello.
 // Keep it in step with what this build really does: a capability may only be
-// listed once the host actually honours it on the wire. Tests shrink the list
-// to simulate a released old host that predates a capability (nego_test).
-var hostHelloCapabilities = []string{proto.CapabilityPong, proto.CapabilityFileAudit}
+// listed once the host actually honours it on the wire - and only while
+// somebody on the other side reads it. file-audit is not in the list (review
+// X8): no relay decision consumes the host's declaration, and the host's own
+// probe is the relay's registered echo. pong stays: the heartbeat negotiation
+// reads it. Tests shrink the list to simulate a released old host that
+// predates a capability (nego_test).
+var hostHelloCapabilities = []string{proto.CapabilityPong}
 
 type registeredPayload struct {
 	Code      string `json:"code"`

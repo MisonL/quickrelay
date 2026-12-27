@@ -331,11 +331,14 @@ func TestFileFamilyWorksWhenRelayAdvertises(t *testing.T) {
 	}
 }
 
-// TestNewHostHelloAdvertisesFileAudit pins requirement 1's host side: the new
-// host declares the capability in its hello, mirroring the pong precedent, so
-// the relay can read the host's declaration too (today no relay decision
-// depends on it; a new relay must never refuse a host for lacking it).
-func TestNewHostHelloAdvertisesFileAudit(t *testing.T) {
+// TestNewHostHelloAdvertisesPongOnly pins the host hello's capability set
+// after review X8: pong is what the heartbeat negotiation reads; file-audit is
+// deliberately NOT declared in hello. No relay-side decision consumes that
+// declaration (the host's own probe is the relay's registered echo only), and
+// advertising an unconsumed capability adds wire surface a future relay could
+// start refusing hosts for lacking. A new relay must never refuse a host for
+// lacking file-audit in hello - there is nothing to lack now.
+func TestNewHostHelloAdvertisesPongOnly(t *testing.T) {
 	helloCaps, srv := startHelloCapturingRelay(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -355,8 +358,8 @@ func TestNewHostHelloAdvertisesFileAudit(t *testing.T) {
 			if !strings.Contains(string(raw), `"pong"`) {
 				t.Fatalf("host hello wire bytes no longer spell the %q capability (raw hello not printed)", proto.CapabilityPong)
 			}
-			if !proto.HasCapability(caps, proto.CapabilityFileAudit) {
-				t.Fatalf("host hello capabilities = %v, want it to include %q", caps, proto.CapabilityFileAudit)
+			if proto.HasCapability(caps, proto.CapabilityFileAudit) {
+				t.Fatalf("host hello capabilities = %v, want no %q declaration without a consumer", caps, proto.CapabilityFileAudit)
 			}
 			if !proto.HasCapability(caps, proto.CapabilityPong) {
 				t.Fatalf("host hello capabilities = %v, the pong declaration must stay", caps)
