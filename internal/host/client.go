@@ -508,12 +508,14 @@ func connectOnce(parent context.Context, endpoint string, cfg Config, signer ssh
 	owned = true
 	if ui != nil {
 		ui.Show(reg.Code)
-		// One fixed line whenever the relay did not declare the file audit
-		// capability, naming the path this session takes (refused by default,
-		// admitted under --allow-legacy-file-audit). Before this the whole
-		// negotiation was invisible until an operator's push failed.
+		// One fixed two-line note whenever the relay did not declare the file
+		// audit capability, naming the path this session takes: the branch
+		// reads fileFamilyAllowed - the same verdict the audit gate consults
+		// (review Y12) - so the note and the gate cannot disagree; inside this
+		// !fileAuditOK branch that verdict is the operator's opt-in. Before
+		// this the whole negotiation was invisible until a push failed.
 		if !c.fileAuditOK {
-			for _, line := range msg.HostFileAuditHandshakeNote(cfg.AllowLegacyFileAudit) {
+			for _, line := range msg.HostFileAuditHandshakeNote(c.fileFamilyAllowed()) {
 				ui.ShowStatus(line)
 			}
 		}

@@ -264,3 +264,277 @@ func TestSFTPMetadataSetstatRefusedBeforeMutation(t *testing.T) {
 		t.Errorf("openTransfers = %d, refused metadata writes must take no slot", got)
 	}
 }
+
+// TestSFTPFilecmdAuditedOpsAllRefused covers review Y12 item 3: Remove was
+// the only audited FileCmd with a delivery-layer refusal case. Every other
+// audited method (Rmdir / Rename / PosixRename / Symlink / Link, plus the
+// truncate Setstat below) must ride the same gate refusal.
+func TestSFTPFilecmdAuditedOpsAllRefused(t *testing.T) {
+	type run struct {
+		name  string
+		seed  func(t *testing.T, dir string) (req *sftp.Request, watch string)
+		check func(t *testing.T, dir, watch string)
+	}
+	cases := []run{
+		{
+			name: "Rmdir",
+			seed: func(t *testing.T, dir string) (*sftp.Request, string) {
+				sub := filepath.Join(dir, "sub")
+				if err := os.Mkdir(sub, 0o755); err != nil {
+					t.Fatalf("mkdir: %v", err)
+				}
+				if err := os.WriteFile(filepath.Join(sub, "in.bin"), []byte("x"), 0o644); err != nil {
+					t.Fatalf("seed inner: %v", err)
+				}
+				return &sftp.Request{Method: "Rmdir", Filepath: realPath(sub)}, sub
+			},
+			check: func(t *testing.T, dir, watch string) {
+				if entries, err := os.ReadDir(watch); err != nil || len(entries) != 1 {
+					t.Errorf("Rmdir disturbed the directory: %v, %v", entries, err)
+				}
+			},
+		},
+		{
+			name: "Rename",
+			seed: func(t *testing.T, dir string) (*sftp.Request, string) {
+				src := filepath.Join(dir, "src.bin")
+				dst := filepath.Join(dir, "dst.bin")
+				if err := os.WriteFile(src, []byte("keep"), 0o644); err != nil {
+					t.Fatalf("seed src: %v", err)
+				}
+				return &sftp.Request{Method: "Rename", Filepath: realPath(src), Target: realPath(dst)}, src
+			},
+			check: func(t *testing.T, dir, watch string) {
+				if data, err := os.ReadFile(watch); err != nil || string(data) != "keep" {
+					t.Errorf("Rename moved the source: %q, %v", data, err)
+				}
+				if _, err := os.Stat(filepath.Join(dir, "dst.bin")); !os.IsNotExist(err) {
+					t.Errorf("Rename created the destination on a refused session (stat err %v)", err)
+				}
+			},
+		},
+		{
+			name: "PosixRename",
+			seed: func(t *testing.T, dir string) (*sftp.Request, string) {
+				src := filepath.Join(dir, "psrc.bin")
+				dst := filepath.Join(dir, "pdst.bin")
+				if err := os.WriteFile(src, []byte("keep"), 0o644); err != nil {
+					t.Fatalf("seed src: %v", err)
+				}
+				return &sftp.Request{Method: "PosixRename", Filepath: realPath(src), Target: realPath(dst)}, src
+			},
+			check: func(t *testing.T, dir, watch string) {
+				if data, err := os.ReadFile(watch); err != nil || string(data) != "keep" {
+					t.Errorf("PosixRename moved the source: %q, %v", data, err)
+				}
+				if _, err := os.Stat(filepath.Join(dir, "pdst.bin")); !os.IsNotExist(err) {
+					t.Errorf("PosixRename created the destination on a refused session (stat err %v)", err)
+				}
+			},
+		},
+		{
+			name: "Symlink",
+			seed: func(t *testing.T, dir string) (*sftp.Request, string) {
+				target := filepath.Join(dir, "t.bin")
+				link := filepath.Join(dir, "l.bin")
+				if err := os.WriteFile(target, []byte("t"), 0o644); err != nil {
+					t.Fatalf("seed target: %v", err)
+				}
+				// localFileSystem maps Filepath=目标, Target=新链接 for Symlink
+				// (same as fileCmdAuditPaths).
+				return &sftp.Request{Method: "Symlink", Filepath: realPath(target), Target: realPath(link)}, link
+			},
+			check: func(t *testing.T, dir, watch string) {
+				if _, err := os.Lstat(watch); !os.IsNotExist(err) {
+					t.Errorf("Symlink created the link on a refused session (lstat err %v)", err)
+				}
+			},
+		},
+		{
+			name: "Link",
+			seed: func(t *testing.T, dir string) (*sftp.Request, string) {
+				existing := filepath.Join(dir, "h.bin")
+				hard := filepath.Join(dir, "h2.bin")
+				if err := os.WriteFile(existing, []byte("h"), 0o644); err != nil {
+					t.Fatalf("seed existing: %v", err)
+				}
+				return &sftp.Request{Method: "Link", Filepath: realPath(existing), Target: realPath(hard)}, hard
+			},
+			check: func(t *testing.T, dir, watch string) {
+				if _, err := os.Lstat(watch); !os.IsNotExist(err) {
+					t.Errorf("Link created the hard link on a refused session (lstat err %v)", err)
+				}
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, gate, fc := negotiationDeniedFixture(t)
+			dir := t.TempDir()
+			req, watch := tc.seed(t, dir)
+			cmder := &auditedFileCmder{ctx: context.Background(), audit: gate, fs: localFileSystem{}}
+			err := cmder.Filecmd(req)
+			assertDeniedError(t, err, errFileCmdAuditUnavailable, "Filecmd("+tc.name+")")
+			tc.check(t, dir, watch)
+			if got := gate.openTransfers.Load(); got != 0 {
+				t.Errorf("openTransfers = %d, a refused %s must take no slot", got, tc.name)
+			}
+			if frames := fc.snapshot(); len(frames) != 0 {
+				t.Errorf("a refused %s wrote %d frames to the wire, want none", tc.name, len(frames))
+			}
+		})
+	}
+}
+
+// y10RigWire runs the refused SFTP subsystem behind a real sftp client over a
+// pipe, so requests carry the wire pflags / attr flags the handlers act on
+// (bare Request structs cannot set them from outside pkg/sftp).
+func y10RigWire(t *testing.T) (*sftp.Client, *auditGate, *fakeFC) {
+	t.Helper()
+	_, gate, fc := negotiationDeniedFixture(t)
+	serverSide, clientSide := net.Pipe()
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	go func() {
+		_ = SFTPSubsystem(ctx, &pipeChannel{Conn: serverSide, stderr: discardReadWriter{}}, gate)
+	}()
+	client, err := sftp.NewClientPipe(clientSide, clientSide)
+	if err != nil {
+		t.Fatalf("sftp client pipe: %v", err)
+	}
+	t.Cleanup(func() { client.Close() })
+	return client, gate, fc
+}
+
+// TestSFTPWireOpenAndTruncateRefused covers review Y12 items 1 and 3: the
+// OpenFile delivery entry (both the read-write "rw" shape and the
+// create/truncate "push" shape) and the audited truncate Setstat must refuse
+// on a denied session before touching the file.
+func TestSFTPWireOpenAndTruncateRefused(t *testing.T) {
+	t.Run("OpenFileReadWrite", func(t *testing.T) {
+		client, gate, _ := y10RigWire(t)
+		dir := t.TempDir()
+		target := filepath.Join(dir, "rw.bin")
+		if err := os.WriteFile(target, []byte("content"), 0o644); err != nil {
+			t.Fatalf("seed: %v", err)
+		}
+		f, err := client.OpenFile(realPath(target), os.O_RDWR)
+		if err == nil {
+			f.Close()
+			t.Fatal("O_RDWR OpenFile on a refused session = nil, want the negotiation refusal")
+		}
+		if !strings.Contains(err.Error(), "未声明") {
+			t.Errorf("O_RDWR refusal %q must say the capability was not declared", err)
+		}
+		if data, readErr := os.ReadFile(target); readErr != nil || string(data) != "content" {
+			t.Errorf("the refused rw open disturbed the file: %q, %v", data, readErr)
+		}
+		if got := gate.openTransfers.Load(); got != 0 {
+			t.Errorf("openTransfers = %d, want 0", got)
+		}
+	})
+	t.Run("OpenFileCreateTrunc", func(t *testing.T) {
+		client, gate, _ := y10RigWire(t)
+		dir := t.TempDir()
+		target := filepath.Join(dir, "new.bin")
+		f, err := client.OpenFile(realPath(target), os.O_CREATE|os.O_TRUNC|os.O_WRONLY)
+		if err == nil {
+			f.Close()
+			t.Fatal("create/truncate OpenFile on a refused session = nil, want the negotiation refusal")
+		}
+		if !strings.Contains(err.Error(), "未声明") {
+			t.Errorf("push-open refusal %q must say the capability was not declared", err)
+		}
+		if _, statErr := os.Stat(target); !os.IsNotExist(statErr) {
+			t.Errorf("the refused push-open created the target (stat err %v)", statErr)
+		}
+		if got := gate.openTransfers.Load(); got != 0 {
+			t.Errorf("openTransfers = %d, want 0", got)
+		}
+	})
+	t.Run("Truncate", func(t *testing.T) {
+		client, gate, _ := y10RigWire(t)
+		dir := t.TempDir()
+		target := filepath.Join(dir, "trunc.bin")
+		if err := os.WriteFile(target, []byte("1234567890"), 0o644); err != nil {
+			t.Fatalf("seed: %v", err)
+		}
+		if err := client.Truncate(realPath(target), 3); err == nil {
+			t.Fatal("Truncate on a refused session = nil, want the negotiation refusal")
+		} else if !strings.Contains(err.Error(), "未声明") {
+			t.Errorf("truncate refusal %q must say the capability was not declared", err)
+		}
+		if st, statErr := os.Stat(target); statErr != nil || st.Size() != 10 {
+			t.Errorf("the refused truncate changed the size: %v, %v", st, statErr)
+		}
+		if got := gate.openTransfers.Load(); got != 0 {
+			t.Errorf("openTransfers = %d, want 0", got)
+		}
+	})
+}
+
+// TestSFTPOptInFlagOpensTheDeliveryLayer covers review Y12 item 2: the
+// --allow-legacy-file-audit escape was only proven at the gate entries. The
+// failure this pins is the split where the handshake note says 放行 while the
+// SFTP layer still refuses: against a relay that routes file frames by kind
+// but never advertised them, the opted-in session must push through
+// transferHandler.begin all the way to a wire-recorded start and a settled
+// result.
+func TestSFTPOptInFlagOpensTheDeliveryLayer(t *testing.T) {
+	conn, rel, gate := capConnFlag(t, relayDoubleOpts{sendCapsField: false, kindAcks: true}, 2*time.Second, true)
+	if conn.SupportsFileAudit() {
+		t.Fatal("the opt-in must not rewrite what the handshake observed")
+	}
+	if !conn.fileFamilyAllowed() {
+		t.Fatal("the opted-in session must let the file family through")
+	}
+	dir := t.TempDir()
+	target := filepath.Join(dir, "opted.bin")
+	h := &transferHandler{ctx: context.Background(), sessionCtx: context.Background(), audit: gate, fs: localFileSystem{}}
+	wr, err := (&filePutHandler{h}).Filewrite(&sftp.Request{
+		Method: "Put", Filepath: realPath(target), Flags: xfxWrite | xfxCreat | xfxTrunc,
+	})
+	if err != nil {
+		t.Fatalf("Filewrite on the opted-in session = %v, want the file family admitted at the delivery layer", err)
+	}
+	tr, ok := wr.(*fileTransfer)
+	if !ok {
+		t.Fatalf("Filewrite returned %T, want *fileTransfer", wr)
+	}
+	if !waitForFileStart(t, rel, tr.id, 2*time.Second) {
+		t.Fatal("the opted-in push never put its file start on the wire")
+	}
+	if _, err := tr.WriteAt([]byte("payload"), 0); err != nil {
+		t.Fatalf("WriteAt: %v", err)
+	}
+	if err := tr.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if data, readErr := os.ReadFile(target); readErr != nil || string(data) != "payload" {
+		t.Errorf("the opted-in push did not land the bytes: %q, %v", data, readErr)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if got := gate.openTransfers.Load(); got == 0 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := gate.openTransfers.Load(); got != 0 {
+		t.Errorf("openTransfers = %d after Close, want the slot settled", got)
+	}
+	var starts, results int
+	for _, rec := range rel.auditFrames() {
+		if rec.Kind == "file" && rec.ID == tr.id {
+			switch rec.Phase {
+			case "start":
+				starts++
+			case "result":
+				results++
+			}
+		}
+	}
+	if starts != 1 || results != 1 {
+		t.Errorf("wire file records for the opted-in push = %d starts / %d results, want 1/1", starts, results)
+	}
+}
