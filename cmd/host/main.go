@@ -112,7 +112,12 @@ func runWithSession(args []string, stdout, stderr io.Writer) (int, bool) {
 	}
 	// A malformed environment value fails at startup instead of silently
 	// selecting a default: whether the file family is gated is a decision an
-	// operator must not get by accident (same rule as every numeric env here).
+	// operator must not get by accident. Unlike cmd/server's rule (an explicit
+	// flag wins outright and its env slot is not even parsed), the host
+	// validates the env slot unconditionally: a bad value exits 2 even when
+	// --allow-legacy-file-audit is given explicitly, so a stale env slot is
+	// surfaced at once rather than hiding behind the flag (review Y13; the
+	// difference is stated in docs/config.md).
 	if legacyEnvErr != nil {
 		fmt.Fprintln(stderr, legacyEnvErr)
 		return 2, false
