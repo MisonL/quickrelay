@@ -770,19 +770,19 @@ func TestFileFamilyAllowedForAnyCapabilityOrder(t *testing.T) {
 	}
 }
 
-// TestFileAuditDecisionIsMadeOncePerConnection pins the sentence in
-// docs/known-limitations.md that the decision does not change inside one
-// connection (review D1-3). The handshake reads exactly one registered frame
-// and Conn.readLoop has no FrameRegistered case, so a second registered frame
-// cannot move the probe in either direction. "Re-decide on every registered" is
-// the mutation this case is the guard for, both immediately and deferred behind a
-// timer: ordering comes from an acked command round-trip (ackBarrier) and the
-// verdict is re-asserted across decisionStabilityWindow. That re-assertion is a
-// bounded check - within the window, at 5ms sampling granularity (see
-// decisionStabilityWindow); the "once per connection" half of the promise is
-// held by Connect deciding the probe once and readLoop never revisiting
+// TestFileAuditDecisionStableAcrossSecondRegisteredFrame is the behavioural
+// half of the sentence in docs/known-limitations.md that the decision does not
+// change inside one connection (review D1-3, renamed for scope under review
+// X5): it covers a bounded window - within decisionStabilityWindow, at 5ms
+// sampling - after a second registered frame that would move the verdict in
+// either direction. "Re-decide on every registered" is the mutation this case
+// guards against, both immediately and deferred behind the barrier; a flip
+// deferred past the window is invisible here by construction, and the "once
+// per connection" half of the promise is pinned structurally instead, by
+// TestFileAuditProbeWriteSitesAreGuarded (nego_structure_test.go): exactly one
+// write to fileAuditOK in connectOnce, and readLoop never revisiting
 // registered.
-func TestFileAuditDecisionIsMadeOncePerConnection(t *testing.T) {
+func TestFileAuditDecisionStableAcrossSecondRegisteredFrame(t *testing.T) {
 	t.Run("modern then undeclared", func(t *testing.T) {
 		conn, rel, gate := capConn(t, relayDoubleOpts{
 			caps: []string{proto.CapabilityFileAudit}, sendCapsField: true, kindAcks: true,
