@@ -1118,7 +1118,10 @@ func TestReapClosedSessionKeepsReusedPairingCode(t *testing.T) {
 	}
 	got, ok := st.Get(fresh.ID)
 	if !ok || got.State != StatePending || got.Code != old.Code {
-		t.Fatalf("fresh session = %+v (found %v), want pending with the reused code", got, ok)
+		// Session carries the pairing code and pubkeys, so print only the
+		// decision fields: a full struct dump would put the code in CI logs.
+		t.Fatalf("fresh session: found=%v state=%q codeReused=%v, want pending with the reused code",
+			ok, got.State, got.Code == old.Code)
 	}
 }
 

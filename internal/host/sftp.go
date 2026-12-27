@@ -126,6 +126,28 @@ func (h *auditedFileCmder) settleCtx() context.Context {
 func (h *auditedFileCmder) Filecmd(r *sftp.Request) error {
 	op, ok := fileCmdAuditOp(r)
 	if !ok {
+		// Operations outside the audited set that still change host state
+		// must not run on a refused file family either, or a "refused" session
+		// leaves mutations behind: Mkdir, which the push flow issues for the
+		// remote parent directory (review X4), and the metadata Setstat forms
+		// - chmod / utimes / chown (review Y2). fileCmdAuditOp counts Setstat
+		// only with the Size bit, so a truncate never reaches this branch. A
+		// Setstat with no attribute bits at all changes nothing and stays with
+		// the filesystem layer, which reports it as malformed (it is not
+		// folded into the negotiation refusal). The refusal rides the
+		// negotiation verdict only - none of these ops joins the audited set,
+		// so an allowed session keeps its frame cost.
+		if h.audit != nil && !h.audit.FileFamilyAllowed() {
+			switch r.Method {
+			case "Mkdir":
+				return errFileAuditUnsupportedRelay
+			case "Setstat":
+				flags := r.AttrFlags()
+				if flags.Permissions || flags.Acmodtime || flags.UidGid {
+					return errFileAuditUnsupportedRelay
+				}
+			}
+		}
 		return h.fs.Filecmd(r)
 	}
 	if h.audit == nil {
@@ -322,6 +344,14 @@ var errPathGateCanceled = errors.New("会话或通道已结束，本次写入已
 func (h *transferHandler) begin(dir string, verifySize bool, r *sftp.Request, open func() (io.WriterAt, io.ReaderAt, error)) (*fileTransfer, error) {
 	if h.audit == nil {
 		return nil, errFileAuditUnavailable
+	}
+	// Refuse the negotiation verdict before acquiring anything local (review
+	// X12): BeginFile re-checks this same verdict, but it runs after the path's
+	// write slot is taken, so a session that can never start a transfer would
+	// otherwise report path-busy for a contended path and touch a lock it has
+	// no business touching.
+	if !h.audit.FileFamilyAllowed() {
+		return nil, errFileAuditUnsupportedRelay
 	}
 	local := localPath(r.Filepath)
 	release := func() {}

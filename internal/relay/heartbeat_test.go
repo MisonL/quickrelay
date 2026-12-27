@@ -179,6 +179,9 @@ func TestHeartbeatClosesPeerWithoutPong(t *testing.T) {
 		}
 		time.Sleep(2 * time.Millisecond)
 	}
+	// conn.written() holds heartbeat ping/close frames; proto.Frame's JSON is a
+	// json.RawMessage, so %v prints byte values, and the registered payload
+	// (the only frame carrying the pairing code) is never among them.
 	t.Fatalf("peer was not closed with heartbeat-timeout (frames: %v)", conn.written())
 }
 

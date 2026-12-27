@@ -282,6 +282,14 @@ type peer struct {
 	// Peers that predate the capability keep the old write-success liveness
 	// rule, so a new relay does not drop their sessions after one heartbeat.
 	requiresPong bool
+	// advertisesFileAudit mirrors requiresPong for the other capability that
+	// has a one-sided verdict: it records whether the registered frame this
+	// session was handed to the writer carried proto.CapabilityFileAudit (the
+	// same slice the frame was marshalled from - review Y6 - so it describes
+	// the frame, not a two-sided agreement the host's later behaviour alone
+	// can show). It exists so the outcome is a named, observable piece of
+	// session state rather than only a side effect of building the payload.
+	advertisesFileAudit bool
 	// heartbeatFailed marks a peer the heartbeat loop is closing after a
 	// failed ping write or a missing pong, so the session records
 	// heartbeat-timeout instead of host-lost/agent-lost.
@@ -503,7 +511,26 @@ type agentHello struct {
 type registeredPayload struct {
 	Code      string `json:"code"`
 	SessionID string `json:"session_id"`
+	// Capabilities is this relay's own advertisement, sent in the frame that
+	// completes a host's registration. It is the host's probe for the audit
+	// frame families this build really handles; a host that sees no
+	// proto.CapabilityFileAudit here refuses the file family before sending,
+	// instead of handing a relay an audit frame it would mis-record.
+	Capabilities []string `json:"capabilities,omitempty"`
 }
+
+// registeredCapabilities returns the capability list every registered frame
+// carries to a host. The scope is the registered frame only - it does not
+// enumerate what relay speaks in the other direction: pong needs no echo
+// here because the heartbeat reads the peer's hello declaration, so the
+// absence of proto.CapabilityPong from this list is deliberate (the old name
+// relayHostCapabilities invited exactly that confusion, review X10). It
+// describes what THIS relay does on the audit path: kind-routed
+// file records and kind-bearing acks. Keep it in step with the handler: a
+// capability may only be listed here once handleAuditFrame really routes and
+// acks by kind. A function returning a fresh slice, not a package variable
+// (review X9): no code path may mutate the advertisement between sessions.
+func registeredCapabilities() []string { return []string{proto.CapabilityFileAudit} }
 
 type readyPayload struct {
 	SessionID  string `json:"session_id"`
@@ -648,7 +675,20 @@ func (h *Handler) handleHost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	regRaw, _ := json.Marshal(registeredPayload{Code: sess.Code, SessionID: sess.ID})
+	// One list, two users (review Y6): the advertisement is decided once here
+	// and the SAME slice goes into the marshalled frame and into the logged
+	// verdict, so the log can never report an advertisement the frame did not
+	// carry. The line is written after the frame is handed to the writer, and
+	// it states what the registered frame carried - not a settled two-sided
+	// negotiation, which only the host's later behaviour can show.
+	// Only capability names go to the log - the registered payload carries
+	// the pairing code, and server-side logging keeps to the SHA-256
+	// fingerprint for session identity.
+	caps := registeredCapabilities()
+	regRaw, _ := json.Marshal(registeredPayload{
+		Code: sess.Code, SessionID: sess.ID, Capabilities: caps,
+	})
+	p.advertisesFileAudit = proto.HasCapability(caps, proto.CapabilityFileAudit)
 	writeCtx, cancelWrite := context.WithTimeout(runCtx, 10*time.Second)
 	err = dispatch.SendControl(writeCtx, proto.Frame{Type: proto.FrameRegistered, JSON: regRaw})
 	cancelWrite()
@@ -656,6 +696,8 @@ func (h *Handler) handleHost(w http.ResponseWriter, r *http.Request) {
 		h.hostGoneWith(sess.ID, peerCloseReason(p, ""))
 		return
 	}
+	h.logger.Printf("relay: session %s registered frame advertises file-audit=%t",
+		Fingerprint(sess.ID), p.advertisesFileAudit)
 
 	go heartbeat(runCtx, p, h.cfg.HeartbeatInterval, h.cfg.HeartbeatTimeout)
 

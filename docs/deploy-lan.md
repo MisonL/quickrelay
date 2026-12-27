@@ -186,7 +186,7 @@ ufw allow from 192.0.2.0/24 to any port 18080 proto tcp     # 示例，按实际
 
 完整口径，自 README 移入：
 
-先升 relay，再升 host/agent。心跳已做能力协商：新 host/agent 在 hello 里声明 `capabilities:["pong"]`，新 relay 只对声明方等待 pong 并按超时关闭；未声明的旧 host/agent 退回旧语义（ping 写成功即存活，写失败仍关闭），所以先升 relay 不会把未升级客户端的会话在心跳后掐断。先升 host/agent 时，旧 relay 只检查 ping 写成功、不等待 pong，会忽略对端回的 pong，心跳同样兼容；但旧 relay 会把新 host 的文件审计帧当命令记录（且 ack 不带 kind，文件传输会被暂停），涉及文件审计的版本仍应先升 relay，两个版本不要混跑。升级顺序统一按「先升 relay+console（同一 server 二进制）再升 host/agent」执行，不要用新 host 接旧 server：旧 console 的 `command-result` 解析不认 `status`/`reason` 字段，新 host 在会话存活时上报的「命令被中断」结果帧（`status:"unknown"`、带 `reason`、无 `exit`）会被旧 console 落成 `completed` + `exit:0`（审计里中断命令被记成成功执行）；文件侧旧 console 能正确解析 `status:"unknown"` 的 file-result（不带 bytes/sha256），但命令侧的结果口径只有新 console 才对。relay 侧自身已拒绝无 start 的结果帧并清洗 reason，不依赖此顺序。新版 host 对服务地址的校验与发布门禁同口径（`internal/serverurl`）：带 userinfo 的地址（`https://user:pass@host` 或烧录值/`--server` 里含 `@`）、越界端口、空白/控制/格式字符、非 ASCII 主机名在启动时直接报错退出，不会去拨号——现场别误判为网络连不上；旧版 host 曾放行这类地址并表现为连接反复失败，升级后请删掉地址里的用户名密码或改用发布门禁校验过的烧录值。
+先升 relay，再升 host/agent。心跳已做能力协商：新 host 在 hello 里声明的 `capabilities` 列表只包含 `pong`（host 不在 hello 里声明 `file-audit`：relay 侧没有消费者，判定只认 relay 在注册确认帧里的回显），新 agent 声明的列表包含 `pong`；新 relay 只对列表含 `pong` 的声明方等待 pong 并按超时关闭；未声明的旧 host/agent 退回旧语义（ping 写成功即存活，写失败仍关闭），所以先升 relay 不会把未升级客户端的会话在心跳后掐断。先升 host/agent 时，**尚未实现 pong 协商的那一代 relay** 只检查 ping 写成功、不等待 pong，会忽略对端回的 pong，心跳同样兼容（不要把它和文件审计说的「未声明」混为一谈：已实现 pong 协商、但注册确认帧不回显 `file-audit` 的 relay 照样等 pong，心跳不受影响，被拒绝的只是文件操作）；文件审计也已做能力协商（`file-audit`）：新 relay 在注册确认帧里回显自身 capabilities，新 host 只认这份声明——未声明即拒绝，无论对面是比 kind 路由更早、会把文件帧当命令记录且 ack 不带 kind 的版本，还是已按 kind 正确记账但同样不回显该能力的版本（握手分不出这两类，host 宁可不赌）。拒绝落在打开传输文件或执行纳入审计的破坏性文件命令之前，提示升级服务端后重新启动 host，命令操作不受影响；混跑时表现为可见的拒绝而不是静默出错。默认拒绝保护的只是早于 kind 路由的那一代服务端（把文件帧记成空文本命令、ack 不带 kind、会话被误判为审计故障），而那一代从未以仓库的任何发布形态流出：kind 路由由 PR #4 落地、且已是比较基线 main 的祖先，仓库又尚无任何 tag，所以拿默认拒绝换保护，代价是这一代 main 服务端上整条 push/pull 不可用（agent 只有 exec / push / pull / quit）。不升服务端就必须给 host 显式开 `--allow-legacy-file-audit`（或 `QUICKRELAY_ALLOW_LEGACY_FILE_AUDIT=true`），否则本会话 push/pull 与纳入审计的文件命令全量不可用；开关默认关，开与关都会在 host 窗口打两行握手提示说明现状（第一行写状态：开着仍放行、关着则拒绝；第二行写恢复步骤或残余风险），不是静默放宽；开了之后若对面真是 kind 路由之前的构建，就会吃到写错审计与假故障暂停——这正是该开关选择接受的残余风险（取舍见 CHANGELOG 与本节）。两条边界要写清：agent 侧 push 在 host 的审计闸门之前仍会先探测目标是否存在、再按需创建远端父目录（`Stat`/`MkdirAll`）；`Mkdir` 与不带 Size 位的 `Setstat`（chmod/utimes/chown）都不属受审计的破坏性操作，但在被拒绝的会话上随同一道判定被拒绝——不留空目录、不改元数据，剩下的只有只读探测（目标与各缺失层级各一次 `Stat`、再加最深那个已存在的层级一次 `Stat`、`Mkdir` 被拒后一次 `Lstat` 回查，数量随路径深度变化，不承诺「一次」；pull 的拒绝就落在打开源文件那一步），不会有字节写进目标文件、也不会有审计记录被误记成已审计的成功操作；当前 host 不自动重连，relay 升级后需重新运行 host 才恢复文件操作。涉及文件审计仍按「先升 relay」执行。升级顺序统一按「先升 relay+console（同一 server 二进制）再升 host/agent」执行，不要用新 host 接旧 server：旧 console 的 `command-result` 解析不认 `status`/`reason` 字段，新 host 在会话存活时上报的「命令被中断」结果帧（`status:"unknown"`、带 `reason`、无 `exit`）会被旧 console 落成 `completed` + `exit:0`（审计里中断命令被记成成功执行）；文件侧旧 console 能正确解析 `status:"unknown"` 的 file-result（不带 bytes/sha256），但命令侧的结果口径只有新 console 才对。relay 侧自身已拒绝无 start 的结果帧并清洗 reason，不依赖此顺序。新版 host 对服务地址的校验与发布门禁同口径（`internal/serverurl`）：带 userinfo 的地址（`https://user:pass@host` 或烧录值/`--server` 里含 `@`）、越界端口、空白/控制/格式字符、非 ASCII 主机名在启动时直接报错退出，不会去拨号——现场别误判为网络连不上；旧版 host 曾放行这类地址并表现为连接反复失败，升级后请删掉地址里的用户名密码或改用发布门禁校验过的烧录值。
 
 新版 host 对服务地址的校验收紧为与发布门禁同一解析器（`internal/serverurl`）：
 带 userinfo 的地址（如 `--server https://user:pass@relay.example.com` 或烧录值里
@@ -383,8 +383,9 @@ sudo ss -ltnp | grep ':18080'         # 换成实际 --port；示例用 18080
   链接；页面不依赖内联脚本（控制台 CSP 为 `default-src 'none'`，没有 `script-src`）。
 - 心跳默认每 30s 发 ping、每次 ping 写与等 pong 各 10s 上限（`--heartbeat-interval` /
   `--heartbeat-timeout`，环境变量 `QUICKRELAY_HEARTBEAT_INTERVAL` /
-  `QUICKRELAY_HEARTBEAT_TIMEOUT`）；只对 hello 声明 `capabilities:["pong"]` 的
-  host/agent 等待 pong，未声明的旧对端保持「ping 写成功即存活」。ping/pong 与 32 KiB
+  `QUICKRELAY_HEARTBEAT_TIMEOUT`）；只对 hello 的 `capabilities` 列表包含 `pong` 的
+  host/agent 等待 pong（host 与 agent 的列表都只有 `pong`；`file-audit` 不在 hello 声明里，判定只看注册确认帧），列表里没有
+  `pong` 的旧对端保持「ping 写成功即存活」。ping/pong 与 32 KiB
   流帧共用单写队列，极慢链路（约 <3–5 KB/s 或严重拥塞）可能 10s 内发不出或回不来而误关
   活跃会话，需按链路调大超时。
 - 持久 shell（POSIX）执行命令时命令的 stdin 指向 `/dev/null`（exec 协议不带 stdin），

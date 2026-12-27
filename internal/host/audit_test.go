@@ -125,6 +125,12 @@ func newAuditTestConn() (*Conn, *fakeFC) {
 		fc:        fc,
 		acks:      make(chan Ack, 8),
 		auditSeen: make(chan string, 1),
+		// These gate tests model the two-phase ack protocol against a relay
+		// that understands the file audit family. A new host connected to a
+		// new relay behaves exactly as before this feature, so the file gate
+		// is enabled. The negotiation-refusal path has its own tests that
+		// build a Conn with fileAuditOK=false.
+		fileAuditOK: true,
 	}, fc
 }
 
@@ -132,6 +138,9 @@ func decodeAudit(t *testing.T, f proto.Frame) auditFrame {
 	t.Helper()
 	var a auditFrame
 	if err := json.Unmarshal(f.JSON, &a); err != nil {
+		// f.JSON is a host-built audit frame (kind/phase/dir/path/status);
+		// the relay's registered payload, the only frame that carries the
+		// pairing code, never flows through the host auditor.
 		t.Fatalf("decode audit frame %s: %v", f.JSON, err)
 	}
 	return a

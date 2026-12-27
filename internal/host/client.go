@@ -42,10 +42,25 @@ type Config struct {
 	// WakeBudget bounds the initial registration retries, covering PaaS cold
 	// starts. Zero selects 90s.
 	WakeBudget time.Duration
+	// AllowLegacyFileAudit opts the session into the file audit family even
+	// when the relay's registered frame did not declare
+	// proto.CapabilityFileAudit. Default false keeps the negotiation refusal;
+	// an operator sets it when the relay cannot be upgraded now and the risk
+	// below is accepted: the refusal protects against relays from before kind
+	// routing, which mis-record a kind:"file" start as an empty-text command
+	// line and answer without a kind, turning every file begin into a
+	// phantom audit outage. Against such a relay this opt-in trades correct
+	// audit records for working transfers. See docs/known-limitations.md.
+	AllowLegacyFileAudit bool
 	// retryBackoff overrides the delay before the next registration attempt.
 	// Zero selects the production backoff; the field exists so the retry
 	// classification can be tested without waiting for the real delay.
 	retryBackoff time.Duration
+	// helloCapabilities overrides the capability list this host declares in
+	// its hello. Nil selects the production set (hostHelloCapabilities); the
+	// field exists so a test can dial the relay with an old-shape hello
+	// without rewriting a production global (review X9).
+	helloCapabilities []string
 }
 
 // ErrConnClosed reports that the relay connection ended before approval.
@@ -178,6 +193,24 @@ type Conn struct {
 	done      chan struct{}
 	auditSeen chan string
 
+	// fileAuditOK records whether the relay's registered frame declared
+	// proto.CapabilityFileAudit. Only a relay that declares it is known to
+	// understand kind:"file" audit frames and kind-bearing acks; against any
+	// other relay the host refuses file operations before sending (see the
+	// audit gate), because a relay from before kind routing would mis-record
+	// the frame as a command and the missing-kind ack would stall the begin
+	// into the audit-outage pause. A relay that routes file frames without
+	// advertising them is refused the same way: the handshake cannot tell them
+	// apart. Set once at handshake; read by the file-audit gate.
+	fileAuditOK bool
+
+	// allowLegacyFileAudit carries the operator's --allow-legacy-file-audit
+	// choice for this session. The audit gate consults fileFamilyAllowed,
+	// which folds it into fileAuditOK; the negotiation note at handshake reads
+	// both so the window line states what actually happens, not just what the
+	// relay declared. Set once at handshake, alongside fileAuditOK.
+	allowLegacyFileAudit bool
+
 	mu        sync.Mutex
 	approval  Approval
 	err       error
@@ -218,9 +251,28 @@ type helloPayload struct {
 	Capabilities []string `json:"capabilities,omitempty"`
 }
 
+// hostHelloCapabilities returns the capability set the host declares in its
+// hello. Keep it in step with what this build really does: a capability may
+// only be listed once the host actually honours it on the wire - and only
+// while somebody on the other side reads it. file-audit is not in the list
+// (review X8): no relay decision consumes the host's declaration, and the
+// host's own probe is the relay's registered echo. pong stays: the heartbeat
+// negotiation reads it. This is a function returning a fresh slice rather
+// than a package variable (review X9): a caller must not be able to mutate
+// the shared value, and old-shape hellos are simulated through
+// Config.helloCapabilities instead of rewriting global state.
+func hostHelloCapabilities() []string { return []string{proto.CapabilityPong} }
+
 type registeredPayload struct {
 	Code      string `json:"code"`
 	SessionID string `json:"session_id"`
+	// Capabilities is the relay's own advertisement, echoed back in the
+	// frame that completes the host's registration. A relay that does not send
+	// this field decodes to an empty list here, which is exactly what the
+	// host's file-audit probe needs: no declaration means no
+	// proto.CapabilityFileAudit, so the host refuses the file family before it
+	// can send a frame that an unprepared relay would mis-record.
+	Capabilities []string `json:"capabilities,omitempty"`
 }
 
 type ackPayload struct {
@@ -321,7 +373,7 @@ func Connect(ctx context.Context, cfg Config) (*Conn, error) {
 	var lastErr error
 	for {
 		attempt++
-		conn, err := connectOnce(ctx, endpoint, cfg.UI, signer, hostPubkey)
+		conn, err := connectOnce(ctx, endpoint, cfg, signer, hostPubkey)
 		if err == nil {
 			return conn, nil
 		}
@@ -376,7 +428,8 @@ func wsEndpoint(serverURL, path string) (string, error) {
 	return u.String(), nil
 }
 
-func connectOnce(parent context.Context, endpoint string, ui UI, signer ssh.Signer, hostPubkey string) (*Conn, error) {
+func connectOnce(parent context.Context, endpoint string, cfg Config, signer ssh.Signer, hostPubkey string) (*Conn, error) {
+	ui := cfg.UI
 	dialCtx, cancelDial := context.WithTimeout(parent, 10*time.Second)
 	ws, resp, err := websocket.Dial(dialCtx, endpoint, nil)
 	cancelDial()
@@ -395,10 +448,14 @@ func connectOnce(parent context.Context, endpoint string, ui UI, signer ssh.Sign
 	}()
 
 	hostname, _ := os.Hostname()
+	caps := cfg.helloCapabilities
+	if caps == nil {
+		caps = hostHelloCapabilities()
+	}
 	hello, _ := json.Marshal(helloPayload{
 		Hostname: hostname, OS: runtime.GOOS, Arch: runtime.GOARCH,
 		Version: Version, HostPubkey: hostPubkey,
-		Capabilities: []string{proto.CapabilityPong},
+		Capabilities: caps,
 	})
 	hsCtx, cancelHS := context.WithTimeout(parent, 10*time.Second)
 	defer cancelHS()
@@ -429,23 +486,39 @@ func connectOnce(parent context.Context, endpoint string, ui UI, signer ssh.Sign
 	}
 
 	c := &Conn{
-		fc:         fc,
-		dispatch:   dispatch,
-		ui:         ui,
-		ctx:        ctx,
-		cancel:     cancel,
-		id:         reg.SessionID,
-		code:       reg.Code,
-		signer:     signer,
-		hostPubkey: hostPubkey,
-		acks:       make(chan Ack, 64),
-		approved:   make(chan struct{}),
-		done:       make(chan struct{}),
-		auditSeen:  make(chan string, 1),
+		fc:          fc,
+		dispatch:    dispatch,
+		ui:          ui,
+		ctx:         ctx,
+		cancel:      cancel,
+		id:          reg.SessionID,
+		code:        reg.Code,
+		signer:      signer,
+		hostPubkey:  hostPubkey,
+		fileAuditOK: proto.HasCapability(reg.Capabilities, proto.CapabilityFileAudit),
+		// The opt-in is folded in here, at the single handshake assignment,
+		// so the gate decision stays fixed for the whole connection (the same
+		// invariant the fileAuditOK probe follows; see its field comment).
+		allowLegacyFileAudit: cfg.AllowLegacyFileAudit,
+		acks:                 make(chan Ack, 64),
+		approved:             make(chan struct{}),
+		done:                 make(chan struct{}),
+		auditSeen:            make(chan string, 1),
 	}
 	owned = true
 	if ui != nil {
 		ui.Show(reg.Code)
+		// One fixed two-line note whenever the relay did not declare the file
+		// audit capability, naming the path this session takes: the branch
+		// reads fileFamilyAllowed - the same verdict the audit gate consults
+		// (review Y12) - so the note and the gate cannot disagree; inside this
+		// !fileAuditOK branch that verdict is the operator's opt-in. Before
+		// this the whole negotiation was invisible until a push failed.
+		if !c.fileAuditOK {
+			for _, line := range msg.HostFileAuditHandshakeNote(c.fileFamilyAllowed()) {
+				ui.ShowStatus(line)
+			}
+		}
 	}
 	go c.readLoop()
 	return c, nil
@@ -775,6 +848,28 @@ func (c *Conn) AuditFailed() bool {
 	defer c.mu.Unlock()
 	return c.auditFail
 }
+
+// SupportsFileAudit reports whether the relay declared proto.CapabilityFileAudit
+// in its registered frame, i.e. whether it is known to route kind:"file" audit
+// frames and ack them with the kind. It is fixed by the handshake. The value
+// keeps the strict meaning "what the relay declared" (an opted-in session via
+// --allow-legacy-file-audit stays false here), and it is read by tests and
+// diagnostics only (review Y7: no production call site). The audit gate's
+// decision point is fileFamilyAllowed below, never SupportsFileAudit alone,
+// because the gate must also honour the operator opt-in; do not switch the
+// gate back to this method (a mutation of exactly that shape turns the
+// negotiation tests red). The command family is unaffected either way.
+func (c *Conn) SupportsFileAudit() bool { return c.fileAuditOK }
+
+// fileFamilyAllowed reports whether the file audit family may run on this
+// session: the relay declared proto.CapabilityFileAudit at handshake, or the
+// operator passed --allow-legacy-file-audit. The audit gate consults this,
+// never SupportsFileAudit alone, so the opt-in has exactly one place where it
+// changes behavior. SupportsFileAudit keeps its strict meaning (what the relay
+// declared) so the refusal copy and the handshake note stay truthful: an
+// opted-in session admits the file family while still knowing the relay never
+// advertised it.
+func (c *Conn) fileFamilyAllowed() bool { return c.fileAuditOK || c.allowLegacyFileAudit }
 
 // Close tears down the relay connection.
 func (c *Conn) Close() {

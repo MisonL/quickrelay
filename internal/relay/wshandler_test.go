@@ -1178,7 +1178,11 @@ func TestRegistrationBucketCollapsesForwardedAddressesByDefault(t *testing.T) {
 	f := readFrame(t, last)
 	var cp closePayload
 	if f.Type != proto.FrameClose || json.Unmarshal(f.JSON, &cp) != nil || cp.Reason != "rate-limited" {
-		t.Fatalf("fresh forwarded address got %q/%s after the shared bucket drained, want close/rate-limited", f.Type, f.JSON)
+		// Print the decoded reason, never the raw frame: when the bucket lets a
+		// registration through, the frame here is the registered reply, whose
+		// body carries the pairing code.
+		t.Fatalf("fresh forwarded address got type=%q reason=%q after the shared bucket drained, want close/rate-limited",
+			f.Type, cp.Reason)
 	}
 }
 
@@ -2476,4 +2480,167 @@ func TestHelloOSArchVersionSanitised(t *testing.T) {
 	if sess.Version != "1.2.3" {
 		t.Fatalf("stored version = %q, want sanitised %q", sess.Version, "1.2.3")
 	}
+}
+
+// TestRegisteredAdvertisesFileAuditCapability pins the relay side of the
+// file-audit negotiation (item 225 条目 6): the registered frame must echo the
+// relay's own capabilities so a new host can probe file-audit support before
+// sending a kind:"file" frame. Removing the echo turns this red
+// (fault-injection run recorded in the PR/worker report).
+func TestRegisteredAdvertisesFileAuditCapability(t *testing.T) {
+	rig := newTestRig(t)
+	host, reg := rig.registerHost(t, wsHostPubkey)
+	defer host.close()
+	if !proto.HasCapability(reg.Capabilities, proto.CapabilityFileAudit) {
+		t.Fatalf("registered capabilities = %v, want %q (hosts refuse the file family without it)",
+			reg.Capabilities, proto.CapabilityFileAudit)
+	}
+	// The handshake stays otherwise intact: code + session_id are present. The
+	// failure line names the missing fields only - registeredPayload carries the
+	// pairing code, so the payload must never be formatted into a log.
+	if reg.Code == "" || reg.SessionID == "" {
+		t.Fatalf("registered lost its payload fields alongside the new one: codeMissing=%v sessionIDMissing=%v",
+			reg.Code == "", reg.SessionID == "")
+	}
+}
+
+// TestFileAuditNotGatedOnHostHelloCapability pins the other compatibility
+// direction: a new relay must never refuse an old host for not declaring
+// proto.CapabilityFileAudit in its hello. File frames are routed by the frame
+// kind exactly as before, and the session stays usable, whichever hello the
+// host sent (no capabilities at all — the released old host — or the pong-only
+// and the full declaration).
+func TestFileAuditNotGatedOnHostHelloCapability(t *testing.T) {
+	for _, caps := range [][]string{nil, {proto.CapabilityPong}, {proto.CapabilityPong, proto.CapabilityFileAudit}} {
+		t.Run(strings.Join(append([]string{"hello"}, caps...), "+"), func(t *testing.T) {
+			rig := newTestRig(t)
+			host := dialWS(t, wsURL(rig.srv, "/ws/host"))
+			defer host.close()
+			writeJSON(t, host.fc, proto.FrameHello, helloPayload{
+				Hostname: "PC-OLD", OS: "windows", Arch: "amd64", Version: "test",
+				HostPubkey: wsHostPubkey, Capabilities: caps,
+			})
+			f := readFrame(t, host)
+			if f.Type != proto.FrameRegistered {
+				t.Fatalf("hello %v got %q, want registered (the relay must serve the host either way)", caps, f.Type)
+			}
+			writeJSON(t, host.fc, proto.FrameCmd, auditPayload{
+				Kind: auditKindFile, Phase: "start", ID: 3, Dir: "push", Path: "/srv/old-host.bin",
+			})
+			if ack := readAck(t, host); ack.Kind != auditKindFile || ack.ID != 3 || ack.Phase != "start" {
+				t.Fatalf("file ack = %+v, want (file, 3, start) regardless of the hello declaration", ack)
+			}
+			writeJSON(t, host.fc, proto.FrameCmd, auditPayload{
+				Kind: auditKindFile, Phase: "result", ID: 3, Dir: "push",
+				Path: "/srv/old-host.bin", Status: "completed",
+			})
+			if ack := readAck(t, host); ack.Kind != auditKindFile || ack.ID != 3 || ack.Phase != "result" {
+				t.Fatalf("file result ack = %+v", ack)
+			}
+			if starts, results := rig.audit.fileCounts(); starts != 1 || results != 1 {
+				t.Fatalf("file audit = %d starts / %d results, want 1/1 (routed by the frame kind)", starts, results)
+			}
+			// The session is usable: a command frame after the file pair still
+			// acks (nothing about the hello closed the audit path).
+			writeJSON(t, host.fc, proto.FrameCmd, auditPayload{Phase: "start", ID: 1, Text: "echo hi"})
+			if ack := readAck(t, host); ack.Kind != auditKindCommand || ack.ID != 1 {
+				t.Fatalf("command ack = %+v", ack)
+			}
+		})
+	}
+}
+
+// syncWriter is a bytes.Buffer behind a mutex: the handler goroutine logs
+// while the test reads the captured lines.
+type syncWriter struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (w *syncWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.buf.Write(p)
+}
+
+func (w *syncWriter) lines() []string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return strings.Split(w.buf.String(), "\n")
+}
+
+// TestRegistrationLogRecordsNegotiatedCapabilities pins the relay-side
+// visibility half of the negotiation outcome (review X2) and, since review
+// Y6, that the log line and the wire frame describe the same advertisement:
+// the line's boolean must equal what the registered payload actually carried
+// (the list that went out on the wire), so a send site that drops the field
+// cannot leave the log claiming an advertisement the host never received.
+// Only capability names may appear - the registered payload carries the
+// pairing code, so a line containing it (or any code-shaped token) would
+// violate the log red line.
+func TestRegistrationLogRecordsNegotiatedCapabilities(t *testing.T) {
+	st := NewStore(Config{
+		SessionTTL:    time.Minute,
+		TokenTTL:      time.Minute,
+		ExternalURL:   "https://relay.example.test",
+		RegisterBurst: 100,
+	})
+	t.Cleanup(st.Stop)
+	logged := &syncWriter{}
+	handler, mux := newHandler(st, HandlerConfig{Audit: &fakeAudit{}})
+	handler.logger = log.New(logged, "", 0)
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+
+	host, reg := registerHostOn(t, srv, wsHostPubkey)
+	defer host.close()
+	if reg.Code == "" {
+		t.Fatal("fixture did not register")
+	}
+	wantAdvertised := proto.HasCapability(reg.Capabilities, proto.CapabilityFileAudit)
+	var hits int
+	var loggedValue string
+	for _, line := range logged.lines() {
+		if strings.Contains(line, proto.CapabilityFileAudit) {
+			hits++
+			if strings.Contains(line, reg.Code) {
+				t.Errorf("registration log line carries the pairing code: %q", line)
+			}
+			// The line reports the advertised boolean; capture it for the
+			// same-source cross-check against the wire frame below.
+			if i := strings.LastIndex(line, "="); i >= 0 {
+				loggedValue = strings.TrimSpace(line[i+1:])
+			}
+		}
+	}
+	if hits != 1 {
+		t.Fatalf("registration lines naming the file-audit capability = %d, want exactly 1", hits)
+	}
+	if loggedValue != fmt.Sprintf("%t", wantAdvertised) {
+		t.Fatalf("log line advertises %q while the registered frame carried file-audit=%v (the log and the wire must describe the same advertisement)",
+			loggedValue, wantAdvertised)
+	}
+	if !wantAdvertised {
+		t.Fatal("the fixture relay should advertise file-audit in its registered frame")
+	}
+}
+
+// registerHostOn runs the host handshake against an arbitrary relay server and
+// returns the pair with the registered payload.
+func registerHostOn(t *testing.T, srv *httptest.Server, pubkey string) (wsPair, registeredPayload) {
+	t.Helper()
+	host := dialWS(t, wsURL(srv, "/ws/host"))
+	writeJSON(t, host.fc, proto.FrameHello, helloPayload{
+		Hostname: "PC-TEST", OS: "windows", Arch: "amd64", Version: "test", HostPubkey: pubkey,
+		Capabilities: []string{proto.CapabilityPong},
+	})
+	f := readFrame(t, host)
+	if f.Type != proto.FrameRegistered {
+		t.Fatalf("got %q, want registered", f.Type)
+	}
+	var reg registeredPayload
+	if err := json.Unmarshal(f.JSON, &reg); err != nil {
+		t.Fatalf("decode registered: %v", err)
+	}
+	return host, reg
 }

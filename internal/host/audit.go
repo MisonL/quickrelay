@@ -66,6 +66,13 @@ type FileAuditor interface {
 	// start is refused. When the session is ending it only releases the local
 	// slot and the relay's close sweep writes the unknown record instead.
 	AbandonFile(ctx context.Context, id uint64, dir, path, reason string)
+	// FileFamilyAllowed reports the negotiation verdict for the whole file
+	// family: the relay declared proto.CapabilityFileAudit, or the operator
+	// opted into --allow-legacy-file-audit. Delivery entries that must refuse
+	// before touching any local resource - a write-path slot, a directory
+	// creation - consult it; BeginFile and BeginFileCmd re-check the same
+	// verdict as the single gate that also spends the audit slot.
+	FileFamilyAllowed() bool
 }
 
 // Sentinel errors for a refused audit gate.
@@ -87,6 +94,18 @@ var (
 	// on the relay and no ack can ever arrive, so only this operation fails
 	// and the gate is not paused.
 	errAuditRecordTooLarge = errors.New("审计记录超过控制帧上限，本次操作被拒")
+	// errFileAuditUnsupportedRelay refuses a file-family operation before it
+	// starts when the relay's registered frame did not declare the file audit
+	// capability (proto.CapabilityFileAudit). Sending anyway would let a relay
+	// from before kind routing mis-record the frame as a command and answer
+	// with a missing-kind ack the file begin can never match, so the begin
+	// would time out and softly pause the whole session for an outage that
+	// never happened. This refusal is a negotiation outcome: it sends no frame,
+	// takes no transfer slot, and pauses nothing; commands keep working. A
+	// relay that does route file frames but does not advertise it is refused
+	// too - the handshake cannot tell the two apart. The text lives in
+	// internal/msg (HostFileAuditUnsupported).
+	errFileAuditUnsupportedRelay = errors.New(msg.HostFileAuditUnsupported())
 )
 
 // backpressureError is the refusal for a start whose previous result did not
@@ -776,6 +795,13 @@ func (g *auditGate) settleRefusedResult(kind string, id uint64) {
 // relay counts transfers and FileCmds against the same per-session pending
 // cap of 64, so the host's own admission bound has to cover both).
 func (g *auditGate) BeginFileCmd(ctx context.Context, op, path, target string) (uint64, error) {
+	// Refuse the file family before any state is touched when the relay did not
+	// declare the capability and the operator did not opt in: no slot taken, no
+	// id consumed, no frame sent, no gate pause. See errFileAuditUnsupportedRelay
+	// and Conn.fileFamilyAllowed for the --allow-legacy-file-audit escape.
+	if !g.conn.fileFamilyAllowed() {
+		return 0, errFileAuditUnsupportedRelay
+	}
 	if !g.acquireTransferSlot() {
 		return 0, errTooManyTransfers
 	}
@@ -852,6 +878,13 @@ var errTooManyTransfers = errors.New("并发文件传输过多")
 // the record is durable. The transfer must not touch file data before this
 // returns nil.
 func (g *auditGate) BeginFile(ctx context.Context, dir, path string) (uint64, error) {
+	// Refuse the file family before any state is touched when the relay did not
+	// declare the capability and the operator did not opt in: no slot taken, no
+	// id consumed, no frame sent, no gate pause. See errFileAuditUnsupportedRelay
+	// and Conn.fileFamilyAllowed for the --allow-legacy-file-audit escape.
+	if !g.conn.fileFamilyAllowed() {
+		return 0, errFileAuditUnsupportedRelay
+	}
 	if !g.acquireTransferSlot() {
 		return 0, errTooManyTransfers
 	}
@@ -904,5 +937,11 @@ func (g *auditGate) FinishFile(ctx context.Context, id uint64, dir, path string,
 	})
 	return g.resultKindAfterRelease(ctx, auditKindFile, id, payload, g.releaseTransferSlot)
 }
+
+// FileFamilyAllowed carries the session's negotiation verdict to the delivery
+// entries that must refuse before taking a local resource. The verdict itself
+// lives on the Conn (fileFamilyAllowed); BeginFile and BeginFileCmd consult
+// the same function, so the probe and the gate can never disagree.
+func (g *auditGate) FileFamilyAllowed() bool { return g.conn.fileFamilyAllowed() }
 
 var _ FileAuditor = (*auditGate)(nil)
